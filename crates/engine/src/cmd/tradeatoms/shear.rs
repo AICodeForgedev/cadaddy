@@ -20,6 +20,7 @@
 
 use super::walls::{Wall, minus_holes, place_layers, read_wall, with_unit_openings};
 use super::*;
+use cadaddy_mepfix::key;
 use cadaddy_mepfix::sheet_facts::TextItem;
 use serde::{Deserialize, Serialize};
 
@@ -401,7 +402,7 @@ impl Words {
             .list("framing.shear_columns")
             .iter()
             .filter_map(|c| {
-                let kind = c.get("kind")?.as_str()?.to_string();
+                let kind = c.get(key::KIND)?.as_str()?.to_string();
                 let groups: Vec<Vec<String>> = c
                     .get("words")?
                     .as_array()?
@@ -457,7 +458,7 @@ fn shear_rows(t: &Table, w: &Words) -> Vec<Row> {
     let mut out: Vec<Row> = Vec::new();
     for (mark, cells) in &t.rows {
         let cell = |k: &str| col(k).and_then(|i| cells.get(i)).map(|c| c.trim().to_string()).filter(|c| !blank(c));
-        let mut row = Row { mark: mark.clone(), level: cell("level"), ..Row::default() };
+        let mut row = Row { mark: mark.clone(), level: cell(key::LEVEL), ..Row::default() };
         if let Some(s) = cell("sheathing") {
             row.thickness_in = super::walls::text_inches(&s).or_else(|| cell_inches(&s)).filter(|v| *v > 0.0 && *v < 2.0);
             row.sheathing = Some(s);
@@ -931,7 +932,7 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
             }
         }
         report.push(json!({
-            "level": level,
+            key::LEVEL: level,
             "from": if from == *level { Value::Null } else { json!(from) },
             "lines": lines.len(),
             "segments": detail.len(),

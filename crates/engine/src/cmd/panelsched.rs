@@ -5,6 +5,7 @@
 //! (`GF - GROUND FAULT INTERRUPTER`) says what they are. The guided job keeps them in
 //! `mep.panel_schedules`; `bim.props.fill` puts each device's breaker and its type on it.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_mepfix::sheet_facts::TextItem;
@@ -2155,7 +2156,7 @@ fn run(s: &mut crate::Session, p: &serde_json::Value) -> crate::Result<serde_jso
     use cadaddy_doc::props;
     use serde_json::{Value, json};
     let (sp, stored) = super::bspec::current(s, CMD)?;
-    let want = super::str_param(p, "panel").map(|t| t.trim().to_ascii_uppercase());
+    let want = super::str_param(p, key::PANEL).map(|t| t.trim().to_ascii_uppercase());
     let schedules: Vec<&PanelSchedule> =
         sp.mep.panel_schedules.iter().filter(|x| want.as_ref().is_none_or(|w| x.panel.eq_ignore_ascii_case(w))).collect();
     if !stored || sp.mep.panel_schedules.is_empty() {
@@ -2173,7 +2174,7 @@ fn run(s: &mut crate::Session, p: &serde_json::Value) -> crate::Result<serde_jso
         }
         let st = props::read(&e.common.xdata);
         let text = |k: &str| st.get(k).filter(|v| v.has_value()).map(|v| v.text().trim().to_string()).unwrap_or_default();
-        let (panel, circuit) = (text("panel").to_ascii_uppercase(), text("circuit"));
+        let (panel, circuit) = (text(key::PANEL).to_ascii_uppercase(), text(key::CIRCUIT));
         if panel.is_empty() || circuit.is_empty() {
             continue;
         }
@@ -2181,7 +2182,7 @@ fn run(s: &mut crate::Session, p: &serde_json::Value) -> crate::Result<serde_jso
         let kind = super::elemprops::reported_kind(e, base);
         let slot = on.entry((panel, n)).or_default();
         slot.0 += 1;
-        slot.1.insert(text("room"));
+        slot.1.insert(text(key::ROOM));
         *slot.2.entry(kind).or_default() += 1;
     }
     let mut panels = Vec::new();
@@ -2217,7 +2218,7 @@ fn run(s: &mut crate::Session, p: &serde_json::Value) -> crate::Result<serde_jso
             ));
         }
         panels.push(json!({
-            "panel": sch.panel, "typical_of": sch.typical_of, "sheet": sch.source, "header": sch.header, "circuits": circuits,
+            key::PANEL: sch.panel, "typical_of": sch.typical_of, "sheet": sch.source, "header": sch.header, "circuits": circuits,
             "totals": {
                 "circuits": sch.circuits.len(),
                 "spaces": sch.circuits.iter().filter(|c| desc(c, "SPACE")).count(),
@@ -2235,7 +2236,7 @@ fn run(s: &mut crate::Session, p: &serde_json::Value) -> crate::Result<serde_jso
         out["csv"] = json!(path);
     }
     if let Some(pl) = p.get("place").filter(|v| !v.is_null()) {
-        let tag = pl.get("panel").and_then(Value::as_str).ok_or_else(|| super::bad(CMD, "`place` needs `panel`"))?;
+        let tag = pl.get(key::PANEL).and_then(Value::as_str).ok_or_else(|| super::bad(CMD, "`place` needs `panel`"))?;
         let at = pl.get("at").cloned().ok_or_else(|| super::bad(CMD, "`place` needs `at`: [x, y]"))?;
         let sch = sp
             .mep

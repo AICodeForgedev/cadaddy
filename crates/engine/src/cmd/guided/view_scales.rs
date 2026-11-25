@@ -1,6 +1,7 @@
 //! Scales and view rectangles: each sheet's scale, views and their regions.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// The handles one sheet's import created: `lo..hi`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -354,7 +355,7 @@ pub(super) fn plan_view_report(
         .iter()
         .filter_map(|r| {
             let v = r.view.as_ref()?;
-            Some(json!({"sheet": r.number, "level": r.level, "plan_view": v.title, "rect": v.rect.map(|x| x.round()), "scale": scale_of(&r.number)}))
+            Some(json!({"sheet": r.number, key::LEVEL: r.level, "plan_view": v.title, "rect": v.rect.map(|x| x.round()), "scale": scale_of(&r.number)}))
         })
         .collect();
     let looked: Vec<(usize, [f64; 4])> = regions
@@ -737,7 +738,7 @@ pub(super) fn scale_questions(job: &mut GuidedJob, stage: StageName, regions: &m
             "Checked before the build against the rules data's smallest building: give the plan's scale as printed, or keep it if the building really is that small".into(),
             &sheet,
             choices,
-            json!({"level": level, "sq_ft": (sq_ft * 10.0).round() / 10.0, "min_sq_ft": min, "printed_in_set": printed}),
+            json!({key::LEVEL: level, "sq_ft": (sq_ft * 10.0).round() / 10.0, "min_sq_ft": min, "printed_in_set": printed}),
         );
     }
 }
@@ -782,7 +783,7 @@ pub(crate) fn answered_regions(job: &GuidedJob, regions: Vec<SheetRegion>, sheet
             .filter_map(|v| {
                 let a: Vec<f64> = v.get("rect")?.as_array()?.iter().filter_map(Value::as_f64).collect();
                 let rect = <[f64; 4]>::try_from(a).ok()?;
-                let level = v.get("level").and_then(Value::as_str).filter(|l| !l.is_empty()).map(str::to_string);
+                let level = v.get(key::LEVEL).and_then(Value::as_str).filter(|l| !l.is_empty()).map(str::to_string);
                 let title = v.get("title").and_then(Value::as_str).unwrap_or("plan view (answer)").to_string();
                 Some((rect, level, title))
             })
@@ -828,7 +829,7 @@ pub(crate) fn answered_regions(job: &GuidedJob, regions: Vec<SheetRegion>, sheet
             let rect = [x0 + pv[0] * k, y0 + pv[1] * k, x0 + pv[2] * k, y0 + pv[3] * k];
             if r.view.is_some() {
                 // a several-view sheet: the sheet's own level (the answer's) for its one plan
-                if let Some(l) = field(&r.number, "level").and_then(|v| v.as_str().map(str::to_string)).filter(|l| !l.is_empty()) {
+                if let Some(l) = field(&r.number, key::LEVEL).and_then(|v| v.as_str().map(str::to_string)).filter(|l| !l.is_empty()) {
                     r.level = l;
                     r.levels.clear();
                 }

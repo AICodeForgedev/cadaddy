@@ -22,6 +22,7 @@
 //! plan, so `print`), and a floor's type, assembly and thickness (its build tags, sourced as the
 //! build knew them: a note, a rule, the default). A stored value always wins.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::props::{self, Entry, Prop, Props, Source, SourceKind};
@@ -91,7 +92,7 @@ pub(crate) fn reported_kind(e: &Entity, kind: String) -> String {
     if !is_device_kind(&kind) || kind == "fixture" {
         return kind;
     }
-    cadaddy_doc::props::read(&e.common.xdata).get("kind").map(|p| p.text()).filter(|k| !k.trim().is_empty() && k != "device").unwrap_or(kind)
+    cadaddy_doc::props::read(&e.common.xdata).get(key::KIND).map(|p| p.text()).filter(|k| !k.trim().is_empty() && k != "device").unwrap_or(kind)
 }
 
 /// The build tag that says what element kind a built device is (`element:light_fixture`), set
@@ -114,7 +115,7 @@ fn device_kind(e: &Entity, layer: &str) -> &'static str {
         Some("light_fixture") => Some(super::fixturebody::Class::Light),
         Some("plumbing_fixture") => Some(super::fixturebody::Class::Plumbing),
         Some(_) => None,
-        None => props::read(&e.common.xdata).get("kind").and_then(|p| super::fixturebody::class_of_kind(&p.text())),
+        None => props::read(&e.common.xdata).get(key::KIND).and_then(|p| super::fixturebody::class_of_kind(&p.text())),
     };
     if let Some(c) = class {
         return c.element_kind();
@@ -139,7 +140,7 @@ fn kind_of_part<'a>(e: &Entity, part: &'a str) -> &'a str {
         super::grids::GRID_PART => "structural_grid",
         "device" => device_kind(e, &layer),
         "mep" => {
-            let kind = super::bimlook::made_tag(e, "kind").unwrap_or("").to_ascii_lowercase();
+            let kind = super::bimlook::made_tag(e, key::KIND).unwrap_or("").to_ascii_lowercase();
             let mpart = super::bimlook::made_tag(e, "part").unwrap_or("").to_ascii_lowercase();
             if let Some(piece) = super::pipeaccess::accessory_of(e) {
                 // A pipe's or duct's insulation, hanger or riser clamp (Q6915): its own kind,
@@ -198,10 +199,10 @@ pub fn effective(e: &Entity, kind: &str, upf: f64) -> Vec<(String, Prop, bool)> 
     // A type mark a person assigned it in the type catalog (`bim.set_spec`) is theirs: it
     // outranks the mark it was read as, never one a person set on it.
     if let Some(mark) = cadaddy_doc::bimspec::entity_type_mark(&e.common.xdata).map(str::trim).filter(|m| !m.is_empty())
-        && !store.get("type_mark").is_some_and(|p| p.has_value() && p.source.kind == SourceKind::User)
+        && !store.get(key::TYPE_MARK).is_some_and(|p| p.has_value() && p.source.kind == SourceKind::User)
     {
-        out.retain(|(k, _, _)| !k.eq_ignore_ascii_case("type_mark"));
-        out.push(("type_mark".into(), Prop::new(mark.chars().take(200).collect::<String>(), Source::user()), false));
+        out.retain(|(k, _, _)| !k.eq_ignore_ascii_case(key::TYPE_MARK));
+        out.push((key::TYPE_MARK.into(), Prop::new(mark.chars().take(200).collect::<String>(), Source::user()), false));
     }
     let mut derive = |key: &str, p: Prop| {
         if !out.iter().any(|(k, q, _)| k.eq_ignore_ascii_case(key) && q.has_value()) && p.has_value() {
@@ -210,7 +211,7 @@ pub fn effective(e: &Entity, kind: &str, upf: f64) -> Vec<(String, Prop, bool)> 
         }
     };
     if let Some(l) = level_of(e) {
-        derive("level", Prop::new(l, Source::computed()));
+        derive(key::LEVEL, Prop::new(l, Source::computed()));
     }
     if kind == "floor" {
         // A floor element of the model: its build-up as the build read it (Q6408).
@@ -282,7 +283,7 @@ fn element_json(e: &Entity, kind: &str, upf: f64) -> Value {
     let missing: Vec<&str> = standard.iter().copied().filter(|k| !eff.iter().any(|(q, p, _)| q.eq_ignore_ascii_case(k) && p.has_value())).collect();
     json!({
         "handle": e.handle.hex(),
-        "kind": kind,
+        key::KIND: kind,
         "props": eff.iter().map(|(k, p, s)| (k.clone(), prop_json(p, *s))).collect::<serde_json::Map<_, _>>(),
         "order": eff.iter().map(|(k, _, _)| k.as_str()).collect::<Vec<_>>(),
         "standard": standard,
@@ -312,7 +313,7 @@ struct Filter {
 
 impl Filter {
     fn parse(cmd: &str, p: &Value) -> Result<Filter> {
-        let kind = p.get("kind").and_then(Value::as_str).map(|k| k.trim().to_ascii_lowercase()).filter(|k| !k.is_empty());
+        let kind = p.get(key::KIND).and_then(Value::as_str).map(|k| k.trim().to_ascii_lowercase()).filter(|k| !k.is_empty());
         let mut wants = Vec::new();
         match p.get("where") {
             None | Some(Value::Null) => {}
@@ -480,7 +481,7 @@ fn add_values(out: &mut Values, ri: u32, e: &Entity, kind: &str, upf: f64) {
     }
     // A piece that holds several circuits (a homerun's, a shared raceway's) is on each of them.
     if let Some(list) = held {
-        let kv = out.entry("circuit".into()).or_default();
+        let kv = out.entry(key::CIRCUIT.into()).or_default();
         if kv.with.last() != Some(&ri) {
             kv.with.push(ri);
         }
@@ -785,7 +786,7 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let mut level_note = None;
-    if let Some(en) = entries.iter().find(|en| en.key.eq_ignore_ascii_case("level") && en.prop.has_value()) {
+    if let Some(en) = entries.iter().find(|en| en.key.eq_ignore_ascii_case(key::LEVEL) && en.prop.has_value()) {
         let want = en.prop.text();
         let known = model_levels(d);
         if known.is_empty() {
@@ -863,7 +864,7 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|(h, _)| label(*h).is_some() || touched.contains(h))
         .take(LIST_DEFAULT)
         .map(|(h, k)| {
-            let mut v = json!({ "handle": h.hex(), "kind": k });
+            let mut v = json!({ "handle": h.hex(), key::KIND: k });
             if let Some(l) = label(*h) {
                 v["override"] = json!(l);
             }
@@ -911,9 +912,9 @@ fn run_find(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .take(limit)
         .map(|(h, k, l)| {
-            let mut v = json!({ "handle": h.hex(), "kind": k });
+            let mut v = json!({ "handle": h.hex(), key::KIND: k });
             if let Some(l) = l {
-                v["level"] = json!(l);
+                v[key::LEVEL] = json!(l);
             }
             v
         })
@@ -1075,7 +1076,7 @@ pub fn summary(d: &Drawing, kind: Option<&str>) -> Value {
 }
 
 fn run_summary(s: &mut Session, p: &Value) -> Result<Value> {
-    let kind = p.get("kind").and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty());
+    let kind = p.get(key::KIND).and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty());
     let r = summary(s.doc()?, kind);
     if r["elements"] == json!(0) {
         let mut r = r;

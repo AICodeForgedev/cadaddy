@@ -1,6 +1,7 @@
 //! MEP runs: MEP read, gear and equipment, feeders, routes, site work and underground.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// The line-type codes the set's plumbing legends give (Q6872: `—— D —— CONDENSATE LINE (D)`,
 /// [`crate::cmd::linelegend`]): read off its plumbing sheets, the plans in the job's drawing and the
@@ -28,7 +29,9 @@ pub(super) fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result
     let read = super::printmep::read_sheets_with(s.doc()?, &refs, upf, None, &legend);
     // The plans' drainage read too small to be drainage, built as what it is (Q6872): the log
     // says so, each run keeping what was read beside it.
-    for w in read.warnings.iter().filter(|w| read.mep.runs.iter().any(|r| r.corrections.iter().any(|c| c.key == "system" && w.contains(&c.design)))) {
+    for w in
+        read.warnings.iter().filter(|w| read.mep.runs.iter().any(|r| r.corrections.iter().any(|c| c.key == key::SYSTEM && w.contains(&c.design))))
+    {
         progress_line(&format!("  {w}"));
     }
     // The electrical plans: drawn conduit, homeruns, panels, and an estimated route for each
@@ -755,7 +758,7 @@ pub(super) fn gear_step(
     let stale: Vec<cadaddy_doc::Handle> = d
         .model
         .iter()
-        .filter(|e| super::bimlook::made_tag(e, "kind") == Some("equipment"))
+        .filter(|e| super::bimlook::made_tag(e, key::KIND) == Some("equipment"))
         .filter(|e| {
             super::bimlook::made_tag(e, "tag").is_some_and(|t| {
                 let t = t.trim().to_ascii_uppercase();
@@ -912,7 +915,7 @@ pub(super) fn gear_step(
                 }
             ));
             result["utility_transformer"] = json!({
-                "tag": e.tag, "level": e.level, "kva": e.properties.get("KVA"), "service_ft": p.service_ft,
+                "tag": e.tag, key::LEVEL: e.level, "kva": e.properties.get("KVA"), "service_ft": p.service_ft,
                 "feeder": p.feeder.as_ref().map(|f| json!({"tag": f.tag, "conduits": f.conduits, "conduit_in": f.conduit_in, "size": f.size, "material": f.material})),
                 "no_feeder": p.no_feeder,
             });
@@ -1107,7 +1110,7 @@ pub(super) fn load_step(s: &mut Session, job: &mut GuidedJob, result: &mut Value
         svc["model"]["demand_a"]
     ));
     result["load_calc"] = json!({
-        "occupancy": v["occupancy"], "service": {"panel": svc["panel"], "demand_va": svc["demand_va"], "demand_a": svc["demand_a"], "rating_a": svc["rating_a"],
+        "occupancy": v["occupancy"], "service": {key::PANEL: svc["panel"], "demand_va": svc["demand_va"], "demand_a": svc["demand_a"], "rating_a": svc["rating_a"],
                                                  "model": {"demand_va": svc["model"]["demand_va"], "demand_a": svc["model"]["demand_a"]}},
         "panels": v["panels"].as_array().map_or(0, Vec::len), "findings": v["findings_total"], "by_rule": v["by_rule"], "csv": v["csv"], "text": v["text"],
     });
@@ -1155,7 +1158,7 @@ pub(super) fn value_step(s: &mut Session, job: &mut GuidedJob, result: &mut Valu
         let tier = sc["tier"].as_str().unwrap_or_default();
         let name = sc["name"].as_str().unwrap_or_default();
         let q = &sc["quantity"];
-        let over = if sc["kind"] == "feeder" {
+        let over = if sc[key::KIND] == "feeder" {
             format!("{} feeders, {:.0} ft", q["feeders"], q["feet"].as_f64().unwrap_or(0.0))
         } else {
             format!("{} circuits and {} homeruns, {:.0} ft", q["circuits"], q["homeruns"], q["feet"].as_f64().unwrap_or(0.0))
@@ -1527,7 +1530,7 @@ pub(super) fn route_report_step(s: &mut Session, job: &mut GuidedJob, result: &m
         let p = std::path::Path::new(&ck);
         let stem = p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "job".into());
         let file = p.with_file_name(format!("{stem}-conduit-takeoff.csv")).to_string_lossy().to_string();
-        match s.execute("conduit.takeoff", &json!({"group_by": ["level", "area", "circuit"], "file": file, "force": true})) {
+        match s.execute("conduit.takeoff", &json!({"group_by": [key::LEVEL, "area", "circuit"], "file": file, "force": true})) {
             Ok(v) => {
                 progress_line(&format!("  conduit takeoff: {} lines, {} firestop; written to {}", v["line_count"], v["firestop"], file));
                 result["conduit_takeoff"] = json!({"file": file, "lines": v["line_count"], "totals": v["totals"]});
@@ -1589,7 +1592,7 @@ pub(super) fn entry_pull_boxes(s: &mut Session, report: &Value) -> usize {
     // By panel, level and side: the raceways that don't fit and the most the window holds.
     let mut by: BTreeMap<(String, String, String), (usize, usize, usize)> = BTreeMap::new();
     for c in report["conflicts"].as_array().into_iter().flatten().take(10_000) {
-        let (Some(gear), Some(level)) = (c["gear"].as_str(), c["level"].as_str()) else { continue };
+        let (Some(gear), Some(level)) = (c["gear"].as_str(), c[key::LEVEL].as_str()) else { continue };
         let Some(raceways) = c["raceways"].as_u64() else { continue };
         let e = by.entry((gear.to_string(), level.to_string(), c["side"].as_str().unwrap_or("top").to_string())).or_default();
         e.0 += 1;
@@ -2555,7 +2558,7 @@ pub(crate) fn grade_step(s: &mut Session, job: &mut GuidedJob, result: &mut Valu
             .model
             .iter()
             .filter(|e| super::bspec::made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(&slab)))
-            .filter(|e| super::bimlook::made_tag(e, "mepid").is_some_and(of_run))
+            .filter(|e| super::bimlook::made_tag(e, key::MEPID).is_some_and(of_run))
             .map(|e| e.handle)
             .collect();
         for h in old {
@@ -2828,7 +2831,7 @@ pub(super) fn underground_step(
     // (c) The called work CADaddy can locate. A keynote's buried conduit is the keynotes step's.
     let keynote_built = |c: &Callout| {
         super::sitework::built_callout(&sp, c)
-            || c.from == "keynote"
+            || c.from == key::KEYNOTE
                 && c.mark.as_ref().is_some_and(|m| {
                     let key = format!("{} keynote {m} ", c.sheet);
                     // Or a floor box's circuit took it on as its own buried raceway (its routing).
@@ -3012,7 +3015,7 @@ pub(super) fn underground_step(
         };
         let mut sheet = Value::Null;
         if plan.is_none() {
-            let mut params = json!({"trade": trade, "number": number, "title": title, "level": slab, "sources": sources, "line_types": line_types, "alternatives": alternatives});
+            let mut params = json!({"trade": trade, "number": number, "title": title, key::LEVEL: slab, "sources": sources, "line_types": line_types, "alternatives": alternatives});
             if let Some(sc) = &scale {
                 params["scale"] = json!(sc);
             }
@@ -3121,7 +3124,7 @@ pub(super) fn underground_step(
         "stack_bases": n_bases,
         "proposed_runs": n_proposed_runs,
         "proposals": proposals.iter().map(ugplan::Proposal::json).collect::<Vec<_>>(),
-        "framing_above": framing.as_ref().map(|f| json!({"kind": f.kind, "item": f.item, "members": f.members, "source": f.source})),
+        "framing_above": framing.as_ref().map(|f| json!({key::KIND: f.kind, "item": f.item, "members": f.members, "source": f.source})),
         "below_slab_method": method,
         "scale": scale,
         "scale_sheet": scale_sheet,
@@ -4059,7 +4062,7 @@ pub(super) fn gear_question(job: &mut GuidedJob, tag: &str, pages: Vec<String>, 
             crop_png_path: None,
             sheet: None,
             at: None,
-            values: Some(json!({"panel": tag, "pages": pages, "files": files})),
+            values: Some(json!({key::PANEL: tag, "pages": pages, "files": files})),
             handles: Vec::new(),
             tiled_crops: None,
             leftovers: Vec::new(),

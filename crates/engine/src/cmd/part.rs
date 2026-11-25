@@ -9,6 +9,7 @@
 //! Fillets and chamfers name their edges by the two faces either side (the faces' tags), not by a
 //! position, so a resized part keeps them on the same edges.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_constraints::{Env, SolveOptions};
@@ -717,7 +718,8 @@ fn constraints(cmd: &str, v: Option<&Value>, n_geom: usize) -> Result<Vec<Constr
     a.iter()
         .enumerate()
         .map(|(i, c)| {
-            let kind = c["kind"].as_str().and_then(constraint_kind).ok_or_else(|| bad(cmd, format!("constraint {i}: no such kind {}", c["kind"])))?;
+            let kind =
+                c[key::KIND].as_str().and_then(constraint_kind).ok_or_else(|| bad(cmd, format!("constraint {i}: no such kind {}", c[key::KIND])))?;
             let refs = c["refs"]
                 .as_array()
                 .ok_or_else(|| bad(cmd, format!("constraint {i}: refs required: [{{geom, sub?}}]")))?

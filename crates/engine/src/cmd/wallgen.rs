@@ -8,6 +8,7 @@
 //! file Walk mode does (`<drawing>.walk.json` beside the drawing) and, while associative, builds
 //! again whenever an object on a rules layer changes.
 
+use cadaddy_mepfix::key;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -80,7 +81,7 @@ const MAX_PLAN_LIST: usize = 20_000;
 
 fn run_plan(s: &mut Session, p: &Value) -> Result<Value> {
     let (sp, _) = super::bspec::current(s, "wallgen.plan")?;
-    let name = p.get("level").and_then(Value::as_str).ok_or_else(|| bad("wallgen.plan", "`level` is required"))?;
+    let name = p.get(key::LEVEL).and_then(Value::as_str).ok_or_else(|| bad("wallgen.plan", "`level` is required"))?;
     let g = WallGen { rules: sp.to_rules(), auto: false, slab_ft: 0.0, layers: None, spec: Some(sp.clone()) };
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let level =
@@ -102,7 +103,7 @@ fn run_plan(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let total = walls.len();
     Ok(
-        json!({"level": level.name, "walls": walls.into_iter().take(limit).collect::<Vec<_>>(), "total": total, "truncated": total > limit, "notes": notes}),
+        json!({key::LEVEL: level.name, "walls": walls.into_iter().take(limit).collect::<Vec<_>>(), "total": total, "truncated": total > limit, "notes": notes}),
     )
 }
 
@@ -727,8 +728,8 @@ pub(crate) fn build_with_progress(
         s.event(
             "build.progress",
             json!({
-                "step": "level",
-                "level": level.name,
+                "step": key::LEVEL,
+                key::LEVEL: level.name,
                 "level_num": levels_done + 1,
                 "total_levels": total_levels,
                 "walls_so_far": total_walls,
@@ -1027,7 +1028,7 @@ pub(crate) fn build_with_progress(
         .filter_map(|(si, pl)| {
             let level = scene.levels.get(*si)?;
             let windows = pl.leaves.iter().filter(|l| l.window).count();
-            Some(json!({"level": level.name, "walls": pl.walls.len(), "doors": pl.leaves.len() - windows, "windows": windows}))
+            Some(json!({key::LEVEL: level.name, "walls": pl.walls.len(), "doors": pl.leaves.len() - windows, "windows": windows}))
         })
         .collect();
     let mut r = json!({
@@ -6849,7 +6850,7 @@ impl WindowTally {
     /// The report row for `level` (positions in sheet units).
     pub(crate) fn to_json(&self, level: &str) -> Value {
         json!({
-            "level": level,
+            key::LEVEL: level,
             "tagged": self.tagged,
             "built": self.built,
             "untyped": self.untyped,

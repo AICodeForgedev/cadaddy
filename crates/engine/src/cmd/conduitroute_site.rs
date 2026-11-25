@@ -15,6 +15,7 @@
 //! The distances are rules data (`conduitroute.json` `site`), the cover, the stub-ups and the
 //! least raceway the site work's and the underground plan's rules.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::Drawing;
@@ -141,7 +142,7 @@ pub(super) fn feed(sp: &BuildingSpec, loads: &[SiteLoad], gear: &[GearEl], rl: &
         fed.circuits.insert((slab.to_ascii_lowercase(), label.clone()));
         let row = |by: &str, extra: Value| {
             let mut v = json!({
-                "circuit": label, "level": slab, "loads": ls.len(),
+                key::CIRCUIT: label, key::LEVEL: slab, "loads": ls.len(),
                 "kinds": ls.iter().map(|l| l.dev.kind.clone()).collect::<BTreeSet<_>>(),
                 "outside_ft": ls.iter().map(|l| (l.outside_ft * 10.0).round() / 10.0).fold(0.0, f64::max),
                 "by": by,
@@ -248,7 +249,10 @@ pub(super) fn feed(sp: &BuildingSpec, loads: &[SiteLoad], gear: &[GearEl], rl: &
         proposed_n += 1;
         proposed_ft += ft;
         if rows.len() < MAX_LISTED {
-            rows.push(row("proposed below grade", json!({"panel": g.tag, "length_ft": (ft * 10.0).round() / 10.0, "size_in": size, "basis": why})));
+            rows.push(row(
+                "proposed below grade",
+                json!({key::PANEL: g.tag, "length_ft": (ft * 10.0).round() / 10.0, "size_in": size, "basis": why}),
+            ));
         }
         fed.runs.extend(made);
     }

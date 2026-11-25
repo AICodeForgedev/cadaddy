@@ -22,6 +22,7 @@
 use super::printmep::SheetRef;
 use cadaddy_doc::{Drawing, EntityKind};
 use cadaddy_mepfix::equip_reader::{self, Scheduled};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, Made, MepEquipment, MepRun};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -133,7 +134,7 @@ impl Read {
             "tables": self.tables,
             "scheduled": self.scheduled,
             "already_built": self.already,
-            "built": by.iter().map(|((l, k), n)| json!({"level": l, "kind": k, "count": n})).collect::<Vec<_>>(),
+            "built": by.iter().map(|((l, k), n)| json!({key::LEVEL: l, key::KIND: k, "count": n})).collect::<Vec<_>>(),
             "unplaced": self.unplaced.iter().take(50).map(|(t, why)| json!({"tag": t, "why": why})).collect::<Vec<_>>(),
             "not_placeable": self.not_placeable.iter().take(50).collect::<Vec<_>>(),
             "every_tag_not_placed": self.every_not_placed,
@@ -755,7 +756,7 @@ pub(crate) fn type_built(rows: &[Scheduled], equipment: &mut [MepEquipment], roo
         if same.is_empty() {
             continue;
         }
-        let room = e.properties.get("room").cloned().unwrap_or_default();
+        let room = e.properties.get(key::ROOM).cloned().unwrap_or_default();
         // The room's name and its view's title (less the words naming the drawing), less the
         // words that say nothing about the room.
         let stem = |w: &str| stem_words(w).into_iter().next().unwrap_or_default();
@@ -870,7 +871,7 @@ pub(crate) fn merge_tag_variants(equipment: &mut Vec<MepEquipment>, upf: f64) ->
                 (Some(x), Some(y)) => !x.trim().is_empty() && !y.trim().is_empty() && !x.trim().eq_ignore_ascii_case(y.trim()),
                 _ => false,
             };
-            if differ(a.sources.get("sheet"), b.sources.get("sheet")) || differ(a.properties.get("room"), b.properties.get("room")) {
+            if differ(a.sources.get("sheet"), b.sources.get("sheet")) || differ(a.properties.get(key::ROOM), b.properties.get(key::ROOM)) {
                 continue;
             }
             let reach = MERGE_GAP_FT * upf;
@@ -1387,12 +1388,12 @@ pub(crate) fn line_sets(sp: &mut BuildingSpec) -> usize {
         let top_of_to = to.bottom_ft + to.height_ft;
         let sheet = e.sources.get("sheet").cloned().unwrap_or_default();
         let mut pieces: Vec<serde_json::Value> = vec![json!({
-            "system": REFRIGERANT, "level": e.level, "points": [from, over], "size_in": [suction.size_in, 0.0], "bottoms_ft": [e.bottom_ft],
+            key::SYSTEM: REFRIGERANT, key::LEVEL: e.level, "points": [from, over], "size_in": [suction.size_in, 0.0], "bottoms_ft": [e.bottom_ft],
             "height_source": "rule: at the unit's connections, on its support", "source_sheet": sheet, "id": id,
         })];
         if (roof.name != below.name) && up.is_finite() && up > top_of_to {
             pieces.push(json!({
-                "system": REFRIGERANT, "level": to.level, "points": [at_to], "size_in": [suction.size_in, 0.0], "bottoms_ft": [top_of_to], "top_ft": up,
+                key::SYSTEM: REFRIGERANT, key::LEVEL: to.level, "points": [at_to], "size_in": [suction.size_in, 0.0], "bottoms_ft": [top_of_to], "top_ft": up,
                 "height_source": "rule: down to the unit it serves", "source_sheet": sheet, "id": id,
             }));
         }

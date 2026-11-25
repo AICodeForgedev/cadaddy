@@ -36,6 +36,7 @@
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Mesh, Space};
 use cadaddy_geom::{Vec2, Vec3};
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -233,7 +234,7 @@ fn perfect_spec(levels: Value, extra: Value) -> Value {
         ],
         "wall_types": [{"name": "Walls", "thickness_in": 6}],
         "rooms": [{"name": "Office"}, {"name": "Lobby"}],
-        "families": [{"name": "Door", "kind": "door", "block": "DOOR*"}, {"name": "Window", "kind": "window", "block": "WIN*"}]
+        "families": [{"name": "Door", key::KIND: "door", "block": "DOOR*"}, {"name": "Window", key::KIND: "window", "block": "WIN*"}]
     });
     if let (Some(o), Some(x)) = (v.as_object_mut(), extra.as_object()) {
         o.extend(x.clone());
@@ -280,7 +281,7 @@ pub fn cases() -> Vec<Case> {
         truth,
         pdf: false,
         job: false,
-        spec: perfect_spec(spec_levels, json!({"stairs": [{"name": "S1", "level": "Level 1", "runs": [{"from": [280, 172], "to": [442, 172], "treads": 18}], "width_in": 44, "confirmed": true}]})),
+        spec: perfect_spec(spec_levels, json!({"stairs": [{"name": "S1", key::LEVEL: "Level 1", "runs": [{"from": [280, 172], "to": [442, 172], "treads": 18}], "width_in": 44, "confirmed": true}]})),
     });
     // messy
     let mut d = Drawing::new_imperial();
@@ -741,7 +742,7 @@ fn truth_json(t: &Truth) -> Value {
             "name": l.name, "elevation_ft": l.elevation_ft, "height_ft": l.height_ft,
             "walls_ft": l.walls_ft, "doors": l.doors, "windows": l.windows,
         })).collect::<Vec<_>>(),
-        "stairs": t.stairs.iter().map(|(l, r)| json!({"level": l, "risers": r})).collect::<Vec<_>>(),
+        "stairs": t.stairs.iter().map(|(l, r)| json!({key::LEVEL: l, "risers": r})).collect::<Vec<_>>(),
     })
 }
 

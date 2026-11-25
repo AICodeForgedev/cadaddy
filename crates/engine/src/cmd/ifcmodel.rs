@@ -17,6 +17,7 @@
 //!
 //! BCF issues on the model are [`super::bcf`].
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_color::Rgb;
@@ -326,7 +327,7 @@ impl Node {
     }
 
     fn json(&self, els: &[Element], limit: usize) -> Value {
-        let mut o = json!({ "kind": self.kind, "name": self.name, "count": self.count });
+        let mut o = json!({ key::KIND: self.kind, "name": self.name, "count": self.count });
         if let Some(z) = self.elevation {
             o["elevation"] = json!(r6(z));
         }
@@ -425,7 +426,7 @@ fn run_properties(s: &mut Session, p: &Value) -> Result<Value> {
 fn matching(els: &[Element], p: &Value) -> Option<Vec<usize>> {
     let want = |k: &str| str_param(p, k).map(str::trim).filter(|t| !t.is_empty());
     let (class, level, space, system, ty, property, name) =
-        (want("class"), want("level"), want("space"), want("system"), want("type"), want("property"), want("name"));
+        (want("class"), want(key::LEVEL), want("space"), want(key::SYSTEM), want("type"), want("property"), want("name"));
     let guids: Option<BTreeSet<&str>> = p.get("guids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).take(LIST_MAX).collect());
     if [class, level, space, system, ty, property, name].iter().all(Option::is_none) && guids.is_none() {
         return None;

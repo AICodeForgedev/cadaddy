@@ -8,6 +8,7 @@
 //!   fire-rated wall (the wall type's rating), and where a riser passes through a floor.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// Most doors, windows, penetrants and rated walls looked at.
 const MAX_OPENINGS: usize = 100_000;
@@ -144,7 +145,7 @@ pub(super) fn hardware_kind(r: &Rules, ty: &str, row: &str) -> Option<HwKind> {
             if !hit {
                 continue;
             }
-            let name = k.get("kind").and_then(Value::as_str).unwrap_or_default();
+            let name = k.get(key::KIND).and_then(Value::as_str).unwrap_or_default();
             let kind = HW_KINDS.iter().copied().find(|x| x.eq_ignore_ascii_case(name.trim())).unwrap_or("hardware_item");
             let num = |key: &str| k.get(key).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0 && *v <= 240.0);
             let size: Vec<f64> = k
@@ -660,7 +661,7 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
                         .computed("hand", hand.clone())
                         .computed("family", DOOR_HARDWARE_FAMILY);
                     if let Some(m) = &mount {
-                        p = p.computed("mount_height", m.clone());
+                        p = p.computed(key::MOUNT_HEIGHT, m.clone());
                     }
                     for (key, v) in [("model", &it.model), ("finish", &it.finish), ("manufacturer", &it.mfr), ("unit", &it.uom)] {
                         if !v.is_empty() {
@@ -784,7 +785,7 @@ fn practice_items(r: &Rules, height_in: f64) -> Vec<super::docs::HwItem> {
 fn penetrant(e: &cadaddy_doc::Entity) -> Option<(Vec3, Vec3, String, String)> {
     let ps = props::read(&e.common.xdata);
     let size = super::super::bimlook::made_tag(e, "size").unwrap_or_default().to_string();
-    let kind = super::super::bimlook::made_tag(e, "kind").unwrap_or("pipe").to_string();
+    let kind = super::super::bimlook::made_tag(e, key::KIND).unwrap_or("pipe").to_string();
     let body = super::super::fieldview::mesh_box(e).filter(|(lo, hi)| lo.iter().chain(hi.iter()).all(|v| v.is_finite()));
     if let Some((a, b)) = super::super::mepatoms::build::stick_ends(&ps) {
         let Some((lo, hi)) = body else { return Some((a, b, size, kind)) };

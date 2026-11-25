@@ -1,6 +1,7 @@
 //! Registration and placement of trade sheets and enlarged views onto the floor plans.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// A view of a typical room or of one room (stamped into its rooms, not placed as a part of the
 /// floor): its title names one of the job's room types (the words of a name several rooms carry:
@@ -174,7 +175,7 @@ impl EnlargedLevels {
             .into_iter()
             .filter(|e| !room_view(e.get("title").and_then(Value::as_str).unwrap_or(""), &types, &vocabulary))
             .filter_map(|e| {
-                let level = e.get("level").and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty())?.to_string();
+                let level = e.get(key::LEVEL).and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty())?.to_string();
                 let sheet = cadaddy_mepfix::printlinks::norm_sheet(e.get("on_sheet").and_then(Value::as_str)?);
                 let inner = e.get("inner").and_then(Value::as_array).map(|v| v.iter().filter_map(rect).collect()).unwrap_or_default();
                 Some((sheet, rect(e.get("reach")?)?, inner, level))
@@ -331,7 +332,7 @@ pub(super) fn unregistered_enlarged(job: &mut GuidedJob, links: &cadaddy_mepfix:
         .iter()
         .filter(|e| !e.registered && e.devices > 0 && !room_view(&e.title, &types, &vocabulary))
         .take(MAX_UNREGISTERED_LISTED)
-        .map(|e| json!({"sheet": e.sheet, "detail": e.detail, "title": e.title, "level": e.level, "devices": e.devices}))
+        .map(|e| json!({"sheet": e.sheet, "detail": e.detail, "title": e.title, key::LEVEL: e.level, "devices": e.devices}))
         .collect();
     if views.is_empty() {
         return views;
@@ -1182,7 +1183,7 @@ pub(super) fn job_room_tag(job: &GuidedJob, level: &str, number: &str, name: &st
         .iter()
         .find(|r| {
             let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").trim();
-            s("level") == level.trim()
+            s(key::LEVEL) == level.trim()
                 && if number.trim().is_empty() {
                     s("name").eq_ignore_ascii_case(name.trim())
                 } else {
@@ -1367,7 +1368,7 @@ pub(super) fn arch_placer(
         ));
         log_sheet(
             &log,
-            json!({"sheet": t.sheet, "level": t.level, "onto": t.reference, "method": t.method, "matched": t.matched,
+            json!({"sheet": t.sheet, key::LEVEL: t.level, "onto": t.reference, "method": t.method, "matched": t.matched,
                 "transform": {"a": t.transform.a, "b": t.transform.b, "tx": t.transform.tx, "ty": t.transform.ty},
                 "scale": scale, "turn_deg": turn, "residual_units": t.residual, "used": why_not.is_none(), "why_not": why_not}),
         );
@@ -1568,7 +1569,7 @@ pub(super) fn arch_placer(
         ));
         log_sheet(
             &log_f,
-            json!({"sheet": number, "level": level, "onto": onto, "method": "frame", "transform": {"a": m.a, "b": m.b, "tx": m.tx, "ty": m.ty},
+            json!({"sheet": number, key::LEVEL: level, "onto": onto, "method": "frame", "transform": {"a": m.a, "b": m.b, "tx": m.tx, "ty": m.ty},
                 "linework_on_plan": share.map(|s| s.0), "plan_on_linework": share.map(|s| s.1), "used": holds, "why_not": why_not}),
         );
         if let Ok(mut c) = frame_checks.lock() {
@@ -1595,7 +1596,7 @@ pub(super) fn arch_placer(
         // own scales, and one fit of the whole sheet by its tags puts at most one of them right.
         if let Some((k, t)) = grid.place(p, &level_key(level)) {
             if grid_said.lock().is_ok_and(|mut g| g.insert((si, level_key(level)))) {
-                log_sheet(&log_g, json!({"sheet": sheet.number, "level": level, "method": "grid", "scale": k, "used": true}));
+                log_sheet(&log_g, json!({"sheet": sheet.number, key::LEVEL: level, "method": "grid", "scale": k, "used": true}));
             }
             return Some(cadaddy_mepfix::tagid::Sim::scale_offset(k, t));
         }
@@ -1836,10 +1837,10 @@ pub(super) fn arch_placer(
                 &log_p,
                 match &fit {
                     Some(f) => {
-                        json!({"sheet": number, "level": level, "method": "linework", "transform": {"a": f.sim.a, "b": f.sim.b, "tx": f.sim.tx, "ty": f.sim.ty},
+                        json!({"sheet": number, key::LEVEL: level, "method": "linework", "transform": {"a": f.sim.a, "b": f.sim.b, "tx": f.sim.tx, "ty": f.sim.ty},
                         "scale": f.sim.scale(), "ratio": ratio, "score": f.score, "margin": f.margin, "drawn_off_scale": f.off_scale, "used": true})
                     }
-                    None => json!({"sheet": number, "level": level, "method": "none", "used": false, "ratio": ratio,
+                    None => json!({"sheet": number, key::LEVEL: level, "method": "none", "used": false, "ratio": ratio,
                     "linework": (!why.is_empty()).then_some(&why),
                     "why_not": if tgt.is_empty() {
                         "its level has no plan to put it onto".to_string()
@@ -1910,7 +1911,7 @@ pub(super) fn arch_placer(
                 ));
                 log_sheet(
                     &log,
-                    json!({"sheet": number, "level": level, "method": "views by level", "level_views": titles(true), "other_views": titles(false),
+                    json!({"sheet": number, key::LEVEL: level, "method": "views by level", "level_views": titles(true), "other_views": titles(false),
                         "used": true, "why": "a sheet of this level's view beside another level's plan: never registered whole onto this level"}),
                 );
             }
@@ -1992,7 +1993,7 @@ pub(super) fn arch_placer(
                 ));
                 log_sheet(
                     &log_c,
-                    json!({"sheet": name(i), "level": level, "method": "sibling", "onto": name(j), "transform": {"a": s.a, "b": s.b, "tx": s.tx, "ty": s.ty},
+                    json!({"sheet": name(i), key::LEVEL: level, "method": "sibling", "onto": name(j), "transform": {"a": s.a, "b": s.b, "tx": s.tx, "ty": s.ty},
                         "linework_on_sheet": on, "sheet_on_linework": under, "on_building": l, "used": true,
                         "own_fit": {"transform": {"a": m.a, "b": m.b, "tx": m.tx, "ty": m.ty}, "on_building": own_land, "used": false,
                             "why_not": "its own linework fit lands its lines off the building, where a sibling sheet drawing the same background lands them"}}),
@@ -2010,7 +2011,7 @@ pub(super) fn arch_placer(
                 ));
                 log_sheet(
                     &log_c,
-                    json!({"sheet": name(i), "level": level, "method": "sibling", "onto": name(j), "transform": {"a": s.a, "b": s.b, "tx": s.tx, "ty": s.ty},
+                    json!({"sheet": name(i), key::LEVEL: level, "method": "sibling", "onto": name(j), "transform": {"a": s.a, "b": s.b, "tx": s.tx, "ty": s.ty},
                         "linework_on_sheet": on, "sheet_on_linework": under, "on_building": l, "used": true}),
                 );
                 Some(s)
@@ -2066,7 +2067,7 @@ pub(super) fn arch_placer(
             ));
             log_sheet(
                 &log,
-                json!({"sheet": number, "level": level, "method": "plan view beside the plan", "view": view,
+                json!({"sheet": number, key::LEVEL: level, "method": "plan view beside the plan", "view": view,
                     "transform": got.map(|m| json!({"a": m.a, "b": m.b, "tx": m.tx, "ty": m.ty})),
                     "score": fit.map(|f| f.2), "margin": fit.map(|f| f.3), "used": got.is_some(),
                     "why_not": got.is_none().then_some("its linework doesn't lie on the plan beside it at the sheet's scale")}),
@@ -2159,7 +2160,7 @@ pub(super) fn arch_placer(
             let got = fit.as_ref().ok().map(|f| f.sim);
             log_sheet(
                 &log,
-                json!({"sheet": number, "level": level, "method": "linework view", "view": v.title, "region": region,
+                json!({"sheet": number, key::LEVEL: level, "method": "linework view", "view": v.title, "region": region,
                     "view_points": v.pts.len(), "plan_points": tgt.len(), "ratio": ratio,
                     "transform": got.map(|m| json!({"a": m.a, "b": m.b, "tx": m.tx, "ty": m.ty})),
                     "scale": got.map(|m| m.scale()), "score": fit.as_ref().ok().map(|f| f.score), "margin": fit.as_ref().ok().map(|f| f.margin),
@@ -2239,7 +2240,7 @@ pub(super) fn arch_placer(
                 progress_line(&format!("  background view at {at:?} onto level {level}: {how}"));
                 log_sheet(
                     &log_bg,
-                    json!({"background": at, "level": level, "method": "background", "used": fitd.is_some(),
+                    json!({"background": at, key::LEVEL: level, "method": "background", "used": fitd.is_some(),
                         "near_tie": !matches!(whole, super::grids::ViewFit::Decisive(_)), "how": how}),
                 );
                 // 90% of both ways, and 3 points over the best placement 10' or more away: a floor of
@@ -2501,7 +2502,7 @@ pub(super) fn unplaced_why(log: &[Value], sheet: &str, level: &str, view: &str) 
     let mut how: Vec<String> = Vec::new();
     for e in log {
         let sheet_of = e.get("sheet").and_then(Value::as_str).unwrap_or("");
-        let level_of = e.get("level").and_then(Value::as_str).unwrap_or("");
+        let level_of = e.get(key::LEVEL).and_then(Value::as_str).unwrap_or("");
         let method = e.get("method").and_then(Value::as_str).unwrap_or("");
         if e.get("used").and_then(Value::as_bool) == Some(true)
             && !sheet_of.is_empty()

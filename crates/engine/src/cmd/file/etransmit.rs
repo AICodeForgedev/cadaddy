@@ -10,6 +10,7 @@
 //! in Xrefs, Images, Underlays, DataLinks, Fonts and PlotStyles folders beside the drawing; with
 //! `flat`, all in one folder.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -497,8 +498,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let files: Vec<Value> =
-        items.iter().map(|i| json!({ "target": i.target, "kind": i.kind, "source": i.source, "bytes": i.bytes.len(), "note": i.note })).collect();
-    let left: Vec<Value> = pack.left.iter().map(|l| json!({ "kind": l.kind, "name": l.name, "note": l.note })).collect();
+        items.iter().map(|i| json!({ "target": i.target, key::KIND: i.kind, "source": i.source, "bytes": i.bytes.len(), "note": i.note })).collect();
+    let left: Vec<Value> = pack.left.iter().map(|l| json!({ key::KIND: l.kind, "name": l.name, "note": l.note })).collect();
     let mut r = json!({ "files": files, "left": left, "report": text });
     let Some(out) = out else { return Ok(r) };
     if out.to_ascii_lowercase().ends_with(".zip") {

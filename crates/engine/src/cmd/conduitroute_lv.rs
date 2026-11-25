@@ -19,6 +19,7 @@
 //!   bracket instead of a box where the documents say. Nothing is built when the scope split
 //!   gives the pathways to another trade (they are listed as theirs).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
@@ -866,7 +867,7 @@ fn device_words(d: &Drawing, dv: &Dev) -> String {
 
 fn props_words(ps: &props::Props, kind: &str) -> String {
     let g = |k: &str| ps.get(k).map(Prop::text).unwrap_or_default();
-    format!("{kind} {} {} {} {}", g("type"), g("device_type"), g("description"), g("name"))
+    format!("{kind} {} {} {} {}", g("type"), g(key::DEVICE_TYPE), g("description"), g("name"))
 }
 
 /// Whether a device of `kind` with these words is a low-voltage outlet (its words, or the scope
@@ -884,7 +885,7 @@ pub(super) fn outlets(d: &Drawing, devs: &[Dev]) -> BTreeSet<usize> {
 pub(crate) fn any_outlet(d: &Drawing) -> bool {
     d.model.iter().filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("device")).take(MAX_OUTLETS).any(|e| {
         let ps = props::read(&e.common.xdata);
-        let kind = ps.get("kind").map(Prop::text).unwrap_or_default();
+        let kind = ps.get(key::KIND).map(Prop::text).unwrap_or_default();
         outlet_words(&kind, &props_words(&ps, &kind))
     })
 }
@@ -960,7 +961,7 @@ pub(super) fn route(cx: &Ctx) -> Out {
         .take(MAX_ROOMS)
         .map(|u| {
             let ty = text(u, "unit_type");
-            (text(u, "number").to_ascii_uppercase(), text(u, "level").to_ascii_lowercase(), if ty.is_empty() { text(u, "type") } else { ty })
+            (text(u, "number").to_ascii_uppercase(), text(u, key::LEVEL).to_ascii_lowercase(), if ty.is_empty() { text(u, "type") } else { ty })
         })
         .filter(|(n, _, t)| !n.is_empty() && !t.is_empty())
         .collect();
@@ -1168,7 +1169,7 @@ pub(super) fn route(cx: &Ctx) -> Out {
                                 let at = cut_pts.last().copied().unwrap_or(t);
                                 if sleeves.len() < MAX_ROWS {
                                     sleeves.push(json!({
-                                        "outlet": dv.handle.hex(), "level": dv.level, "room": p.room, "wall": wall.handle.hex(), "wall_type": wall.wall_type, "rating": wall.rating,
+                                        "outlet": dv.handle.hex(), key::LEVEL: dv.level, key::ROOM: p.room, "wall": wall.handle.hex(), "wall_type": wall.wall_type, "rating": wall.rating,
                                         "size": super::super::mepatoms::trade_size(size + lr.sleeve.over_in.max(0.0)), "at": [r2(at.x), r2(at.y)],
                                         "item": lr.sleeve.item, "source": format!("{}; {}", p.choice.to_source, lr.sleeve.source),
                                     }));
@@ -1234,7 +1235,7 @@ pub(super) fn route(cx: &Ctx) -> Out {
                                         break;
                                     }
                                     penetrations.push(json!({
-                                        "floor": l.name, "rating": "not given", "level": dv.level, "circuit": label, "raceway_in": size,
+                                        "floor": l.name, "rating": "not given", key::LEVEL: dv.level, key::CIRCUIT: label, "raceway_in": size,
                                         "at": [r2(target.x), r2(target.y)],
                                         "firestop": format!("{} for {} pathway through the {} floor: rating {}", lr.firestop.item, super::super::mepatoms::trade_size(size), l.name, lr.firestop.floor_unrated),
                                         "source": lr.firestop.source,
@@ -1312,7 +1313,7 @@ pub(super) fn route(cx: &Ctx) -> Out {
                     for wall in cx.rated.iter().filter(|x| same_level(&x.level, &dv.level)) {
                         if sleeves.len() < MAX_ROWS && crosses(*a, *b, &wall.hull) {
                             sleeves.push(json!({
-                                "outlet": dv.handle.hex(), "level": dv.level, "room": p.room, "wall": wall.handle.hex(), "wall_type": wall.wall_type, "rating": wall.rating,
+                                "outlet": dv.handle.hex(), key::LEVEL: dv.level, key::ROOM: p.room, "wall": wall.handle.hex(), "wall_type": wall.wall_type, "rating": wall.rating,
                                 "size": super::super::mepatoms::trade_size(size + lr.sleeve.over_in.max(0.0)), "at": [r2((a.x + b.x) / 2.0), r2((a.y + b.y) / 2.0)],
                                 "item": lr.sleeve.item, "source": lr.sleeve.source,
                             }));
@@ -1394,13 +1395,13 @@ pub(super) fn route(cx: &Ctx) -> Out {
         }
         for c in p.choice.conflicts.iter().take(2) {
             if conflicts.len() < 50 && !conflicts.iter().any(|x| x["what"] == json!(c)) {
-                conflicts.push(json!({"what": c, "outlet": dv.handle.hex(), "level": p.level, "room": p.room}));
+                conflicts.push(json!({"what": c, "outlet": dv.handle.hex(), key::LEVEL: p.level, key::ROOM: p.room}));
             }
         }
-        let devid = d.model.get(dv.handle).and_then(|e| super::super::bimlook::made_tag(e, "devid")).unwrap_or_default().to_string();
+        let devid = d.model.get(dv.handle).and_then(|e| super::super::bimlook::made_tag(e, key::DEVID)).unwrap_or_default().to_string();
         if rows.len() < MAX_ROWS {
             rows.push(json!({
-                "outlet": dv.handle.hex(), "devid": devid, "kind": dv.kind, "kinds": p.kinds, "level": p.level, "room": p.room, "area": p.area,
+                "outlet": dv.handle.hex(), key::DEVID: devid, key::KIND: dv.kind, "kinds": p.kinds, key::LEVEL: p.level, key::ROOM: p.room, "area": p.area,
                 "method": p.choice.method, "method_source": p.choice.method_source, "size_in": p.choice.size_in, "size_source": p.choice.size_source,
                 "to": p.choice.to, "to_source": p.choice.to_source, "ends": p.ends, "ft": r1(p.ft), "bracket": p.choice.bracket, "bracket_source": p.choice.bracket_source,
                 "one_per_room": p.choice.one_per_room, "note": p.note,
@@ -1424,8 +1425,8 @@ pub(super) fn route(cx: &Ctx) -> Out {
         if let Some(lead) = lead_of.get(&pi).and_then(|l| paths.get(*l)).and_then(|l| cx.devs.get(l.dev)) {
             t.set("joins", lead.handle.hex(), "computed");
         }
-        t.set("devid", devid, "computed");
-        t.set("room", p.room.clone(), "computed");
+        t.set(key::DEVID, devid, "computed");
+        t.set(key::ROOM, p.room.clone(), "computed");
         t.set("area", p.area, "computed");
         t.set("bracket", if p.choice.bracket { "yes" } else { "no" }, src_kind(&p.choice.bracket_source));
         t.set("bracket_source", p.choice.bracket_source.chars().take(400).collect::<String>(), "computed");
@@ -1440,7 +1441,7 @@ pub(super) fn route(cx: &Ctx) -> Out {
             theirs += 1;
         }
         if p.runs.is_empty() && !p.ends.starts_with("in the ceiling") && unrouted.len() < MAX_ROWS {
-            unrouted.push(json!({"outlet": dv.handle.hex(), "level": p.level, "room": p.room, "reason": if p.note.is_empty() { "no pathway routed".to_string() } else { p.note.clone() }}));
+            unrouted.push(json!({"outlet": dv.handle.hex(), key::LEVEL: p.level, key::ROOM: p.room, "reason": if p.note.is_empty() { "no pathway routed".to_string() } else { p.note.clone() }}));
         }
         out.tags.push(t);
     }
@@ -1449,7 +1450,7 @@ pub(super) fn route(cx: &Ctx) -> Out {
     let mut typical: Vec<Value> = Vec::new();
     let mut common: Vec<Value> = Vec::new();
     for ((level, room), (n, ft, m)) in &by_room {
-        let mut v = json!({"level": level, "room": if room.is_empty() { "(no room)" } else { room.as_str() }, "outlets": n, "ft": r1(*ft),
+        let mut v = json!({key::LEVEL: level, key::ROOM: if room.is_empty() { "(no room)" } else { room.as_str() }, "outlets": n, "ft": r1(*ft),
             "by_method_size": m.iter().map(|(k, x)| (k.clone(), json!(r1(*x)))).collect::<serde_json::Map<_, _>>()});
         match (!room.is_empty()).then(|| unit_of(level, room)).flatten() {
             Some(ty) => {
@@ -1480,7 +1481,7 @@ pub(super) fn route(cx: &Ctx) -> Out {
     let levels: Vec<Value> = by_level
         .iter()
         .map(|(l, (n, ft, m))| {
-            json!({"level": l, "outlets": n, "ft": r1(*ft), "by_method_size": m.iter().map(|(k, x)| (k.clone(), json!(r1(*x)))).collect::<serde_json::Map<_, _>>()})
+            json!({key::LEVEL: l, "outlets": n, "ft": r1(*ft), "by_method_size": m.iter().map(|(k, x)| (k.clone(), json!(r1(*x)))).collect::<serde_json::Map<_, _>>()})
         })
         .collect();
     let total_ft: f64 = paths.iter().map(|p| p.ft).sum();
@@ -1522,7 +1523,7 @@ pub(super) fn route(cx: &Ctx) -> Out {
         },
         "outlet_list": rows,
         "source": format!("{}; {}", lr.statements.source, lr.geometry.source),
-        "system": LV_SYSTEM,
+        key::SYSTEM: LV_SYSTEM,
         "branch_system": BRANCH_SYSTEM,
     });
     out

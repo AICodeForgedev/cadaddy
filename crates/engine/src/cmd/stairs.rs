@@ -14,6 +14,7 @@
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Handle, Mesh, MeshFace, RawTag, Space};
 use cadaddy_geom::{Vec2, Vec3};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::stairs::StairRun;
 use cadaddy_walk3d::{BuildingSpec, Role, Stair, level_at};
 use serde_json::{Value, json};
@@ -420,7 +421,7 @@ fn detect_with(s: &Session, sp: &BuildingSpec, pick: Option<&dyn Fn(Vec2) -> boo
             code: None,
         };
         let confidence = 0.5 + if known { 0.25 } else { 0.0 } + if stringers { 0.15 } else { 0.0 } + if has_roles { 0.1 } else { 0.0 };
-        out.push((st, json!({ "direction": if known { "text" } else { "assumed" }, "confidence": confidence })));
+        out.push((st, json!({ "direction": if known { "text" } else { "assumed" }, key::CONFIDENCE: confidence })));
     }
     // Ramps: a closed outline holding a ramp note, its long side the run.
     let mut r = 0;
@@ -466,7 +467,7 @@ fn detect_with(s: &Session, sp: &BuildingSpec, pick: Option<&dyn Fn(Vec2) -> boo
             objects: vec![oh.hex(), h.hex()],
             code: None,
         };
-        out.push((st, json!({ "direction": if known { "text" } else { "assumed" }, "confidence": if known { 0.8 } else { 0.6 } })));
+        out.push((st, json!({ "direction": if known { "text" } else { "assumed" }, key::CONFIDENCE: if known { 0.8 } else { 0.6 } })));
         if out.len() >= MAX_STAIRS {
             break;
         }

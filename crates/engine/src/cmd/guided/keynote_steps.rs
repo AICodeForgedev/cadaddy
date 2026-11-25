@@ -1,6 +1,7 @@
 //! Keynotes: keynote lists read and applied to the model.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// One box a keynote asks for, where it is.
 pub(super) struct KeynoteBox {
@@ -116,7 +117,7 @@ pub(super) fn keynote_penetrations(
                     },
                 };
                 out.push(json!({
-                    "kind": "floor", "floor": l.name, "level": r.level, "system": r.system, "keynote": cite, "raceway_in": r.size_in[0],
+                    key::KIND: "floor", "floor": l.name, key::LEVEL: r.level, key::SYSTEM: r.system, key::KEYNOTE: cite, "raceway_in": r.size_in[0],
                     "at": [r2(p.x), r2(p.y), r2(z)], "rating": rating, "rating_from": from,
                     "firestop": format!("{} for {size} raceway through the {} floor ({rating})", fs.item, l.name),
                     "source": fs.source,
@@ -138,8 +139,8 @@ pub(super) fn keynote_penetrations(
                     let at = wall.hull.iter().fold(Vec2::ZERO, |s, p| s + *p) * (1.0 / wall.hull.len().max(1) as f64);
                     let note = k.rating.as_ref().filter(|n| n.walls).map(|n| n.words());
                     out.push(json!({
-                        "kind": "wall", "wall": wall.handle.hex(), "wall_type": wall.wall_type, "level": r.level, "system": r.system,
-                        "keynote": cite, "raceway_in": r.size_in[0], "at": [r2(at.x), r2(at.y), r2(z / upf - base)],
+                        key::KIND: "wall", "wall": wall.handle.hex(), "wall_type": wall.wall_type, key::LEVEL: r.level, key::SYSTEM: r.system,
+                        key::KEYNOTE: cite, "raceway_in": r.size_in[0], "at": [r2(at.x), r2(at.y), r2(z / upf - base)],
                         "rating": wall.rating, "rating_from": format!("wall type {}", wall.wall_type), "note_rating": note,
                         "firestop": format!("{} for {size} raceway in a {} wall", fs.item, wall.rating),
                         "source": fs.source,
@@ -338,19 +339,19 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
     // it serves: a floor box stays what it is).
     let said = |b: &KeynoteBox, kind: &str, size: &str| -> Vec<(&'static str, String)> {
         let mut v = vec![
-            ("keynote", format!("{} keynote {}: {}", b.sheet, b.number, b.text)),
+            (key::KEYNOTE, format!("{} keynote {}: {}", b.sheet, b.number, b.text)),
             ("keynote_sheet", b.sheet.clone()),
             ("keynote_number", b.number.clone()),
         ];
         if b.work.box_in.is_some() && kind != "junction_box" {
-            v.push(("kind", kind.to_string()));
-            v.push(("mounting", "ceiling".to_string()));
+            v.push((key::KIND, kind.to_string()));
+            v.push((key::MOUNTING, "ceiling".to_string()));
         }
         if !size.is_empty() {
             v.push(("box_size", size.to_string()));
         }
         if !b.work.system.is_empty() {
-            v.push(("system", b.work.system.clone()));
+            v.push((key::SYSTEM, b.work.system.clone()));
         }
         v
     };
@@ -362,11 +363,11 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
         box_top.push(ceiling + b.work.box_in.map_or(0.0, |bx| bx[2] / 12.0));
         match b.device.and_then(|i| sp.tags.get_mut(i)) {
             Some(t) => {
-                t.set("keynote", why.clone(), "note");
+                t.set(key::KEYNOTE, why.clone(), "note");
                 t.set("keynote_sheet", b.sheet.clone(), "note");
                 t.set("keynote_number", b.number.clone(), "note");
                 if !b.work.system.is_empty() {
-                    t.set("system", b.work.system.clone(), "note");
+                    t.set(key::SYSTEM, b.work.system.clone(), "note");
                 }
                 if !size.is_empty() {
                     t.set("box_size", size.clone(), "note");
@@ -391,17 +392,17 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
                 let tag = format!("{}-JB-{}", if b.work.system.is_empty() { "KN" } else { b.work.system.as_str() }, k + 1);
                 let mut props = BTreeMap::new();
                 props.insert("size".to_string(), size.clone());
-                props.insert("keynote".to_string(), why.clone());
+                props.insert(key::KEYNOTE.to_string(), why.clone());
                 props.insert("keynote_sheet".to_string(), b.sheet.clone());
                 props.insert("keynote_number".to_string(), b.number.clone());
                 if !b.work.system.is_empty() {
-                    props.insert("system".to_string(), b.work.system.clone());
+                    props.insert(key::SYSTEM.to_string(), b.work.system.clone());
                 }
                 props.insert("MOUNTING".to_string(), "ceiling (face in the ceiling, the box above it)".to_string());
                 let mut sources = BTreeMap::new();
                 sources.insert("position".to_string(), format!("{} keynote {} tag (the symbol it points at not read)", b.sheet, b.number));
                 sources.insert("size".to_string(), format!("{} keynote {}", b.sheet, b.number));
-                sources.insert("kind".to_string(), format!("{} keynote {}: its words", b.sheet, b.number));
+                sources.insert(key::KIND.to_string(), format!("{} keynote {}: its words", b.sheet, b.number));
                 sources.insert("elevation".to_string(), ceiling_from);
                 sp.mep.equipment.push(cadaddy_walk3d::MepEquipment {
                     tag: tag.clone(),
@@ -683,7 +684,7 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
     }
     for p in &penetrations {
         if p["rating"].as_str().is_some_and(|r| r != "not given") {
-            add(p["level"].as_str().unwrap_or_default(), "rated_penetrations", 1.0, None);
+            add(p[key::LEVEL].as_str().unwrap_or_default(), "rated_penetrations", 1.0, None);
         }
     }
     let rated_count = penetrations.iter().filter(|p| p["rating"].as_str().is_some_and(|r| r != "not given")).count();
@@ -710,7 +711,7 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
                     let words = t.fields.values().map(|f| f.value.as_str()).chain([t.kind.as_str()]).collect::<Vec<_>>().join(" ");
                     rules.named_in(&words) && part.named_in(&words)
                 })
-                .map(|t| json!({"element": t.id, "level": t.level, "at_ft": t.at_ft}))
+                .map(|t| json!({"element": t.id, key::LEVEL: t.level, "at_ft": t.at_ft}))
                 .or_else(|| {
                     sp.mep
                         .equipment
@@ -720,7 +721,7 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
                             let words = format!("{} {} {}", e.tag, e.title, e.kind);
                             rules.named_in(&words) && part.named_in(&words)
                         })
-                        .map(|e| json!({"element": e.tag, "level": e.level}))
+                        .map(|e| json!({"element": e.tag, key::LEVEL: e.level}))
                 });
             let mut entry = json!({"part": part.part, "what": part.what, "notes": notes});
             match &placed {
@@ -745,7 +746,7 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
                     };
                     entry["status"] = json!("undecided");
                     entry["why"] = json!(why.clone());
-                    undecided.push(json!({"system": name, "part": part.part, "what": "location", "why": why}));
+                    undecided.push(json!({key::SYSTEM: name, "part": part.part, "what": "location", "why": why}));
                 }
             }
             if part.powered {
@@ -753,18 +754,18 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
                     .into_iter()
                     .map(|(p, c)| {
                         json!({
-                            "fed_from": format!("panel {}, circuit {}", p.panel, c.number),
-                            "panel": p.panel, "circuit": c.number, "description": c.description, "breaker": c.breaker, "poles": c.poles,
+                            key::FED_FROM: format!("panel {}, circuit {}", p.panel, c.number),
+                            key::PANEL: p.panel, key::CIRCUIT: c.number, "description": c.description, "breaker": c.breaker, "poles": c.poles,
                             "source": format!("{} panel {} schedule, circuit {}: {}", if c.source.is_empty() { p.source.as_str() } else { c.source.as_str() }, p.panel, c.number, c.description),
                         })
                     })
                     .collect();
                 if fed.is_empty() {
                     let why = format!("no panel schedule circuit names the {} system", name);
-                    undecided.push(json!({"system": name, "part": part.part, "what": "power", "why": why}));
+                    undecided.push(json!({key::SYSTEM: name, "part": part.part, "what": "power", "why": why}));
                     entry["power"] = json!({"status": "undecided", "why": why});
                 } else {
-                    entry["fed_from"] = json!(fed.first().and_then(|f| f["fed_from"].as_str()));
+                    entry[key::FED_FROM] = json!(fed.first().and_then(|f| f[key::FED_FROM].as_str()));
                     entry["power"] = json!({"status": "from the schedule", "circuits": fed});
                 }
             }
@@ -784,7 +785,7 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
         let d = s.doc_mut()?;
         for h in made {
             let Some(e) = d.model.get(h) else { continue };
-            let Some(id) = super::bimlook::made_tag(e, "mepid") else { continue };
+            let Some(id) = super::bimlook::made_tag(e, key::MEPID) else { continue };
             // A piece of a run (its id under the run's), else a fitting where runs meet (`elbow@x,y`):
             // the run with a point there.
             let joint = || {
@@ -797,10 +798,10 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
             let (Some(k), Some(n)) = (runs.get(i), run_pens.get(i)) else { continue };
             let mut store = props::read(&e.common.xdata);
             let from = || Source::from_doc(SourceKind::Note, &format!("{} keynote {}", k.sheet, k.number));
-            store.set("keynote", Prop::new(format!("{} keynote {}: {}", k.sheet, k.number, k.text), from()));
+            store.set(key::KEYNOTE, Prop::new(format!("{} keynote {}: {}", k.sheet, k.number, k.text), from()));
             store.set("keynote_sheet", Prop::new(k.sheet.clone(), from()));
             store.set("keynote_number", Prop::new(k.number.clone(), from()));
-            store.set("system", Prop::new(k.run.system.clone(), from()));
+            store.set(key::SYSTEM, Prop::new(k.run.system.clone(), from()));
             store.set("route", Prop::new(k.route.clone(), from()));
             store.set("pull_tape", Prop::new(if k.pull_tape { "yes" } else { "no" }, from()));
             if *n > 0 {
@@ -817,7 +818,7 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
                 break;
             }
             let key = match super::wallgen::made_as(e).as_deref() {
-                Some("device") => super::bimlook::made_tag(e, "devid").map(|v| format!("device:{v}")),
+                Some("device") => super::bimlook::made_tag(e, key::DEVID).map(|v| format!("device:{v}")),
                 Some("mep") => super::bimlook::made_tag(e, "tag").map(|v| format!("tag:{}", v.to_ascii_uppercase())),
                 _ => None,
             };
@@ -839,7 +840,7 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
             let _ = d.modify_entity(h, |e| e.common.xdata = x.into());
             // The plan's junction box that is a note's ceiling box: up in the ceiling.
             if device
-                && said.iter().any(|(k, v)| *k == "mounting" && v == "ceiling")
+                && said.iter().any(|(k, v)| *k == key::MOUNTING && v == "ceiling")
                 && super::propfill::hang_at_ceiling(d, &levels_of, h, &format!("{cite} keynote {num}: a ceiling-mounted box"))
             {
                 hung += 1;
@@ -888,7 +889,7 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
             .map(|u| {
                 format!(
                     "{} {} {}: {}",
-                    u["system"].as_str().unwrap_or_default(),
+                    u[key::SYSTEM].as_str().unwrap_or_default(),
                     u["part"].as_str().unwrap_or_default().replace('_', " "),
                     u["what"].as_str().unwrap_or_default(),
                     u["why"].as_str().unwrap_or_default()
@@ -992,7 +993,7 @@ pub(super) fn scoped_keynotes_step(s: &mut Session, pages: &[(String, cadaddy_do
             if !text(&store, "receptacle_for").is_empty() {
                 continue;
             }
-            let room = text(&store, "room").to_ascii_uppercase();
+            let room = text(&store, key::ROOM).to_ascii_uppercase();
             let name = names.get(&room).cloned().unwrap_or_default();
             let before = store.clone();
             for (cite, k, rooms, q) in &notes {
@@ -1036,7 +1037,7 @@ pub(super) fn scoped_keynotes_step(s: &mut Session, pages: &[(String, cadaddy_do
         progress_line(&format!("  room-wide keynotes onto their devices: {took:?}"));
     }
     result["keynote_scopes"] = json!({
-        "notes": notes.iter().map(|(c, k, r, _)| json!({"keynote": c.chars().take(120).collect::<String>(), "kind": k, "rooms": r})).collect::<Vec<_>>(),
+        "notes": notes.iter().map(|(c, k, r, _)| json!({key::KEYNOTE: c.chars().take(120).collect::<String>(), key::KIND: k, "rooms": r})).collect::<Vec<_>>(),
         "devices": took,
     });
     Ok(())

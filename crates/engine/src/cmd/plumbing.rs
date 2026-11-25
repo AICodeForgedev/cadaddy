@@ -6,6 +6,7 @@
 //! reaches, which lines each kind of fixture takes) are rules data: `plumbing.json`, each with its
 //! code section or marked a company default.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::props::{self, Prop, Source, SourceKind};
@@ -542,10 +543,10 @@ pub(crate) fn stamp_services(d: &mut Drawing, schedule: &cadaddy_mepfix::fixture
     let mut writes: Vec<(Handle, Option<Prop>)> = Vec::new();
     for e in d.model.iter().take(MAX_ITEMS) {
         let ps = props::read(&e.common.xdata);
-        if ps.get("kind").map(Prop::text).as_deref() != Some("plumbing_fixture") {
+        if ps.get(key::KIND).map(Prop::text).as_deref() != Some("plumbing_fixture") {
             continue;
         }
-        let tag = ps.get("type_mark").map(Prop::text).unwrap_or_default();
+        let tag = ps.get(key::TYPE_MARK).map(Prop::text).unwrap_or_default();
         let tag = tag.trim();
         let row = (!tag.is_empty()).then(|| schedule.rows.iter().find(|r| r.tag.trim().eq_ignore_ascii_case(tag))).flatten();
         let services = row.map(|r| fixture_services(&format!("{tag} {} {}", r.fixture, r.description), Some(r), &columns));
@@ -1596,7 +1597,7 @@ pub(crate) fn fixture_legs(
                     if d > near && d > arm_max {
                         n_far += 1;
                         if far.len() < MAX_FAR_LISTED {
-                            far.push(json!({"level": f.level, "what": what, "system": sys, "ft": (d / upf * 10.0).round() / 10.0, "at": base}));
+                            far.push(json!({key::LEVEL: f.level, "what": what, key::SYSTEM: sys, "ft": (d / upf * 10.0).round() / 10.0, "at": base}));
                         }
                         continue;
                     }
@@ -1650,7 +1651,7 @@ pub(crate) fn fixture_legs(
                     if d > near && d > arm_max {
                         n_far += 1;
                         if far.len() < MAX_FAR_LISTED {
-                            far.push(json!({"level": f.level, "what": what, "system": sys, "ft": (d / upf * 10.0).round() / 10.0, "at": base}));
+                            far.push(json!({key::LEVEL: f.level, "what": what, key::SYSTEM: sys, "ft": (d / upf * 10.0).round() / 10.0, "at": base}));
                         }
                         continue;
                     }
@@ -1710,7 +1711,7 @@ pub(crate) fn fixture_legs(
                         }
                         n_far += 1;
                         if far.len() < MAX_FAR_LISTED {
-                            far.push(json!({"level": f.level, "what": what, "system": sys, "ft": null, "at": base}));
+                            far.push(json!({key::LEVEL: f.level, "what": what, key::SYSTEM: sys, "ft": null, "at": base}));
                         }
                     }
                 }
@@ -3234,8 +3235,8 @@ pub(crate) fn connect(d: &mut Drawing, sp: &BuildingSpec) -> Value {
     let mut fixtures: Vec<(Handle, String, Vec2, String, Option<Vec<String>>)> = Vec::new();
     // The built elements (the drawing also holds the prints' objects: many more).
     for e in d.model.iter().filter(|e| super::bimlook::made_tags(e).is_some()).take(MAX_ITEMS) {
-        if let Some(sys) = super::bimlook::made_tag(e, "system").filter(|s| pipes_sys.contains(s))
-            && super::bimlook::made_tag(e, "kind") == Some("pipe")
+        if let Some(sys) = super::bimlook::made_tag(e, key::SYSTEM).filter(|s| pipes_sys.contains(s))
+            && super::bimlook::made_tag(e, key::KIND) == Some("pipe")
         {
             let Some(level) = super::bspec::made_level(e) else { continue };
             let Some((b, z0, z1)) = super::propfill::extent(d, e) else { continue };
@@ -3265,14 +3266,15 @@ pub(crate) fn connect(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             continue;
         }
         let ps = props::read(&e.common.xdata);
-        if ps.get("kind").map(Prop::text).as_deref() != Some("plumbing_fixture") {
+        if ps.get(key::KIND).map(Prop::text).as_deref() != Some("plumbing_fixture") {
             continue;
         }
         let Some(level) = super::bspec::made_level(e) else { continue };
         let Some((b, ..)) = super::propfill::extent(d, e) else { continue };
         let off = super::bspec::stacked_by(e);
         let b = Bounds2 { min: b.min - off, max: b.max - off };
-        let words = ["fixture", "type", "device_type", "type_mark"].iter().filter_map(|k| ps.get(k).map(Prop::text)).collect::<Vec<_>>().join(" ");
+        let words =
+            ["fixture", "type", key::DEVICE_TYPE, key::TYPE_MARK].iter().filter_map(|k| ps.get(k).map(Prop::text)).collect::<Vec<_>>().join(" ");
         // The lines its schedule row decided (Q6877), else its kind's.
         let services: Option<Vec<String>> =
             ps.get("services").map(|p| p.text().split_whitespace().map(str::to_string).collect::<Vec<_>>()).filter(|l| !l.is_empty());
@@ -3379,7 +3381,7 @@ pub(crate) fn connect(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             }
             let all: Vec<String> = got.iter().map(|(_, ph, _)| ph.hex()).collect();
             if !all.is_empty() {
-                ps.set("connects", Prop::new(all.join(","), computed()));
+                ps.set(key::CONNECTS, Prop::new(all.join(","), computed()));
             }
             if missing.is_empty() {
                 ps.remove("unconnected");
@@ -3398,7 +3400,7 @@ pub(crate) fn connect(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             all.extend(fx.iter().copied());
             all.sort_unstable();
             all.dedup();
-            ps.set("connects", Prop::new(all.iter().take(2000).map(|h| h.hex()).collect::<Vec<_>>().join(","), computed()));
+            ps.set(key::CONNECTS, Prop::new(all.iter().take(2000).map(|h| h.hex()).collect::<Vec<_>>().join(","), computed()));
             let x = props::write(&e.common.xdata, &ps);
             e.common.xdata = x.into();
         });

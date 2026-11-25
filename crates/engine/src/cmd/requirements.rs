@@ -26,6 +26,7 @@
 //! what became of them; a requirement that found no object to look at "did not run", never
 //! "clean".
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
@@ -301,7 +302,7 @@ fn fed_gear(sp: Option<&BuildingSpec>) -> BTreeSet<String> {
 
 /// A device's own kind (its `kind` property), lower case.
 fn device_kind(el: &El) -> String {
-    el.text("kind").unwrap_or_default().to_ascii_lowercase()
+    el.text(key::KIND).unwrap_or_default().to_ascii_lowercase()
 }
 
 /// Whether a requirement applies to an object.
@@ -457,8 +458,8 @@ impl ModelFacts {
         let documented = |p: &Prop| rules.documented(p.source.kind);
         for el in m.els.iter().take(MAX_OBJECTS) {
             let is_control = el.kind.eq_ignore_ascii_case("device") && controls.contains(&device_kind(el));
-            let (level, room) = (el.level().to_ascii_uppercase(), el.text("room").unwrap_or_default().to_ascii_uppercase());
-            let own_leg = ["switch_leg", "leg"].iter().find_map(|k| el.get(k).map(|p| (p.text().trim().to_ascii_lowercase(), documented(p))));
+            let (level, room) = (el.level().to_ascii_uppercase(), el.text(key::ROOM).unwrap_or_default().to_ascii_uppercase());
+            let own_leg = [key::SWITCH_LEG, "leg"].iter().find_map(|k| el.get(k).map(|p| (p.text().trim().to_ascii_lowercase(), documented(p))));
             if is_control {
                 if let Some((leg, _)) = own_leg.filter(|(l, _)| !l.is_empty()) {
                     f.control_legs.insert((level, room, leg));
@@ -489,8 +490,8 @@ impl ModelFacts {
                 continue;
             }
             let mut carried: Vec<(String, u32, bool)> = Vec::new();
-            if let Some(c) = el.get("circuit").filter(|p| !rules.empty(&p.text())) {
-                let panel = el.text("panel").unwrap_or_default();
+            if let Some(c) = el.get(key::CIRCUIT).filter(|p| !rules.empty(&p.text())) {
+                let panel = el.text(key::PANEL).unwrap_or_default();
                 carried.extend(circuits_in(&c.text(), &panel).into_iter().map(|(p, n)| (p, n, documented(c))));
             }
             if let Some(c) = super::breakers::made_prop(el.e, "CIRCUIT").filter(|c| !rules.empty(c)) {
@@ -518,8 +519,8 @@ impl ModelFacts {
         match r.or_model.as_str() {
             "controlled_loads" => self.controlled(el, r.reach_ft.max(0.0) * upf),
             "emergency_circuit" => {
-                let c = el.text("circuit")?;
-                let why = circuits_in(&c, &el.text("panel").unwrap_or_default()).into_iter().find_map(|k| self.emergency.get(&k))?;
+                let c = el.text(key::CIRCUIT)?;
+                let why = circuits_in(&c, &el.text(key::PANEL).unwrap_or_default()).into_iter().find_map(|k| self.emergency.get(&k))?;
                 Some((true, format!("unswitched: on the emergency system's circuit ({why}; NEC 700.21)")))
             }
             _ => None,
@@ -540,10 +541,10 @@ impl ModelFacts {
         if let Some(loads) = self.named.get(&el.handle().hex()).filter(|l| !l.is_empty()) {
             return Some(say(loads, "that name it as their control"));
         }
-        let (level, room) = (el.level().to_ascii_uppercase(), el.text("room").unwrap_or_default().to_ascii_uppercase());
-        let Some(leg) = el.first(&["switch_leg", "leg"]).map(|l| l.to_ascii_lowercase()) else {
+        let (level, room) = (el.level().to_ascii_uppercase(), el.text(key::ROOM).unwrap_or_default().to_ascii_uppercase());
+        let Some(leg) = el.first(&[key::SWITCH_LEG, "leg"]).map(|l| l.to_ascii_lowercase()) else {
             // Its mark as written (`S`, `OS2`): one word, never a description.
-            let mark = el.first(&["type_mark", "tag", "type"]).filter(|m| m.len() <= MAX_MARK && !m.contains(char::is_whitespace))?;
+            let mark = el.first(&[key::TYPE_MARK, "tag", "type"]).filter(|m| m.len() <= MAX_MARK && !m.contains(char::is_whitespace))?;
             let loads: Vec<(String, bool)> = self
                 .by_mark
                 .get(&(level, room))
@@ -604,7 +605,7 @@ fn documented_value(rules: &Rules, el: &El, keys: &[String]) -> Option<(String, 
 fn propose(rules: &Rules, r: &Requirement, m: &Model, idx: &[usize], i: usize, el: &El, upf: f64) -> (String, Option<(String, String)>) {
     let at = plan_at(el);
     let level = el.level();
-    let room = el.text("room").unwrap_or_default();
+    let room = el.text(key::ROOM).unwrap_or_default();
     match r.propose.as_str() {
         "neighbour" => {
             let reach = r.reach_ft.max(0.0) * upf;
@@ -616,7 +617,7 @@ fn propose(rules: &Rules, r: &Requirement, m: &Model, idx: &[usize], i: usize, e
                 .filter(|o| same_level(&o.level(), &level))
                 .filter_map(|o| documented_value(rules, o, r.propose_keys()).map(|v| (o, v)))
                 .map(|(o, v)| {
-                    let in_room = !room.is_empty() && o.text("room").is_some_and(|x| x.eq_ignore_ascii_case(&room));
+                    let in_room = !room.is_empty() && o.text(key::ROOM).is_some_and(|x| x.eq_ignore_ascii_case(&room));
                     (o, v, in_room, dist(plan_at(o), at))
                 })
                 .filter(|(_, _, in_room, d)| *in_room || *d <= reach)
@@ -643,7 +644,7 @@ fn propose(rules: &Rules, r: &Requirement, m: &Model, idx: &[usize], i: usize, e
                 .filter(|o| o.handle() != el.handle() && rules.panel_keys.iter().any(|k| o.get(k).is_some()))
                 .filter(|o| o.tag().is_some())
                 .filter(|o| {
-                    let theirs = o.text("room").unwrap_or_default();
+                    let theirs = o.text(key::ROOM).unwrap_or_default();
                     let unit =
                         !theirs.is_empty() && o.tag().is_some_and(|t| t.to_ascii_uppercase().ends_with(&format!("-{}", theirs.to_ascii_uppercase())));
                     !unit || theirs.eq_ignore_ascii_case(&room)
@@ -672,7 +673,7 @@ fn propose(rules: &Rules, r: &Requirement, m: &Model, idx: &[usize], i: usize, e
                 .els
                 .iter()
                 .filter(|o| o.kind == "light_fixture" && same_level(&o.level(), &level))
-                .filter(|o| o.text("room").is_some_and(|x| x.eq_ignore_ascii_case(&room)))
+                .filter(|o| o.text(key::ROOM).is_some_and(|x| x.eq_ignore_ascii_case(&room)))
                 .count();
             if n == 0 {
                 ("none: its room has no luminaire".to_string(), None)
@@ -1120,7 +1121,7 @@ pub(crate) fn evaluate(d: &Drawing, sp: Option<&BuildingSpec>) -> Evaluation {
                 handle: el.handle(),
                 label: el.label(),
                 level: el.level(),
-                room: el.text("room").unwrap_or_default(),
+                room: el.text(key::ROOM).unwrap_or_default(),
                 at: plan_at(el),
                 lo: [pl.min.x, pl.min.y],
                 hi: [pl.max.x, pl.max.y],
@@ -1387,7 +1388,7 @@ pub(crate) fn item_json(r: &Rfi) -> Value {
     let rules = rules();
     let mut v = serde_json::to_value(r).unwrap_or(Value::Null);
     let step = rules.step_of(r).to_string();
-    v["kind"] = json!(r.kind_name());
+    v[key::KIND] = json!(r.kind_name());
     v["title"] = json!(r.kind.map_or("Other", RfiKind::title));
     v["before_label"] = json!(rules.step_label(&step));
     v["before"] = json!(step);

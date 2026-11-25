@@ -13,6 +13,7 @@
 //! Every scan is capped (hostile models); nothing here panics.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// Most standing elements looked at, and most vertices of one looked at for its footprint.
 const MAX_STANDING: usize = 100_000;
@@ -110,7 +111,7 @@ pub(super) fn standing(d: &Drawing, br: &BaseRules) -> Vec<Standing> {
         let ps = props::read(&e.common.xdata);
         let tags: Vec<&str> = e.common.xdata.iter().filter(|t| t.code == 1000).map(|t| t.value.as_str()).take(256).collect();
         // A plumbing fixture of the devices, the equipment of the mechanical work; any casework.
-        let kind = ps.get("kind").map(Prop::text).unwrap_or_default();
+        let kind = ps.get(key::KIND).map(Prop::text).unwrap_or_default();
         let is = match super::super::super::wallgen::made_as(e).as_deref() {
             Some("device") => kind.eq_ignore_ascii_case("plumbing_fixture") || kind.eq_ignore_ascii_case("plumbing fixture"),
             Some("mep") => tags.iter().any(|t| t.eq_ignore_ascii_case("kind:equipment")),
@@ -120,7 +121,7 @@ pub(super) fn standing(d: &Drawing, br: &BaseRules) -> Vec<Standing> {
             continue;
         }
         // What it is: its properties' words and its tags' (`tag:PTAC-1`, `part:equipment:ptac`).
-        let mut text = ["kind", "type", "type_mark", "tag", "fixture", "name", "description", "equipment"]
+        let mut text = [key::KIND, "type", key::TYPE_MARK, "tag", "fixture", "name", "description", "equipment"]
             .iter()
             .filter_map(|k| ps.get(k).map(Prop::text))
             .collect::<Vec<_>>()
@@ -146,7 +147,7 @@ pub(super) fn standing(d: &Drawing, br: &BaseRules) -> Vec<Standing> {
         let (lo, hi) = hull.iter().fold((Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY)), |a, p| {
             (Vec2::new(a.0.x.min(p.x), a.0.y.min(p.y)), Vec2::new(a.1.x.max(p.x), a.1.y.max(p.y)))
         });
-        let what = ["type", "type_mark", "kind"]
+        let what = ["type", key::TYPE_MARK, key::KIND]
             .iter()
             .find_map(|k| ps.get(k).map(Prop::text).filter(|t| !t.trim().is_empty()))
             .or_else(|| tags.iter().find_map(|t| t.strip_prefix("tag:")).map(str::to_string))

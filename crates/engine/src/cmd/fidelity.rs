@@ -28,6 +28,7 @@
 //! layer's names). See [`cadaddy_render::detail`].
 //! - `view.fidelity.report {width?, height?, room?}`: what each tier holds and draws, measured.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -383,9 +384,9 @@ pub fn facts(d: &Drawing, e: &Entity, upf: f64) -> Option<Facts> {
         Some(class.ty.clone()),
         super::bimlook::made_name(e).map(str::to_string),
         made("tag"),
-        made("kind"),
+        made(key::KIND),
         prop("type"),
-        prop("kind"),
+        prop(key::KIND),
     ]
     .into_iter()
     .flatten()
@@ -406,7 +407,8 @@ pub fn facts(d: &Drawing, e: &Entity, upf: f64) -> Option<Facts> {
         }
         _ => None,
     };
-    let run = prop("run").or_else(|| made("mepid").and_then(|id| id.rsplit_once('/').map(|(r, _)| r.to_string()))).filter(|r| !r.trim().is_empty());
+    let run =
+        prop("run").or_else(|| made(key::MEPID).and_then(|id| id.rsplit_once('/').map(|(r, _)| r.to_string()))).filter(|r| !r.trim().is_empty());
     let run = run.map(|r| format!("{}|{r}", class.level));
     Some(Facts {
         kind,
@@ -491,7 +493,7 @@ pub fn pick(s: &Session, h: Handle) -> Vec<Handle> {
             break;
         }
         // Cheap first: only pieces with a run id of their own.
-        if super::bimlook::made_tag(x, "mepid").is_none() && cadaddy_doc::props::read(&x.common.xdata).get("run").is_none() {
+        if super::bimlook::made_tag(x, key::MEPID).is_none() && cadaddy_doc::props::read(&x.common.xdata).get("run").is_none() {
             continue;
         }
         if facts(d, x, upf).and_then(|g| g.run).as_deref() == Some(run.as_str()) {
@@ -519,9 +521,9 @@ fn view_json(s: &Session) -> Result<Value> {
     let (rules, own) = Rules::of(&st.doc);
     let f = &st.fidelity;
     Ok(json!({
-        "level": f.mode.map_or("auto", Tier::name),
+        key::LEVEL: f.mode.map_or("auto", Tier::name),
         "shown": f.shown.map(Tier::name),
-        "show": f.force.as_ref().map(|x| json!({"kind": x.kind, "level": x.level})),
+        "show": f.force.as_ref().map(|x| json!({key::KIND: x.kind, key::LEVEL: x.level})),
         "auto": rules.auto.tiers().as_json(),
         "rules": {"source": if own { "project" } else { "default" }, "count": rules.rules.len()},
     }))
@@ -538,7 +540,7 @@ impl AsJson for AutoTiers {
 }
 
 fn run_view(s: &mut Session, p: &Value) -> Result<Value> {
-    if let Some(v) = p.get("level").filter(|v| !v.is_null()) {
+    if let Some(v) = p.get(key::LEVEL).filter(|v| !v.is_null()) {
         let mode = tier_param(CMD, v)?;
         let st = s.state_mut()?;
         st.fidelity.mode = mode;
@@ -559,8 +561,8 @@ fn run_view(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some(Value::Object(o)) => {
             let kind =
-                o.get("kind").and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty()).ok_or_else(|| bad(CMD, "`show` needs a `kind`"))?;
-            let level = o.get("level").and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
+                o.get(key::KIND).and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty()).ok_or_else(|| bad(CMD, "`show` needs a `kind`"))?;
+            let level = o.get(key::LEVEL).and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
             s.state_mut()?.fidelity.force = Some(Force { kind: kind.to_string(), level });
             s.touch();
         }
@@ -588,7 +590,7 @@ fn run_view(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(f) => {
                     let (tier, line, rule) = rules.class(&f);
                     els.push(json!({
-                        "handle": format!("{:X}", h.0), "tier": tier.name(), "kind": f.kind, "level": f.level,
+                        "handle": format!("{:X}", h.0), "tier": tier.name(), key::KIND: f.kind, key::LEVEL: f.level,
                         "run": f.run, "line_from": line.map(Tier::name), "size_in": f.size_in, "extent_ft": f.extent_ft,
                         "rule": rule.and_then(|i| rules.rules.get(i)).map(|r| if r.why.is_empty() { r.tier.clone() } else { r.why.clone() }),
                     }));
@@ -830,12 +832,12 @@ fn run_report(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A room: its receptacles grouped by the room they say they are in (on their level); the one
     // named, else the commonest kind of room (the receptacle count most rooms have).
-    let want = number_or_name_param(p, "room").map(|r| r.to_ascii_lowercase());
+    let want = number_or_name_param(p, key::ROOM).map(|r| r.to_ascii_lowercase());
     let recs: Vec<usize> = f.elems.iter().enumerate().filter(|(_, e)| receptacle(f.kind_of(e))).map(|(i, _)| i).collect();
     let mut rooms: BTreeMap<(String, String), (Vec<usize>, model3::Aabb)> = BTreeMap::new();
     for &i in &recs {
         let Some(e) = f.elems.get(i) else { continue };
-        let Some(room) = md.model.get(e.handle).and_then(|x| cadaddy_doc::props::read(&x.common.xdata).get("room").map(|v| v.text())) else {
+        let Some(room) = md.model.get(e.handle).and_then(|x| cadaddy_doc::props::read(&x.common.xdata).get(key::ROOM).map(|v| v.text())) else {
             continue;
         };
         let room = room.trim().to_ascii_lowercase();
@@ -948,7 +950,7 @@ fn run_report(s: &mut Session, p: &Value) -> Result<Value> {
         "prototypes": m.protos.len(),
         "everything_tris": everything,
         "whole": {"height_ft": (whole_ft * 10.0).round() / 10.0, "auto": auto.tier(whole_ft, None).name(), "at": whole_at},
-        "room": room,
+        key::ROOM: room,
         "without": without,
     }))
 }

@@ -3,6 +3,7 @@
 //! or DXF says what, once per drawing.
 
 use cadaddy_doc::Drawing;
+use cadaddy_mepfix::key;
 use serde::Serialize;
 
 /// Groups of a kept object's raw data that are the file's bookkeeping, not its content: its
@@ -537,8 +538,8 @@ fn compare_pair(e: &cadaddy_doc::Entity, f: &cadaddy_doc::Entity, out: &mut Loss
     }
     for field in changed_fields(&ka, &kb) {
         // A subdivision mesh in a file older than meshes: its faces as a polyface mesh.
-        if kind == "mesh" && field == "kind" {
-            let became = match kb.get("kind") {
+        if kind == "mesh" && field == key::KIND {
+            let became = match kb.get(key::KIND) {
                 Some(serde_json::Value::String(k)) => words(k),
                 Some(serde_json::Value::Object(o)) => o
                     .get("type")

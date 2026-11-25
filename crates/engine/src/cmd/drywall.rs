@@ -8,6 +8,7 @@
 //! an `assembly` of layers), `walls` (marks on the plans giving each wall a type and height), and
 //! WALLGEN's `type:<name>` xdata tag on 3D wall meshes.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::{Drawing, Entity, EntityKind, Handle, Mesh};
@@ -69,7 +70,7 @@ fn wall_info_json(e: &Entity, sp: &Option<BuildingSpec>, k: f64, room_map: Optio
 
     let mut info = json!({
         "handle": e.handle.hex(),
-        "level": level,
+        key::LEVEL: level,
     });
 
     let mut asm_ref: Option<&Assembly> = None;
@@ -212,7 +213,7 @@ fn run_takeoff(s: &mut Session, p: &Value) -> Result<Value> {
 
     let group_by = str_param(p, "groupBy").unwrap_or("wallType");
     match group_by {
-        "level" | "room" | "wallType" => {}
+        key::LEVEL | "room" | "wallType" => {}
         _ => return Err(bad(cmd, "groupBy must be \"level\", \"room\" or \"wallType\"")),
     }
 
@@ -280,7 +281,7 @@ fn run_takeoff(s: &mut Session, p: &Value) -> Result<Value> {
     let mut groups: BTreeMap<String, Vec<&WallData>> = BTreeMap::new();
     for wd in &filtered {
         let key = match group_by {
-            "level" => wd.level.clone(),
+            key::LEVEL => wd.level.clone(),
             "room" => {
                 if let Some(ref rm) = room_map {
                     let (s1, s2) = wall_rooms(&wd.centreline, rm);
@@ -463,7 +464,7 @@ fn run_takeoff(s: &mut Session, p: &Value) -> Result<Value> {
                 "soffit bottom" | "soffit sides" => soffit_sf += r.quantity,
                 _ => ceiling_framing_ft += r.quantity,
             }
-            let mut v = json!({"level": r.level, "part": r.part, "assembly": r.assembly, "material": r.material, "layer": r.layer,
+            let mut v = json!({key::LEVEL: r.level, "part": r.part, "assembly": r.assembly, "material": r.material, "layer": r.layer,
                 "quantity": (r.quantity * 100.0).round() / 100.0, "unit": r.unit});
             if r.unit == "sf" && !r.material.to_ascii_lowercase().contains("tile") {
                 let sheets = (r.quantity * (1.0 + waste_pct / 100.0) / sheet_area).ceil() as u64;
@@ -755,7 +756,7 @@ fn finish_faces_for_wall(handle: Handle, mesh: &Mesh, asm: &Assembly, k: f64, ro
         faces.push(json!({
             "wallHandle": handle.hex(),
             "side": "side1",
-            "room": room,
+            key::ROOM: room,
             "board": board.material,
             "finish": finish,
         }));
@@ -771,7 +772,7 @@ fn finish_faces_for_wall(handle: Handle, mesh: &Mesh, asm: &Assembly, k: f64, ro
         faces.push(json!({
             "wallHandle": handle.hex(),
             "side": "side2",
-            "room": room,
+            key::ROOM: room,
             "board": board.material,
             "finish": finish,
         }));
@@ -1075,7 +1076,8 @@ fn write_takeoff_csv(path: &str, rows: &[Value], ceilings: &[Value], waste: f64)
     }
     // Ceilings and soffits: board in the area column, framing in the stud length column.
     for c in ceilings {
-        let group = format!("{} {} ({})", c["part"].as_str().unwrap_or(""), c["assembly"].as_str().unwrap_or(""), c["level"].as_str().unwrap_or(""));
+        let group =
+            format!("{} {} ({})", c["part"].as_str().unwrap_or(""), c["assembly"].as_str().unwrap_or(""), c[key::LEVEL].as_str().unwrap_or(""));
         let mat = c["material"].as_str().unwrap_or("");
         let q = c["quantity"].as_f64().unwrap_or(0.0);
         let line = if c["unit"] == "sf" {

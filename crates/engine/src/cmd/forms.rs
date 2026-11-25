@@ -27,6 +27,7 @@
 //! level, the lowest required fields as the next work, and, given an earlier answer as
 //! `baseline`, a gate that fails when a kind's required-field fill drops.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -80,7 +81,7 @@ const NEXT_WORK: usize = 15;
 /// A template file read from the settings folder, at most.
 const MAX_TEMPLATE_FILE: u64 = 2 * 1024 * 1024;
 /// Keys the readers keep for their own bookkeeping: never a field of a form.
-const BOOKKEEPING: [&str; 7] = ["kind", "kind_source", "ifc_class", "identity", "seen_on", "fed_from_handle", "unresolved"];
+const BOOKKEEPING: [&str; 7] = [key::KIND, key::KIND_SOURCE, key::IFC_CLASS, "identity", "seen_on", "fed_from_handle", "unresolved"];
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -484,12 +485,12 @@ fn generic_fields() -> Vec<Field> {
         ..Field::default()
     };
     vec![
-        f("kind", true, &[], "what it is"),
-        f("mark", true, &["type_mark", "type", "tag", "device_type"], "its mark or type tag on the prints"),
+        f(key::KIND, true, &[], "what it is"),
+        f("mark", true, &[key::TYPE_MARK, "type", "tag", key::DEVICE_TYPE], "its mark or type tag on the prints"),
         f("location", true, &[], ""),
-        f("host", false, &["host_wall"], "the wall, ceiling or floor it is in or on"),
-        f("level", true, &[], ""),
-        f("room", true, &[], ""),
+        f(key::HOST, false, &[key::HOST_WALL], "the wall, ceiling or floor it is in or on"),
+        f(key::LEVEL, true, &[], ""),
+        f(key::ROOM, true, &[], ""),
         f("source", true, &["sheet", "source_sheet"], "the sheet and point it was read from"),
     ]
 }
@@ -680,8 +681,8 @@ pub fn values(d: &Drawing, e: &Entity, base: &str, kind: &str, upf: f64) -> Vec<
     let mut out: Vec<(String, Prop)> =
         super::elemprops::effective(e, base, upf).into_iter().filter(|(_, p, _)| p.has_value()).map(|(k, p, _)| (k, p)).collect();
     let has = |out: &[(String, Prop)], k: &str| out.iter().any(|(q, _)| q.eq_ignore_ascii_case(k));
-    if !has(&out, "kind") {
-        out.push(("kind".into(), Prop::new(kind.to_string(), Source::computed())));
+    if !has(&out, key::KIND) {
+        out.push((key::KIND.into(), Prop::new(kind.to_string(), Source::computed())));
     }
     if !has(&out, "location") {
         let b = cadaddy_doc::entity_bounds(d, e, 0);
@@ -819,7 +820,7 @@ pub fn element_form(d: &Drawing, e: &Entity) -> Option<Value> {
     let required = states.iter().filter(|s| s.required).count();
     let filled = states.iter().filter(|s| s.required && s.status.filled()).count();
     Some(json!({
-        "kind": kind,
+        key::KIND: kind,
         "template": form.template,
         "trade": form.trade,
         "project": st.forms.contains_key(&kind),
@@ -949,7 +950,7 @@ fn grow(st: &mut Store, d: &Drawing, who: &str, only: Option<&BTreeSet<String>>)
                 after: Some(field),
                 ..Change::default()
             });
-            out.push(json!({"kind": kind, "key": key, "source": source_text(&src), "required": defines}));
+            out.push(json!({key::KIND: kind, "key": key, "source": source_text(&src), "required": defines}));
         }
     }
     out
@@ -968,7 +969,7 @@ pub fn job_pass(s: &mut Session, who: &str) -> Result<Value> {
         if !st.forms.contains_key(k) {
             st.ensure(k, &ts, who, "first pass after the model build")?;
             if let Some(f) = st.forms.get(k) {
-                created.push(json!({"kind": k, "from": f.template}));
+                created.push(json!({key::KIND: k, "from": f.template}));
             }
         }
     }
@@ -1029,11 +1030,11 @@ pub fn completeness(d: &Drawing, q: &Query) -> Value {
         }
         let vals = values(d, e, &base, &kind, upf);
         let text = |k: &str| vals.iter().find(|(q, _)| q.eq_ignore_ascii_case(k)).map(|(_, p)| p.text());
-        let level = text("level").unwrap_or_default();
+        let level = text(key::LEVEL).unwrap_or_default();
         if q.level.as_deref().is_some_and(|l| !l.trim().eq_ignore_ascii_case(level.trim())) {
             continue;
         }
-        if q.room.as_deref().is_some_and(|r| !text("room").is_some_and(|x| x.trim().eq_ignore_ascii_case(r.trim()))) {
+        if q.room.as_deref().is_some_and(|r| !text(key::ROOM).is_some_and(|x| x.trim().eq_ignore_ascii_case(r.trim()))) {
             continue;
         }
         elements += 1;
@@ -1135,7 +1136,7 @@ pub fn gate(now: &Value, baseline: &Value, tolerance: f64) -> Value {
     for (kind, b) in baseline["kinds"].as_object().into_iter().flatten() {
         let (Some(before), Some(after)) = (b["required_fill_pct"].as_f64(), now["kinds"][kind]["required_fill_pct"].as_f64()) else { continue };
         if after + tolerance < before {
-            drops.push(json!({"kind": kind, "before": before, "after": after}));
+            drops.push(json!({key::KIND: kind, "before": before, "after": after}));
         }
     }
     json!({"pass": drops.is_empty(), "drops": drops})
@@ -1148,18 +1149,18 @@ fn author_of(p: &Value) -> String {
 }
 
 fn form_json(f: &Form) -> Value {
-    json!({"kind": f.kind, "template": f.template, "trade": f.trade, "label": f.label, "fields": f.fields})
+    json!({key::KIND: f.kind, "template": f.template, "trade": f.trade, "label": f.label, "fields": f.fields})
 }
 
 fn run_forms(s: &mut Session, p: &Value) -> Result<Value> {
     let ts = templates();
-    let kind = str_param(p, "kind").map(norm_kind).filter(|k| !k.is_empty());
+    let kind = str_param(p, key::KIND).map(norm_kind).filter(|k| !k.is_empty());
     let names: Vec<&str> = ts.iter().map(|t| t.kind.as_str()).collect();
     if bool_or(p, "templates", false) {
         let shown: Vec<Value> = ts
             .iter()
             .filter(|t| kind.as_deref().is_none_or(|k| t.kind == k))
-            .map(|t| json!({"kind": t.kind, "template": t.kind, "trade": t.trade, "label": t.label, "aliases": t.aliases, "fields": t.fields}))
+            .map(|t| json!({key::KIND: t.kind, "template": t.kind, "trade": t.trade, "label": t.label, "aliases": t.aliases, "fields": t.fields}))
             .collect();
         return Ok(json!({"forms": shown, "templates": names, "project": false}));
     }
@@ -1193,7 +1194,7 @@ fn run_create(s: &mut Session, p: &Value) -> Result<Value> {
         if !st.forms.contains_key(k) {
             st.ensure(k, &ts, &who, "bim.form.create")?;
             if let Some(f) = st.forms.get(k) {
-                created.push(json!({"kind": k, "from": f.template}));
+                created.push(json!({key::KIND: k, "from": f.template}));
             }
         }
     }
@@ -1208,7 +1209,7 @@ fn strings(v: Option<&Value>, n: usize, len: usize) -> Option<Vec<String>> {
 }
 
 fn run_field(s: &mut Session, p: &Value) -> Result<Value> {
-    let kind = str_param(p, "kind").map(norm_kind).filter(|k| !k.is_empty()).ok_or_else(|| bad(FIELD, "`kind` is required"))?;
+    let kind = str_param(p, key::KIND).map(norm_kind).filter(|k| !k.is_empty()).ok_or_else(|| bad(FIELD, "`kind` is required"))?;
     let key = str_param(p, "key").map(|k| cap(k, MAX_KEY)).filter(|k| !k.is_empty()).ok_or_else(|| bad(FIELD, "`key` is required"))?;
     let action = str_param(p, "action")
         .map(|a| a.trim().to_ascii_lowercase())
@@ -1301,19 +1302,19 @@ fn run_field(s: &mut Session, p: &Value) -> Result<Value> {
     let after = form.fields.iter().find(|f| f.key.eq_ignore_ascii_case(&key)).cloned();
     let id = st.log(Change { who, why, source, kind: kind.clone(), key: key.clone(), action, before, after: after.clone(), ..Change::default() });
     save(s, &st)?;
-    Ok(json!({"kind": kind, "key": key, "change": id, "field": after}))
+    Ok(json!({key::KIND: kind, "key": key, "change": id, "field": after}))
 }
 
 fn run_log(s: &mut Session, p: &Value) -> Result<Value> {
     let st = stored(s.doc()?);
-    let kind = str_param(p, "kind").map(norm_kind).filter(|k| !k.is_empty());
+    let kind = str_param(p, key::KIND).map(norm_kind).filter(|k| !k.is_empty());
     let limit = p.get("limit").and_then(Value::as_u64).map_or(50, |n| usize::try_from(n).unwrap_or(1000).clamp(1, 1000));
     let all: Vec<&Change> = st.log.iter().filter(|c| kind.as_deref().is_none_or(|k| c.kind == k)).collect();
     let shown: Vec<Value> = all
         .iter()
         .rev()
         .take(limit)
-        .map(|c| json!({"id": c.id, "at": c.at, "who": c.who, "why": c.why, "source": c.source, "kind": c.kind, "key": c.key, "action": c.action, "reverted": c.reverted, "before": c.before, "after": c.after}))
+        .map(|c| json!({"id": c.id, "at": c.at, "who": c.who, "why": c.why, "source": c.source, key::KIND: c.kind, "key": c.key, "action": c.action, "reverted": c.reverted, "before": c.before, "after": c.after}))
         .collect();
     Ok(json!({"changes": shown, "total": all.len()}))
 }
@@ -1324,7 +1325,7 @@ fn run_revert(s: &mut Session, p: &Value) -> Result<Value> {
     let mut st = stored(s.doc()?);
     let c = st.log.iter().find(|c| c.id == id).cloned().ok_or_else(|| bad(REVERT, format!("there is no form change {id}")))?;
     if c.reverted {
-        return Ok(json!({"reverted": false, "kind": c.kind, "key": c.key, "note": "already reverted"}));
+        return Ok(json!({"reverted": false, key::KIND: c.kind, "key": c.key, "note": "already reverted"}));
     }
     if c.action == "revert" || c.action == "promote" {
         return Err(bad(REVERT, "a revert or a promotion can't be reverted: change the field again instead"));
@@ -1370,11 +1371,11 @@ fn run_revert(s: &mut Session, p: &Value) -> Result<Value> {
         ..Change::default()
     });
     save(s, &st)?;
-    Ok(json!({"reverted": true, "kind": c.kind, "key": c.key}))
+    Ok(json!({"reverted": true, key::KIND: c.kind, "key": c.key}))
 }
 
 fn run_promote(s: &mut Session, p: &Value) -> Result<Value> {
-    let kind = str_param(p, "kind").map(norm_kind).filter(|k| !k.is_empty()).ok_or_else(|| bad(PROMOTE, "`kind` is required"))?;
+    let kind = str_param(p, key::KIND).map(norm_kind).filter(|k| !k.is_empty()).ok_or_else(|| bad(PROMOTE, "`kind` is required"))?;
     let mut st = stored(s.doc()?);
     let form = st.forms.get(&kind).cloned().ok_or_else(|| bad(PROMOTE, format!("the project has no form for {kind}")))?;
     let dir = user_folder(str_param(p, "folder")).ok_or_else(|| bad(PROMOTE, "no settings folder: give `folder`"))?;
@@ -1409,7 +1410,7 @@ fn run_promote(s: &mut Session, p: &Value) -> Result<Value> {
         ..Change::default()
     });
     save(s, &st)?;
-    Ok(json!({"path": path.display().to_string(), "kind": name, "fields": form.fields.len()}))
+    Ok(json!({"path": path.display().to_string(), key::KIND: name, "fields": form.fields.len()}))
 }
 
 fn source_param(p: &Value) -> Result<Source> {
@@ -1419,7 +1420,7 @@ fn source_param(p: &Value) -> Result<Source> {
     let (kind, doc, at) = match v {
         Value::String(k) => (k.as_str(), None, None),
         Value::Object(o) => (
-            o.get("kind").and_then(Value::as_str).unwrap_or(""),
+            o.get(key::KIND).and_then(Value::as_str).unwrap_or(""),
             o.get("doc").and_then(Value::as_str),
             o.get("at").and_then(Value::as_array).and_then(|a| match (a.first().and_then(Value::as_f64), a.get(1).and_then(Value::as_f64)) {
                 (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some([x, y]),
@@ -1611,16 +1612,16 @@ fn run_record(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({
         "set": written,
         "conflicts": new_conflicts,
-        "added_fields": added.iter().map(|k| json!({"kind": k, "key": key})).collect::<Vec<_>>(),
+        "added_fields": added.iter().map(|k| json!({key::KIND: k, "key": key})).collect::<Vec<_>>(),
     }))
 }
 
 fn run_completeness(s: &mut Session, p: &Value) -> Result<Value> {
     let q = Query {
-        kind: str_param(p, "kind").map(str::to_string).filter(|k| !k.trim().is_empty()),
+        kind: str_param(p, key::KIND).map(str::to_string).filter(|k| !k.trim().is_empty()),
         field: str_param(p, "field").map(str::to_string).filter(|k| !k.trim().is_empty()),
-        level: str_param(p, "level").map(str::to_string).filter(|k| !k.trim().is_empty()),
-        room: str_param(p, "room").map(str::to_string).filter(|k| !k.trim().is_empty()),
+        level: str_param(p, key::LEVEL).map(str::to_string).filter(|k| !k.trim().is_empty()),
+        room: str_param(p, key::ROOM).map(str::to_string).filter(|k| !k.trim().is_empty()),
     };
     let mut r = completeness(s.doc()?, &q);
     if r["elements"] == json!(0) {

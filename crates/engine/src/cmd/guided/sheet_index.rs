@@ -1,6 +1,7 @@
 //! Sheet index, sheet types and levels: what each sheet of the set is.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// A level as an answer gave it: the elevation and name the user typed, or "Correct".
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -383,8 +384,8 @@ pub(super) fn sheet_index_question(job: &mut GuidedJob, summary: &Value) -> Ques
         .filter_map(|l| {
             Some(format!(
                 "{} ({} sure): {}",
-                l.get("sheet").and_then(Value::as_str).filter(|s| !s.is_empty()).or_else(|| l.get("level").and_then(Value::as_str))?,
-                l.get("confidence")?,
+                l.get("sheet").and_then(Value::as_str).filter(|s| !s.is_empty()).or_else(|| l.get(key::LEVEL).and_then(Value::as_str))?,
+                l.get(key::CONFIDENCE)?,
                 l.get("says")?.as_str()?
             ))
         })
@@ -454,7 +455,7 @@ pub(super) fn sheet_index_question(job: &mut GuidedJob, summary: &Value) -> Ques
 pub(super) fn plan_level_question(job: &mut GuidedJob, sheet: &Value, level_codes: &[String]) -> Question {
     let number = sheet.get("number").and_then(Value::as_str).unwrap_or("?");
     let title = sheet.get("title").and_then(Value::as_str).unwrap_or("");
-    let level = sheet.get("level").and_then(Value::as_str).unwrap_or("");
+    let level = sheet.get(key::LEVEL).and_then(Value::as_str).unwrap_or("");
     let (question, choices, default) = if level.is_empty() {
         let mut choices: Vec<String> = level_codes.iter().take(20).map(|c| level_name(c)).collect();
         choices.push("Not a level plan".into());
@@ -476,7 +477,7 @@ pub(super) fn plan_level_question(job: &mut GuidedJob, sheet: &Value, level_code
             crop_png_path: None,
             sheet: Some(number.to_string()),
             at: None,
-            values: Some(json!({"number": number, "title": title, "level": level, "levels": level_codes, "sources": sheet.get("sources")})),
+            values: Some(json!({"number": number, "title": title, key::LEVEL: level, "levels": level_codes, "sources": sheet.get("sources")})),
             handles: Vec::new(),
             tiled_crops: None,
             leftovers: Vec::new(),
@@ -504,7 +505,7 @@ pub(super) fn floor_plan_filed_question(job: &mut GuidedJob, f: &Value) -> Quest
     let number = f.get("sheet").and_then(Value::as_str).unwrap_or("?");
     let title = f.get("title").and_then(Value::as_str).unwrap_or("");
     let kind = f.get("type").and_then(Value::as_str).unwrap_or("other");
-    let level = f.get("level").and_then(Value::as_str).unwrap_or("");
+    let level = f.get(key::LEVEL).and_then(Value::as_str).unwrap_or("");
     let floor = if level.is_empty() { "the building".to_string() } else { level_name(level) };
     let keep = format!("Keep it as {kind}");
     Question {
@@ -519,7 +520,7 @@ pub(super) fn floor_plan_filed_question(job: &mut GuidedJob, f: &Value) -> Quest
             crop_png_path: None,
             sheet: Some(number.to_string()),
             at: None,
-            values: Some(json!({"number": number, "title": title, "type": kind, "level": level})),
+            values: Some(json!({"number": number, "title": title, "type": kind, key::LEVEL: level})),
             handles: Vec::new(),
             tiled_crops: None,
             leftovers: Vec::new(),
@@ -544,7 +545,7 @@ pub(super) fn check_missing_trade_plans(sheets: &[Value], job: &mut GuidedJob) {
         let mut out: Vec<String> =
             sh.get("levels").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
         if out.is_empty()
-            && let Some(l) = sh.get("level").and_then(Value::as_str).filter(|l| !l.is_empty())
+            && let Some(l) = sh.get(key::LEVEL).and_then(Value::as_str).filter(|l| !l.is_empty())
         {
             out.push(l.to_string());
         }
@@ -754,7 +755,7 @@ pub(super) fn run_levels(s: &mut Session, job: &mut GuidedJob) -> Result<Value> 
                     crop_png_path: None,
                     sheet: Some(sheet.to_string()),
                     at: None,
-                    values: Some(json!({"level": name, "source": "title"})),
+                    values: Some(json!({key::LEVEL: name, "source": "title"})),
                     handles: Vec::new(),
                     tiled_crops: None,
                     leftovers: Vec::new(),
@@ -775,7 +776,7 @@ pub(super) fn run_levels(s: &mut Session, job: &mut GuidedJob) -> Result<Value> 
         // Check for low confidence scale matches.
         if let Some(matches) = level.get("matches").and_then(Value::as_array) {
             for m in matches {
-                let confidence = m.get("confidence").and_then(Value::as_f64).unwrap_or(1.0);
+                let confidence = m.get(key::CONFIDENCE).and_then(Value::as_f64).unwrap_or(1.0);
                 if confidence < 0.85 {
                     let scale_text = m.get("scale").and_then(Value::as_str).unwrap_or("unknown");
                     let sheet = m.get("sheet").and_then(Value::as_str).unwrap_or("?");
@@ -793,7 +794,7 @@ pub(super) fn run_levels(s: &mut Session, job: &mut GuidedJob) -> Result<Value> 
                                 let arr = a.as_array()?;
                                 Some([arr.first()?.as_f64()?, arr.get(1)?.as_f64()?])
                             }),
-                            values: Some(json!({"scale": scale_text, "confidence": confidence})),
+                            values: Some(json!({"scale": scale_text, key::CONFIDENCE: confidence})),
                             handles: Vec::new(),
                             tiled_crops: None,
                             leftovers: Vec::new(),
@@ -825,7 +826,7 @@ pub(super) fn run_levels(s: &mut Session, job: &mut GuidedJob) -> Result<Value> 
                     crop_png_path: None,
                     sheet: None,
                     at: None,
-                    values: Some(json!({"level": name, "elevation_ft": elevation})),
+                    values: Some(json!({key::LEVEL: name, "elevation_ft": elevation})),
                     handles: Vec::new(),
                     tiled_crops: None,
                     leftovers: Vec::new(),
@@ -1142,7 +1143,7 @@ pub(super) fn no_plan_views(job: &GuidedJob) -> Option<String> {
         loaded_as_plan(sh)
             || title.is_empty()
             || cadaddy_mepfix::sheet_facts::names_a_plan(&title)
-            || !text(sh, "level").is_empty()
+            || !text(sh, key::LEVEL).is_empty()
             || sh.get("plan_view").is_some_and(|v| !v.is_null())
             || views_name_a_plan(sh)
     };
@@ -1256,7 +1257,7 @@ pub(super) fn ensure_sheets_loaded(s: &mut Session, job: &mut GuidedJob) -> Resu
     let level_of = |sh: &Value| -> String {
         let number = sh.get("number").and_then(Value::as_str).unwrap_or("");
         let base = number.split('/').next().unwrap_or(number);
-        let own = sh.get("level").and_then(Value::as_str).unwrap_or("");
+        let own = sh.get(key::LEVEL).and_then(Value::as_str).unwrap_or("");
         if !own.is_empty() && number.contains('/') {
             return own.to_string();
         }
@@ -1265,7 +1266,7 @@ pub(super) fn ensure_sheets_loaded(s: &mut Session, job: &mut GuidedJob) -> Resu
             .and_then(|i| i.get("sheets"))
             .and_then(Value::as_array)
             .and_then(|a| a.iter().find(|x| x.get("number").and_then(Value::as_str) == Some(base)))
-            .and_then(|x| x.get("level"))
+            .and_then(|x| x.get(key::LEVEL))
             .and_then(Value::as_str)
             .filter(|l| !l.is_empty())
             .unwrap_or(own)
@@ -1784,7 +1785,7 @@ pub(super) fn job_link_pages(
             title: text(v, "title"),
             discipline: text(v, "discipline"),
             sheet_type: text(v, "type"),
-            level: text(v, "level"),
+            level: text(v, key::LEVEL),
         })
         .collect();
     let mut spans = job.sheet_spans.clone();
@@ -2054,7 +2055,7 @@ pub(crate) fn apply_spec_sheets(pointers: &[super::products::DivisionSheet], ind
         if let Some(o) = sh.as_object_mut() {
             o.insert("type".into(), json!(SPEC_SHEET));
             o.insert("spec_division".into(), json!(format!("{} {}", d.division, d.title).trim()));
-            o.insert("level".into(), json!(""));
+            o.insert(key::LEVEL.into(), json!(""));
             o.remove("levels");
             o.remove("level_source");
         }
@@ -2713,6 +2714,6 @@ pub(crate) fn revision_currency(s: &mut Session, job: &GuidedJob) -> Result<Valu
 /// The plan sheets the job built from, `{sheet, level, discipline, type}` each (`bim.from_pdf`).
 pub(crate) fn job_plan_pages(s: &Session) -> Vec<Value> {
     load_job(s).ok().flatten().map_or_else(Vec::new, |job| {
-        job.sheet_regions.iter().map(|r| json!({"sheet": r.number, "level": r.level, "discipline": r.discipline, "type": r.kind})).collect()
+        job.sheet_regions.iter().map(|r| json!({"sheet": r.number, key::LEVEL: r.level, "discipline": r.discipline, "type": r.kind})).collect()
     })
 }

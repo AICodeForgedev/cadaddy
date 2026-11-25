@@ -16,6 +16,7 @@
 //! - Every run gets an id that stays with it from one revision to the next, and every change
 //!   goes into the run's revision log (`printrev.log`), saved with the drawing's building spec.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Handle, RawTag, Space, Text};
@@ -591,7 +592,7 @@ fn update_runs(s: &mut Session, mut sp: BuildingSpec, before: Vec<MepRun>, label
             sp.mep.runs.push(run.clone());
         }
         for c in &changes {
-            out.report.push(json!({"id": c.item, "system": c.system, "level": c.level, "change": c.change, "from": c.from, "to": c.to}));
+            out.report.push(json!({"id": c.item, key::SYSTEM: c.system, key::LEVEL: c.level, "change": c.change, "from": c.from, "to": c.to}));
         }
         log.extend(changes);
         build.push(run);
@@ -601,7 +602,7 @@ fn update_runs(s: &mut Session, mut sp: BuildingSpec, before: Vec<MepRun>, label
         let Some(k) = spec_index(&sp.mep.runs, a, q) else { continue };
         let Some(sr) = sp.mep.runs.get(k) else { continue };
         let e = entry(&sr.id, sr, "removed", size_text(sr.size_in), String::new());
-        out.report.push(json!({"id": e.item, "system": e.system, "level": e.level, "change": "removed", "from": e.from}));
+        out.report.push(json!({"id": e.item, key::SYSTEM: e.system, key::LEVEL: e.level, "change": "removed", "from": e.from}));
         log.push(e);
         if let Some(src) = sr.objects.first() {
             stale.insert(src.clone());
@@ -613,7 +614,7 @@ fn update_runs(s: &mut Session, mut sp: BuildingSpec, before: Vec<MepRun>, label
         let mut run = b.clone();
         run.id = next_id(&sp.mep.runs, &mut n);
         let e = entry(&run.id, &run, "added", String::new(), size_text(run.size_in));
-        out.report.push(json!({"id": e.item, "system": e.system, "level": e.level, "change": "added", "to": e.to}));
+        out.report.push(json!({"id": e.item, key::SYSTEM: e.system, key::LEVEL: e.level, "change": "added", "to": e.to}));
         log.push(e);
         sp.mep.runs.push(run.clone());
         build.push(run);
@@ -748,7 +749,7 @@ fn run_compare(s: &mut Session, p: &Value) -> Result<Value> {
         let (Some(old_e), Some(new_e)) = (d.model.get(*h), diff.added.get(*i)) else { continue };
         let b = cadaddy_doc::entity_bounds(d, old_e, 0).union(&cadaddy_doc::entity_bounds(&other, new_e, 0));
         if changes.len() < MAX_LISTED {
-            changes.push(json!({"kind": "text", "layer": old_e.common.layer, "at": at(&b), "from": text_of(old_e).map(|t| t.0), "to": text_of(new_e).map(|t| t.0)}));
+            changes.push(json!({key::KIND: "text", "layer": old_e.common.layer, "at": at(&b), "from": text_of(old_e).map(|t| t.0), "to": text_of(new_e).map(|t| t.0)}));
         }
         boxes.push((b, 1));
     }
@@ -759,7 +760,7 @@ fn run_compare(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         if changes.len() < MAX_LISTED {
-            changes.push(json!({"kind": "removed", "layer": e.common.layer, "at": at(&b), "from": text_of(e).map(|t| t.0)}));
+            changes.push(json!({key::KIND: "removed", "layer": e.common.layer, "at": at(&b), "from": text_of(e).map(|t| t.0)}));
         }
         boxes.push((b, 1));
     }
@@ -769,7 +770,7 @@ fn run_compare(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         if changes.len() < MAX_LISTED {
-            changes.push(json!({"kind": "added", "layer": e.common.layer, "at": at(&b), "to": text_of(e).map(|t| t.0)}));
+            changes.push(json!({key::KIND: "added", "layer": e.common.layer, "at": at(&b), "to": text_of(e).map(|t| t.0)}));
         }
         boxes.push((b, 1));
     }

@@ -18,6 +18,7 @@
 //! Plan entities go on standard NCS layers; the original PDF linework moves to a locked
 //! `PDF-UNDERLAY <sheet>` layer.
 
+use cadaddy_mepfix::key;
 use std::collections::HashMap;
 use std::f64::consts::FRAC_PI_2;
 
@@ -480,7 +481,7 @@ fn generate_rooms_for_level(d: &mut Drawing, level: &str, _base: Vec2, _upf: f64
             (!b.is_empty()).then(|| b.center())
         });
         let Some(center) = center_pt else { continue };
-        let xtags = plan_tag("room", level, *handle);
+        let xtags = plan_tag(key::ROOM, level, *handle);
         let _ = d.add(
             &Space::Model,
             Common { layer: "A-AREA-IDEN".into(), xdata: xtags.into(), ..Common::default() },
@@ -510,7 +511,7 @@ fn run_resolve(s: &mut Session, p: &Value) -> Result<Value> {
     let d = s.doc()?;
     let e = d.model.get(h).ok_or_else(|| bad("plan.resolve", "entity not found"))?;
     if let Some((kind, level, source)) = plan_of(e) {
-        let mut result = json!({ "kind": kind, "level": level, "source_handle": source.hex() });
+        let mut result = json!({ key::KIND: kind, key::LEVEL: level, "source_handle": source.hex() });
         if let Some(source_ent) = d.model.get(source) {
             if let Some(ek) = super::elemprops::element_kind(source_ent) {
                 result["element_kind"] = json!(ek);
@@ -529,7 +530,7 @@ fn run_resolve(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(part) = super::wallgen::made_as(e) {
         let level = wallgen_level(e).unwrap_or_default();
         let source = wallgen_source(e).unwrap_or(e.handle);
-        let mut result = json!({ "kind": part, "level": level, "source_handle": source.hex() });
+        let mut result = json!({ key::KIND: part, key::LEVEL: level, "source_handle": source.hex() });
         if let Some(ek) = super::elemprops::element_kind(e) {
             result["element_kind"] = json!(ek);
         }
@@ -552,7 +553,7 @@ fn run_wall(s: &mut Session, p: &Value) -> Result<Value> {
     let thickness_in = p.get("thickness").and_then(Value::as_f64).unwrap_or(6.0);
     let height_ft = p.get("height").and_then(Value::as_f64).unwrap_or(9.0);
     let wall_type = str_param(p, "type").unwrap_or("Standard").to_string();
-    let level = str_param(p, "level").unwrap_or("Level 1").to_string();
+    let level = str_param(p, key::LEVEL).unwrap_or("Level 1").to_string();
     let (sp, _) = super::bspec::current(s, "plan.wall")?;
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let len = a.dist(b);
@@ -591,7 +592,7 @@ fn run_wall(s: &mut Session, p: &Value) -> Result<Value> {
     store.set("type", Prop::new(Value::String(wall_type.clone()), Source::user()));
     store.set("height", Prop::new(json!(height_ft), Source::user()).with_unit("ft"));
     store.set("assembly", Prop::new(Value::String(format!("{thickness_in}\" wall")), Source::user()));
-    store.set("level", Prop::new(Value::String(level.clone()), Source::user()));
+    store.set(key::LEVEL, Prop::new(Value::String(level.clone()), Source::user()));
     let xdata_with_props = props::write(&xdata_tags, &store);
     let common_3d =
         Common { layer: super::wallgen::layer_of(cadaddy_walk3d::Part::Wall).into(), xdata: xdata_with_props.into(), ..Common::default() };
@@ -675,7 +676,7 @@ fn run_door(s: &mut Session, p: &Value) -> Result<Value> {
     store.set("width", Prop::new(json!(width_in), Source::user()).with_unit("in"));
     store.set("height", Prop::new(json!(height_ft), Source::user()).with_unit("ft"));
     store.set("swing", Prop::new(Value::String(swing.to_string()), Source::user()));
-    store.set("level", Prop::new(Value::String(level.clone()), Source::user()));
+    store.set(key::LEVEL, Prop::new(Value::String(level.clone()), Source::user()));
     let xdata_with_props = props::write(&wg_tags, &store);
     let common_3d =
         Common { layer: super::wallgen::layer_of(cadaddy_walk3d::Part::Door).into(), xdata: xdata_with_props.into(), ..Common::default() };
@@ -738,7 +739,7 @@ fn run_door_by_mark(s: &mut Session, p: &Value) -> Result<Value> {
     let build = bool_param(CMD, p, "build")?.unwrap_or(true);
     let (mut sp, _) = super::bspec::current(s, CMD)?;
     let levels = sp.to_rules().levels;
-    let level = match str_param(p, "level").map(str::trim).filter(|l| !l.is_empty()) {
+    let level = match str_param(p, key::LEVEL).map(str::trim).filter(|l| !l.is_empty()) {
         Some(l) => levels
             .iter()
             .find(|x| x.name.eq_ignore_ascii_case(l))
@@ -811,7 +812,7 @@ fn run_door_by_mark(s: &mut Session, p: &Value) -> Result<Value> {
         ..OpeningTag::default()
     });
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
-    let mut out = json!({"mark": mark, "level": level, "stored": true, "row": row_json, "built": false});
+    let mut out = json!({"mark": mark, key::LEVEL: level, "stored": true, "row": row_json, "built": false});
     if !build {
         return Ok(out);
     }
@@ -908,7 +909,7 @@ fn run_window(s: &mut Session, p: &Value) -> Result<Value> {
     store.set("width", Prop::new(json!(width_in), Source::user()).with_unit("in"));
     store.set("sill_height", Prop::new(json!(sill_ft), Source::user()).with_unit("ft"));
     store.set("height", Prop::new(json!(height_ft), Source::user()).with_unit("ft"));
-    store.set("level", Prop::new(Value::String(level.clone()), Source::user()));
+    store.set(key::LEVEL, Prop::new(Value::String(level.clone()), Source::user()));
     let xdata_with_props = props::write(&wg_tags, &store);
     let common_3d =
         Common { layer: super::wallgen::layer_of(cadaddy_walk3d::Part::Glass).into(), xdata: xdata_with_props.into(), ..Common::default() };

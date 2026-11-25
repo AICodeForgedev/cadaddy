@@ -34,6 +34,7 @@
 //! submittal-sourced fields, the record's `approved` submittal), the specification (the record's
 //! `required` section, page and product; the prints' spec rules) and the code rules data.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::props::Props;
@@ -250,8 +251,8 @@ pub fn feature_keys(text: &str) -> BTreeSet<String> {
     if super::validate_tr::says_tr(text, true) == Some(true) {
         out.insert("tamper_resistant".to_string());
     }
-    if has("gfci") || has("gfi") || has("gf") || pair("ground", "fault") {
-        out.insert("gfci".to_string());
+    if has(key::GFCI) || has("gfi") || has("gf") || pair("ground", "fault") {
+        out.insert(key::GFCI.to_string());
     }
     if has("wr") || has("wrtr") || has("trwr") || pair("weather", "resist") {
         out.insert("weather_resistant".to_string());
@@ -317,7 +318,7 @@ impl<'a> Own<'a> {
         let mark = it
             .mark
             .map(str::to_string)
-            .or_else(|| [&props, &source].iter().find_map(|p| p.get("type_mark").filter(|x| x.has_value()).map(|x| x.text().trim().to_string())));
+            .or_else(|| [&props, &source].iter().find_map(|p| p.get(key::TYPE_MARK).filter(|x| x.has_value()).map(|x| x.text().trim().to_string())));
         Own { props, source, record, fields: it.fields, kind: it.kind.to_string(), mark, name: it.name.map(str::to_string) }
     }
 
@@ -403,8 +404,8 @@ impl<'a> Own<'a> {
                 from.push(s.from);
             }
         }
-        if let Some(s) = self.prop(&["receptacletype"]).filter(|s| feature_keys(&s.value).contains("gfci")) {
-            keys.insert("gfci".to_string());
+        if let Some(s) = self.prop(&["receptacletype"]).filter(|s| feature_keys(&s.value).contains(key::GFCI)) {
+            keys.insert(key::GFCI.to_string());
             from.push(s.from);
         }
         (!from.is_empty()).then(|| (keys, from.join("; ")))
@@ -421,7 +422,7 @@ impl<'a> Own<'a> {
         if let Some(m) = &self.mark {
             out.push(("its mark".into(), m.clone()));
         }
-        for k in ["type", "device_type", "description", "type_name", "configuration"] {
+        for k in ["type", key::DEVICE_TYPE, "description", "type_name", "configuration"] {
             if let Some(s) = self.prop(&[key_of(k).as_str()]) {
                 out.push((s.from, s.value));
             }
@@ -463,7 +464,7 @@ impl<'a> Own<'a> {
     fn gfci(&self, tags: &[String]) -> (Option<bool>, String) {
         let tagged = |text: &str| -> bool {
             let w = tokens(text);
-            tags.iter().any(|t| w.iter().any(|x| x.eq_ignore_ascii_case(t))) || feature_keys(text).contains("gfci")
+            tags.iter().any(|t| w.iter().any(|x| x.eq_ignore_ascii_case(t))) || feature_keys(text).contains(key::GFCI)
         };
         if let Some(s) = self.prop(&["receptacletype"]) {
             let gf = tagged(&s.value);
@@ -818,7 +819,7 @@ impl Code {
             .and_then(Value::as_array)
             .and_then(|a| a.iter().find(|r| r.get("sets").and_then(Value::as_str) == Some("tamper_resistant")));
         let num = |k: &str| tr_raw.and_then(|r| r.get(k)).and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0);
-        Code { tr: by("tamper_resistant"), gf: by("gfci"), wr: by("weather_resistant"), tr_max: (num("max_amps"), num("max_volts")) }
+        Code { tr: by("tamper_resistant"), gf: by(key::GFCI), wr: by("weather_resistant"), tr_max: (num("max_amps"), num("max_volts")) }
     }
 
     /// The rule's text with its section, cited in a finding.
@@ -970,7 +971,7 @@ fn finding(r: &Effective, it: &Lit, check: &str, verdict: &str, issue: String, e
         "rule": r.rule.id,
         "check": check,
         "handle": it.handle,
-        "kind": it.kind,
+        key::KIND: it.kind,
         "kind_from": it.kind_from,
         "mark": it.mark,
         "built": it.built,
@@ -980,10 +981,10 @@ fn finding(r: &Effective, it: &Lit, check: &str, verdict: &str, issue: String, e
         "found": found,
         "measured": measured,
         "evidence": [],
-        "confidence": 1.0,
+        key::CONFIDENCE: 1.0,
         "severity": r.rule.severity,
         "area": it.room.map(|a| a.id.clone()),
-        "level": it.level,
+        key::LEVEL: it.level,
         "at": pt([r2(it.at[0]), r2(it.at[1])]),
         "source": "prescreen",
     });
@@ -1057,8 +1058,8 @@ pub(crate) fn screen(inp: &Input, items: &[Lit]) -> Found {
                     let by_note = (keyed && matches!(*f, "rating" | "configuration")).then(|| own.text(f)).flatten().map(|v| Want {
                         any_of: vec![v],
                         not: Vec::new(),
-                        from: "keynote",
-                        source: own.text("keynote").map(|k| cite(&k)).unwrap_or_default(),
+                        from: key::KEYNOTE,
+                        source: own.text(key::KEYNOTE).map(|k| cite(&k)).unwrap_or_default(),
                         note: None,
                     });
                     let want = if keyed && matches!(*f, "rating" | "configuration") {
@@ -1278,7 +1279,7 @@ fn code_checks(
     if let Some(wr) = &code.wr {
         for it in items.iter().filter(|it| receptacle(it) && rule_kind(wr, it.kind)) {
             let own = Own::of(inp.d, it);
-            let (_, desc) = breaker_of(inp.d, inp.sp, own.text("panel").as_deref(), own.text("circuit").as_deref());
+            let (_, desc) = breaker_of(inp.d, inp.sp, own.text(key::PANEL).as_deref(), own.text(key::CIRCUIT).as_deref());
             let why = if outdoors(it.room) {
                 it.room.map(|a| format!("{} is an exterior room on the prints", room_label(a)))
             } else {
@@ -1345,7 +1346,7 @@ fn gfci_checks(inp: &Input, r: &Effective, gf: &CodeRule, items: &[Lit], out: &m
         .map(|it| (it.level, it.at, it.handle))
         .collect();
     // Where each panel element is (by handle, and by its tag on a level).
-    let panels: Vec<&Lit> = items.iter().filter(|it| validate_kinds::in_family(it.kind, "panel") || it.kind == "panel").collect();
+    let panels: Vec<&Lit> = items.iter().filter(|it| validate_kinds::in_family(it.kind, key::PANEL) || it.kind == "panel").collect();
     let at_of: HashMap<String, [f64; 2]> = items.iter().map(|it| (it.handle.to_ascii_uppercase(), it.at)).collect();
     // The routed circuits' wiring order (Q6551): who is upstream of whom.
     let wiring = super::conduitroute::Wiring::stored(inp.d);
@@ -1353,8 +1354,8 @@ fn gfci_checks(inp: &Input, r: &Effective, gf: &CodeRule, items: &[Lit], out: &m
     for it in items.iter().filter(|it| receptacle(it)) {
         let own = Own::of(inp.d, it);
         let device = own.gfci(&gf.tags);
-        let panel = own.text("panel");
-        let number = own.text("circuit");
+        let panel = own.text(key::PANEL);
+        let number = own.text(key::CIRCUIT);
         let (breaker, desc) = breaker_of(inp.d, inp.sp, panel.as_deref(), number.as_deref());
         // Why the location needs GFCI: the plan tags it so, a sink is within reach, its circuit
         // or its room is a place the rules list.
@@ -1618,9 +1619,9 @@ fn gfci_checks(inp: &Input, r: &Effective, gf: &CodeRule, items: &[Lit], out: &m
             out.skip(&r.rule.id, &skip_why.unwrap_or_else(|| format!("gfci: {why}")));
         }
         out.tally(&r.rule.id, verdict);
-        out.tally.add(it.kind, "gfci", verdict);
+        out.tally.add(it.kind, key::GFCI, verdict);
         let (breaker_json, breaker_row) = match &f.breaker {
-            Breaker::Known(g, row) => (json!(if *g { "gfci" } else { "not gfci" }), json!(row)),
+            Breaker::Known(g, row) => (json!(if *g { key::GFCI } else { "not gfci" }), json!(row)),
             Breaker::Unknown(why) => (json!("unknown"), json!(why)),
         };
         let found = match dev {
@@ -1629,16 +1630,16 @@ fn gfci_checks(inp: &Input, r: &Effective, gf: &CodeRule, items: &[Lit], out: &m
             None => NO_DATA,
         };
         let measured = json!({
-            "field": "gfci",
-            "device": {"gfci": dev, "from": dev_from},
+            "field": key::GFCI,
+            "device": {key::GFCI: dev, "from": dev_from},
             "breaker": breaker_json,
             "breaker_row": breaker_row,
-            "circuit": f.circuit.as_ref().map(|c| c.1.clone()),
+            key::CIRCUIT: f.circuit.as_ref().map(|c| c.1.clone()),
             "needs": f.needs,
             "protected_by": protector,
             "code": Code::cited(gf),
         });
-        out.findings.push(finding(r, it, "gfci", verdict, issue, cite(&expected), found.into(), measured));
+        out.findings.push(finding(r, it, key::GFCI, verdict, issue, cite(&expected), found.into(), measured));
     }
 }
 
@@ -1653,7 +1654,7 @@ pub(crate) fn annotate(d: &Drawing, elements: &mut [Value], findings: &[Value]) 
     for e in elements.iter_mut() {
         let Some(handle) = e.get("handle").and_then(Value::as_str).map(str::to_string) else { continue };
         let ent: Option<&Entity> = cadaddy_doc::Handle::parse_hex(&handle).and_then(|h| d.model.get(h)).map(|x| x.as_ref());
-        let kind = e.get("kind").and_then(Value::as_str).unwrap_or_default().to_string();
+        let kind = e.get(key::KIND).and_then(Value::as_str).unwrap_or_default().to_string();
         if let Some(rec) = super::validate_tr::product_of(ent, None) {
             if let Some(req) = rec.get("required").filter(|r| r.is_object())
                 && let (Some(sec), Some(page)) = (text_of(req.get("section")), text_of(req.get("page")))

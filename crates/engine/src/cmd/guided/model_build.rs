@@ -1,6 +1,7 @@
 //! The model build stage (`bim.build` with the job's steps) and its checks.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// The requirements pass on the built model (Q6619): each object kind's requirements over its
 /// objects, the objects the documents leave open completed by the build's proposals (marked
@@ -709,7 +710,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             // outline was traced round give it too).
             let mut named_traced: BTreeMap<(String, String), usize> = BTreeMap::new();
             for r in &read {
-                let level = r.get("level").and_then(Value::as_str).unwrap_or("").to_string();
+                let level = r.get(key::LEVEL).and_then(Value::as_str).unwrap_or("").to_string();
                 let name = r.get("name").and_then(Value::as_str).unwrap_or("").trim().to_ascii_uppercase();
                 if !super::walls_rooms::untraced_tag(r) {
                     *named_traced.entry((level.clone(), name.clone())).or_default() += 1;
@@ -724,7 +725,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                     // A numbered room with a unit type for a name goes by its number alone: a type
                     // label would claim the first room so named. The traced room takes its name
                     // from the labels in its outline.
-                    let level = r.get("level").and_then(Value::as_str).unwrap_or("").to_string();
+                    let level = r.get(key::LEVEL).and_then(Value::as_str).unwrap_or("").to_string();
                     let key = (level, name.to_ascii_uppercase());
                     let type_name = named.get(&key).is_some_and(|n| *n > 1);
                     // A room tag no outline was traced round on the plan: traced on its storey's
@@ -3118,13 +3119,13 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                             let digits = |l: &str| l.chars().filter(char::is_ascii_digit).collect::<String>();
                             let mut instances = instances;
                             for inst in &mut instances {
-                                let code = inst["level"].as_str().unwrap_or_default().to_string();
+                                let code = inst[key::LEVEL].as_str().unwrap_or_default().to_string();
                                 let name = sp
                                     .level(&code)
                                     .or_else(|| sp.levels.iter().find(|l| !digits(&code).is_empty() && digits(&l.name) == digits(&code)))
                                     .map(|l| l.name.clone());
                                 if let Some(n) = name {
-                                    inst["level"] = json!(n);
+                                    inst[key::LEVEL] = json!(n);
                                 }
                             }
                             sp.unit_types = Value::Array(types);
@@ -3625,7 +3626,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             db["no_wall"],
             db["spread_off_one_spot"],
             db["hung_from_ceiling"],
-            db["misplaced"]
+            db[key::MISPLACED]
         );
         progress_line(&line);
         // Devices read outside the building with no circuit: not built, each a review item.
@@ -3821,7 +3822,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         if !noted.is_empty() || !scheduled.is_empty() {
             let all: Vec<String> = scheduled.iter().cloned().chain(noted.iter().map(|(t, (sh, note))| format!("{t} ({sh}: \"{note}\")"))).collect();
             progress_line(&format!("  panels kept as bid alternates (not built as base bid): {}", all.join("; ")));
-            result["alternate_panels"] = json!({"scheduled": scheduled, "noted": noted.iter().map(|(t, (sh, note))| json!({"panel": t, "sheet": sh, "note": note})).collect::<Vec<_>>()});
+            result["alternate_panels"] = json!({"scheduled": scheduled, "noted": noted.iter().map(|(t, (sh, note))| json!({key::PANEL: t, "sheet": sh, "note": note})).collect::<Vec<_>>()});
         }
     }
     if schedules.is_empty() {
@@ -4196,7 +4197,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                 v.get("receptacles").and_then(Value::as_u64).unwrap_or(0),
                 v.get("tamper_resistant").and_then(Value::as_u64).unwrap_or(0),
                 v.pointer("/tr_documented/stated").and_then(Value::as_u64).unwrap_or(0),
-                v.get("gfci").map(Value::to_string).unwrap_or_default(),
+                v.get(key::GFCI).map(Value::to_string).unwrap_or_default(),
                 gfci_places(&v).join("; ")
             );
             report_progress(s, json!({"step": "code rules"}), &line);
@@ -4344,7 +4345,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                     let n = c.get("elements").and_then(Value::as_u64).unwrap_or(0);
                     progress_line(&format!(
                         "  code rules again on the final routes: {n} receptacles changed; GFCI by circuit {}",
-                        c.get("gfci").map(Value::to_string).unwrap_or_default()
+                        c.get(key::GFCI).map(Value::to_string).unwrap_or_default()
                     ));
                     // A receptacle whose decision changed takes its product again (GFCI or standard).
                     let specs = job_specs(job);
@@ -4539,7 +4540,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                     at_ft: [0.0, 0.0],
                     fields: {
                         let mut f = std::collections::BTreeMap::new();
-                        f.insert("device_type".into(), cadaddy_walk3d::tags::Field { value: tag.to_string(), source: "plan".into() });
+                        f.insert(key::DEVICE_TYPE.into(), cadaddy_walk3d::tags::Field { value: tag.to_string(), source: "plan".into() });
                         f
                     },
                     ..Default::default()
@@ -4757,7 +4758,7 @@ pub(super) fn under_roomed_check(s: &Session, job: &mut GuidedJob, result: &mut 
             None,
             false,
         );
-        said.push(json!({"level": u.level, "rooms_sq_ft": u.rooms_sq_ft.round(), "floor_sq_ft": u.floor_sq_ft.round()}));
+        said.push(json!({key::LEVEL: u.level, "rooms_sq_ft": u.rooms_sq_ft.round(), "floor_sq_ft": u.floor_sq_ft.round()}));
     }
     if !said.is_empty() {
         result["levels_under_roomed"] = json!(said);
@@ -4794,7 +4795,7 @@ pub(super) fn under_roomed_check(s: &Session, job: &mut GuidedJob, result: &mut 
         result["rooms_off_printed_area"] = json!(
             off.iter()
                 .take(MAX_QUESTIONS_PER_STAGE)
-                .map(|o| json!({"level": o.level, "room": o.room, "traced_sq_ft": o.traced_sq_ft.round(), "printed_sq_ft": o.printed_sq_ft.round()}))
+                .map(|o| json!({key::LEVEL: o.level, key::ROOM: o.room, "traced_sq_ft": o.traced_sq_ft.round(), "printed_sq_ft": o.printed_sq_ft.round()}))
                 .collect::<Vec<_>>()
         );
     }
@@ -4880,11 +4881,11 @@ pub(super) fn floor_check(s: &Session, job: &mut GuidedJob, result: &mut Value) 
                     p.label,
                     100.0 * (sq_ft - p.sq_ft) / p.sq_ft
                 ));
-                said.push(json!({"level": level, "floor_sq_ft": sq_ft.round(), "printed_sq_ft": p.sq_ft.round(), "printed_as": p.label}));
+                said.push(json!({key::LEVEL: level, "floor_sq_ft": sq_ft.round(), "printed_sq_ft": p.sq_ft.round(), "printed_as": p.label}));
             }
             None => {
                 each.push(format!("{level} {sq_ft:.0} sq ft"));
-                said.push(json!({"level": level, "floor_sq_ft": sq_ft.round()}));
+                said.push(json!({key::LEVEL: level, "floor_sq_ft": sq_ft.round()}));
             }
         }
     }
@@ -4958,9 +4959,9 @@ pub(super) fn overbuilt_walls_check(s: &Session, job: &mut GuidedJob, result: &m
             "Checked after the build against the rules data (wallcheck.json): the most walls a storey's outline and floor can hold".into(),
             &sheet,
             vec![wc::KEEP.into(), wc::RECHECK.into()],
-            json!({"level": o.level, "walls_ft": o.walls_ft.round(), "can_hold_ft": o.can_hold_ft.round(), "perimeter_ft": o.perimeter_ft.round(), "area_sq_ft": o.area_sq_ft.round()}),
+            json!({key::LEVEL: o.level, "walls_ft": o.walls_ft.round(), "can_hold_ft": o.can_hold_ft.round(), "perimeter_ft": o.perimeter_ft.round(), "area_sq_ft": o.area_sq_ft.round()}),
         );
-        said.push(json!({"level": o.level, "walls_ft": o.walls_ft.round(), "can_hold_ft": o.can_hold_ft.round(), "sheet": sheet}));
+        said.push(json!({key::LEVEL: o.level, "walls_ft": o.walls_ft.round(), "can_hold_ft": o.can_hold_ft.round(), "sheet": sheet}));
     }
     if !said.is_empty() {
         result["levels_overbuilt"] = json!(said);
@@ -5014,9 +5015,9 @@ pub(super) fn short_walls_check(s: &Session, job: &mut GuidedJob, result: &mut V
             "Checked after the build against the rules data's smallest building: give the floor plan's scale as printed, or keep it if the building really is that small".into(),
             &sheet,
             choices,
-            json!({"level": level, "walls_ft": (ft * 100.0).round() / 100.0, "min_walls_ft": min_ft, "printed_in_set": printed}),
+            json!({key::LEVEL: level, "walls_ft": (ft * 100.0).round() / 100.0, "min_walls_ft": min_ft, "printed_in_set": printed}),
         );
-        said.push(json!({"level": level, "walls_ft": (ft * 100.0).round() / 100.0, "sheet": sheet}));
+        said.push(json!({key::LEVEL: level, "walls_ft": (ft * 100.0).round() / 100.0, "sheet": sheet}));
     }
     if !said.is_empty() {
         result["levels_too_small"] = json!(said);
@@ -5617,7 +5618,7 @@ pub(super) fn unregistered_views_finding(job: &mut GuidedJob, what: &str, views:
         .take(20)
         .map(|v| {
             let sheet = v["sheet"].as_str().filter(|x| !x.is_empty()).unwrap_or("a sheet with no number");
-            format!("{sheet} for {}: {} {what}, {}-{} ft out", v["level"].as_str().unwrap_or("?"), v[what], v["nearest_ft"], v["farthest_ft"])
+            format!("{sheet} for {}: {} {what}, {}-{} ft out", v[key::LEVEL].as_str().unwrap_or("?"), v[what], v["nearest_ft"], v["farthest_ft"])
         })
         .collect();
     progress_line(&format!("  views that did not register onto their level's plan, their {what} not built: {n} ({})", named.join("; ")));
@@ -5713,7 +5714,7 @@ pub(super) fn misplaced_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
     let dropped: Vec<Value> = views
         .into_iter()
         .map(|((sheet, level), (n, near, far_ft, parts))| {
-            json!({"sheet": sheet, "level": level, "elements": n, "parts": parts, "nearest_ft": (near * 10.0).round() / 10.0, "farthest_ft": (far_ft * 10.0).round() / 10.0})
+            json!({"sheet": sheet, key::LEVEL: level, "elements": n, "parts": parts, "nearest_ft": (near * 10.0).round() / 10.0, "farthest_ft": (far_ft * 10.0).round() / 10.0})
         })
         .collect();
     if !dropped.is_empty() {
@@ -5731,7 +5732,7 @@ pub(super) fn misplaced_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
             );
             let _ = d.modify_entity(o.handle, |e| {
                 let mut store = cadaddy_doc::props::read(&e.common.xdata);
-                store.set("misplaced", cadaddy_doc::props::Prop::new(why.clone(), cadaddy_doc::props::Source::computed()));
+                store.set(key::MISPLACED, cadaddy_doc::props::Prop::new(why.clone(), cadaddy_doc::props::Source::computed()));
                 e.common.xdata = cadaddy_doc::props::write(&e.common.xdata, &store).into();
             });
         }
@@ -5752,7 +5753,7 @@ pub(super) fn misplaced_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
             false,
         );
     }
-    result["misplaced"] = json!({
+    result[key::MISPLACED] = json!({
         "count": found.len(),
         "unregistered_views": dropped,
         "unregistered_dropped": far.len(),
@@ -5788,7 +5789,7 @@ pub(super) fn submittals_step(s: &mut Session, job: &mut GuidedJob, result: &mut
         v.get("files").and_then(Value::as_array).map_or(0, Vec::len),
         applied.len(),
         applied.keys().cloned().collect::<Vec<_>>().join(", "),
-        v.get("dimming").map(Value::to_string).unwrap_or_default()
+        v.get(key::DIMMING).map(Value::to_string).unwrap_or_default()
     );
     report_progress(s, json!({"step": "submittals", "elements": elements, "types": applied.len()}), &line);
     s.echo(line);
@@ -5857,7 +5858,7 @@ pub(super) fn submittals_step(s: &mut Session, job: &mut GuidedJob, result: &mut
                 dv.pointer("/pairs/feet").and_then(Value::as_f64).unwrap_or(0.0),
                 dv.get("dimmers").map(Value::to_string).unwrap_or_default()
             );
-            report_progress(s, json!({"step": "dimming", "mixed": dv.get("mixed")}), &line);
+            report_progress(s, json!({"step": key::DIMMING, "mixed": dv.get("mixed")}), &line);
             s.echo(line);
             for f in dv.get("findings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                 // What the check found: a leg mixing phase and 0-10V fixtures; a dimmer on a
@@ -5891,7 +5892,7 @@ pub(super) fn submittals_step(s: &mut Session, job: &mut GuidedJob, result: &mut
                 };
                 job.add_finding(StageName::BimBuild, f, why, severity, vec![todo.into()], None, false);
             }
-            result["dimming"] = dv;
+            result[key::DIMMING] = dv;
         }
         Err(e) => result["dimming_error"] = json!(e.to_string()),
     }
@@ -5961,7 +5962,7 @@ pub(super) fn identity_step(s: &mut Session, job: &mut GuidedJob, result: &mut V
     let findings: Vec<Value> = run.answer.get("findings").and_then(Value::as_array).cloned().unwrap_or_default();
     for f in findings.iter().take(MAX_QUESTIONS_PER_STAGE) {
         let msg = f.get("message").and_then(Value::as_str).unwrap_or("element identity finding");
-        let kind = f.get("kind").and_then(Value::as_str).unwrap_or("");
+        let kind = f.get(key::KIND).and_then(Value::as_str).unwrap_or("");
         job.add_finding(
             StageName::BimBuild,
             msg,
@@ -6284,7 +6285,7 @@ pub(super) fn architect_objects_step(
                 // (A device read off the architect's sheet is built already.)
                 let (Some(x), Some(Some(_))) = (objs.get(i), origin.get(i)) else { continue };
                 let mut notes = vec![
-                    ("confidence".to_string(), "unsure".to_string()),
+                    (key::CONFIDENCE.to_string(), "unsure".to_string()),
                     ("not_on_electrical".to_string(), format!("from architectural sheet {}; no {needs} on any electrical sheet", x.sheet)),
                     ("rfi".to_string(), rfi.id.clone()),
                 ];
@@ -6396,7 +6397,7 @@ pub(super) fn gear_space_after_layout(
         let stale: Vec<cadaddy_doc::Handle> = d
             .model
             .iter()
-            .filter(|e| super::bimlook::made_tag(e, "mepid").is_some_and(|id| olds.iter().any(|b| id.starts_with(b.as_str()))))
+            .filter(|e| super::bimlook::made_tag(e, key::MEPID).is_some_and(|id| olds.iter().any(|b| id.starts_with(b.as_str()))))
             .map(|e| e.handle)
             .collect();
         for h in &stale {
@@ -6457,7 +6458,7 @@ pub(super) fn window_tag_findings(job: &mut GuidedJob, rows: &Value) {
     let Some(rows) = rows.as_array() else { return };
     let mut unscheduled: BTreeSet<String> = BTreeSet::new();
     for r in rows.iter().take(MAX_LEVELS_REPORTED) {
-        let level = r["level"].as_str().unwrap_or("?");
+        let level = r[key::LEVEL].as_str().unwrap_or("?");
         unscheduled.extend(r["marks_without_schedule_row"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
         open_hole_finding(job, level, r);
         let n = r["no_host_count"].as_u64().unwrap_or(0);
@@ -6836,7 +6837,7 @@ pub(super) fn few_openings_findings(job: &mut GuidedJob, built: &Value) {
         .map_or(0, |a| a.iter().filter(|sh| sh.get("type").or_else(|| sh.get("sheet_type")).and_then(Value::as_str) == Some("unknown")).count());
     let mut found: Vec<(String, u64, u64, u64, bool)> = Vec::new();
     for l in levels.iter().take(MAX_QUESTIONS_PER_STAGE) {
-        let name = l.get("level").and_then(Value::as_str).unwrap_or("?").to_string();
+        let name = l.get(key::LEVEL).and_then(Value::as_str).unwrap_or("?").to_string();
         let n = |k: &str| l.get(k).and_then(Value::as_u64).unwrap_or(0);
         let (walls, doors, windows) = (n("walls"), n("doors"), n("windows"));
         if walls < FEW_OPENINGS_MIN_WALLS || (doors + windows).saturating_mul(WALLS_PER_OPENING) >= walls {

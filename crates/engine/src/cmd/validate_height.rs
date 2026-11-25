@@ -24,6 +24,7 @@
 //! the words read. A record the job wrote as an assumption (`rule: …`, a kind's usual height)
 //! is no document. Nothing here panics; every scan is capped.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, HashMap};
 
 use cadaddy_doc::projrules::{ProjectRules, RuleDomain};
@@ -132,7 +133,7 @@ fn says_assumed(doc: &str) -> bool {
 /// An element's height record, if it has one that reads.
 pub fn record_of(e: &Entity) -> Option<Record> {
     let props = cadaddy_doc::props::read(&e.common.xdata);
-    let p = props.get("mount_height")?;
+    let p = props.get(key::MOUNT_HEIGHT)?;
     let z = p
         .text()
         .trim()
@@ -147,7 +148,7 @@ pub fn record_of(e: &Entity) -> Option<Record> {
         p.source.kind,
         SourceKind::Print | SourceKind::Legend | SourceKind::Schedule | SourceKind::Spec | SourceKind::Submittal | SourceKind::Note
     ) || says_assumed(p.source.doc.as_deref().unwrap_or_default());
-    let datum = props.get("mount_datum").map_or(Datum::Centre, |d| Datum::parse(&d.text()));
+    let datum = props.get(key::MOUNT_DATUM).map_or(Datum::Centre, |d| Datum::parse(&d.text()));
     // A document's words that give one height to the item's top or bottom are the height (a
     // record of `4'-0" AFF TO TOP` holding a number turned to the middle is read as 48" to top).
     let (z, datum) = match mountlist::as_written(&doc).filter(|_| !assumed) {

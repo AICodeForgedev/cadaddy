@@ -21,6 +21,7 @@
 //! the wall and its pieces together) is left as it left them. Nothing here panics; every scan is
 //! capped.
 
+use cadaddy_mepfix::key;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -53,7 +54,7 @@ fn own_pass(trade: &str) -> bool {
 /// The wall of `walls` a model piece is laid for: its host, else the wall it bears on (`wall`).
 fn owner_of(ps: &Props, walls: &HashMap<String, Handle>) -> Option<Handle> {
     let named = |k: &str| ps.get(k).and_then(|p| walls.get(p.text().trim()).copied());
-    named("host").or_else(|| named("wall"))
+    named(key::HOST).or_else(|| named("wall"))
 }
 
 /// The wall of `walls` a layout's piece is laid for: its host, else the wall it bears on.
@@ -129,7 +130,7 @@ fn follow_changes(d: &mut Drawing, sp: &BuildingSpec, ch: &Changed, reindex: boo
         }
         let ps = props::read(&e.common.xdata);
         let Some(w) = owner_of(&ps, &by_hex) else { continue };
-        let hosted = ps.get("host").is_some_and(|p| by_hex.get(p.text().trim()) == Some(&w));
+        let hosted = ps.get(key::HOST).is_some_and(|p| by_hex.get(p.text().trim()) == Some(&w));
         let kind = super::super::bimlook::made_tag(e, "part").unwrap_or_default();
         if !hosted || kind.trim().eq_ignore_ascii_case("atom:ledger") {
             from_floors = true;

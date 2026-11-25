@@ -13,6 +13,7 @@
 //! - A piece no build made (a drawn object, a reference model's) is the drawing itself: the move
 //!   is the edit.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::{Handle, RawTag, props};
@@ -65,7 +66,7 @@ pub(super) fn keep(s: &mut Session, cmd: &str, els: &[El], mover: &El, movers: &
         let mut ids = Vec::new();
         for h in &made {
             let r =
-                s.execute("override.add", &json!({"handle": h.hex(), "kind": "move", "delta": [mv.x, mv.y, mv.z], "author": by, "note": reason}))?;
+                s.execute("override.add", &json!({"handle": h.hex(), key::KIND: "move", "delta": [mv.x, mv.y, mv.z], "author": by, "note": reason}))?;
             if let Some(id) = r["override"]["id"].as_str() {
                 ids.push(id.to_string());
             }
@@ -88,7 +89,7 @@ pub(super) fn keep(s: &mut Session, cmd: &str, els: &[El], mover: &El, movers: &
         let base = if el.run.is_empty() {
             d.model
                 .get(el.handle)
-                .and_then(|e| super::super::bimlook::made_tag(e, "mepid"))
+                .and_then(|e| super::super::bimlook::made_tag(e, key::MEPID))
                 .and_then(|id| id.rsplit_once('/'))
                 .map(|(b, _)| b.to_string())
         } else {

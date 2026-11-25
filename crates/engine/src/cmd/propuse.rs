@@ -23,6 +23,7 @@
 //! What an assumption gives (a default load, gauge, demand factor) is marked as one (`rule`), as
 //! the properties are.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -98,7 +99,7 @@ impl El<'_> {
     }
 
     pub fn level(&self) -> String {
-        self.text("level").unwrap_or_default()
+        self.text(key::LEVEL).unwrap_or_default()
     }
 
     /// A trade piece's own kind (`stud`, `batt`, Q6527): what a filter or a line names it by;
@@ -119,7 +120,7 @@ impl El<'_> {
 
     /// What the element is, in words: its type, type mark, model, name and build part.
     pub fn words(&self) -> String {
-        let mut w: Vec<String> = ["type", "type_mark", "model", "name", "description", "tag"].iter().filter_map(|k| self.text(k)).collect();
+        let mut w: Vec<String> = ["type", key::TYPE_MARK, "model", "name", "description", "tag"].iter().filter_map(|k| self.text(k)).collect();
         if let Some(p) = super::bimlook::made_tag(self.e, "part") {
             w.push(p.to_string());
         }
@@ -133,12 +134,12 @@ impl El<'_> {
     pub fn tag(&self) -> Option<String> {
         self.first(&["tag", "number", "id"])
             .or_else(|| super::bimlook::made_tag(self.e, "tag").map(str::to_string))
-            .or_else(|| if self.kind == "equipment" { self.text("type_mark") } else { None })
+            .or_else(|| if self.kind == "equipment" { self.text(key::TYPE_MARK) } else { None })
     }
 
     /// How a finding names it.
     pub fn label(&self) -> String {
-        let what = self.tag().or_else(|| self.first(&["type_mark", "type", "name"])).unwrap_or_default();
+        let what = self.tag().or_else(|| self.first(&[key::TYPE_MARK, "type", "name"])).unwrap_or_default();
         if what.is_empty() { format!("{} {}", self.kind, self.handle().hex()) } else { format!("{} {what} ({})", self.kind, self.handle().hex()) }
     }
 
@@ -333,7 +334,7 @@ pub(crate) fn is_receptacle(el: &El) -> bool {
         return false;
     }
     let w = el.words();
-    has_any(&w, &["recept", "duplex", "quad", "outlet", "gfci", "gfi"]) && !has_any(&w, &["data", "tel", "voice", "cat6", "tv", "floor box"])
+    has_any(&w, &["recept", "duplex", "quad", "outlet", key::GFCI, "gfi"]) && !has_any(&w, &["data", "tel", "voice", "cat6", "tv", "floor box"])
 }
 
 pub(crate) fn is_panel(el: &El) -> bool {
@@ -369,8 +370,8 @@ pub(crate) struct CircuitId {
 }
 
 pub(crate) fn circuit_of(el: &El) -> Option<CircuitId> {
-    let c = el.text("circuit")?;
-    let panel = el.text("panel").or_else(|| super::propfill::panel_of(&c)).unwrap_or_default().to_ascii_uppercase();
+    let c = el.text(key::CIRCUIT)?;
+    let panel = el.text(key::PANEL).or_else(|| super::propfill::panel_of(&c)).unwrap_or_default().to_ascii_uppercase();
     let number = if panel.is_empty() {
         c.clone()
     } else {
@@ -444,7 +445,7 @@ impl PropFilter {
             Value::Object(o) => {
                 for (k, v) in o.iter().take(64) {
                     match k.as_str() {
-                        "kind" => {
+                        key::KIND => {
                             out.kinds = match v {
                                 Value::String(t) => vec![t.trim().to_ascii_lowercase()],
                                 Value::Array(a) => a.iter().filter_map(Value::as_str).map(|t| t.trim().to_ascii_lowercase()).collect(),
@@ -514,7 +515,7 @@ fn value_is(v: &str, want: &str) -> bool {
 /// The keys a `group_by` names (a key or a list).
 fn group_keys(cmd: &str, g: &Value) -> Result<Vec<String>> {
     let keys: Vec<String> = match g {
-        Value::Null => vec!["level".into()],
+        Value::Null => vec![key::LEVEL.into()],
         Value::String(t) => t.split([',', '+']).map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect(),
         Value::Array(a) => a.iter().take(16).filter_map(Value::as_str).map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect(),
         _ => return Err(bad(cmd, "`group_by` is a property key or a list of keys")),
@@ -591,7 +592,7 @@ pub(crate) fn grouped(s: &Session, cmd: &str, p: &Value) -> Result<Value> {
         // A trade piece is counted as its own kind, in its own trade (Q6527).
         let kind = el.line_kind();
         let values: Vec<String> =
-            keys.iter().map(|k| if k == "kind" { kind.clone() } else { el.text(k).unwrap_or_else(|| "(none)".into()) }).collect();
+            keys.iter().map(|k| if k == key::KIND { kind.clone() } else { el.text(k).unwrap_or_else(|| "(none)".into()) }).collect();
         let id = (kind.clone(), values.iter().map(|v| v.to_ascii_lowercase()).collect::<Vec<_>>());
         let a = lines.entry(id).or_insert_with(|| Acc {
             group: values.clone(),
@@ -670,12 +671,14 @@ pub(crate) fn grouped(s: &Session, cmd: &str, p: &Value) -> Result<Value> {
         let item = a.group.iter().filter(|v| *v != "(none)").cloned().collect::<Vec<_>>().join(" / ");
         let key = format!("{}|{}", a.kind, a.group.join("|"));
         let mut l = json!({
-            "key": key, "kind": a.kind, "trade": a.trade, "group": group, "item": if item.is_empty() { a.kind.clone() } else { item },
+            "key": key, key::KIND: a.kind, "trade": a.trade, "group": group, "item": if item.is_empty() { a.kind.clone() } else { item },
             "count": a.count, "qty": qty, "unit": unit, "element_count": a.count, "elements": a.elements, "levels": a.levels,
         });
         for (k, v) in keys.iter().zip(&a.group) {
-            if !matches!(k.as_str(), "key" | "kind" | "group" | "item" | "count" | "qty" | "unit" | "elements" | "element_count" | "levels" | "trade")
-            {
+            if !matches!(
+                k.as_str(),
+                "key" | key::KIND | "group" | "item" | "count" | "qty" | "unit" | "elements" | "element_count" | "levels" | "trade"
+            ) {
                 l[k] = json!(v);
             }
         }
@@ -705,7 +708,7 @@ pub(crate) fn grouped(s: &Session, cmd: &str, p: &Value) -> Result<Value> {
     }
     // One key named as text that no element carries is a mistyped grouping, not a property.
     if let Some(Value::String(_)) = p.get("group_by")
-        && let Some(k) = keys.iter().find(|k| *k != "kind" && !carried.contains(&k.to_ascii_lowercase()))
+        && let Some(k) = keys.iter().find(|k| *k != key::KIND && !carried.contains(&k.to_ascii_lowercase()))
     {
         return Err(bad(
             cmd,
@@ -719,11 +722,11 @@ pub(crate) fn grouped(s: &Session, cmd: &str, p: &Value) -> Result<Value> {
     let totals = json!({"lines": out_lines.len(), "elements": seen, "length_ft": sum("length_ft"), "area_sf": sum("area_sf"), "sheet_metal_sf": sum("sheet_metal_sf"), "weight_lb": sum("weight_lb"), "hangers": sum("hangers")});
     // The table.
     let mut head: Vec<String> = keys.clone();
-    head.extend(["kind", "count", "qty", "unit"].map(String::from));
+    head.extend([key::KIND, "count", "qty", "unit"].map(String::from));
     let rows: Vec<Vec<String>> = std::iter::once(head)
         .chain(out_lines.iter().map(|l| {
             let mut r: Vec<String> = keys.iter().map(|k| l["group"][k].as_str().unwrap_or_default().to_string()).collect();
-            r.push(l["kind"].as_str().unwrap_or_default().to_string());
+            r.push(l[key::KIND].as_str().unwrap_or_default().to_string());
             r.push(l["count"].to_string());
             r.push(l["qty"].to_string());
             r.push(l["unit"].as_str().unwrap_or_default().to_string());
@@ -821,23 +824,23 @@ fn joined(set: &BTreeSet<String>) -> String {
 
 fn sched_device(m: &Model, by_circuit: bool, level: Option<&str>) -> Sched {
     let mut s = Sched::new(if by_circuit {
-        &["circuit", "panel", "type", "type_mark", "count", "rooms", "mount_height", "load_va"]
+        &["circuit", "panel", "type", key::TYPE_MARK, "count", "rooms", key::MOUNT_HEIGHT, "load_va"]
     } else {
-        &["room", "type", "type_mark", "count", "circuits", "mount_height", "level"]
+        &["room", "type", key::TYPE_MARK, "count", "circuits", key::MOUNT_HEIGHT, key::LEVEL]
     });
     let mut g: BTreeMap<(String, String, String), (usize, BTreeSet<String>, BTreeSet<String>, BTreeSet<String>, f64, String)> = BTreeMap::new();
     for el in m.els.iter().filter(|e| matches!(e.kind.as_str(), "device" | "light_fixture") && on_level(e, level)) {
         let head = if by_circuit {
             circuit_of(el).map(|c| c.key).unwrap_or_else(|| "(no circuit)".into())
         } else {
-            el.text("room").unwrap_or_else(|| "(no room)".into())
+            el.text(key::ROOM).unwrap_or_else(|| "(no room)".into())
         };
         let ty = el.text("type").unwrap_or_else(|| el.kind.clone());
-        let mark = el.text("type_mark").unwrap_or_default();
+        let mark = el.text(key::TYPE_MARK).unwrap_or_default();
         let e = g.entry((head, ty, mark)).or_default();
         e.0 += 1;
-        e.1.insert(if by_circuit { el.text("room").unwrap_or_default() } else { circuit_of(el).map(|c| c.key).unwrap_or_default() });
-        e.2.insert(shown(el, "mount_height"));
+        e.1.insert(if by_circuit { el.text(key::ROOM).unwrap_or_default() } else { circuit_of(el).map(|c| c.key).unwrap_or_default() });
+        e.2.insert(shown(el, key::MOUNT_HEIGHT));
         e.3.insert(el.level());
         e.4 += load_va(el).map_or(0.0, |(v, _)| v);
         if e.5.is_empty() {
@@ -882,16 +885,16 @@ fn sched_each(m: &Model, kinds: &[&str], columns: &[&'static str], sort_by: &str
 }
 
 fn sched_lights(m: &Model, level: Option<&str>) -> Sched {
-    let mut s = Sched::new(&["type_mark", "type", "model", "count", "mount_height", "circuits", "load_va"]);
+    let mut s = Sched::new(&[key::TYPE_MARK, "type", "model", "count", key::MOUNT_HEIGHT, "circuits", "load_va"]);
     let mut g: BTreeMap<String, (String, String, usize, BTreeSet<String>, BTreeSet<String>, f64)> = BTreeMap::new();
     for el in m.els.iter().filter(|e| e.kind == "light_fixture" && on_level(e, level)) {
-        let e = g.entry(el.text("type_mark").unwrap_or_else(|| "(no mark)".into())).or_default();
+        let e = g.entry(el.text(key::TYPE_MARK).unwrap_or_else(|| "(no mark)".into())).or_default();
         if e.0.is_empty() {
             e.0 = el.text("type").unwrap_or_default();
             e.1 = el.text("model").unwrap_or_default();
         }
         e.2 += 1;
-        e.3.insert(shown(el, "mount_height"));
+        e.3.insert(shown(el, key::MOUNT_HEIGHT));
         e.4.insert(circuit_of(el).map(|c| c.key).unwrap_or_default());
         e.5 += load_va(el).map_or(0.0, |(v, _)| v);
     }
@@ -902,12 +905,12 @@ fn sched_lights(m: &Model, level: Option<&str>) -> Sched {
 }
 
 fn sched_plumbing(m: &Model, level: Option<&str>) -> Sched {
-    let mut s = Sched::new(&["room", "type_mark", "type", "count", "dfu_each", "dfu_total", "wsfu_total", "waste", "vent", "level"]);
+    let mut s = Sched::new(&["room", key::TYPE_MARK, "type", "count", "dfu_each", "dfu_total", "wsfu_total", "waste", "vent", key::LEVEL]);
     let mut g: BTreeMap<(String, String, String), (usize, f64, f64, f64, usize, usize, BTreeSet<String>)> = BTreeMap::new();
     let mut assumed = 0usize;
     for el in m.els.iter().filter(|e| is_plumbing_fixture(e) && on_level(e, level)) {
-        let room = el.text("room").unwrap_or_else(|| "(no room)".into());
-        let mark = el.text("type_mark").unwrap_or_default();
+        let room = el.text(key::ROOM).unwrap_or_else(|| "(no room)".into());
+        let mark = el.text(key::TYPE_MARK).unwrap_or_default();
         let e = g.entry((room, mark, el.text("type").unwrap_or_default())).or_default();
         e.0 += 1;
         let dfu = el.num(&["dfu", "fixture_units", "drainage_fixture_units"]).or_else(|| {
@@ -945,7 +948,7 @@ pub(crate) struct AirSystems<'m> {
 pub(crate) fn air_systems<'m>(m: &'m Model, level: Option<&str>, nets: &conn::Nets) -> AirSystems<'m> {
     let mut a = AirSystems { by_unit: BTreeMap::new(), via_net: Vec::new(), unserved: Vec::new() };
     for (i, el) in m.els.iter().enumerate().filter(|(_, e)| is_terminal(e) && on_level(e, level)) {
-        match m.link(el, &["served_by_handle", "served_by", "fed_from", "unit"]) {
+        match m.link(el, &["served_by_handle", "served_by", key::FED_FROM, "unit"]) {
             Some(u) => a.by_unit.entry(u).or_default().push(el),
             None => match nets.unit_of(i) {
                 Some(u) => a.via_net.push((el, u)),
@@ -957,8 +960,19 @@ pub(crate) fn air_systems<'m>(m: &'m Model, level: Option<&str>, nets: &conn::Ne
 }
 
 fn sched_air(m: &Model, level: Option<&str>) -> Sched {
-    let mut s =
-        Sched::new(&["unit", "unit_cfm", "terminals", "terminal_cfm", "difference_pct", "terminal", "type_mark", "size", "cfm", "room", "level"]);
+    let mut s = Sched::new(&[
+        "unit",
+        "unit_cfm",
+        "terminals",
+        "terminal_cfm",
+        "difference_pct",
+        "terminal",
+        key::TYPE_MARK,
+        "size",
+        "cfm",
+        "room",
+        key::LEVEL,
+    ]);
     let nets = conn::Nets::new(m);
     let AirSystems { by_unit, via_net, unserved } = air_systems(m, level, &nets);
     for (u, terms) in &by_unit {
@@ -975,10 +989,10 @@ fn sched_air(m: &Model, level: Option<&str>) -> Sched {
                 n2(sum),
                 diff.clone(),
                 t.handle().hex(),
-                t.text("type_mark").unwrap_or_default(),
+                t.text(key::TYPE_MARK).unwrap_or_default(),
                 t.text("size").unwrap_or_default(),
                 t.num(&["cfm", "airflow"]).map(n2).unwrap_or_default(),
-                t.text("room").unwrap_or_default(),
+                t.text(key::ROOM).unwrap_or_default(),
                 t.level(),
             ]);
         }
@@ -992,10 +1006,10 @@ fn sched_air(m: &Model, level: Option<&str>) -> Sched {
             String::new(),
             String::new(),
             t.handle().hex(),
-            t.text("type_mark").unwrap_or_default(),
+            t.text(key::TYPE_MARK).unwrap_or_default(),
             t.text("size").unwrap_or_default(),
             t.num(&["cfm", "airflow"]).map(n2).unwrap_or_default(),
-            t.text("room").unwrap_or_default(),
+            t.text(key::ROOM).unwrap_or_default(),
             t.level(),
         ]);
     }
@@ -1007,10 +1021,10 @@ fn sched_air(m: &Model, level: Option<&str>) -> Sched {
             String::new(),
             String::new(),
             t.handle().hex(),
-            t.text("type_mark").unwrap_or_default(),
+            t.text(key::TYPE_MARK).unwrap_or_default(),
             t.text("size").unwrap_or_default(),
             t.num(&["cfm", "airflow"]).map(n2).unwrap_or_default(),
-            t.text("room").unwrap_or_default(),
+            t.text(key::ROOM).unwrap_or_default(),
             t.level(),
         ]);
     }
@@ -1074,7 +1088,7 @@ pub(crate) fn circuits<'m>(m: &'m Model, level: Option<&str>) -> BTreeMap<String
         }
         c.breaker = c.breaker.or_else(|| el.num(&["breaker", "ocpd"]));
         c.poles = c.poles.or_else(|| el.num(&["poles"]).map(|p| p.round().clamp(1.0, 3.0) as u32));
-        c.wire = c.wire.clone().or_else(|| el.first(&["wire", "wire_size", "conductors"]));
+        c.wire = c.wire.clone().or_else(|| el.first(&["wire", "wire_size", key::CONDUCTORS]));
         c.voltage = c.voltage.or_else(|| el.num(&["voltage", "volts"]));
         if c.description.is_empty() {
             c.description = el.first(&["circuit_description"]).unwrap_or_default();
@@ -1114,7 +1128,7 @@ fn sched_panel(m: &Model, level: Option<&str>, known: &BTreeSet<String>) -> (Sch
             let labels: Vec<String> = list.iter().take(20).map(|c| c.id.key.clone()).collect();
             let handles: Vec<String> = list.iter().flat_map(|c| c.devices.iter().chain(&c.conduit)).take(20).map(|e| e.handle().hex()).collect();
             json!({
-                "panel": panel, "circuits": labels, "devices": devices, "elements": handles,
+                key::PANEL: panel, "circuits": labels, "devices": devices, "elements": handles,
                 "why": format!("panel {panel} is in no panel schedule, one-line or riser: not a panel ({})", super::breakers::rules().panel_rule),
             })
         })
@@ -1171,7 +1185,7 @@ fn sched_panel(m: &Model, level: Option<&str>, known: &BTreeSet<String>) -> (Sch
             ]);
         }
         summary.push(json!({
-            "panel": panel, "phases": phases, "circuits": list.len(), "connected_va": n2(total).parse::<f64>().unwrap_or(0.0),
+            key::PANEL: panel, "phases": phases, "circuits": list.len(), "connected_va": n2(total).parse::<f64>().unwrap_or(0.0),
             "per_phase_va": per_phase.iter().map(|(k, v)| (k.to_string(), json!((v * 100.0).round() / 100.0))).collect::<serde_json::Map<_, _>>(),
             "element": pel.map(|p| p.handle().hex()),
         }));
@@ -1193,7 +1207,7 @@ pub(crate) fn circuit_length(m: &Model, c: &Circuit) -> (f64, bool) {
     if conduit > 0.0 {
         return (conduit, false);
     }
-    let start = c.devices.iter().find_map(|d| m.link(d, &["fed_from_handle", "fed_from"])).and_then(|i| m.get(i)).map(El::center);
+    let start = c.devices.iter().find_map(|d| m.link(d, &["fed_from_handle", key::FED_FROM])).and_then(|i| m.get(i)).map(El::center);
     let mut left: Vec<[f64; 3]> = c.devices.iter().take(MAX_ROUTED).map(|d| d.center()).collect();
     let mut at = match start {
         Some(p) => p,
@@ -1212,7 +1226,7 @@ pub(crate) fn circuit_length(m: &Model, c: &Circuit) -> (f64, bool) {
 fn sched_wire(m: &Model, level: Option<&str>, limits: &Value) -> Sched {
     let drop_ft = limits["drop_ft"].as_f64().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(10.0);
     let makeup = limits["makeup_pct"].as_f64().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(10.0);
-    let mut s = Sched::new(&["circuit", "devices", "conduit_size", "conduit_lf", "route", "wire", "conductors", "wire_size", "wire_lf"]);
+    let mut s = Sched::new(&["circuit", "devices", "conduit_size", "conduit_lf", "route", "wire", key::CONDUCTORS, "wire_size", "wire_lf"]);
     let mut by_size: BTreeMap<String, f64> = BTreeMap::new();
     let cs = circuits(m, level);
     let mut list: Vec<&Circuit> = cs.values().collect();
@@ -1253,8 +1267,8 @@ fn sched_wire(m: &Model, level: Option<&str>, limits: &Value) -> Sched {
 }
 
 fn run_schedule(s: &mut Session, p: &Value) -> Result<Value> {
-    let kind = str_param(p, "kind").map(|k| k.trim().to_ascii_lowercase()).unwrap_or_default();
-    let level = str_param(p, "level").map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
+    let kind = str_param(p, key::KIND).map(|k| k.trim().to_ascii_lowercase()).unwrap_or_default();
+    let level = str_param(p, key::LEVEL).map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
     let lv = level.as_deref();
     let limits = p.get("limits").cloned().unwrap_or(Value::Null);
     let d = s.doc()?;
@@ -1263,7 +1277,7 @@ fn run_schedule(s: &mut Session, p: &Value) -> Result<Value> {
     let mut review = Value::Null;
     let sched = match kind.as_str() {
         "device" | "devices" => {
-            let by = str_param(p, "by").unwrap_or("room").to_ascii_lowercase();
+            let by = str_param(p, "by").unwrap_or(key::ROOM).to_ascii_lowercase();
             if !matches!(by.as_str(), "room" | "circuit") {
                 return Err(bad(SCHEDULE, "`by` is room or circuit"));
             }
@@ -1272,7 +1286,7 @@ fn run_schedule(s: &mut Session, p: &Value) -> Result<Value> {
         "door" | "doors" => sched_each(
             &m,
             &["door"],
-            &["number", "width", "height", "frame", "hardware_set", "fire_rating", "from_room", "to_room", "level", "handle"],
+            &["number", "width", "height", "frame", "hardware_set", "fire_rating", "from_room", "to_room", key::LEVEL, "handle"],
             "number",
             lv,
             |_| true,
@@ -1280,7 +1294,7 @@ fn run_schedule(s: &mut Session, p: &Value) -> Result<Value> {
         "window" | "windows" => sched_each(
             &m,
             &["window"],
-            &["number", "type_mark", "width", "height", "sill_height", "fire_rating", "room", "level", "handle"],
+            &["number", key::TYPE_MARK, "width", "height", "sill_height", "fire_rating", "room", key::LEVEL, "handle"],
             "number",
             lv,
             |_| true,
@@ -1288,7 +1302,7 @@ fn run_schedule(s: &mut Session, p: &Value) -> Result<Value> {
         "room_finish" | "room" | "rooms" | "finish" => sched_each(
             &m,
             &["room"],
-            &["number", "name", "level", "area", "floor_finish", "wall_finish", "ceiling_finish", "ceiling_height", "handle"],
+            &["number", "name", key::LEVEL, "area", "floor_finish", "wall_finish", "ceiling_finish", "ceiling_height", "handle"],
             "number",
             lv,
             |_| true,
@@ -1307,11 +1321,11 @@ fn run_schedule(s: &mut Session, p: &Value) -> Result<Value> {
                 "mca",
                 "mocp",
                 "breaker",
-                "fed_from",
+                key::FED_FROM,
                 "circuit",
                 "served_by",
                 "room",
-                "level",
+                key::LEVEL,
                 "handle",
             ],
             "tag",
@@ -1333,10 +1347,10 @@ fn run_schedule(s: &mut Session, p: &Value) -> Result<Value> {
         }
         "wire" | "wire_conduit" | "conduit" => sched_wire(&m, lv, &limits),
         "duct" | "pipe" => {
-            let keys = if kind == "duct" { json!(["system", "size", "gauge", "insulation"]) } else { json!(["system", "size", "material"]) };
-            let mut q = json!({"group_by": keys, "filter": {"kind": kind}});
+            let keys = if kind == "duct" { json!([key::SYSTEM, "size", "gauge", "insulation"]) } else { json!([key::SYSTEM, "size", "material"]) };
+            let mut q = json!({"group_by": keys, "filter": {key::KIND: kind}});
             if let Some(l) = lv {
-                q["filter"]["level"] = json!(l);
+                q["filter"][key::LEVEL] = json!(l);
             }
             let mut out = grouped(s, SCHEDULE, &q)?;
             out["schedule"] = json!(kind);

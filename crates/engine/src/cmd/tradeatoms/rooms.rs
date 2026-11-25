@@ -6,6 +6,7 @@
 //! schedules list, with its toilet partitions, in its toilet rooms by their fixtures (Q6798).
 
 use super::*;
+use cadaddy_mepfix::key;
 
 mod accessories;
 mod actgrid;
@@ -405,7 +406,7 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
         // (a ceiling split out of it, a soffit, one drawn twice): its quantities are the zone's.
         let zone = zones::zone_of(&polys, e.handle, &level, ctx);
         let area = zone.area / (upf * upf);
-        let room = super::super::bimlook::made_tag(e, "room").map(str::to_string).filter(|x| !x.is_empty()).or_else(|| {
+        let room = super::super::bimlook::made_tag(e, key::ROOM).map(str::to_string).filter(|x| !x.is_empty()).or_else(|| {
             let c = polys.first().map(|p| centroid(p))?;
             ctx.room_at(&level, c).map(Ctx::room_label)
         });
@@ -730,7 +731,7 @@ fn close_zones(batch: &mut Batch, ctx: &Ctx) {
             over += 1;
             if listed.len() < MAX_LISTED {
                 listed.push(
-                    json!({"level": rm.level, "room": label, "roomSf": (room_sf * 10.0).round() / 10.0, "ceilingsSf": (sum * 10.0).round() / 10.0}),
+                    json!({key::LEVEL: rm.level, key::ROOM: label, "roomSf": (room_sf * 10.0).round() / 10.0, "ceilingsSf": (sum * 10.0).round() / 10.0}),
                 );
             }
         }
@@ -766,8 +767,8 @@ fn tally_hang(batch: &mut Batch, hang: &membrane::Hang, change_in: f64, level: &
             && list.len() < MAX_LISTED
         {
             list.push(json!({
-                "level": level,
-                "room": room,
+                key::LEVEL: level,
+                key::ROOM: room,
                 "design": membrane::ft_in((z - floor) / k),
                 "built": membrane::ft_in((face - floor) / k),
                 "changeIn": (change_in * 1000.0).round() / 1000.0,
@@ -819,7 +820,7 @@ pub(super) fn membrane_of(e: &cadaddy_doc::Entity, sp: &BuildingSpec, r: &Rules,
     let polys: Vec<(Vec<Vec2>, f64)> = geo::flat_faces(m);
     let z = polys.iter().map(|p| p.1).reduce(f64::min)?;
     let c = polys.iter().find(|p| (p.1 - z).abs() < 1e-6).map(|p| centroid(&p.0))?;
-    let room = super::super::bimlook::made_tag(e, "room")
+    let room = super::super::bimlook::made_tag(e, key::ROOM)
         .map(str::to_string)
         .filter(|x| !x.is_empty())
         .or_else(|| ctx.room_at(&level, c).map(Ctx::room_label))
@@ -956,7 +957,7 @@ fn unit_rooms<'a>(sp: &BuildingSpec, ctx: &'a Ctx) -> Vec<(&'a RoomEl, String)> 
         .filter_map(|u| {
             let t = |k: &str| u.get(k).and_then(Value::as_str).unwrap_or_default().trim().to_string();
             let number = t("number");
-            (!number.is_empty()).then(|| (t("level"), number, if t("unit_type").is_empty() { t("type") } else { t("unit_type") }))
+            (!number.is_empty()).then(|| (t(key::LEVEL), number, if t("unit_type").is_empty() { t("type") } else { t("unit_type") }))
         })
         .collect();
     let mut out = Vec::new();
@@ -1121,7 +1122,7 @@ fn accessories(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut
                         on_room_wall += 1;
                     }
                     p.ty = kd.kind.clone();
-                    p = p.computed("position", at.position).computed("mount_height", at.height).computed("position_made", "inferred");
+                    p = p.computed("position", at.position).computed(key::MOUNT_HEIGHT, at.height).computed("position_made", "inferred");
                     if let Some(w) = at.wall {
                         p.touches.push(w);
                     }
@@ -1350,7 +1351,7 @@ fn scheduled_accessories(
                 .computed("rooms", "the toilet rooms (rooms with a water closet, urinal or lavatory, or named a toilet)")
                 .computed("mark", f.value.split_whitespace().next().unwrap_or_default().to_string())
                 .computed("position", at.position)
-                .computed("mount_height", at.height)
+                .computed(key::MOUNT_HEIGHT, at.height)
                 .computed("position_made", "derived");
             p.derived = Some(format!("{} lists it; {how_many} ({})", f.source, kd.why()).chars().take(240).collect());
             if let Some(w) = at.wall {

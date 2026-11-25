@@ -41,6 +41,7 @@
 //!   (`repeat_sheets`, `repeat_marks`): `unsure`, a likely missing kind, with examples;
 //! - else `pass`.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
@@ -981,7 +982,7 @@ fn read_defs(sheets: &mut [Sheet], keynotes: &super::validate_keynote::Keynotes,
                 if !provided || (connects && after_prep) {
                     continue;
                 }
-                let src = Source { from: "keynote", sheet: l.sheet.clone(), text: quote(&format!("{}. {}", n.number, n.text)) };
+                let src = Source { from: key::KEYNOTE, sheet: l.sheet.clone(), text: quote(&format!("{}. {}", n.number, n.text)) };
                 let at = defs.find(&key).or_else(|| defs.add(key.clone(), name.to_ascii_uppercase(), None, trade, src.clone()));
                 if let Some(def) = at.and_then(|i| defs.list.get_mut(i)) {
                     def.keynotes.insert((l.sheet.clone(), n.number.clone()));
@@ -1295,7 +1296,7 @@ fn read_marks(
                         def: *i,
                         sheet: m.sheet.clone(),
                         sheet_at: m.sheet_at,
-                        how: "keynote",
+                        how: key::KEYNOTE,
                         placed: vec![(m.level.clone(), m.at)],
                         typical,
                         unplaced: None,
@@ -1699,7 +1700,7 @@ pub(crate) fn check(inp: &Input, r: &Effective, rd: &Reading, asg: &Assigned) ->
         };
         let defined_by: Vec<Value> = def.sources.iter().map(|s| json!({"from": s.from, "sheet": s.sheet, "text": s.text})).collect();
         let row = json!({
-            "kind": def.key,
+            key::KIND: def.key,
             "name": name,
             "codes": def.codes.iter().take(MAX_LISTED).collect::<Vec<_>>(),
             "symbols": def.symbols.len(),
@@ -1721,7 +1722,7 @@ pub(crate) fn check(inp: &Input, r: &Effective, rd: &Reading, asg: &Assigned) ->
             "verdict": verdict,
         });
         let table_row = if verdict == "not_marked" {
-            json!({"kind": def.key, "name": name, "codes": row["codes"], "defined_by": defined_by.iter().take(2).collect::<Vec<_>>(), "plan_marks": 0, "model": m_n, "verdict": verdict})
+            json!({key::KIND: def.key, "name": name, "codes": row["codes"], "defined_by": defined_by.iter().take(2).collect::<Vec<_>>(), "plan_marks": 0, "model": m_n, "verdict": verdict})
         } else {
             row.clone()
         };
@@ -1743,17 +1744,17 @@ pub(crate) fn check(inp: &Input, r: &Effective, rd: &Reading, asg: &Assigned) ->
                 json!({
                     "id": id,
                     "rule": RULE,
-                    "kind": def.key,
+                    key::KIND: def.key,
                     "verdict": verdict,
                     "issue": issue,
                     "expected": expected_words,
                     "found": format!("{m_n} in the model"),
                     "measured": row,
                     "evidence": [],
-                    "confidence": if weak { 0.6 } else { 0.9 },
+                    key::CONFIDENCE: if weak { 0.6 } else { 0.9 },
                     "severity": if verdict == "pass" { r.rule.severity.as_str() } else { severity },
                     "area": area,
-                    "level": level,
+                    key::LEVEL: level,
                     "at": first.map(|k| pt(k.2)),
                     "source": "prescreen",
                 }),
@@ -1795,7 +1796,7 @@ pub(crate) fn check(inp: &Input, r: &Effective, rd: &Reading, asg: &Assigned) ->
                 g.0.insert(m.sheet.clone());
                 g.1 += m.count.max(1);
                 if g.2.len() < MAX_EXAMPLES {
-                    g.2.push(json!({"sheet": m.sheet, "at": pt(m.at), "text": m.text, "level": m.level}));
+                    g.2.push(json!({"sheet": m.sheet, "at": pt(m.at), "text": m.text, key::LEVEL: m.level}));
                 }
             }
             let mut list: Vec<((String, String), (BTreeSet<String>, usize, Vec<Value>))> =
@@ -1825,10 +1826,10 @@ pub(crate) fn check(inp: &Input, r: &Effective, rd: &Reading, asg: &Assigned) ->
                         "found": format!("{n} unexplained marks, no kind"),
                         "measured": measured,
                         "evidence": [],
-                        "confidence": 0.5,
+                        key::CONFIDENCE: 0.5,
                         "severity": "medium",
                         "area": Value::Null,
-                        "level": examples.first().and_then(|e| e["level"].as_str()).map(|l| l.split(',').next().unwrap_or(l).to_string()),
+                        key::LEVEL: examples.first().and_then(|e| e[key::LEVEL].as_str()).map(|l| l.split(',').next().unwrap_or(l).to_string()),
                         "source": "prescreen",
                     }),
                 ));

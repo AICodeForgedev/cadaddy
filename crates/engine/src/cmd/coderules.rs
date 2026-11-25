@@ -14,6 +14,7 @@
 //! Every value carries its source (the rule, the room, the schedule row): what the rule decides is
 //! the rule's (the breaker's row cited), never a person's; a person's values stay.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::Handle;
@@ -191,13 +192,13 @@ pub(crate) fn fire_alarm_panel_circuit(sp: &mut cadaddy_walk3d::BuildingSpec) ->
     };
     let field = |t: &cadaddy_walk3d::tags::ElementTag, k: &str| t.fields.get(k).map(|f| up(&f.value)).unwrap_or_default();
     let is_panel = |t: &cadaddy_walk3d::tags::ElementTag| {
-        let mark = field(t, "type_mark");
-        let named = format!("{} {}", field(t, "type"), field(t, "device_type"));
+        let mark = field(t, key::TYPE_MARK);
+        let named = format!("{} {}", field(t, "type"), field(t, key::DEVICE_TYPE));
         r.marks.iter().any(|m| !m.trim().is_empty() && up(m) == mark) || r.words.iter().any(|w| !w.trim().is_empty() && named.contains(&up(w)))
     };
     let panels: Vec<usize> = (0..sp.tags.len()).filter(|i| sp.tags.get(*i).is_some_and(is_panel)).collect();
     let [only] = panels.as_slice() else { return Vec::new() };
-    if sp.tags.get(*only).is_none_or(|t| !field(t, "circuit").is_empty()) {
+    if sp.tags.get(*only).is_none_or(|t| !field(t, key::CIRCUIT).is_empty()) {
         return Vec::new();
     }
     let rows: Vec<(String, String, String)> = sp
@@ -217,7 +218,7 @@ pub(crate) fn fire_alarm_panel_circuit(sp: &mut cadaddy_walk3d::BuildingSpec) ->
         .collect();
     let [(circuit, described, source)] = rows.as_slice() else { return Vec::new() };
     let Some(t) = sp.tags.get_mut(*only) else { return Vec::new() };
-    t.set("circuit", circuit.clone(), "schedule");
+    t.set(key::CIRCUIT, circuit.clone(), "schedule");
     t.set(
         "circuit_basis",
         format!("{source} panel schedule: circuit {circuit} described {described:?}, the only one for the fire alarm panel ({})", r.source),
@@ -235,13 +236,13 @@ pub(crate) fn silent_place_receptacles(
     sp: &mut cadaddy_walk3d::BuildingSpec,
     rooms: &[(String, String, Vec<cadaddy_geom::Vec2>)],
 ) -> (Vec<String>, Vec<String>) {
-    let Some(gf) = rules().into_iter().find(|r| r.sets == "gfci") else { return (Vec::new(), Vec::new()) };
+    let Some(gf) = rules().into_iter().find(|r| r.sets == key::GFCI) else { return (Vec::new(), Vec::new()) };
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let on_plans: BTreeSet<String> = sp
         .tags
         .iter()
         .filter(|t| t.kind == "receptacle")
-        .filter_map(|t| t.fields.get("circuit"))
+        .filter_map(|t| t.fields.get(key::CIRCUIT))
         .map(|f| f.value.split(',').next().unwrap_or_default().trim().to_ascii_uppercase())
         .collect();
     let levels: Vec<String> = sp.levels.iter().map(|l| l.name.clone()).collect();
@@ -272,8 +273,8 @@ pub(crate) fn silent_place_receptacles(
                 ..Default::default()
             };
             tag.set("type", mark, "rule");
-            tag.set("device_type", item, "rule");
-            tag.set("circuit", circuit.clone(), "schedule");
+            tag.set(key::DEVICE_TYPE, item, "rule");
+            tag.set(key::CIRCUIT, circuit.clone(), "schedule");
             tag.set("sheet", source.clone(), "schedule");
             tag.set("symbol", "0", "rule");
             tag.set("design_value", "no receptacle drawn", "plan");
@@ -353,7 +354,7 @@ fn xyz(v: &str) -> Option<[f64; 3]> {
 fn run(s: &mut Session, _p: &Value) -> Result<Value> {
     let all = rules();
     let tr = all.iter().find(|r| r.sets == "tamper_resistant").cloned().unwrap_or_default();
-    let gf = all.iter().find(|r| r.sets == "gfci").cloned().unwrap_or_default();
+    let gf = all.iter().find(|r| r.sets == key::GFCI).cloned().unwrap_or_default();
     let sp = super::bspec::current(s, CMD).ok().filter(|(_, stored)| *stored).map(|(sp, _)| sp);
     // Guest rooms: the rooms a typical unit's layout was fitted into, and rooms named so.
     let mut unit_rooms: BTreeMap<String, String> = BTreeMap::new();
@@ -390,13 +391,13 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
     for (e, base) in super::elemprops::elements(d).take(MAX_ELEMENTS) {
         let store = props::read(&e.common.xdata);
         if base == "fixture" || base == "plumbing_fixture" {
-            let name = format!("{} {} {} {}", text(&store, "type_mark"), text(&store, "type"), text(&store, "description"), text(&store, "name"))
+            let name = format!("{} {} {} {}", text(&store, key::TYPE_MARK), text(&store, "type"), text(&store, "description"), text(&store, "name"))
                 .to_ascii_uppercase();
             let words: BTreeSet<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).collect();
             if gf.sink_words.iter().any(|w| words.contains(w.as_str()))
                 && let Some(at) = xyz(&text(&store, "location"))
             {
-                sinks.push((at, text(&store, "level"), e.handle));
+                sinks.push((at, text(&store, key::LEVEL), e.handle));
             }
             continue;
         }
@@ -407,20 +408,20 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
         if !tr.kinds.iter().chain(gf.kinds.iter()).any(|k| *k == kind) {
             continue;
         }
-        let mark = format!("{} {} {}", text(&store, "type_mark"), text(&store, "type"), text(&store, "description")).to_ascii_uppercase();
+        let mark = format!("{} {} {}", text(&store, key::TYPE_MARK), text(&store, "type"), text(&store, "description")).to_ascii_uppercase();
         let words: BTreeSet<&str> = mark.split(|c: char| !c.is_ascii_alphanumeric()).collect();
         let tagged = kind == "gfci_receptacle" || gf.tags.iter().any(|t| words.contains(t.as_str()));
         let gb = store.get("gfci_breaker").filter(|p| p.has_value());
         let gfci_breaker = gb.map(|p| p.text().eq_ignore_ascii_case("yes"));
         let breaker_src = gb.map(|p| p.source.clone());
         let fed = text(&store, "fed_from_handle");
-        let circuit = text(&store, "circuit");
-        let room = text(&store, "room");
-        let key = if fed.is_empty() { format!("{}@{room}", text(&store, "panel")) } else { fed };
+        let circuit = text(&store, key::CIRCUIT);
+        let room = text(&store, key::ROOM);
+        let key = if fed.is_empty() { format!("{}@{room}", text(&store, key::PANEL)) } else { fed };
         recs.push(Rec {
             handle: e.handle,
             at: xyz(&text(&store, "location")),
-            level: text(&store, "level"),
+            level: text(&store, key::LEVEL),
             needs: None,
             store,
             tagged,
@@ -484,7 +485,7 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
             .unwrap_or_default()
     };
     for r in recs.iter_mut().filter(|r| !r.tagged && r.needs.is_none()) {
-        let desc = circuit_desc(&text(&r.store, "panel"), &text(&r.store, "circuit"));
+        let desc = circuit_desc(&text(&r.store, key::PANEL), &text(&r.store, key::CIRCUIT));
         let room_name = names.get(&r.room.trim().to_ascii_uppercase()).cloned().unwrap_or_default();
         if let Some(pl) = place_of(&gf.places, &desc) {
             r.needs = Some(format!("{}: its circuit is {desc}", pl.cite));
@@ -503,12 +504,12 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
             let breaker_gf = c.protection.iter().any(|code| gf.tags.iter().any(|t| t.eq_ignore_ascii_case(code)));
             // One the model has decides for itself below; this is what it has none of.
             let built = recs.iter().any(|r| {
-                text(&r.store, "panel").eq_ignore_ascii_case(p.panel.trim())
-                    && text(&r.store, "circuit").rsplit(['-', '/', '.']).next().is_some_and(|n| n.trim() == c.number.trim())
+                text(&r.store, key::PANEL).eq_ignore_ascii_case(p.panel.trim())
+                    && text(&r.store, key::CIRCUIT).rsplit(['-', '/', '.']).next().is_some_and(|n| n.trim() == c.number.trim())
             });
             if !breaker_gf && !built {
                 gfci_circuits.push(json!({
-                    "panel": p.panel, "circuit": c.number, "description": c.description, "rule": pl.cite,
+                    key::PANEL: p.panel, key::CIRCUIT: c.number, "description": c.description, "rule": pl.cite,
                     "needs": "a GFCI receptacle (the first on the circuit): its breaker isn't GFCI",
                 }));
             }
@@ -574,7 +575,7 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
         // Tamper-resistant: where the documents say it, and the rule in guest rooms.
         let req = text(&r.store, "required_features").to_ascii_uppercase();
         let prod = text(&r.store, "product").to_ascii_uppercase();
-        let mark = format!("{} {}", text(&r.store, "type_mark"), text(&r.store, "type")).to_ascii_uppercase();
+        let mark = format!("{} {}", text(&r.store, key::TYPE_MARK), text(&r.store, "type")).to_ascii_uppercase();
         // A keynote by it (or over its room) asks for it: documented wherever it is.
         let keyed = r.store.get("keynote_features").filter(|p| p.has_value() && p.text().to_ascii_uppercase().contains("TAMPER"));
         let documented = if let Some(p) = keyed {
@@ -585,7 +586,7 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
                 |p| (p.source.doc.clone().unwrap_or_else(|| "the specification".into()), p.source.clone()),
             )
         } else if mark.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "TR") {
-            ("its type tag (TR)".to_string(), r.store.get("type_mark").map_or_else(Source::computed, |p| p.source.clone()))
+            ("its type tag (TR)".to_string(), r.store.get(key::TYPE_MARK).map_or_else(Source::computed, |p| p.source.clone()))
         } else {
             ("not stated in the documents".to_string(), Source::computed())
         };
@@ -620,14 +621,14 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
                 let note = format!(
                     "the print tags it GFCI and {circuit}'s breaker is GFCI too ({breaker_doc}): redundant protection (allowed); the drawn GFCI receptacle is kept (value engineering: a standard receptacle would do)"
                 );
-                set("gfci", json!("device"), rule_src(&gf, &note), Some(&note));
+                set(key::GFCI, json!("device"), rule_src(&gf, &note), Some(&note));
                 set("receptacle_type", json!("GFCI"), Source::from_doc(SourceKind::Print, "the drawings tag it GFCI"), None);
                 set("protected_by", json!(format!("its own GFCI device and the breaker, {circuit}")), rule_src(&gf, &note), None);
                 *tally.entry("redundant_protection").or_default() += 1;
                 if redundant.len() < MAX_LISTED {
                     redundant.push(json!({
-                        "handle": r.handle.hex(), "panel": text(&r.store, "panel"), "circuit": text(&r.store, "circuit"),
-                        "room": r.room, "allowed": true, "breaker": breaker_doc, "note": note,
+                        "handle": r.handle.hex(), key::PANEL: text(&r.store, key::PANEL), key::CIRCUIT: text(&r.store, key::CIRCUIT),
+                        key::ROOM: r.room, "allowed": true, "breaker": breaker_doc, "note": note,
                     }));
                 }
             }
@@ -636,7 +637,7 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
                     if needs { format!("{why}; {circuit}'s breaker is GFCI, which protects it") } else { format!("{circuit}'s breaker is GFCI") };
                 // A value the rule derives from the breaker's row: the rule's, the row cited.
                 let src = rule_src(&gf, &format!("{note} ({breaker_doc})"));
-                set("gfci", json!("breaker"), src.clone(), Some(&note));
+                set(key::GFCI, json!("breaker"), src.clone(), Some(&note));
                 set("receptacle_type", json!("standard"), rule_src(&gf, &note), None);
                 set("protected_by", json!(format!("breaker, {circuit}")), src, None);
                 *tally.entry("breaker").or_default() += 1;
@@ -646,7 +647,7 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
                     let note = format!(
                         "{why} on {circuit}, whose breaker isn't GFCI: no GFCI receptacle is upstream of it on the circuit as routed, so it is the GFCI device"
                     );
-                    set("gfci", json!("device"), rule_src(&gf, &note), None);
+                    set(key::GFCI, json!("device"), rule_src(&gf, &note), None);
                     set("receptacle_type", json!("GFCI"), rule_src(&gf, &note), None);
                     *tally.entry("device").or_default() += 1;
                 }
@@ -655,7 +656,7 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
                         "{why} on {circuit}: on the load side of GFCI receptacle {}, upstream of it on the circuit as routed (fed through it, line to load)",
                         first.hex()
                     );
-                    set("gfci", json!("load side"), rule_src(&gf, &note), None);
+                    set(key::GFCI, json!("load side"), rule_src(&gf, &note), None);
                     set("receptacle_type", json!("standard"), rule_src(&gf, &note), None);
                     set("protected_by", json!(format!("GFCI receptacle {}", first.hex())), rule_src(&gf, &note), None);
                     *tally.entry("load_side").or_default() += 1;
@@ -667,7 +668,7 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
                     let note = format!(
                         "{why} on {circuit}, whose breaker isn't GFCI, with others that need it: which is first on the circuit as wired isn't known (no route), so each is a GFCI device (alternative: the first one GFCI, the rest on its load side)"
                     );
-                    set("gfci", json!("device"), rule_src(&gf, &note), None);
+                    set(key::GFCI, json!("device"), rule_src(&gf, &note), None);
                     set("receptacle_type", json!("GFCI"), rule_src(&gf, &note), None);
                     *tally.entry("device_each").or_default() += 1;
                 }
@@ -679,13 +680,13 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
                 let note = format!(
                     "{why}; {circuit}'s breaker type isn't in the panel schedule: a GFCI receptacle here (alternative: a GFCI breaker and a standard receptacle)"
                 );
-                set("gfci", json!("device"), rule_src(&gf, &note), None);
+                set(key::GFCI, json!("device"), rule_src(&gf, &note), None);
                 set("receptacle_type", json!("GFCI"), rule_src(&gf, &note), None);
                 *tally.entry("device_breaker_unknown").or_default() += 1;
             }
             (false, Some(false)) => {
                 let note = format!("not tagged GFCI; {circuit}'s breaker isn't GFCI ({breaker_doc})");
-                set("gfci", json!("none"), rule_src(&gf, &note), Some("not tagged GFCI; its breaker isn't GFCI"));
+                set(key::GFCI, json!("none"), rule_src(&gf, &note), Some("not tagged GFCI; its breaker isn't GFCI"));
                 *tally.entry("none").or_default() += 1;
             }
             (false, None) => {}
@@ -693,7 +694,7 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
         // Run again after a reroute (Q6551): what an earlier decision wrote and this one doesn't
         // say any more goes (a person's values stay).
         let not_user = |p: &Prop| p.source.kind != SourceKind::User;
-        let now = store.get("gfci").map(Prop::text).unwrap_or_default();
+        let now = store.get(key::GFCI).map(Prop::text).unwrap_or_default();
         // A drawn GFCI on a GFCI breaker keeps its protected_by (redundant protection: both).
         let redundant_here = r.tagged && r.gfci_breaker == Some(true);
         if (now == "device" || now == "none") && !redundant_here && store.get("protected_by").is_some_and(not_user) {
@@ -726,7 +727,7 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
                 Source::from_doc(SourceKind::Print, "the drawings' receptacle, not tagged GFCI"),
                 installed,
             ) {
-                corrected_circuits.insert((text(&r.store, "panel").to_ascii_uppercase(), text(&r.store, "circuit")));
+                corrected_circuits.insert((text(&r.store, key::PANEL).to_ascii_uppercase(), text(&r.store, key::CIRCUIT)));
                 gfci_corrected += 1;
             }
         }
@@ -735,7 +736,7 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
         let printed = if r.tagged { "GFCI" } else { "standard" };
         if !decided.is_empty() && !decided.eq_ignore_ascii_case(printed) {
             let why = store.get("receptacle_type").map(|p| p.source.clone()).unwrap_or_else(Source::computed);
-            let reason = store.get("gfci").and_then(|p| p.note.clone()).or_else(|| why.doc.clone()).unwrap_or_default();
+            let reason = store.get(key::GFCI).and_then(|p| p.note.clone()).or_else(|| why.doc.clone()).unwrap_or_default();
             let mut put = |k: &str, v: String| {
                 if store.get(k).is_none_or(|old| old.source.kind != SourceKind::User) {
                     store.set(k, Prop::new(json!(v), why.clone()));
@@ -784,7 +785,7 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
         "elements": changed,
         "tamper_resistant": tr_count,
         "tr_documented": {"stated": stated, "not_stated": not_stated},
-        "gfci": tally,
+        key::GFCI: tally,
         "corrections": corrections,
         "gfci_circuits": gfci_circuits,
         "gfci_corrected": gfci_corrected,
@@ -819,7 +820,7 @@ fn tags_follow_decisions(s: &mut Session) -> Result<()> {
         let Some(id) = super::bimlook::made_tag(e, super::propfill::DEVID) else { continue };
         let store = props::read(&e.common.xdata);
         let value = |k: &str| store.get(k).filter(|p| p.has_value()).map(Prop::text).unwrap_or_default();
-        let gfci = value("gfci");
+        let gfci = value(key::GFCI);
         let tr = value("tamper_resistant").eq_ignore_ascii_case("yes");
         if !gfci.is_empty() || tr {
             decided.insert(id.to_string(), (value("receptacle_type"), tr, gfci));
@@ -828,14 +829,14 @@ fn tags_follow_decisions(s: &mut Session) -> Result<()> {
     let mut changed = false;
     for t in sp.tags.iter_mut().filter(|t| t.kind == "receptacle") {
         let Some((kind, tr, gfci)) = decided.get(&t.id) else { continue };
-        let Some(item) = t.fields.get("device_type").map(|f| f.value.clone()) else { continue };
+        let Some(item) = t.fields.get(key::DEVICE_TYPE).map(|f| f.value.clone()) else { continue };
         let next = decided_item(&item, kind, *tr);
         if next != item {
-            t.set("device_type", next, "rule");
+            t.set(key::DEVICE_TYPE, next, "rule");
             changed = true;
         }
-        if !gfci.is_empty() && t.fields.get("gfci").is_none_or(|f| f.value != *gfci) {
-            t.set("gfci", gfci.clone(), "rule");
+        if !gfci.is_empty() && t.fields.get(key::GFCI).is_none_or(|f| f.value != *gfci) {
+            t.set(key::GFCI, gfci.clone(), "rule");
             changed = true;
         }
     }

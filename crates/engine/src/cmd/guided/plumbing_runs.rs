@@ -1,6 +1,7 @@
 //! Plumbing: fixtures, water and drain, stacks, risers and fixture legs.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// One unit type's plumbing set (Q6317): its rooms and the bath fixtures by kind most of them hold.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -628,7 +629,7 @@ pub(super) fn water_feed_question(job: &mut GuidedJob, level: &str, from: Option
             crop_png_path: None,
             sheet: None,
             at: None,
-            values: Some(json!({"level": level, "storey": storey_key(level), "from": from, "from_storey": from.map(storey_key)})),
+            values: Some(json!({key::LEVEL: level, "storey": storey_key(level), "from": from, "from_storey": from.map(storey_key)})),
             handles: Vec::new(),
             tiled_crops: None,
             leftovers: Vec::new(),
@@ -739,7 +740,7 @@ const MAX_FAR_NAMED: usize = 30;
 pub(super) fn far_from_run_rfis(sp: &mut cadaddy_walk3d::BuildingSpec, far: &[Value], arm_max_ft: f64, basis: &str) -> Vec<String> {
     let mut by: BTreeMap<(String, String), Vec<&Value>> = BTreeMap::new();
     for v in far.iter().take(super::plumbing::MAX_FAR_LISTED) {
-        let (Some(level), Some(sys)) = (v["level"].as_str(), v["system"].as_str()) else { continue };
+        let (Some(level), Some(sys)) = (v[key::LEVEL].as_str(), v[key::SYSTEM].as_str()) else { continue };
         // The level as the building names it (a fixture's may be its storey's number alone).
         let level = sp.levels.iter().find(|l| same_storey(&l.name, level)).map_or(level, |l| l.name.as_str());
         by.entry((level.to_string(), sys.to_string())).or_default().push(v);
@@ -1004,7 +1005,7 @@ pub(super) fn infer_missing_water(
         );
         out.insert(
             level.clone(),
-            json!({"needs": n_needs, "served": inf.served, "runs": inf.runs.len(), "ft": ft, "unserved": inf.unserved, "no_water_plan": planless, "fed_from": fed_from.map(|f| &f.0), "fed_lines": fed_lines, "drawn_left_to_legs": to_legs, "outside": outside}),
+            json!({"needs": n_needs, "served": inf.served, "runs": inf.runs.len(), "ft": ft, "unserved": inf.unserved, "no_water_plan": planless, key::FED_FROM: fed_from.map(|f| &f.0), "fed_lines": fed_lines, "drawn_left_to_legs": to_legs, "outside": outside}),
         );
         sp.mep.runs.extend(inf.runs);
     }
@@ -3346,7 +3347,7 @@ pub(super) fn stacks_as_risers(sp: &mut cadaddy_walk3d::BuildingSpec, stacks: &[
     if stacks.iter().any(|st| st.leg == "SAN")
         && !sp.mep.systems.iter().any(|y| y.name == "SAN")
         && let Ok(sys) = serde_json::from_value(
-            json!({"name": "SAN", "kind": "pipe", "layer": "P-SAN", "size_in": [3.0, 0.0], "bottom_ft": 0.0, "color_index": 30, "show": true}),
+            json!({"name": "SAN", key::KIND: "pipe", "layer": "P-SAN", "size_in": [3.0, 0.0], "bottom_ft": 0.0, "color_index": 30, "show": true}),
         )
     {
         sp.mep.systems.push(sys);
@@ -3489,7 +3490,7 @@ pub(super) fn stacks_as_risers(sp: &mut cadaddy_walk3d::BuildingSpec, stacks: &[
             continue;
         }
         let Ok(run) = serde_json::from_value::<cadaddy_walk3d::MepRun>(json!({
-            "system": st.leg, "level": name, "points": [at], "size_in": [size, 0.0], "bottoms_ft": [bottom], "top_ft": top,
+            key::SYSTEM: st.leg, key::LEVEL: name, "points": [at], "size_in": [size, 0.0], "bottoms_ft": [bottom], "top_ft": top,
             "height_source": how, "size_source": "tag", "source_sheet": st.sheet,
         })) else {
             continue;

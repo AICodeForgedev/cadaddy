@@ -21,6 +21,7 @@
 //!
 //! Rectangles and points are sheet inches from the page's lower-left corner, as in the packet.
 
+use cadaddy_mepfix::key;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -201,13 +202,13 @@ pub(crate) fn parse_views(v: &Value, paper: Option<[f64; 2]>) -> std::result::Re
     for (i, x) in list(v, "views", "{rect, is, level?, title?}")?.iter().enumerate() {
         let what = format!("views[{i}]");
         let Some(o) = x.as_object() else { return Err(format!("{what} must be {{rect, is, level?, title?}}")) };
-        unknown_key(o, &["rect", "is", "level", "title"], &what)?;
+        unknown_key(o, &["rect", "is", key::LEVEL, "title"], &what)?;
         let rect = parse_rect(o.get("rect").unwrap_or(&Value::Null), paper, &format!("{what}.rect"))?;
         let is = o.get("is").and_then(Value::as_str).map(|t| t.trim().to_ascii_lowercase().replace(' ', "_")).unwrap_or_default();
         if view_role(&is).is_none() {
             return Err(format!("{what}.is '{}' is none of {}", cut(&is, 30), view_kinds().join(", ")));
         }
-        let level = match o.get("level") {
+        let level = match o.get(key::LEVEL) {
             None | Some(Value::Null) => None,
             Some(Value::String(t)) => Some(super::sheetcheck::level_code(t).map_err(|e| format!("{what}: {e}"))?),
             Some(other) => return Err(format!("{what}.level must be text ({} given)", cut(&other.to_string(), 30))),
@@ -223,7 +224,7 @@ pub(crate) fn plan_views(views: &[ViewAnswer]) -> Vec<Value> {
     views
         .iter()
         .filter(|v| view_role(&v.is) == Some("plan"))
-        .map(|v| json!({"rect": v.rect, "level": v.level, "title": v.title.clone().unwrap_or_else(|| format!("{} view (answer)", v.is.replace('_', " ")))}))
+        .map(|v| json!({"rect": v.rect, key::LEVEL: v.level, "title": v.title.clone().unwrap_or_else(|| format!("{} view (answer)", v.is.replace('_', " ")))}))
         .collect()
 }
 
@@ -330,9 +331,9 @@ pub(crate) fn parse_symbols(v: &Value, paper: Option<[f64; 2]>) -> std::result::
     for (i, x) in list(v, "symbols", "{rect, kind, mark?, mounting?}")?.iter().enumerate() {
         let what = format!("symbols[{i}]");
         let Some(o) = x.as_object() else { return Err(format!("{what} must be {{rect, kind, mark?, mounting?}}")) };
-        unknown_key(o, &["rect", "kind", "mark", "mounting"], &what)?;
+        unknown_key(o, &["rect", key::KIND, "mark", key::MOUNTING], &what)?;
         let rect = parse_rect(o.get("rect").unwrap_or(&Value::Null), paper, &format!("{what}.rect"))?;
-        let kind = o.get("kind").and_then(Value::as_str).map(|t| t.trim().to_ascii_lowercase().replace([' ', '-'], "_")).unwrap_or_default();
+        let kind = o.get(key::KIND).and_then(Value::as_str).map(|t| t.trim().to_ascii_lowercase().replace([' ', '-'], "_")).unwrap_or_default();
         if kind.is_empty() || kind.chars().count() > 60 || !kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Err(format!("{what}.kind must be an object kind (like receptacle or smoke_detector), not '{}'", cut(&kind, 30)));
         }
@@ -347,7 +348,7 @@ pub(crate) fn parse_symbols(v: &Value, paper: Option<[f64; 2]>) -> std::result::
             }
             Some(other) => return Err(format!("{what}.mark must be text ({} given)", cut(&other.to_string(), 20))),
         };
-        let mounting = o.get("mounting").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(|t| cut(t, 80));
+        let mounting = o.get(key::MOUNTING).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(|t| cut(t, 80));
         out.push(SymbolAnswer { rect, kind, mark, mounting });
     }
     Ok(out)
@@ -425,9 +426,9 @@ pub fn below_bar(job: &GuidedJob) -> Vec<Value> {
         let picture = (!f.sheet.is_empty()).then(|| super::sheetcheck::sheet_picture(job, &f.sheet)).flatten();
         out.push(json!({
             "sheet": f.sheet,
-            "level": f.level,
+            key::LEVEL: f.level,
             "flag": f.kind,
-            "confidence": confidence,
+            key::CONFIDENCE: confidence,
             "says": f.says,
             "fix": f.fix,
             "picture": picture,
@@ -856,7 +857,7 @@ pub(crate) fn questions(job: &GuidedJob, all: bool) -> Value {
                 "why": q.why,
                 "choices": q.choices,
                 "default": q.default,
-                "kind": q.kind,
+                key::KIND: q.kind,
                 "always_asked": job.always_ask.contains(&q.id),
                 "crop": ev.and_then(|e| e.crop_png_path.clone()),
                 "sheet": ev.and_then(|e| e.sheet.clone()),
@@ -928,7 +929,7 @@ pub(crate) fn review(job: &GuidedJob, number: &str) -> std::result::Result<Value
         .iter()
         .flat_map(|p| p.sheets.iter())
         .filter(|p| base(&p.sheet) == want)
-        .map(|p| json!({"level": p.level, "transform": p.transform, "scale": p.scale, "turn_deg": p.turn_deg, "why": p.why, "devices": p.devices.len()}))
+        .map(|p| json!({key::LEVEL: p.level, "transform": p.transform, "scale": p.scale, "turn_deg": p.turn_deg, "why": p.why, "devices": p.devices.len()}))
         .collect();
     let answered_reg = registrations(job).into_iter().find(|r| base(&r.sheet) == want).map(
         |r| json!({"onto": r.onto, "scale": r.sim.scale(), "turn_deg": r.sim.rotation_deg(), "transform": [r.sim.a, r.sim.b, r.sim.tx, r.sim.ty]}),
@@ -939,7 +940,7 @@ pub(crate) fn review(job: &GuidedJob, number: &str) -> std::result::Result<Value
             "title": entry.get("title"),
             "type": entry.get("type"),
             "discipline": entry.get("discipline"),
-            "level": entry.get("level"),
+            key::LEVEL: entry.get(key::LEVEL),
             "levels": entry.get("levels"),
             "level_source": entry.get("level_source"),
             "corrected": entry.get("corrected"),
@@ -948,20 +949,20 @@ pub(crate) fn review(job: &GuidedJob, number: &str) -> std::result::Result<Value
             "plan_views": entry.get("plan_views"),
         },
         "page": page,
-        "confidence": sheet_confidence(&flags, number, &levels),
+        key::CONFIDENCE: sheet_confidence(&flags, number, &levels),
         "confidence_bar": bar(job),
         "flags": mine,
         "answers": answered.as_ref().map(|c| json!({"given": c, "fields": c.fields(), "by": c.by, "at": c.at, "carried_from": c.carried_from, "from_question": rule.map(|r| r.from_question.clone())})),
         "kept_out": job.kept_out.iter().filter(|k| k.get("sheet").and_then(Value::as_str).is_some_and(|n| base(n) == want)).collect::<Vec<_>>(),
         "import": {
             "scale": job.sheet_scales.iter().find(|s| base(&s.sheet) == want),
-            "regions": job.sheet_regions.iter().filter(|r| base(&r.number) == want).map(|r| json!({"level": r.level, "levels": r.levels, "kind": r.kind, "rect": r.rect, "view": r.view, "not_built": r.not_built})).collect::<Vec<_>>(),
+            "regions": job.sheet_regions.iter().filter(|r| base(&r.number) == want).map(|r| json!({key::LEVEL: r.level, "levels": r.levels, key::KIND: r.kind, "rect": r.rect, "view": r.view, "not_built": r.not_built})).collect::<Vec<_>>(),
         },
         "tables_answered": super::sheetcheck::answered_tables(job).into_iter().find(|(n, _)| base(n) == want).map(|(_, t)| t),
         "devices": {
             "count": devices.len(),
             "by_kind": by_kind,
-            "listed": devices.iter().take(MAX_REVIEW_DEVICES).map(|dv| json!({"kind": dv.kind, "tag": dv.tag, "at": dv.at, "level": dv.level})).collect::<Vec<_>>(),
+            "listed": devices.iter().take(MAX_REVIEW_DEVICES).map(|dv| json!({key::KIND: dv.kind, "tag": dv.tag, "at": dv.at, key::LEVEL: dv.level})).collect::<Vec<_>>(),
         },
         "registration": {"answered": answered_reg, "placed": placed},
         "open_questions": open,

@@ -10,6 +10,7 @@
 //!
 //! Every row is a placeholder until a company's own labor units replace it, and says so.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
@@ -289,7 +290,7 @@ pub(crate) fn labor_for(line: &Value) -> Option<Hit> {
         return Some(from_book(r, "family"));
     }
     // 3. The starter book's word family, of the line's trade.
-    if let Some(p) = super::find_family_match(starter, item, unit, &category, s("system"), &trade).and_then(|i| starter.get(i))
+    if let Some(p) = super::find_family_match(starter, item, unit, &category, s(key::SYSTEM), &trade).and_then(|i| starter.get(i))
         && let Some(h) = p["labor_hours"].as_f64()
     {
         let row = p["item"].as_str().unwrap_or_default();

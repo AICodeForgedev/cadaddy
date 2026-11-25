@@ -21,6 +21,7 @@
 //! `model.render` draw: a drawing holding only the built model (the objects shared, not
 //! copied), its layers coloured by trade, the ghosted trades see-through.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -569,8 +570,8 @@ pub fn classify(d: &Drawing, e: &Entity) -> Option<Class> {
         super::elemtrade::equipment_tree_key(trade)
     };
     if part.eq_ignore_ascii_case("mep") {
-        let system = made_tag(e, "system").unwrap_or("");
-        let kind = made_tag(e, "kind").unwrap_or("").to_ascii_lowercase();
+        let system = made_tag(e, key::SYSTEM).unwrap_or("");
+        let kind = made_tag(e, key::KIND).unwrap_or("").to_ascii_lowercase();
         let mpart = made_tag(e, "part").unwrap_or("segment").to_ascii_lowercase();
         let sized = |base: &str| match size {
             Some(z) if !z.is_empty() => format!("{base} {z}"),
@@ -1207,7 +1208,7 @@ fn look_json(d: &Drawing, look: &Look, style: &str) -> Value {
         "ghost_auto": look.ghost.is_none(),
         "ghost_opacity": look.opacity(),
         "sheet": look.sheet,
-        "level": look.level,
+        key::LEVEL: look.level,
         "view": super::bimviews::active_in(d, look).name(),
         "presentation": look.presentation,
         "apart": look.apart,
@@ -1240,7 +1241,7 @@ fn run_look(s: &mut Session, p: &Value) -> Result<Value> {
         look.presentation = b;
     }
     // One level shown is the Floor view of it (Q6419); none, back to the whole building.
-    match p.get("level") {
+    match p.get(key::LEVEL) {
         Some(Value::Null) => clear_level(s.doc()?, &mut look),
         Some(Value::String(l)) if l.trim().is_empty() => clear_level(s.doc()?, &mut look),
         Some(Value::String(l)) => {
@@ -1490,7 +1491,7 @@ fn run_tree(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_param(CMD, p)?;
     let limit = p.get("limit").and_then(Value::as_u64).map_or(50, |n| usize::try_from(n).unwrap_or(MAX_LIST).min(MAX_LIST));
     let filt = |k: &str| str_param(p, k).map(str::trim).filter(|t| !t.is_empty());
-    let (fl, fg, fc, ft) = (filt("level"), filt("group"), filt("category"), filt("type"));
+    let (fl, fg, fc, ft) = (filt(key::LEVEL), filt("group"), filt("category"), filt("type"));
     let mut selected: Option<usize> = None;
     let mut deselected = 0usize;
     // Shown or hidden by the filters alone: the branch they name on every level (or theirs).
@@ -1758,7 +1759,7 @@ fn placement(s: &Session, e: &Entity, c: &Class) -> serde_json::Map<String, Valu
             let mid = [(w.a[0] + w.b[0]) / 2.0, (w.a[1] + w.b[1]) / 2.0];
             out.insert("at".into(), json!([r2(mid[0]), r2(mid[1])]));
             let near = super::validate_prescreen::nearest_wall(mid, own.walls.iter().chain(own.spans.iter().map(|s| &s.wall)), search);
-            out.insert("host".into(), Value::Null);
+            out.insert(key::HOST.into(), Value::Null);
             out.insert("nearest_wall".into(), near.map_or(Value::Null, |f| f.to_json()));
             return out;
         }
@@ -1782,7 +1783,7 @@ fn placement(s: &Session, e: &Entity, c: &Class) -> serde_json::Map<String, Valu
         j["from"] = json!(h.from);
         j
     });
-    out.insert("host".into(), host.unwrap_or(Value::Null));
+    out.insert(key::HOST.into(), host.unwrap_or(Value::Null));
     if let (true, Some((f, bottom, top))) = (hostable, &h.opening) {
         let mut j = f.to_json();
         j["wall_from_aff_in"] = json!(r2(*bottom));
@@ -1822,7 +1823,7 @@ fn run_element(s: &mut Session, p: &Value) -> Result<Value> {
                 attributes.insert(a.tag.clone(), json!(a.text.value));
             }
         }
-        source = json!({ "handle": se.handle.hex(), "kind": se.kind.type_name(), "layer": se.common.layer.to_string(), "at": at });
+        source = json!({ "handle": se.handle.hex(), key::KIND: se.kind.type_name(), "layer": se.common.layer.to_string(), "at": at });
         // The sheet the level's plan is on.
         if let Ok((sp, true)) = super::bspec::current(s, CMD) {
             if let Some(f) = sp.levels.iter().find(|l| l.name.eq_ignore_ascii_case(&c.level)).and_then(|l| l.sheet.as_ref()) {
@@ -1847,7 +1848,7 @@ fn run_element(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .find(|(k, _)| matches!(k.to_ascii_uppercase().as_str(), "CIRCUIT" | "CKT" | "CIRC" | "CIR"))
         .map(|(_, v)| v.clone())
-        .or_else(|| made_tag(&e, "circuit").map(|c| json!(c)))
+        .or_else(|| made_tag(&e, key::CIRCUIT).map(|c| json!(c)))
         .unwrap_or(Value::Null);
     // The issues that name it: BCF topics with it in a viewpoint's selection.
     let guid = super::ifcmodel::cached_index(s).ok().and_then(|idx| idx.by_handle(h).and_then(|i| idx.els.get(i)).map(|el| el.tag.guid.clone()));
@@ -1862,7 +1863,7 @@ fn run_element(s: &mut Session, p: &Value) -> Result<Value> {
                 .any(|v| v.selection.iter().any(|g| g.eq_ignore_ascii_case(&hex) || guid.as_deref().is_some_and(|x| !x.is_empty() && x == g)))
         })
         .take(200)
-        .map(|t| json!({ "kind": "bcf", "guid": t.guid, "title": t.title, "status": t.status }))
+        .map(|t| json!({ key::KIND: "bcf", "guid": t.guid, "title": t.title, "status": t.status }))
         .collect();
     // RFIs on its level placed on it (within 2' of its plan outline: it stands over its plan).
     if let Ok((sp, true)) = super::bspec::current(s, CMD) {
@@ -1870,7 +1871,7 @@ fn run_element(s: &mut Session, p: &Value) -> Result<Value> {
         for r in sp.rfis.iter().take(10_000) {
             let at = cadaddy_geom::Vec2::new(r.at[0], r.at[1]);
             if issues.len() < 400 && !b.is_empty() && r.level.eq_ignore_ascii_case(&c.level) && b.contains(at) {
-                issues.push(json!({ "kind": "rfi", "id": r.id, "title": r.issue, "about": r.about, "status": format!("{:?}", r.status).to_ascii_lowercase() }));
+                issues.push(json!({ key::KIND: "rfi", "id": r.id, "title": r.issue, "about": r.about, "status": format!("{:?}", r.status).to_ascii_lowercase() }));
             }
         }
     }
@@ -1884,9 +1885,9 @@ fn run_element(s: &mut Session, p: &Value) -> Result<Value> {
         "category": c.category,
         "type": c.ty,
         "size": made_tag(&e, "size"),
-        "level": c.level,
-        "system": made_tag(&e, "system"),
-        "circuit": circuit,
+        key::LEVEL: c.level,
+        key::SYSTEM: made_tag(&e, key::SYSTEM),
+        key::CIRCUIT: circuit,
         "quantity": quantity(&c, &e, upf),
         "source": source,
         "attributes": attributes,
@@ -1902,7 +1903,7 @@ fn run_element(s: &mut Session, p: &Value) -> Result<Value> {
     // A piece of a run: what it is, its run, circuit and neighbours; a device: its box and what
     // feeds it, and how its face stands off its wall's (Q6157).
     if let Some(Value::Object(x)) = piece {
-        let atom = x.contains_key("connects");
+        let atom = x.contains_key(key::CONNECTS);
         if let Some(o) = out.as_object_mut() {
             if atom {
                 o.insert("piece".into(), Value::Object(x));

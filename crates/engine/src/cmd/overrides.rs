@@ -24,6 +24,7 @@
 //! rebuild ([`keep_copies`]): more elements of one device id than the build makes. `override.show` hides them (the model as the rules generate it) and shows them again;
 //! `override.revert` takes one back; `override.list` lists them by author, status or kind.
 
+use cadaddy_mepfix::key;
 use std::collections::HashMap;
 
 use cadaddy_doc::overrides::{self, Author, Change, ElementKey, Override, Overrides, Status};
@@ -1188,7 +1189,7 @@ fn record_moves(d: &mut Drawing, moves: &[(Handle, [f64; 3])], cmd: &str, touche
 /// hand-made. Returns how many.
 pub(crate) fn keep_copies(d: &mut Drawing, old: &[std::sync::Arc<Entity>], apart: f64) -> usize {
     let id_of = |e: &Entity| -> Option<super::revise3d::TagKey> {
-        super::bimlook::made_tag(e, "devid").filter(|i| !i.is_empty())?;
+        super::bimlook::made_tag(e, key::DEVID).filter(|i| !i.is_empty())?;
         super::revise3d::twin_key(e)
     };
     let mut was: HashMap<super::revise3d::TagKey, Vec<&std::sync::Arc<Entity>>> = HashMap::new();
@@ -1279,7 +1280,7 @@ fn id_param(cmd: &str, p: &Value) -> Result<u32> {
 fn override_json(o: &Override) -> Value {
     let mut v = json!({
         "id": o.label(),
-        "kind": o.change.kind(),
+        key::KIND: o.change.kind(),
         "author": o.author.as_str(),
         "status": o.status.as_str(),
         "area": o.area,
@@ -1288,7 +1289,7 @@ fn override_json(o: &Override) -> Value {
         v["note"] = json!(n);
     }
     if let Some(t) = &o.target {
-        v["target"] = json!({ "part": t.part, "level": t.level, "source": t.source, "at": t.at });
+        v["target"] = json!({ "part": t.part, key::LEVEL: t.level, "source": t.source, "at": t.at });
     }
     if let Some(h) = o.applied {
         v["element"] = json!(h.hex());
@@ -1321,7 +1322,7 @@ fn delta_param(p: &Value) -> Option<[f64; 3]> {
 
 fn run_add(s: &mut Session, p: &Value) -> Result<Value> {
     let h = str_param(p, "handle").and_then(Handle::parse_hex).ok_or_else(|| bad(ADD, "`handle` (hex) is required"))?;
-    let kind = str_param(p, "kind").unwrap_or("").trim().to_ascii_lowercase();
+    let kind = str_param(p, key::KIND).unwrap_or("").trim().to_ascii_lowercase();
     let author = match str_param(p, "author") {
         None => Author::User,
         Some(a) => Author::parse(a).ok_or_else(|| bad(ADD, "`author` must be user, agent or import"))?,
@@ -1403,7 +1404,7 @@ fn run_add(s: &mut Session, p: &Value) -> Result<Value> {
     ov.items.push(o);
     save(d, &ov)?;
     super::revise3d::resync(s, &touched);
-    s.echo(format!("{} recorded ({}).", overrides::label(id), out["kind"].as_str().unwrap_or("")));
+    s.echo(format!("{} recorded ({}).", overrides::label(id), out[key::KIND].as_str().unwrap_or("")));
     Ok(json!({ "override": out }))
 }
 
@@ -1417,7 +1418,7 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
         Some(a) => Some(Status::parse(a).ok_or_else(|| bad(LIST, "`status` must be active, review or orphaned"))?),
     };
-    let kind = str_param(p, "kind").map(|k| k.trim().to_ascii_lowercase());
+    let kind = str_param(p, key::KIND).map(|k| k.trim().to_ascii_lowercase());
     let shown: Vec<&Override> = ov
         .items
         .iter()
@@ -1587,19 +1588,19 @@ impl Interactive for AddM {
                     _ => return Err(EngineError::Other("Choose Move, Type, Verify, Delete or Add.".into())),
                 };
                 if matches!(kind, "verify" | "delete" | "add") {
-                    return Self::finish(s, json!({ "handle": h.hex(), "kind": kind }));
+                    return Self::finish(s, json!({ "handle": h.hex(), key::KIND: kind }));
                 }
                 self.kind = Some(kind);
                 Ok(Step::Continue)
             }
             (None, Input::Enter) => Ok(Step::Done),
-            (Some("type"), Input::Text(m) | Input::Keyword(m)) => Self::finish(s, json!({ "handle": h.hex(), "kind": "type", "mark": m.trim() })),
+            (Some("type"), Input::Text(m) | Input::Keyword(m)) => Self::finish(s, json!({ "handle": h.hex(), key::KIND: "type", "mark": m.trim() })),
             (Some("move"), Input::Point(p)) => match self.base {
                 None => {
                     self.base = Some(p);
                     Ok(Step::Continue)
                 }
-                Some(b) => Self::finish(s, json!({ "handle": h.hex(), "kind": "move", "delta": [p.x - b.x, p.y - b.y, 0.0] })),
+                Some(b) => Self::finish(s, json!({ "handle": h.hex(), key::KIND: "move", "delta": [p.x - b.x, p.y - b.y, 0.0] })),
             },
             (Some(_), Input::Enter) => Ok(Step::Done),
             _ => Err(EngineError::Other("Invalid input.".into())),

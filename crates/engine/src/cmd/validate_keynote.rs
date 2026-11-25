@@ -33,6 +33,7 @@
 //! Packets carry each sheet's keynote list, the markers in and by the area, and crops of both
 //! ([`for_packet`]).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::{Drawing, Entity, EntityKind};
@@ -380,7 +381,7 @@ impl Calls {
     pub fn to_json(&self) -> Value {
         let mut o = serde_json::Map::new();
         if !self.boxes.is_empty() {
-            o.insert("boxes".into(), json!(self.boxes.iter().map(|b| json!({"kind": b.kind, "size_in": b.dims_in})).collect::<Vec<_>>()));
+            o.insert("boxes".into(), json!(self.boxes.iter().map(|b| json!({key::KIND: b.kind, "size_in": b.dims_in})).collect::<Vec<_>>()));
         }
         if !self.conduits.is_empty() {
             o.insert(
@@ -397,7 +398,7 @@ impl Calls {
             o.insert("sleeves".into(), json!(self.sleeves.iter().map(|s| json!({"size_in": s})).collect::<Vec<_>>()));
         }
         if !self.devices.is_empty() {
-            o.insert("devices".into(), json!(self.devices.iter().map(|d| json!({"kind": d.kind, "count": d.count})).collect::<Vec<_>>()));
+            o.insert("devices".into(), json!(self.devices.iter().map(|d| json!({key::KIND: d.kind, "count": d.count})).collect::<Vec<_>>()));
         }
         if let Some(r) = &self.rating {
             o.insert("fire_rating".into(), json!({"hours": r.hours, "floors": r.floors, "walls": r.walls}));
@@ -1053,7 +1054,7 @@ impl Piece {
         }
     }
     fn to_json(&self) -> Value {
-        json!({"id": self.id, "from": self.from, "system": self.system, "size_in": self.size_in, "bottom_ft": self.bottom_ft.map(r2), "top_ft": self.top_ft.map(r2), "path_ft": self.path.iter().take(20).map(|p| pt(*p)).collect::<Vec<_>>()})
+        json!({"id": self.id, "from": self.from, key::SYSTEM: self.system, "size_in": self.size_in, "bottom_ft": self.bottom_ft.map(r2), "top_ft": self.top_ft.map(r2), "path_ft": self.path.iter().take(20).map(|p| pt(*p)).collect::<Vec<_>>()})
     }
 }
 
@@ -1122,7 +1123,7 @@ fn pieces(d: &Drawing, sp: &BuildingSpec, model: &Model, frame: &Frame) -> Vec<P
             bottom_ft: bottom.filter(|b| b.is_finite()),
             top_ft: top.filter(|t| t.is_finite()),
             pull_tape: pull,
-            system: r.fields.get("system").cloned().unwrap_or_default(),
+            system: r.fields.get(key::SYSTEM).cloned().unwrap_or_default(),
             from: "drawn",
         });
     }
@@ -1324,7 +1325,7 @@ pub(crate) fn check(cx: &Ctx, r: &Effective, things: &[Thing], fields_size: &Has
         let Some(area) = area_for(cx.areas, cx.whole_levels, &m.level, m.at) else { continue };
         out.markers += 1;
         let keynote = json!({"sheet": m.sheet, "number": m.number, "text": note.text, "view": m.view});
-        let marker = json!({"sheet": m.sheet, "sheet_at": pt(m.sheet_at), "level": m.level, "at_ft": pt(m.at)});
+        let marker = json!({"sheet": m.sheet, "sheet_at": pt(m.sheet_at), key::LEVEL: m.level, "at_ft": pt(m.at)});
         let cite = format!("keynote {} on {} {}", m.number, m.sheet, quote(&note.text));
         let push = |out: &mut Checked,
                     call: &str,
@@ -1340,7 +1341,7 @@ pub(crate) fn check(cx: &Ctx, r: &Effective, things: &[Thing], fields_size: &Has
                 super::validate_run::hash8(&format!("{RULE}|{}|{}|{}|{:.1},{:.1}|{call}|{verdict}", m.sheet, m.number, m.level, m.at[0], m.at[1]))
             );
             let mut measured = measured;
-            measured["keynote"] = keynote.clone();
+            measured[key::KEYNOTE] = keynote.clone();
             measured["marker"] = marker.clone();
             out.findings.push((
                 rank_of(verdict),
@@ -1349,17 +1350,17 @@ pub(crate) fn check(cx: &Ctx, r: &Effective, things: &[Thing], fields_size: &Has
                     "id": id,
                     "rule": RULE,
                     "handle": handle,
-                    "kind": kind,
+                    key::KIND: kind,
                     "verdict": verdict,
                     "issue": issue,
                     "expected": expected,
                     "found": found,
                     "measured": measured,
                     "evidence": [],
-                    "confidence": if verdict == "unsure" { 0.5 } else { 1.0 },
+                    key::CONFIDENCE: if verdict == "unsure" { 0.5 } else { 1.0 },
                     "severity": r.rule.severity,
                     "area": area.map(|a| a.id.clone()),
-                    "level": m.level,
+                    key::LEVEL: m.level,
                     "at": pt(m.at),
                     "source": "prescreen",
                 }),
@@ -1462,7 +1463,7 @@ pub(crate) fn check(cx: &Ctx, r: &Effective, things: &[Thing], fields_size: &Has
                 let others: Vec<Value> = boxes
                     .iter()
                     .take(10)
-                    .map(|(t, dd, s)| json!({"element": t.handle, "kind": t.kind, "distance_ft": r2(*dd), "size_in": s.map(|x| x.0)}))
+                    .map(|(t, dd, s)| json!({"element": t.handle, key::KIND: t.kind, "distance_ft": r2(*dd), "size_in": s.map(|x| x.0)}))
                     .collect();
                 let found = if others.is_empty() {
                     format!("no box within {reach} ft of the marker")
@@ -1494,7 +1495,7 @@ pub(crate) fn check(cx: &Ctx, r: &Effective, things: &[Thing], fields_size: &Has
                 None => format!("{} {}", count, kind.replace('_', " ")),
             };
             let expected = format!("{label} within {reach} ft of the marker ({cite})");
-            let mut measured = json!({"call": {"kind": kind, "count": count, "size_in": size}, "found": hits.iter().map(|(t, dd)| json!({"element": t.handle, "kind": t.kind, "distance_ft": r2(*dd)})).collect::<Vec<_>>(), "searched_ft": reach});
+            let mut measured = json!({"call": {key::KIND: kind, "count": count, "size_in": size}, "found": hits.iter().map(|(t, dd)| json!({"element": t.handle, key::KIND: t.kind, "distance_ft": r2(*dd)})).collect::<Vec<_>>(), "searched_ft": reach});
             if (hits.len() as u32) < count {
                 // What is there instead (a type nothing names as this kind may be it).
                 let mut others: Vec<&(&Thing, f64)> = near.iter().filter(|(t, _)| !is_device(t, kind)).collect();
@@ -1503,7 +1504,7 @@ pub(crate) fn check(cx: &Ctx, r: &Effective, things: &[Thing], fields_size: &Has
                     others
                         .iter()
                         .take(8)
-                        .map(|(t, dd)| json!({"element": t.handle, "kind": t.kind, "mark": t.mark, "distance_ft": r2(*dd)}))
+                        .map(|(t, dd)| json!({"element": t.handle, key::KIND: t.kind, "mark": t.mark, "distance_ft": r2(*dd)}))
                         .collect::<Vec<_>>()
                 );
             }
@@ -1576,7 +1577,7 @@ pub(crate) fn check(cx: &Ctx, r: &Effective, things: &[Thing], fields_size: &Has
                         format!("{cite} calls for {label}: {found}"),
                         expected,
                         found,
-                        json!({"call": c_json(c), "searched_ft": reach, "system": system, "other_conduit": others}),
+                        json!({"call": c_json(c), "searched_ft": reach, key::SYSTEM: system, "other_conduit": others}),
                     );
                 } else {
                     let found = format!("conduit of {} there", sizes.iter().cloned().collect::<Vec<_>>().join(", "));
@@ -1601,7 +1602,7 @@ pub(crate) fn check(cx: &Ctx, r: &Effective, things: &[Thing], fields_size: &Has
             let mut penetrations: Vec<Value> = Vec::new();
             if c.riser && !p.level.eq_ignore_ascii_case(&m.level) {
                 // A riser from below: its floors are listed at its own level's marker.
-                measured["comes_from"] = json!({"level": p.level, "top_ft": p.top_ft.map(r2)});
+                measured["comes_from"] = json!({key::LEVEL: p.level, "top_ft": p.top_ft.map(r2)});
             }
             if c.riser && p.level.eq_ignore_ascii_case(&m.level) {
                 // Up to the next level with a riser marker by this one.
@@ -1616,7 +1617,7 @@ pub(crate) fn check(cx: &Ctx, r: &Effective, things: &[Thing], fields_size: &Has
                 let bottom = p.bottom_ft.unwrap_or(0.0);
                 match up {
                     Some((o, rise)) => {
-                        measured["goes_to"] = json!({"level": o.level, "rise_ft": r2(rise), "marker_at_ft": pt(o.at), "top_ft": r2(top)});
+                        measured["goes_to"] = json!({key::LEVEL: o.level, "rise_ft": r2(rise), "marker_at_ft": pt(o.at), "top_ft": r2(top)});
                         if top + RISER_SLACK_FT < rise {
                             problems.push(format!("the riser stops {} ft up; the riser box on {} is {} ft up", r2(top), o.level, r2(rise)));
                         }
@@ -1629,7 +1630,7 @@ pub(crate) fn check(cx: &Ctx, r: &Effective, things: &[Thing], fields_size: &Has
                         let rise = l.elevation_ft - e0;
                         if rise > bottom + 1e-6 && rise <= top + 1e-6 {
                             let need = note.calls.rating.as_ref().filter(|x| x.floors).map(|x| x.hours);
-                            penetrations.push(json!({"assembly": "floor", "level": l.name, "at_ft": pt(m.at), "needs_hr": need, "from": if need.is_some() { "keynote" } else { "not known: the floor assembly's rating" }, "firestop": firestop(need)}));
+                            penetrations.push(json!({"assembly": "floor", key::LEVEL: l.name, "at_ft": pt(m.at), "needs_hr": need, "from": if need.is_some() { key::KEYNOTE } else { "not known: the floor assembly's rating" }, "firestop": firestop(need)}));
                         }
                     }
                 }
@@ -1708,7 +1709,7 @@ pub(crate) fn check(cx: &Ctx, r: &Effective, things: &[Thing], fields_size: &Has
                     if need.is_none() {
                         continue;
                     }
-                    penetrations.push(json!({"assembly": "wall", "wall": w.id, "wall_type": w.wall_type, "wall_rating_hr": wall_hr, "needs_hr": need, "from": match (wall_hr, note_walls) { (Some(_), Some(_)) => "wall type and keynote", (Some(_), None) => "wall type", _ => "keynote" }, "at_ft": pt([r2(x[0]), r2(x[1])]), "firestop": firestop(need)}));
+                    penetrations.push(json!({"assembly": "wall", "wall": w.id, "wall_type": w.wall_type, "wall_rating_hr": wall_hr, "needs_hr": need, "from": match (wall_hr, note_walls) { (Some(_), Some(_)) => "wall type and keynote", (Some(_), None) => "wall type", _ => key::KEYNOTE }, "at_ft": pt([r2(x[0]), r2(x[1])]), "firestop": firestop(need)}));
                 }
             }
             measured["penetrations"] = json!(penetrations);
@@ -1803,7 +1804,7 @@ pub(crate) fn for_packet(kn: &Keynotes, area: &Area, margin: f64, sheets: &BTree
                 "sheet": m.sheet,
                 "number": m.number,
                 "view": m.view,
-                "level": m.level,
+                key::LEVEL: m.level,
                 "at_ft": pt(m.at),
                 "sheet_at": pt(m.sheet_at),
                 "in_area": point_in(&area.outline, m.at) || (area.outline.len() < 3 && inside(area.bbox, m.at)),

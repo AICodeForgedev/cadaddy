@@ -9,6 +9,7 @@
 use cadaddy_doc::bimspec::{
     self, BimType, Confidence, LocationRule, MAX_RFI_ITEMS, RfiItem, SpecField, SpecImportResult, SpecProposal, SubmittalRecord,
 };
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -689,7 +690,7 @@ fn is_detail_prefix(candidate: &str) -> bool {
         || lower.starts_with("catalog")
         || lower.starts_with("voltage")
         || lower.starts_with("amperage")
-        || lower.starts_with("mounting")
+        || lower.starts_with(key::MOUNTING)
         || lower.starts_with("material")
         || lower.starts_with("fire")
         || lower.starts_with("dimen")
@@ -921,8 +922,8 @@ const SCHEDULE_COLUMNS: &[(&str, &str)] = &[
     ("amps", "amps"),
     ("watts", "wattage"),
     ("wattage", "wattage"),
-    ("mounting", "mounting"),
-    ("mount", "mounting"),
+    (key::MOUNTING, key::MOUNTING),
+    ("mount", key::MOUNTING),
     ("finish", "finish"),
     ("color", "finish"),
     ("colour", "finish"),
@@ -2128,7 +2129,7 @@ fn parse_spec_field(val: &Value) -> std::result::Result<SpecField, ()> {
         Value::Object(obj) => {
             let value = obj.get("value").and_then(Value::as_str).ok_or(())?;
             let source = obj.get("source").and_then(Value::as_str).unwrap_or_default();
-            let confidence = obj.get("confidence").and_then(Value::as_str).map(Confidence::parse).unwrap_or_default();
+            let confidence = obj.get(key::CONFIDENCE).and_then(Value::as_str).map(Confidence::parse).unwrap_or_default();
             Ok(SpecField::new(value).with_source(source).with_confidence(confidence))
         }
         _ => Err(()),
@@ -2152,7 +2153,7 @@ fn fields_to_json(fields: &BTreeMap<String, SpecField>) -> Value {
             f.insert("source".into(), json!(field.source));
         }
         if field.confidence != Confidence::Stated {
-            f.insert("confidence".into(), json!(field.confidence.as_str()));
+            f.insert(key::CONFIDENCE.into(), json!(field.confidence.as_str()));
         }
         obj.insert(key.clone(), Value::Object(f));
     }

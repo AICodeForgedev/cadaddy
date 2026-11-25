@@ -23,6 +23,7 @@
 use cadaddy_doc::library::models3d::{self, Model};
 use cadaddy_doc::{Drawing, EntityKind, Handle, RawTag};
 use cadaddy_geom::{Bounds2, Vec2};
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 
 use super::*;
@@ -328,7 +329,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let Some((m, msize, mcenter, by)) = named.or_else(by_size) else {
             unmatched.push(json!({
-                "source": src.handle.hex(), "kind": src.kind, "name": src.name, "layer": src.layer,
+                "source": src.handle.hex(), key::KIND: src.kind, "name": src.name, "layer": src.layer,
                 "size": [super::perceive::round(src.size.0), super::perceive::round(src.size.1)], "at": [src.center.x, src.center.y],
             }));
             continue;

@@ -32,6 +32,7 @@
 //! Nothing here changes the drawing: the measure runs the read-only checks (`validate.prescreen`,
 //! `validate.areas`, `bim.takeoff` with `keep: false`, `job.status`) and reads the elements' kinds.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -303,7 +304,7 @@ fn rooms_param(p: &Value) -> Result<Vec<RoomPick>> {
     for r in list {
         let pick = match r {
             Value::String(_) | Value::Number(_) => text_param(&json!({"r": r}), "r").map(|room| RoomPick { room, level: None }),
-            Value::Object(_) => text_param(r, "room").map(|room| RoomPick { room, level: text_param(r, "level") }),
+            Value::Object(_) => text_param(r, key::ROOM).map(|room| RoomPick { room, level: text_param(r, key::LEVEL) }),
             _ => None,
         }
         .ok_or_else(|| bad(CMD_MEASURE, format!("a room is a number or name, or {{room, level}}: {}", cut(&r.to_string(), 60))))?;
@@ -343,7 +344,7 @@ fn gate_a(m: &mut BTreeMap<String, f64>, r: &Value, findings: &[Value], boxes: &
     // per handle (findings with no handle count once together, as the script counts them).
     let mut outside: BTreeSet<String> = BTreeSet::new();
     for f in findings {
-        let (Some(at), Some(level)) = (f["at"].as_array(), f["level"].as_str()) else { continue };
+        let (Some(at), Some(level)) = (f["at"].as_array(), f[key::LEVEL].as_str()) else { continue };
         let (Some(x), Some(y)) = (at.first().and_then(Value::as_f64), at.get(1).and_then(Value::as_f64)) else { continue };
         let Some(bs) = boxes.get(level) else { continue };
         let inside = bs.iter().any(|b| b[0] - OUTSIDE_FT <= x && x <= b[2] + OUTSIDE_FT && b[1] - OUTSIDE_FT <= y && y <= b[3] + OUTSIDE_FT);
@@ -363,7 +364,7 @@ fn area_boxes(s: &mut Session) -> BTreeMap<String, Vec<[f64; 4]>> {
         let areas = r["areas"].as_array().map_or(&[][..], Vec::as_slice);
         for a in areas {
             let b = a["box"].as_array().map(|b| b.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
-            if let (Some(level), [x0, y0, x1, y1]) = (a["level"].as_str(), b.as_slice()) {
+            if let (Some(level), [x0, y0, x1, y1]) = (a[key::LEVEL].as_str(), b.as_slice()) {
                 boxes.entry(level.to_string()).or_default().push([*x0, *y0, *x1, *y1]);
             }
         }
@@ -394,7 +395,7 @@ fn coverage(m: &mut BTreeMap<String, f64>, r: &Value) -> Vec<String> {
         .filter(|k| k["verdict"] == "fail")
         .take(MAX_KINDS_NAMED)
         .map(|k| {
-            let name = k["name"].as_str().or_else(|| k["kind"].as_str()).unwrap_or("?");
+            let name = k["name"].as_str().or_else(|| k[key::KIND].as_str()).unwrap_or("?");
             format!("{} ({} marks, {} in the model)", cut(name, MAX_TEXT), num(&k["plan_marks"]), num(&k["model"]))
         })
         .collect()
@@ -404,7 +405,7 @@ fn takeoff(m: &mut BTreeMap<String, f64>, r: &Value) {
     let mut sums: BTreeMap<String, f64> = BTreeMap::new();
     for l in r["lines"].as_array().map_or(&[][..], Vec::as_slice).iter().take(MAX_LINES) {
         let trade = part(l["trade"].as_str().unwrap_or("other"));
-        let system = part(l["system"].as_str().unwrap_or("none"));
+        let system = part(l[key::SYSTEM].as_str().unwrap_or("none"));
         let unit = part(l["unit"].as_str().unwrap_or("ea"));
         let qty = num(&l["qty"]);
         add(&mut sums, format!("takeoff.{trade}/{system}.{unit}"), qty);
@@ -471,9 +472,9 @@ fn run_measure(s: &mut Session, p: &Value) -> Result<Value> {
     let mut by_room = Map::new();
     let mut missing: Vec<String> = Vec::new();
     for pick in &rooms {
-        let mut q = json!({"scope": "room", "room": pick.room, "rules": room_rules});
+        let mut q = json!({"scope": "room", key::ROOM: pick.room, "rules": room_rules});
         if let Some(l) = &pick.level {
-            q["level"] = json!(l);
+            q[key::LEVEL] = json!(l);
         }
         let name = pick.level.as_ref().map_or_else(|| pick.room.clone(), |l| format!("{l}/{}", pick.room));
         match super::validate_prescreen::prescreen(s, &q, false) {
@@ -481,7 +482,7 @@ fn run_measure(s: &mut Session, p: &Value) -> Result<Value> {
                 let c = checked_of(&r);
                 merge_checked(&mut sum, &c);
                 let mut one: BTreeMap<String, f64> = BTreeMap::new();
-                rule_metrics(&mut one, "room", &c);
+                rule_metrics(&mut one, key::ROOM, &c);
                 by_room.insert(name, json!({"areas": r["areas"], "elements": r["elements"], "accuracy_pct": one.get("room.all.accuracy_pct"), "problems": one.get("room.all.problems"), "checked": r["checked"]}));
             }
             Err(e) => {
@@ -496,7 +497,7 @@ fn run_measure(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     // The takeoff by trade and system, the elements by kind.
-    match s.execute("bim.takeoff", &json!({"group_by": "system", "keep": false})) {
+    match s.execute("bim.takeoff", &json!({"group_by": key::SYSTEM, "keep": false})) {
         Ok(r) => takeoff(&mut m, &r),
         Err(e) => note("bim.takeoff", &e),
     }

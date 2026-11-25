@@ -19,6 +19,7 @@
 //!
 //! Every word and number is in `sitegrade.json` (rules data, each with its source).
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeSet;
 
 use cadaddy_mepfix::earthwork::PointSurface;
@@ -482,7 +483,7 @@ fn check(runs: &[MepRun], which: &[(usize, f64)], grade: Option<&Grade>, is_in: 
                 c.short_segments += 1;
                 if c.short.len() < MAX_LISTED {
                     c.short.push(json!({
-                        "system": r.system, "source": r.source_sheet, "at_ft": [(p[0] / upf * 10.0).round() / 10.0, (p[1] / upf * 10.0).round() / 10.0],
+                        key::SYSTEM: r.system, "source": r.source_sheet, "at_ft": [(p[0] / upf * 10.0).round() / 10.0, (p[1] / upf * 10.0).round() / 10.0],
                         "cover_in": (have * 10.0).round() / 10.0, "needs_in": (cover * 10.0).round() / 10.0,
                     }));
                 }
@@ -722,11 +723,11 @@ pub(crate) fn poles_on_grade(sp: &mut BuildingSpec, slab: &str, grade: Option<&G
             c.top_ft += delta;
         }
         for t in sp.tags.iter_mut().filter(|t| t.fields.get("pole").is_some_and(|v| v.value.eq_ignore_ascii_case(tag))) {
-            let at = t.fields.get("mount_height_in").and_then(|v| v.value.parse::<f64>().ok()).filter(|v| v.is_finite());
+            let at = t.fields.get(key::MOUNT_HEIGHT_IN).and_then(|v| v.value.parse::<f64>().ok()).filter(|v| v.is_finite());
             if let Some(h) = at {
                 let v = h + delta * 12.0;
                 let r = (v * 10.0).round() / 10.0;
-                t.set("mount_height_in", if (r - r.round()).abs() < 1e-9 { format!("{r:.0}") } else { format!("{r:.1}") }, "rule");
+                t.set(key::MOUNT_HEIGHT_IN, if (r - r.round()).abs() < 1e-9 { format!("{r:.0}") } else { format!("{r:.1}") }, "rule");
             }
             t.set("grade", note.clone(), "rule");
         }

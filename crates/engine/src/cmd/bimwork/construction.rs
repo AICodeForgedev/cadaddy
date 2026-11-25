@@ -16,6 +16,7 @@
 //! The words and the code sections are data (`construction.json`); the framing members keep their
 //! own hole rules ([`super::framing`]). `bim.clash {hosted: true}` reports all of it as clashes.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -304,7 +305,7 @@ impl Ctx {
         let ax = framing::axes(d, guest);
         let level = if host.level.is_empty() { guest.level.clone() } else { host.level.clone() };
         let mut v = json!({
-            "kind": kind.key(), "a": guest.json(), "b": host.json(), "level": level, "at": [r3(at.x), r3(at.y), r3(at.z)],
+            key::KIND: kind.key(), "a": guest.json(), "b": host.json(), key::LEVEL: level, "at": [r3(at.x), r3(at.y), r3(at.z)],
             "size_in": r3(ax.depth.max(ax.thick) / self.inch.max(1e-9)), "firestop": firestop, "seal": seal, "sleeve": sleeve,
             "source": rl.map_or_else(|| rules().source.clone(), |p| p.source.clone()),
         });

@@ -12,6 +12,7 @@
 
 use cadaddy_doc::{Common, Drawing, EntityKind, Image, Line, Space, Text};
 use cadaddy_geom::{Bounds2, Vec2, Vec3};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, Rfi, RfiKind, RfiStatus, Severity};
 use serde_json::{Value, json};
 
@@ -129,7 +130,7 @@ pub(crate) fn open_counts(list: &[Rfi]) -> (usize, usize, usize) {
 /// The list, filtered by the usual parameters.
 fn items(s: &Session, cmd: &str, p: &Value) -> Result<(BuildingSpec, Vec<Rfi>)> {
     let (sp, _) = current(s, cmd)?;
-    let kind = match str_param(p, "kind") {
+    let kind = match str_param(p, key::KIND) {
         Some(k) => Some(RfiKind::parse(k).ok_or_else(|| bad(cmd, format!("unknown kind {k}")))?),
         None => None,
     };
@@ -141,7 +142,7 @@ fn items(s: &Session, cmd: &str, p: &Value) -> Result<(BuildingSpec, Vec<Rfi>)> 
         Some(k) => Some(RfiStatus::parse(k).ok_or_else(|| bad(cmd, "`status` is open, sent, answered, closed, approved or rejected"))?),
         None => None,
     };
-    let level = str_param(p, "level");
+    let level = str_param(p, key::LEVEL);
     let mut list = listed(s.doc().ok(), &sp);
     list.retain(|r| {
         kind.is_none_or(|k| r.kind == Some(k))
@@ -206,7 +207,7 @@ fn run_zoom(s: &mut Session, p: &Value) -> Result<Value> {
     let (sp, r) = find(s, "rfi.zoom", p)?;
     let w = window(&sp, &r).ok_or_else(|| bad("rfi.zoom", format!("{} is about the whole set (no place on a plan)", r.id)))?;
     s.execute("zoom", &json!({"mode": "window", "p1": [w.min.x, w.min.y], "p2": [w.max.x, w.max.y]}))?;
-    Ok(json!({ "id": r.id, "level": r.level, "window": [w.min.x, w.min.y, w.max.x, w.max.y] }))
+    Ok(json!({ "id": r.id, key::LEVEL: r.level, "window": [w.min.x, w.min.y, w.max.x, w.max.y] }))
 }
 
 fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
@@ -254,7 +255,7 @@ fn picture(s: &mut Session, sp: &BuildingSpec, r: &Rfi, path: &str) -> Option<()
     // Its place and 15' round it (or its extent and 6' round that), from the south-west above.
     let w = window(sp, r).map(|b| b.expand(4.0 * upf)).unwrap_or_else(|| Bounds2::from_points([Vec2::new(x, y)]).expand(15.0 * upf));
     let around = [w.min.x, w.min.y, w.max.x, w.max.y];
-    let req = json!({"level": level.name, "dir": [-0.6, -1.0, 0.9], "around": around, "mark": [x, y], "width": 640, "height": 480, "path": path, "force": true});
+    let req = json!({key::LEVEL: level.name, "dir": [-0.6, -1.0, 0.9], "around": around, "mark": [x, y], "width": 640, "height": 480, "path": path, "force": true});
     s.execute("model.render", &req).ok().map(|_| ())
 }
 

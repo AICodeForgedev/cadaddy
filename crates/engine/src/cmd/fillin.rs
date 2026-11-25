@@ -14,6 +14,7 @@
 //! [`connections`] is the one measure of what is connected, per trade: fixtures to their lines,
 //! devices to a panel, terminals to a duct.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use cadaddy_doc::props::{self, Prop};
@@ -158,7 +159,7 @@ pub(crate) fn built_fixtures(sp: &BuildingSpec, read: &[super::readers::ReadDevi
         .filter(|t| t.kind.replace('_', " ").eq_ignore_ascii_case("plumbing fixture") && t.at_ft.iter().all(|v| v.is_finite()))
         .take(MAX_ITEMS * 5)
         .map(|t| {
-            let mark = field(t, "type").or_else(|| field(t, "fixture")).or_else(|| field(t, "device_type")).unwrap_or_default();
+            let mark = field(t, "type").or_else(|| field(t, "fixture")).or_else(|| field(t, key::DEVICE_TYPE)).unwrap_or_default();
             (t.level.clone(), mark, [t.at_ft[0] * upf, t.at_ft[1] * upf])
         })
         .collect();
@@ -473,8 +474,8 @@ pub(crate) fn connections(d: &Drawing, sp: Option<&BuildingSpec>) -> Value {
         }
         let ps = props::read(&e.common.xdata);
         let level = super::bspec::made_level(e).unwrap_or_default();
-        let kind = ps.get("kind").map(Prop::text).unwrap_or_default();
-        if kind == "plumbing_fixture" && (ps.get("connects").is_some() || ps.get("unconnected").is_some()) {
+        let kind = ps.get(key::KIND).map(Prop::text).unwrap_or_default();
+        if kind == "plumbing_fixture" && (ps.get(key::CONNECTS).is_some() || ps.get("unconnected").is_some()) {
             let ok = ps.get("unconnected").is_none_or(|p| !p.has_value());
             fixtures.add(ok, &level, || format!("{} {}", ps.get("tag").map(Prop::text).unwrap_or_else(|| e.handle.hex()), level));
         }

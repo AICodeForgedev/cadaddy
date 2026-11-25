@@ -33,6 +33,7 @@
 //! Anything the documents or the model don't give (no study kept, no price book, a ceiling the
 //! documents don't type, a construction type not read) is `unsure`, never a pass.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::props::{self, Prop};
@@ -444,7 +445,7 @@ impl<'a> Places<'a> {
         for h in design.iter().take(MAX_PIECES) {
             let Some(e) = d.model.get(*h) else { continue };
             let ps = props::read(&e.common.xdata);
-            let room = text(&ps, "room");
+            let room = text(&ps, key::ROOM);
             if room.is_empty() {
                 continue;
             }
@@ -707,7 +708,7 @@ fn method_of(data: &Data, cable: &str) -> Option<String> {
 fn line_sums(side: &Value, skip: &[String]) -> BTreeMap<(String, String), f64> {
     let mut out = BTreeMap::new();
     for l in side["lines"].as_array().into_iter().flatten().take(MAX_LINES) {
-        let kind = l["kind"].as_str().unwrap_or_default().to_string();
+        let kind = l[key::KIND].as_str().unwrap_or_default().to_string();
         if kind == "firestop" || skip.contains(&kind) {
             continue;
         }
@@ -765,7 +766,7 @@ pub(crate) fn check(cx: &Ctx, on: On) -> Checked {
         scs.push(Sc {
             name: v["name"].as_str().unwrap_or_default().to_string(),
             tier: v["tier"].as_str().unwrap_or_default().to_string(),
-            kind: v["kind"].as_str().map(str::to_string).or_else(|| k.map(|k| k.kind.clone())).unwrap_or_default(),
+            kind: v[key::KIND].as_str().map(str::to_string).or_else(|| k.map(|k| k.kind.clone())).unwrap_or_default(),
             cable: k.map(|k| k.cable.clone()).unwrap_or_default(),
             id,
             study: Some(v),
@@ -847,7 +848,7 @@ pub(crate) fn check(cx: &Ctx, on: On) -> Checked {
                         let kind = Some(text(&ps, super::valueeng::VE_ATOM))
                             .filter(|k| !k.is_empty())
                             .unwrap_or_else(|| text(&ps, super::mepatoms::ATOM_KEY));
-                        let level = Some(text(&ps, "level")).filter(|l| !l.is_empty()).or_else(|| super::bspec::made_level(e)).unwrap_or_default();
+                        let level = Some(text(&ps, key::LEVEL)).filter(|l| !l.is_empty()).or_else(|| super::bspec::made_level(e)).unwrap_or_default();
                         let samples = if kind == "cable" { mesh_samples(e, SAMPLE_FT * places.upf) } else { Vec::new() };
                         Some(Piece { handle: e.handle, kind, level, of: text(&ps, "of"), at, z_min, samples })
                     })
@@ -869,10 +870,10 @@ pub(crate) fn check(cx: &Ctx, on: On) -> Checked {
                 rule,
                 verdict,
                 json!({
-                    "id": id, "rule": rule, "handle": lead.map(|h| h.hex()), "kind": "scenario", "scenario": sc.id, "tier": sc.tier,
+                    "id": id, "rule": rule, "handle": lead.map(|h| h.hex()), key::KIND: "scenario", "scenario": sc.id, "tier": sc.tier,
                     "verdict": verdict, "issue": issue, "expected": expected, "found": found, "measured": measured, "evidence": [],
-                    "confidence": if verdict == "unsure" { 0.5 } else { 1.0 },
-                    "severity": r.rule.severity, "area": at_place.0.map(|a| a.id.clone()), "level": level,
+                    key::CONFIDENCE: if verdict == "unsure" { 0.5 } else { 1.0 },
+                    "severity": r.rule.severity, "area": at_place.0.map(|a| a.id.clone()), key::LEVEL: level,
                     "at": pt([r2(at_place.1[0]), r2(at_place.1[1])]), "source": "prescreen",
                 }),
             ));
@@ -1220,7 +1221,7 @@ pub(crate) fn check(cx: &Ctx, on: On) -> Checked {
                             for ((kind, unit), q) in &said {
                                 let m = model.get(&(kind.clone(), unit.clone())).copied().unwrap_or(0.0);
                                 let ok = close(*q, m, pct, ABS_QTY);
-                                qty_rows.push(json!({"side": side, "kind": kind, "unit": unit, "study": r1(*q), "model": r1(m), "ok": ok}));
+                                qty_rows.push(json!({"side": side, key::KIND: kind, "unit": unit, "study": r1(*q), "model": r1(m), "ok": ok}));
                                 if !ok {
                                     fails.push(format!(
                                         "{} {kind}: the study counts {:.1} {unit}, the model's pieces {:.1}",
@@ -1232,7 +1233,7 @@ pub(crate) fn check(cx: &Ctx, on: On) -> Checked {
                             }
                             for ((kind, unit), m) in model.iter().filter(|(k, _)| !said.contains_key(*k)) {
                                 if *m > ABS_QTY {
-                                    qty_rows.push(json!({"side": side, "kind": kind, "unit": unit, "study": 0.0, "model": r1(*m), "ok": false}));
+                                    qty_rows.push(json!({"side": side, key::KIND: kind, "unit": unit, "study": 0.0, "model": r1(*m), "ok": false}));
                                     fails.push(format!("{} {kind}: {:.1} {unit} in the model, none in the study", side.replace('_', " "), m));
                                 }
                             }

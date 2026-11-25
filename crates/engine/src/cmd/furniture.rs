@@ -18,6 +18,7 @@
 //! elements are their own trades, cabinets and furniture (the BIM view's switches, the takeoff's
 //! lines, the AR export's groups), never the electrical or mechanical work.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
@@ -1095,10 +1096,10 @@ fn add_piece(d: &mut Drawing, sp: &BuildingSpec, upf: f64, rooms: &[RoomRef], p:
     // Its properties, each with its source.
     let mut store = Props::default();
     let drawn = p.read_from.clone();
-    store.set("kind", Prop::new(p.kind.clone(), drawn.clone()));
+    store.set(key::KIND, Prop::new(p.kind.clone(), drawn.clone()));
     store.set("type", Prop::new(ty, drawn.clone()));
     if !p.tag.is_empty() {
-        store.set("type_mark", Prop::new(p.tag.clone(), drawn.clone()));
+        store.set(key::TYPE_MARK, Prop::new(p.tag.clone(), drawn.clone()));
     }
     store.set("width", Prop::new(w_in, drawn.clone()).with_unit("in"));
     store.set("depth", Prop::new(d_in, drawn.clone()).with_unit("in"));
@@ -1111,7 +1112,7 @@ fn add_piece(d: &mut Drawing, sp: &BuildingSpec, upf: f64, rooms: &[RoomRef], p:
     if p.bottom_in > 0.0 {
         let mut b = Prop::new(round2(p.bottom_in), p.height_source.clone()).with_unit("in");
         b.note = Some("its bottom above the floor".into());
-        store.set("mount_height", b);
+        store.set(key::MOUNT_HEIGHT, b);
     }
     let mut g = Prop::new(p.generic_height, Source::computed());
     g.note = Some("true: its height is a generic size from the rules data (furniture.json), not the documents'".into());
@@ -1123,9 +1124,9 @@ fn add_piece(d: &mut Drawing, sp: &BuildingSpec, upf: f64, rooms: &[RoomRef], p:
         store.set("spec_section", Prop::new(sec.clone(), Source::from_doc(SourceKind::Schedule, casework_reader::SCHEDULE_TITLE)));
     }
     if let Some(rm) = room.filter(|r| !r.label.is_empty()) {
-        store.set("room", Prop::new(rm.label.clone(), Source::computed()));
+        store.set(key::ROOM, Prop::new(rm.label.clone(), Source::computed()));
     }
-    store.set("level", Prop::new(p.level.clone(), Source::computed()));
+    store.set(key::LEVEL, Prop::new(p.level.clone(), Source::computed()));
     let xdata = props::write(&x, &store);
     let layer = if p.part == CASEWORK_PART { CASEWORK_LAYER } else { FURNITURE_LAYER };
     d.add(&Space::Model, Common { layer: layer.into(), xdata: xdata.into(), ..Common::default() }, EntityKind::Mesh(m)).is_ok()
@@ -1322,11 +1323,11 @@ pub(crate) fn hand_object_element(d: &mut Drawing, sp: Option<&BuildingSpec>, o:
     }
     let given = if source.is_empty() { Source::user() } else { Source::from_doc(SourceKind::Submittal, source) };
     let mut store = Props::default();
-    store.set("kind", Prop::new(o.kind.to_string(), given.clone()));
+    store.set(key::KIND, Prop::new(o.kind.to_string(), given.clone()));
     store.set("type", Prop::new(ty, given.clone()));
     if !o.tag.is_empty() {
         store.set("tag", Prop::new(o.tag.to_string(), given.clone()));
-        store.set("type_mark", Prop::new(o.tag.to_string(), given.clone()));
+        store.set(key::TYPE_MARK, Prop::new(o.tag.to_string(), given.clone()));
     }
     store.set("width", Prop::new(w_in, given.clone()).with_unit("in"));
     store.set("depth", Prop::new(d_in, given.clone()).with_unit("in"));
@@ -1334,7 +1335,7 @@ pub(crate) fn hand_object_element(d: &mut Drawing, sp: Option<&BuildingSpec>, o:
     if let Some(f) = floor {
         let mut b = Prop::new(round2((o.min[2] - f) / inch), given.clone()).with_unit("in");
         b.note = Some("its bottom above the floor".into());
-        store.set("mount_height", b);
+        store.set(key::MOUNT_HEIGHT, b);
         let mut top = Prop::new(round2((o.max[2] - f) / inch), given.clone()).with_unit("in");
         top.note = Some("its top above the floor".into());
         store.set("top_height", top);
@@ -1346,7 +1347,7 @@ pub(crate) fn hand_object_element(d: &mut Drawing, sp: Option<&BuildingSpec>, o:
     by.note = Some("placed by hand (bim.layout.object)".into());
     store.set("placed_by", by);
     if !level.is_empty() {
-        store.set("level", Prop::new(level, Source::computed()));
+        store.set(key::LEVEL, Prop::new(level, Source::computed()));
     }
     // What was set on it since it was placed outranks what it was placed with.
     for (k, p) in props::read(old).iter() {
@@ -1402,7 +1403,7 @@ pub(crate) fn promote_layout_objects(d: &mut Drawing) -> usize {
     let mut done = Vec::with_capacity(found.len());
     for (h, kind, tag, source, min, max) in &found {
         let Some(old) = d.model.get(*h).map(|e| e.common.xdata.to_vec()) else { continue };
-        let level = props::read(&old).get("level").map(Prop::text).unwrap_or_default();
+        let level = props::read(&old).get(key::LEVEL).map(Prop::text).unwrap_or_default();
         let o = HandObject { kind, tag, level: &level, source, min: *min, max: *max };
         let (layer, x) = hand_object_element(d, sp.as_deref(), &o, &old);
         let ok = d

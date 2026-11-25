@@ -21,6 +21,7 @@
 //! against what was placed. Nothing here names a job: the words are rule data
 //! (`wordrules.json` `fire_alarm.*`, `devices.legend_kind`).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::{Drawing, EntityKind};
@@ -291,7 +292,7 @@ pub(crate) fn legend_of(d: &Drawing, texts: &[TextItem]) -> Option<LegendTable> 
     let backbox = texts.iter().filter(on_row).find(|t| t.value.trim().to_ascii_uppercase().starts_with("BACKBOX"));
     // The columns by their headers' middles: each cell's text goes to the nearest.
     let mut cols: Vec<(&str, f64)> = vec![("qty", text_centre(qty).x), ("desc", text_centre(desc).x)];
-    for (name, t) in [("symbol", symbol), ("model", model), ("mounting", mounting), ("backbox", backbox)] {
+    for (name, t) in [("symbol", symbol), ("model", model), (key::MOUNTING, mounting), ("backbox", backbox)] {
         if let Some(t) = t {
             cols.push((name, text_centre(t).x));
         }
@@ -375,7 +376,7 @@ pub(crate) fn legend_of(d: &Drawing, texts: &[TextItem]) -> Option<LegendTable> 
             qty: q.split_whitespace().rev().find_map(|w| w.parse().ok()),
             description: cell("desc"),
             model: cell("model"),
-            mounting: cell("mounting"),
+            mounting: cell(key::MOUNTING),
             weatherproof,
             letters,
         });
@@ -1072,13 +1073,13 @@ fn shop_json(shop: &FaShop) -> Value {
         "file": shop.doc,
         "legend_page": shop.legend_page,
         "legend": shop.legend.iter().map(|r| json!({
-            "qty": r.qty, "description": r.description, "model": r.model, "mounting": r.mounting,
-            "kind": r.appliance(), "mount": r.mount(), "weatherproof": r.outdoor(),
+            "qty": r.qty, "description": r.description, "model": r.model, key::MOUNTING: r.mounting,
+            key::KIND: r.appliance(), "mount": r.mount(), "weatherproof": r.outdoor(),
         })).collect::<Vec<_>>(),
         "plans": shop.plans.iter().map(|p| json!({
-            "page": p.page, "title": p.title, "level": p.level, "rooms": p.rooms.len(),
+            "page": p.page, "title": p.title, key::LEVEL: p.level, "rooms": p.rooms.len(),
             "appliances": p.appliances.iter().map(|a| json!({
-                "address": a.address, "circuit": a.circuit, "candela": a.candela, "at": [a.at.x, a.at.y],
+                "address": a.address, key::CIRCUIT: a.circuit, "candela": a.candela, "at": [a.at.x, a.at.y],
                 "weatherproof": a.weatherproof, "row": a.row.and_then(|r| shop.legend.get(r)).map(|r| r.description.clone()), "row_basis": a.row_basis,
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),

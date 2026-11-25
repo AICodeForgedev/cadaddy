@@ -1,6 +1,7 @@
 //! Walls and rooms: rooms traced, numbered and named, building shells, storeys and wall types.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// The imported plan sheets of a discipline (`A`, `E`…): their numbers.
 pub(super) fn plan_sheets(job: &GuidedJob, discipline: &str) -> Vec<String> {
@@ -87,7 +88,7 @@ pub(super) fn tags_with_no_room(job: &mut GuidedJob, rooms: &[Value]) {
             sheet: first.and_then(|r| r.get("sheet").and_then(Value::as_str)).map(str::to_string),
             at: first.and_then(|r| r.get("at")).and_then(|a| Some([a.get(0)?.as_f64()?, a.get(1)?.as_f64()?])),
             values: Some(json!({"tags": none.iter().take(MAX_QUESTIONS_PER_STAGE).map(|r| json!({
-                "number": r.get("number"), "name": r.get("name"), "sheet": r.get("sheet"), "at": r.get("at"), "level": r.get("level"),
+                "number": r.get("number"), "name": r.get("name"), "sheet": r.get("sheet"), "at": r.get("at"), key::LEVEL: r.get(key::LEVEL),
             })).collect::<Vec<_>>()})),
             handles: Vec::new(),
             tiled_crops: None,
@@ -184,7 +185,7 @@ pub(super) fn run_rooms(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             } else {
                 return None;
             };
-            Some(json!({"sheet": r.number, "level": r.level, "discipline": r.discipline, "why": why}))
+            Some(json!({"sheet": r.number, key::LEVEL: r.level, "discipline": r.discipline, "why": why}))
         })
         .take(MAX_QUESTIONS_PER_STAGE)
         .collect();
@@ -263,7 +264,7 @@ pub(super) fn run_rooms(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 // numbered a first-floor room).
                 let mut r = r.clone();
                 if let Some(o) = r.as_object_mut() {
-                    o.insert("level".into(), json!(sheet.level));
+                    o.insert(key::LEVEL.into(), json!(sheet.level));
                     o.insert("sheet".into(), json!(sheet.number));
                 }
                 Some(r)
@@ -291,7 +292,7 @@ pub(super) fn run_rooms(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             let Some(region) = at.and_then(|at| job.level_at(at)) else { continue };
             if let Some(o) = room.as_object_mut() {
                 if !region.level.is_empty() {
-                    o.insert("level".into(), json!(region.level));
+                    o.insert(key::LEVEL.into(), json!(region.level));
                 }
                 o.insert("sheet".into(), json!(region.number));
             }
@@ -364,7 +365,7 @@ pub(super) fn run_rooms(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     {
         let mut by: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
         for r in rooms.into_iter().flatten() {
-            let e = by.entry(r.get("level").and_then(Value::as_str).unwrap_or("?").to_string()).or_default();
+            let e = by.entry(r.get(key::LEVEL).and_then(Value::as_str).unwrap_or("?").to_string()).or_default();
             e.0 += 1;
             if r.get("number").and_then(Value::as_str).is_some_and(|n| !n.trim().is_empty()) {
                 e.1 += 1;
@@ -491,7 +492,7 @@ pub(super) fn run_rooms(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                     crop_png_path: None,
                     sheet: None,
                     at: None,
-                    values: Some(json!({"room": name, "number": number, "area_sqft": area})),
+                    values: Some(json!({key::ROOM: name, "number": number, "area_sqft": area})),
                     handles: Vec::new(),
                     tiled_crops: None,
                     leftovers: Vec::new(),
@@ -610,7 +611,7 @@ pub(super) fn rooms_on_other_plans(s: &mut Session, job: &GuidedJob, rooms_resul
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|r| r.get("level").and_then(Value::as_str))
+        .filter_map(|r| r.get(key::LEVEL).and_then(Value::as_str))
         .map(key)
         .collect();
     let roof = roof_plan_test(job);
@@ -678,7 +679,7 @@ pub(super) fn rooms_on_other_plans(s: &mut Session, job: &GuidedJob, rooms_resul
             let Some(region) = at.and_then(|at| job.level_at(at)) else { continue };
             let (level, sheet) = (region.level.clone(), region.number.clone());
             if let Some(o) = room.as_object_mut() {
-                o.insert("level".into(), json!(level));
+                o.insert(key::LEVEL.into(), json!(level));
                 o.insert("sheet".into(), json!(sheet));
             }
         }
@@ -689,7 +690,7 @@ pub(super) fn rooms_on_other_plans(s: &mut Session, job: &GuidedJob, rooms_resul
     let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
     let found: Vec<Value> = list
         .drain(..)
-        .filter(|r| !finish_tag(r) && !named.contains(&key(&text(r, "level"))) && !text(r, "level").is_empty())
+        .filter(|r| !finish_tag(r) && !named.contains(&key(&text(r, key::LEVEL))) && !text(r, key::LEVEL).is_empty())
         .filter(|r| !text(r, "name").is_empty() || !text(r, "number").is_empty())
         .map(|mut r| {
             let inside = room_middle(&r);
@@ -708,7 +709,7 @@ pub(super) fn rooms_on_other_plans(s: &mut Session, job: &GuidedJob, rooms_resul
             r
         })
         .collect();
-    let n = found.iter().filter(|r| seen.insert((key(&text(r, "level")), text(r, "number"), text(r, "name")))).count();
+    let n = found.iter().filter(|r| seen.insert((key(&text(r, key::LEVEL)), text(r, "number"), text(r, "name")))).count();
     if let Some(list) = rooms_result.get_mut("rooms").and_then(Value::as_array_mut) {
         list.extend(found);
     }
@@ -883,7 +884,7 @@ pub(crate) fn unit_panel_check(
     let unit_rooms: BTreeSet<&str> = units.iter().map(|(r, _, _)| r.as_str()).collect();
     // The unit panels: those a typical-room plan put in a room (its own load center).
     let mut panelled: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for g in gear.iter().filter(|g| g.kind.eq_ignore_ascii_case("panel")) {
+    for g in gear.iter().filter(|g| g.kind.eq_ignore_ascii_case(key::PANEL)) {
         let Some(room) = g.properties.get("ROOM") else { continue };
         if panel_rooms.get(room).is_some_and(|(_, _, typical)| *typical) {
             panelled.entry(room.clone()).or_default().push(g.tag.clone());
@@ -898,10 +899,13 @@ pub(crate) fn unit_panel_check(
     let missing: Vec<Value> = units
         .iter()
         .filter(|(room, _, _)| !panelled.contains_key(room))
-        .map(|(room, level, name)| json!({"room": room, "level": level, "name": name}))
+        .map(|(room, level, name)| json!({key::ROOM: room, key::LEVEL: level, "name": name}))
         .collect();
-    let stray: Vec<Value> =
-        panelled.iter().filter(|(room, _)| !unit_rooms.contains(room.as_str())).map(|(room, tags)| json!({"room": room, "panels": tags})).collect();
+    let stray: Vec<Value> = panelled
+        .iter()
+        .filter(|(room, _)| !unit_rooms.contains(room.as_str()))
+        .map(|(room, tags)| json!({key::ROOM: room, "panels": tags}))
+        .collect();
     let keys = job
         .stage(StageName::Rooms)
         .and_then(|st| st.result.as_ref())
@@ -931,7 +935,7 @@ pub(super) fn unit_panel_findings(job: &mut GuidedJob, check: &Value) {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(|v| v.get("room").and_then(Value::as_str))
+            .filter_map(|v| v.get(key::ROOM).and_then(Value::as_str))
             .take(20)
             .collect::<Vec<_>>()
             .join(", ")
@@ -998,7 +1002,7 @@ pub(super) fn keys_gate(stated: &[(u32, String, String)], rooms: &[Value]) -> Op
     let mut numbers: BTreeSet<(String, String)> = BTreeSet::new();
     for r in &guest {
         if let Some(n) = r.get("number").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) {
-            numbers.insert((r.get("level").and_then(Value::as_str).unwrap_or("").to_string(), n.to_string()));
+            numbers.insert((r.get(key::LEVEL).and_then(Value::as_str).unwrap_or("").to_string(), n.to_string()));
         }
     }
     let numbered = numbers.len();
@@ -1121,7 +1125,7 @@ pub(super) fn one_room_per_number(job: &GuidedJob, rooms_result: &mut Value) -> 
     // The reading kept for each (level, number): its index in the list.
     let mut best: BTreeMap<(String, String), usize> = BTreeMap::new();
     for (i, r) in list.iter().enumerate() {
-        let (level, number) = (text(r, "level"), text(r, "number"));
+        let (level, number) = (text(r, key::LEVEL), text(r, "number"));
         if level.is_empty() || number.is_empty() {
             continue;
         }
@@ -1136,7 +1140,7 @@ pub(super) fn one_room_per_number(job: &GuidedJob, rooms_result: &mut Value) -> 
     let mut i = 0;
     list.retain(|r| {
         let keep = {
-            let (level, number) = (text(r, "level"), text(r, "number"));
+            let (level, number) = (text(r, key::LEVEL), text(r, "number"));
             level.is_empty() || number.is_empty() || best.get(&(level, number)) == Some(&i)
         };
         i += 1;
@@ -1177,7 +1181,7 @@ pub(super) fn anchor_other_trade_rooms(
             // (Read on another plan of its level: the middle of its room there, when known.)
             let at = r.get("inside").filter(|_| n.is_empty()).or_else(|| r.get("at"))?;
             let at = [at.get(0)?.as_f64()?, at.get(1)?.as_f64()?];
-            Some((n, name, at, r.get("level").and_then(Value::as_str).unwrap_or("").to_string()))
+            Some((n, name, at, r.get(key::LEVEL).and_then(Value::as_str).unwrap_or("").to_string()))
         })
         .collect();
     let mut anchored = 0;
@@ -1229,7 +1233,7 @@ pub(super) fn number_rooms_from_other_trades(
         .filter_map(|r| {
             let n = r.get("number").and_then(Value::as_str)?.trim().to_string();
             let at = [r.get("at")?.get(0)?.as_f64()?, r.get("at")?.get(1)?.as_f64()?];
-            Some((n, at, r.get("level").and_then(Value::as_str).unwrap_or("").to_string()))
+            Some((n, at, r.get(key::LEVEL).and_then(Value::as_str).unwrap_or("").to_string()))
         })
         .collect();
     let Ok((sp, true)) = super::bspec::current(s, "bim_build") else { return Ok((0, missed)) };
@@ -1371,10 +1375,10 @@ pub(super) fn name_rooms_from_other_trades(
     let listed: Vec<&Value> = out.get("rooms").and_then(Value::as_array).into_iter().flatten().collect();
     let line = |v: &Value| {
         let f = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-        let room = match (f("room"), v.get("number").and_then(Value::as_str)) {
-            (r, _) if !r.is_empty() => format!("{} room {r}", f("level")),
+        let room = match (f(key::ROOM), v.get("number").and_then(Value::as_str)) {
+            (r, _) if !r.is_empty() => format!("{} room {r}", f(key::LEVEL)),
             (_, Some(num)) => format!("room {num}"),
-            _ => f("level"),
+            _ => f(key::LEVEL),
         };
         let why = f("why");
         format!("{room}: {} names it {}{}", f("source"), f("name"), if why.is_empty() { String::new() } else { format!(" ({why})") })
@@ -1633,7 +1637,7 @@ pub(super) fn job_rooms(job: &GuidedJob) -> Vec<JobRoom> {
         .filter(|r| r.get("other_trade").and_then(Value::as_bool) != Some(true))
         .filter_map(|r| {
             let name = r.get("name").and_then(Value::as_str)?.trim().to_string();
-            let level = r.get("level").and_then(Value::as_str).unwrap_or("").to_string();
+            let level = r.get(key::LEVEL).and_then(Value::as_str).unwrap_or("").to_string();
             let outline: Vec<cadaddy_geom::Vec2> = r
                 .get("outline")?
                 .as_array()?
@@ -2094,7 +2098,7 @@ pub(super) fn typical_wall_tags(
         .filter(|r| r.get("other_trade").and_then(Value::as_bool) != Some(true))
         .filter_map(|r| {
             let name = r.get("name").and_then(Value::as_str)?.trim().to_string();
-            let level = r.get("level").and_then(Value::as_str).unwrap_or("").to_string();
+            let level = r.get(key::LEVEL).and_then(Value::as_str).unwrap_or("").to_string();
             let outline: Vec<cadaddy_geom::Vec2> = r
                 .get("outline")?
                 .as_array()?
@@ -2370,7 +2374,7 @@ pub(super) fn building_shells(
         .into_iter()
         .flatten()
         .filter(|r| r.get("other_trade").and_then(Value::as_bool) != Some(true))
-        .filter_map(|r| Some((key(r.get("level")?.as_str()?), [r.get("at")?.get(0)?.as_f64()?, r.get("at")?.get(1)?.as_f64()?])))
+        .filter_map(|r| Some((key(r.get(key::LEVEL)?.as_str()?), [r.get("at")?.get(0)?.as_f64()?, r.get("at")?.get(1)?.as_f64()?])))
         .collect();
     let storeys = super::wallgen::shells(d, sp);
     let mut untrusted = Vec::new();
@@ -2434,7 +2438,7 @@ pub(super) fn tags_read_vs_built(s: &Session, job: &GuidedJob) -> BTreeMap<Strin
     let read = job.stage(StageName::Rooms).and_then(|st| st.result.as_ref()).and_then(|r| r.get("rooms")).and_then(Value::as_array);
     for r in read.into_iter().flatten().filter(|r| r.get("other_trade").and_then(Value::as_bool) != Some(true)) {
         let Some(number) = r.get("number").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else { continue };
-        let level = r.get("level").and_then(Value::as_str).unwrap_or("?").to_string();
+        let level = r.get(key::LEVEL).and_then(Value::as_str).unwrap_or("?").to_string();
         let spec_level = sp.as_ref().and_then(|sp| sp.level(&level)).map_or_else(|| level.clone(), |l| l.name.clone());
         let built = model
             .iter()
@@ -2504,7 +2508,7 @@ pub(super) fn build_kept_rooms(
     let traced: Vec<(String, String, Vec<cadaddy_geom::Vec2>, String)> = kept
         .iter()
         .filter_map(|r| {
-            let level = sp.level(&text(r, "level"))?.name.clone();
+            let level = sp.level(&text(r, key::LEVEL))?.name.clone();
             let number = Some(text(r, "number")).filter(|n| !n.is_empty())?;
             let outline: Vec<cadaddy_geom::Vec2> = r.get("outline").and_then(Value::as_array).into_iter().flatten().filter_map(pt).collect();
             (outline.len() >= 3).then(|| (level, number, outline, text(r, "sheet")))
@@ -2517,7 +2521,7 @@ pub(super) fn build_kept_rooms(
             // A room tag no outline traced round on the plan (Q6899): the build traced it on its
             // storey's floor from where the tag is; one no room element of its level has is
             // reported (nothing to build it from).
-            let (number, level) = (text(r, "number"), text(r, "level"));
+            let (number, level) = (text(r, "number"), text(r, key::LEVEL));
             let in_model = || {
                 let spec_level = sp.level(&level).map(|l| l.name.clone()).unwrap_or_default();
                 model
@@ -2526,15 +2530,15 @@ pub(super) fn build_kept_rooms(
             };
             if untraced_tag(r) && !number.is_empty() && !in_model() {
                 not_built.push(json!({
-                    "name": text(r, "name"), "number": number, "level": level, "sheet": text(r, "sheet"),
+                    "name": text(r, "name"), "number": number, key::LEVEL: level, "sheet": text(r, "sheet"),
                     "why": "its tag closes no room: no closed outline round it on the plan, and no floor on its storey's walls (a space narrower than a door's width, on a wall, or outside the shell)",
                 }));
             }
             continue;
         }
-        let (name, number, level, sheet) = (text(r, "name"), text(r, "number"), text(r, "level"), text(r, "sheet"));
+        let (name, number, level, sheet) = (text(r, "name"), text(r, "number"), text(r, key::LEVEL), text(r, "sheet"));
         let at = r.get("at").and_then(pt).unwrap_or_else(|| bounds(&outline).center());
-        let mut report = |why: String| not_built.push(json!({"name": name, "number": number, "level": level, "sheet": sheet, "why": why}));
+        let mut report = |why: String| not_built.push(json!({"name": name, "number": number, key::LEVEL: level, "sheet": sheet, "why": why}));
         if level.is_empty() {
             report("its plan has no level".into());
             continue;
@@ -3594,7 +3598,7 @@ pub(super) fn rooms_from_model(s: &mut Session, job: &mut GuidedJob) -> Option<V
     let text = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").trim().to_ascii_uppercase();
     let mut by_level: BTreeMap<String, usize> = BTreeMap::new();
     for r in &model {
-        *by_level.entry(r.get("level").and_then(Value::as_str).unwrap_or("").to_string()).or_default() += 1;
+        *by_level.entry(r.get(key::LEVEL).and_then(Value::as_str).unwrap_or("").to_string()).or_default() += 1;
     }
     let mut read: Vec<Value> = job
         .stage(StageName::Rooms)
@@ -3607,7 +3611,8 @@ pub(super) fn rooms_from_model(s: &mut Session, job: &mut GuidedJob) -> Option<V
     read.retain(|r| r.get("from_model").and_then(Value::as_bool) != Some(true));
     let read_count = read.len();
     let numbers: BTreeSet<String> = read.iter().map(|r| text(r, "number")).filter(|n| !n.is_empty()).collect();
-    let mut names: BTreeSet<(String, String)> = read.iter().map(|r| (level_name(&text(r, "level")).to_ascii_uppercase(), text(r, "name"))).collect();
+    let mut names: BTreeSet<(String, String)> =
+        read.iter().map(|r| (level_name(&text(r, key::LEVEL)).to_ascii_uppercase(), text(r, "name"))).collect();
     let added: Vec<Value> = model
         .into_iter()
         .filter_map(|mut m| {
@@ -3620,7 +3625,7 @@ pub(super) fn rooms_from_model(s: &mut Session, job: &mut GuidedJob) -> Option<V
                 && !name.trim().eq_ignore_ascii_case("ROOM")
                 && !finish_tag(&m)
                 && !bare_short;
-            let new = (number.is_empty() || !numbers.contains(&number)) && names.insert((text(&m, "level"), name.trim().to_ascii_uppercase()));
+            let new = (number.is_empty() || !numbers.contains(&number)) && names.insert((text(&m, key::LEVEL), name.trim().to_ascii_uppercase()));
             if let Some(o) = m.as_object_mut() {
                 o.insert("from_model".into(), json!(true));
             }

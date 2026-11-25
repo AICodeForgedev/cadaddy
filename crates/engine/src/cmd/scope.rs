@@ -23,6 +23,7 @@
 //! legends and lists who does what; `bim.bom` keeps only our material in its lines and lists
 //! the rest in `by_others`.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::projrules::{RuleDomain, RuleValue, SourceTier};
@@ -1498,7 +1499,7 @@ pub(crate) fn answer(d: &mut cadaddy_doc::Drawing, class: &str, answer: &Value, 
 
 /// An element tag's class (if another trade may own it) and its fire alarm kind.
 pub(crate) fn tag_class<'a>(r: &'a Rules, t: &cadaddy_walk3d::tags::ElementTag) -> Option<&'a Class> {
-    let what = t.fields.get("device_type").map_or("", |f| f.value.as_str());
+    let what = t.fields.get(key::DEVICE_TYPE).map_or("", |f| f.value.as_str());
     r.class_of(&t.kind, what)
 }
 
@@ -1563,7 +1564,7 @@ pub(crate) fn fa_kinds(d: &cadaddy_doc::Drawing, sp: &mut cadaddy_walk3d::Buildi
         let own = format!(
             "{} {} {}",
             t.fields.get("fixture").map_or("", |f| f.value.as_str()),
-            t.fields.get("kind_source").map_or("", |f| f.value.as_str()),
+            t.fields.get(key::KIND_SOURCE).map_or("", |f| f.value.as_str()),
             t.kind.replace('_', " ")
         );
         let mut cands: Vec<(String, String)> =

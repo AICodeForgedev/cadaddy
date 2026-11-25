@@ -1,6 +1,7 @@
 //! Devices and marks: the device census, symbols, marks and their placement.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// An unlisted tag printed by several symbols: a question with a crop.
 #[derive(Clone, Debug, Default)]
@@ -1537,7 +1538,7 @@ pub(super) fn device_census(
                         leg,
                         label_at: Some([t.at.x, t.at.y]),
                         spot: format!("{how}: its type mark {} on {sheet} (no circuit label under it)", t.value.trim()),
-                        notes: if sure { Vec::new() } else { vec![("confidence".to_string(), "unsure".to_string())] },
+                        notes: if sure { Vec::new() } else { vec![(key::CONFIDENCE.to_string(), "unsure".to_string())] },
                         ..super::readers::ReadDevice::default()
                     };
                     if sure {
@@ -2985,7 +2986,7 @@ pub(super) fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value>
     // MUST 9: Completeness checkpoints per device class.
     let device_classes = [
         ("duplex_receptacle", "duplex receptacles"),
-        ("gfci", "GFCI receptacles"),
+        (key::GFCI, "GFCI receptacles"),
         ("ef", "exhaust fans"),
         ("light", "light fixtures"),
         ("switch", "switches"),
@@ -3132,7 +3133,7 @@ pub(super) fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value>
                     }),
                     default: Some("skip".into()),
                     answer_schema: Some(
-                        json!({"type": "object", "properties": {"device_type": {"type": "string"}, "symbol_name": {"type": "string"}}}),
+                        json!({"type": "object", "properties": {key::DEVICE_TYPE: {"type": "string"}, "symbol_name": {"type": "string"}}}),
                     ),
                     answer: None,
                     answered_by: None,
@@ -3599,7 +3600,7 @@ pub(super) fn answered_symbols(job: &GuidedJob) -> Vec<super::symtable::Entry> {
         .filter_map(|r| {
             let sig = r.key.strip_prefix(SYMBOL_RULE)?;
             let v: Value = serde_json::from_str(&r.value).ok()?;
-            let kind = v.get("kind").and_then(Value::as_str)?.trim().to_string();
+            let kind = v.get(key::KIND).and_then(Value::as_str)?.trim().to_string();
             let strokes: Vec<super::symtable::Stroke> = serde_json::from_value(v.get("strokes")?.clone()).ok()?;
             let num = |k: &str| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0);
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -4121,7 +4122,7 @@ pub(super) fn plan_symbols(
     for (i, (at, name, mark)) in onto_drawing {
         if let Some(dv) = job.devices.get_mut(i) {
             dv.at = at;
-            dv.notes.retain(|(k, v)| !(k == "confidence" && v == "unsure"));
+            dv.notes.retain(|(k, v)| !(k == key::CONFIDENCE && v == "unsure"));
             dv.spot = format!("at the {name} drawing the symbol table found on {} typed by its mark {mark} printed by it", dv.sheet);
         }
     }
@@ -4191,7 +4192,7 @@ pub(super) fn plan_symbols(
                 leftovers: Vec::new(),
             }),
             default: Some("skip".into()),
-            answer_schema: Some(json!({"type": "object", "properties": {"kind": {"type": "string"}, "name": {"type": "string"}}})),
+            answer_schema: Some(json!({"type": "object", "properties": {key::KIND: {"type": "string"}, "name": {"type": "string"}}})),
             answer: None,
             answered_by: None,
             answered_at: None,
@@ -4244,7 +4245,7 @@ pub(super) fn learn_symbol_answer(job: &mut GuidedJob, q: &Question) {
     let (kind, name) = match answer {
         Value::String(t) => (t.trim().to_string(), String::new()),
         Value::Object(o) => (
-            o.get("kind").and_then(Value::as_str).unwrap_or("").trim().to_string(),
+            o.get(key::KIND).and_then(Value::as_str).unwrap_or("").trim().to_string(),
             o.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string(),
         ),
         _ => return,
@@ -4257,7 +4258,7 @@ pub(super) fn learn_symbol_answer(job: &mut GuidedJob, q: &Question) {
     let Some(v) = q.evidence.as_ref().and_then(|e| e.values.as_ref()) else { return };
     let Some(sig) = v.get("signature").and_then(Value::as_str) else { return };
     let rule = json!({
-        "kind": kind,
+        key::KIND: kind,
         "name": name,
         "strokes": v.get("strokes").cloned().unwrap_or(Value::Null),
         "text_h": v.get("text_h").cloned().unwrap_or(Value::Null),
@@ -4480,7 +4481,7 @@ pub(super) fn keynote_exclusions(
                     break;
                 }
                 if let Some(w) = &x.limited_by {
-                    out.notes.push(json!({"keynote": cite, "forbids": x.say, "limited_by": w}));
+                    out.notes.push(json!({key::KEYNOTE: cite, "forbids": x.say, "limited_by": w}));
                     out.limited.push(format!("{cite} (`{}` limited by `{w}`)", x.phrase));
                     continue;
                 }
@@ -4513,7 +4514,7 @@ pub(super) fn keynote_exclusions(
                     (named, "the rooms its words name")
                 };
                 let names: Vec<String> = area.iter().filter_map(|i| rooms.get(*i)).map(|r| format!("{} {} ({})", r.0, r.3, r.1)).collect();
-                out.notes.push(json!({"keynote": cite, "forbids": x.say, "phrase": x.phrase, "rooms": names, "rooms_by": by, "levels": levels}));
+                out.notes.push(json!({key::KEYNOTE: cite, "forbids": x.say, "phrase": x.phrase, "rooms": names, "rooms_by": by, "levels": levels}));
                 if area.is_empty() {
                     out.no_area.push(cite.clone());
                     continue;
@@ -4725,7 +4726,7 @@ pub(super) fn scheduled_connections(
     let words = |kind: &str| -> &'static [&'static str] { cadaddy_mepfix::wordrules::group("equipment.typical_load_words", kind) };
     let mut out = Vec::new();
     for e in equipment.iter().take(MAX_STAMPED) {
-        let Some(room) = e.properties.get("room").filter(|r| !r.is_empty()) else { continue };
+        let Some(room) = e.properties.get(key::ROOM).filter(|r| !r.is_empty()) else { continue };
         let Some(tag) = cadaddy_mepfix::wordrules::pairs("equipment.room_unit_tags").iter().find(|(_, kind)| *kind == e.kind).map(|(t, _)| *t) else {
             continue;
         };
@@ -5209,36 +5210,36 @@ pub(super) fn lighting_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Stri
         let mut store = props::read(&e.common.xdata);
         let text = |st: &props::Props, k: &str| st.get(k).filter(|p| p.has_value()).map(|p| p.text().trim().to_string()).unwrap_or_default();
         let mark = {
-            let m = text(&store, "type_mark");
+            let m = text(&store, key::TYPE_MARK);
             lt_type(if m.is_empty() { text(&store, "type") } else { m })
         };
         // An exit sign or emergency unit built by its own kind whose mark the fixture schedule
         // lists is one of the schedule's luminaires (Q6906): in the count, unswitched by its row,
         // never a scheduled type on no plan.
         let is_lum = is_lum || (way_out && !mark.is_empty() && types.iter().any(|t| t.tag == mark));
-        let circuit = text(&store, "circuit");
+        let circuit = text(&store, key::CIRCUIT);
         let number = circuit.rsplit_once(['-', '/', '.']).map_or(String::new(), |(_, n)| n.trim().to_string());
         let hex = e.handle.hex();
         let dv = Dev {
             h: hex.clone(),
-            room: text(&store, "room").to_ascii_uppercase(),
-            leg: text(&store, "switch_leg").to_ascii_lowercase(),
+            room: text(&store, key::ROOM).to_ascii_uppercase(),
+            leg: text(&store, key::SWITCH_LEG).to_ascii_lowercase(),
             mark: mark.clone(),
             kind: kind.clone(),
-            dimming: text(&store, "dimming"),
+            dimming: text(&store, key::DIMMING),
             product: format!(
                 "{} {} {} {} {}",
                 text(&store, "product"),
                 text(&store, "configuration"),
                 text(&store, "required_features"),
-                text(&store, "device_type"),
+                text(&store, key::DEVICE_TYPE),
                 text(&store, "catalog_number")
             )
             .to_ascii_uppercase(),
-            circuit: (text(&store, "panel").to_ascii_uppercase(), number),
+            circuit: (text(&store, key::PANEL).to_ascii_uppercase(), number),
             // Its level (a built device's is the level it was made on).
             level: level_key(&{
-                let l = text(&store, "level");
+                let l = text(&store, key::LEVEL);
                 if l.is_empty() { super::bspec::made_level(e).unwrap_or_default() } else { l }
             }),
             at: {
@@ -5675,7 +5676,7 @@ pub(super) fn gfci_places(v: &Value) -> Vec<String> {
         .flatten()
         .map(|c| {
             let g = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default();
-            format!("{}-{} {} ({})", g("panel"), g("circuit"), g("description"), g("rule"))
+            format!("{}-{} {} ({})", g(key::PANEL), g(key::CIRCUIT), g("description"), g("rule"))
         })
         .collect()
 }

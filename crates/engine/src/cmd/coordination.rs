@@ -11,6 +11,7 @@
 
 use cadaddy_doc::{Drawing, EntityKind};
 use cadaddy_geom::Vec3;
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::MepKind;
 use serde_json::{Value, json};
 
@@ -99,7 +100,7 @@ fn r6(v: f64) -> f64 {
 fn run_tree(s: &mut Session, p: &Value) -> Result<Value> {
     let (sp, _) = current(s, "coordination.tree")?;
     let d = s.doc()?;
-    let filter_level = p.get("level").and_then(Value::as_str);
+    let filter_level = p.get(key::LEVEL).and_then(Value::as_str);
     let search = p.get("search").and_then(Value::as_str).map(str::to_ascii_lowercase);
     let detail = p.get("detail").and_then(Value::as_bool).unwrap_or(false);
 
@@ -154,7 +155,7 @@ fn run_tree(s: &mut Session, p: &Value) -> Result<Value> {
             .iter()
             .map(|(name, handles)| {
                 let kind = sp.mep.systems.iter().find(|sy| sy.name == *name).map_or("unknown", |sy| kind_str(sy.kind));
-                let mut v = json!({ "name": name, "kind": kind, "count": handles.len() });
+                let mut v = json!({ "name": name, key::KIND: kind, "count": handles.len() });
                 if detail {
                     let hex: Vec<String> = handles.iter().take(5000).map(|h| h.hex()).collect();
                     v["handles"] = json!(hex);
@@ -186,7 +187,7 @@ fn run_tree(s: &mut Session, p: &Value) -> Result<Value> {
             let hits: Vec<Value> = matching_els
                 .iter()
                 .take(200)
-                .map(|e| json!({ "handle": e.0.hex(), "category": e.2, "system": e.3, "type": e.6, "tag": e.7 }))
+                .map(|e| json!({ "handle": e.0.hex(), "category": e.2, key::SYSTEM: e.3, "type": e.6, "tag": e.7 }))
                 .collect();
             levels.push(json!({
                 "name": level.name, "elevation_ft": level.elevation_ft,
@@ -217,12 +218,12 @@ fn run_tree(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn run_trades(s: &mut Session, p: &Value) -> Result<Value> {
     let (sp, _) = current(s, "coordination.trades")?;
-    let level_filter = p.get("level").and_then(Value::as_str);
+    let level_filter = p.get(key::LEVEL).and_then(Value::as_str);
 
     if let Some(sets) = p.get("set").and_then(Value::as_array) {
         let d = s.doc_mut()?;
         for item in sets.iter().take(100) {
-            let Some(system) = item.get("system").and_then(Value::as_str) else {
+            let Some(system) = item.get(key::SYSTEM).and_then(Value::as_str) else {
                 continue;
             };
             if let Some(vis) = item.get("visible").and_then(Value::as_bool) {
@@ -255,8 +256,8 @@ fn run_trades(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         trades.push(json!({
-            "system": sys.name,
-            "kind": kind_str(sys.kind),
+            key::SYSTEM: sys.name,
+            key::KIND: kind_str(sys.kind),
             "layer": layer_name,
             "visible": visible,
             "count": count,
@@ -420,8 +421,8 @@ fn run_measure3d(_s: &mut Session, p: &Value) -> Result<Value> {
 fn clearance_clash_id(c: &Value) -> String {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
-    let kind = c.get("kind").and_then(Value::as_str).unwrap_or("");
-    let level = c.get("level").and_then(Value::as_str).unwrap_or("");
+    let kind = c.get(key::KIND).and_then(Value::as_str).unwrap_or("");
+    let level = c.get(key::LEVEL).and_then(Value::as_str).unwrap_or("");
     let mut systems: Vec<&str> = c.get("systems").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
     systems.sort();
     let at = c
@@ -443,7 +444,7 @@ fn run_clashlist(s: &mut Session, p: &Value) -> Result<Value> {
     let group_by = p.get("group_by").and_then(Value::as_str).unwrap_or("pair");
     let group_by_clash = match group_by {
         "trade" => "pair",
-        "level" => "level",
+        key::LEVEL => key::LEVEL,
         _ => group_by,
     };
     let raw = s.execute("bim.clash", &json!({ "tolerance": p.get("tolerance_in"), "group_by": group_by_clash }))?;
@@ -600,12 +601,12 @@ fn run_inspect(s: &mut Session, p: &Value) -> Result<Value> {
         "handle": handle_str,
         "type": type_mark,
         "category": category,
-        "system": system,
-        "level": level,
+        key::SYSTEM: system,
+        key::LEVEL: level,
         "trade": trade,
         "source": source,
         "status": status,
-        "confidence": confidence,
+        key::CONFIDENCE: confidence,
         "sheet": sheet,
         "model_number": model_no,
         "spec": entity.common.layer.to_string(),
@@ -660,7 +661,7 @@ fn run_bcf(s: &mut Session, p: &Value) -> Result<Value> {
             let clash_id = clash.get("id").and_then(Value::as_str).unwrap_or_default();
             // Stable GUID: hash the clash id deterministically.
             let guid = stable_uuid(clash_id);
-            let kind = clash.get("kind").and_then(Value::as_str).unwrap_or("unknown");
+            let kind = clash.get(key::KIND).and_then(Value::as_str).unwrap_or("unknown");
             let msg = escape_xml(clash.get("message").and_then(Value::as_str).unwrap_or(""));
             let title = escape_xml(&format!("{clash_id}: {kind}"));
             let date = iso_date();
@@ -1034,7 +1035,7 @@ fn run_isolate(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({ "isolated": null, "hidden": 0, "shown": shown }));
     }
 
-    let system = match p.get("system").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()) {
+    let system = match p.get(key::SYSTEM).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()) {
         Some(want) => match sp.mep.systems.iter().find(|sy| sy.name.eq_ignore_ascii_case(want)) {
             Some(sy) => Some(sy.name.clone()),
             None => {
@@ -1044,7 +1045,7 @@ fn run_isolate(s: &mut Session, p: &Value) -> Result<Value> {
         },
         None => None,
     };
-    let level = match p.get("level").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()) {
+    let level = match p.get(key::LEVEL).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()) {
         Some(want) => match sp.level_matching(want).and_then(|i| sp.levels.get(i)) {
             Some(l) => Some(l.name.clone()),
             None => {
@@ -1076,7 +1077,7 @@ fn run_isolate(s: &mut Session, p: &Value) -> Result<Value> {
     let record: Vec<Value> = hide.iter().map(|h| json!(h.hex())).collect();
     let hidden = super::selecttools::hide(s, hide)?;
     coord_set(s, ISOLATED, &Value::Array(record))?;
-    Ok(json!({ "isolated": { "system": system, "level": level }, "hidden": hidden, "shown": shown }))
+    Ok(json!({ "isolated": { key::SYSTEM: system, key::LEVEL: level }, "hidden": hidden, "shown": shown }))
 }
 
 // ─── Colour schemes ──────────────────────────────────────────────────────────
@@ -1220,7 +1221,7 @@ fn run_colorby(s: &mut Session, p: &Value) -> Result<Value> {
                 let status = tags.iter().find_map(|t| t.strip_prefix("status:")).unwrap_or("unknown");
                 STATUS_COLORS.iter().find(|(s, _)| *s == status).map(|(_, c)| *c).unwrap_or([160, 160, 160])
             }
-            "level" => {
+            key::LEVEL => {
                 let idx = sp.levels.iter().position(|l| l.name.eq_ignore_ascii_case(&level)).unwrap_or(0);
                 LEVEL_COLORS[idx % LEVEL_COLORS.len()]
             }

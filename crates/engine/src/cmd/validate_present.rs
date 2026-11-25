@@ -23,6 +23,7 @@
 //! its tag is ([`super::validate_kind`]), the way the model's elements are. Nothing here reads
 //! the job's placing code; it reads what the job stored.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeSet;
 
 use cadaddy_doc::Drawing;
@@ -296,7 +297,7 @@ fn job_symbols(d: &Drawing) -> Vec<(String, String, String, [f64; 2])> {
     for e in mep_list("equipment") {
         let (Some(a), Some(b)) = (point(e.get("min")), point(e.get("max"))) else { continue };
         let sheet = e.get("sources").map(|s| text(s, "sheet")).unwrap_or_default();
-        out.push((text(e, "kind"), text(e, "tag"), sheet, [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]));
+        out.push((text(e, key::KIND), text(e, "tag"), sheet, [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]));
     }
     for e in mep_list("terminals") {
         let Some(at) = point(e.get("at")) else { continue };

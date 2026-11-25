@@ -11,6 +11,7 @@ pub(crate) mod geometry;
 
 use cadaddy_doc::{Drawing, Entity, EntityKind, Space};
 use cadaddy_geom::{Bounds2, Vec2};
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 
 use super::*;
@@ -120,7 +121,7 @@ fn run_layers(s: &mut Session, p: &Value) -> Result<Value> {
         let confidence = (0.75 * share + if wall_name { 0.25 } else { 0.0 }).clamp(0.0, 1.0);
         let mut v = json!({
             "layer": layer, "objects": n, "counts": counts, "segments": mine.len(), "length": round(length),
-            "pairs": lp.len(), "pairSpacing": spacing.map(round), "confidence": round(confidence),
+            "pairs": lp.len(), "pairSpacing": spacing.map(round), key::CONFIDENCE: round(confidence),
             "extents": if ext.is_empty() { Value::Null } else { json!([pt(ext.min), pt(ext.max)]) },
         });
         if let Some(dir) = &crops
@@ -233,13 +234,13 @@ pub(crate) fn finish_codes(t: &str) -> Vec<String> {
 
 fn run_notes(s: &mut Session, p: &Value) -> Result<Value> {
     let (_, ents) = objects(s)?;
-    let want = str_param(p, "kind").map(str::to_ascii_lowercase);
+    let want = str_param(p, key::KIND).map(str::to_ascii_lowercase);
     let mut items = Vec::new();
     for (h, text, at, _) in texts(&ents) {
         let up = text.to_ascii_uppercase();
         let mut add = |kind: &str, value: Value, confidence: f64| {
             if want.as_deref().is_none_or(|w| w == kind) {
-                items.push(json!({"kind": kind, "text": text, "value": value, "at": pt(at), "handle": h.hex(), "confidence": confidence}));
+                items.push(json!({key::KIND: kind, "text": text, "value": value, "at": pt(at), "handle": h.hex(), key::CONFIDENCE: confidence}));
             }
         };
         if (up.contains("CLG") || up.contains("CEILING") || (up.contains("AFF") && up.contains('\'')))
@@ -249,7 +250,7 @@ fn run_notes(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if up.starts_with("LEVEL") || up.starts_with("FLOOR") || up.contains("EL.") || up.contains("ELEV") || up.contains("T.O.") {
             let v = feet_inches(&up).map(|v| json!(round(v))).unwrap_or_else(|| json!(text));
-            add("level", v, if up.contains("EL") { 0.8 } else { 0.6 });
+            add(key::LEVEL, v, if up.contains("EL") { 0.8 } else { 0.6 });
         }
         if up.contains("SCALE") && (up.contains('=') || up.contains(':')) {
             let v = up.split_once("SCALE").map(|(_, r)| r.trim_start_matches([':', ' ']).trim().to_string()).unwrap_or_default();
@@ -343,7 +344,7 @@ pub(crate) fn run_sheets(s: &mut Session, p: &Value) -> Result<Value> {
         if number.is_none() && sheet_number(&name) {
             number = Some(name.clone());
         }
-        items.push(json!({"layout": name, "number": number, "title": title, "from": from, "confidence": conf}));
+        items.push(json!({"layout": name, "number": number, "title": title, "from": from, key::CONFIDENCE: conf}));
     }
     Ok(page(items, p))
 }

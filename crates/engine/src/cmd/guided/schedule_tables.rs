@@ -1,6 +1,7 @@
 //! Schedules and tables: fixture, panel and legend tables read off the sheets.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// The per-type table (Q6159): for each unit type, what its typical views show by kind (each
 /// symbol read in them, taken as the model takes it: the kind its stamped copies ended with) and
@@ -204,18 +205,18 @@ pub(super) fn apply_symbol_list(sp: &mut cadaddy_walk3d::BuildingSpec, rows: &[S
         if t.fields.contains_key("nac_circuit") {
             continue;
         }
-        t.set("device_type", format!("{} {mark}", row.description.to_ascii_lowercase()), "legend");
+        t.set(key::DEVICE_TYPE, format!("{} {mark}", row.description.to_ascii_lowercase()), "legend");
         t.set("legend", row.description.clone(), "legend");
         let has = |t: &cadaddy_walk3d::tags::ElementTag, k: &str| t.fields.get(k).is_some_and(|f| !f.value.trim().is_empty());
         if row.ceiling && !has(t, "mount") {
             t.set("mount", "ceiling", "legend");
         } else if let Some(i) = row.inches
-            && !has(t, "mount_height_in")
+            && !has(t, key::MOUNT_HEIGHT_IN)
             && !has(t, "mount")
         {
             let i = super::mountlist::as_written(&row.doc).map_or(i, |(given, _)| given);
-            t.set("mount_height_in", format!("{}", (i * 100.0).round() / 100.0), "legend");
-            t.set("mount_height_note", row.doc.clone(), "legend");
+            t.set(key::MOUNT_HEIGHT_IN, format!("{}", (i * 100.0).round() / 100.0), "legend");
+            t.set(key::MOUNT_HEIGHT_NOTE, row.doc.clone(), "legend");
         }
         n += 1;
     }
@@ -718,7 +719,7 @@ pub(super) fn legend_mounting(dv: &mut super::readers::ReadDevice, sheet: &str, 
     let up = row.description.to_ascii_uppercase();
     let source = format!("{sheet} {}: {} {}", row.table, dv.tag.trim(), row.description).trim().to_string();
     if up.contains("CEILING MOUNTED") || up.contains("CEILING-MOUNTED") {
-        dv.notes.push(("mounting".into(), "ceiling".into()));
+        dv.notes.push((key::MOUNTING.into(), "ceiling".into()));
         return;
     }
     if dv.aff_in.is_some() {
@@ -1315,14 +1316,14 @@ pub(super) fn window_types_on(pages: &[(String, String, &cadaddy_doc::Drawing)])
             let (seen, name) = if kind == cadaddy_walk3d::FamilyKind::Window { (&mut marks, "window") } else { (&mut door_marks, "door") };
             let rows: Vec<cadaddy_walk3d::ScheduleRow> = rows.into_iter().filter(|r| seen.insert(r.mark.trim().to_ascii_uppercase())).collect();
             if !rows.is_empty() {
-                out.push(json!({"kind": name, "title": format!("{number}: {table_title}"), "from": from, "rows": rows}));
+                out.push(json!({key::KIND: name, "title": format!("{number}: {table_title}"), "from": from, "rows": rows}));
             }
         }
         let (drawn, symbol) = super::windowtypes::elevation_types_tagged(d, title);
         let drawn: Vec<cadaddy_walk3d::ScheduleRow> = drawn.into_iter().filter(|r| marks.insert(r.mark.trim().to_ascii_uppercase())).collect();
         if !drawn.is_empty() {
             let mut sc =
-                json!({"kind": "window", "title": format!("{number}: window types drawn as elevations"), "from": "elevations", "rows": drawn});
+                json!({key::KIND: "window", "title": format!("{number}: window types drawn as elevations"), "from": "elevations", "rows": drawn});
             // The set's window tag symbol (Q6910): a plan's tag of these marks is a window's only in it.
             if let Some(sym) = symbol {
                 sc["tag_symbol"] = json!(sym);
@@ -2038,7 +2039,7 @@ pub(crate) fn mark_picture_fixtures(d: &mut cadaddy_doc::Drawing, tags: &BTreeSe
     use cadaddy_doc::props::{self, Prop, Source, SourceKind};
     let marks = |e: &cadaddy_doc::Entity| {
         let ps = props::read(&e.common.xdata);
-        ["type_mark", "tag"].iter().any(|k| ps.get(k).map(Prop::text).is_some_and(|v| tags.contains(&v.trim().to_ascii_uppercase())))
+        [key::TYPE_MARK, "tag"].iter().any(|k| ps.get(k).map(Prop::text).is_some_and(|v| tags.contains(&v.trim().to_ascii_uppercase())))
     };
     let handles: Vec<cadaddy_doc::Handle> =
         super::elemprops::elements(d).filter(|(e, base)| base == "plumbing_fixture" && marks(e)).map(|(e, _)| e.handle).take(200_000).collect();

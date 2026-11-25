@@ -14,6 +14,7 @@
 //! Nothing here knows one job: the panels are the model's equipment by tag, the rows the spec's
 //! schedules, the breakers the model's.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cadaddy_doc::props::{self, Prop, Props, Source, SourceKind};
@@ -25,11 +26,11 @@ use super::propfill::WithNote;
 pub(crate) const INPUTS: [&str; 2] = ["circuit", "panel"];
 /// The links derived from them: cleared and derived again when either changes.
 pub(crate) const DERIVED: [&str; 8] =
-    ["fed_from", "fed_from_handle", "breaker_handle", "breaker", "breaker_type", "gfci_breaker", "poles", "circuit_description"];
+    [key::FED_FROM, "fed_from_handle", "breaker_handle", "breaker", "breaker_type", "gfci_breaker", "poles", "circuit_description"];
 /// Where a built element is: its box, what it connects to, what feeds it and the typical panel
 /// copy its circuit cell named (its unit's own panel, Q6733). A copy's are its source's, so it
 /// keeps none of them.
-pub(crate) const PLACE: [&str; 4] = ["box", "connects", "fed_by", super::propfill::UNIT_PANEL];
+pub(crate) const PLACE: [&str; 4] = ["box", key::CONNECTS, "fed_by", super::propfill::UNIT_PANEL];
 /// Most elements one call relinks.
 const MAX_RELINK: usize = 200_000;
 /// Most model objects looked at for the panels and breakers.
@@ -57,7 +58,7 @@ fn lookup(d: &Drawing) -> Lookup {
         if super::breakers::is_breaker(e) {
             let ps = props::read(&e.common.xdata);
             let text = |k: &str| ps.get(k).filter(|p| p.has_value()).map(|p| p.text().trim().to_string()).unwrap_or_default();
-            let (panel, circuit) = (text("panel"), text("circuit"));
+            let (panel, circuit) = (text(key::PANEL), text(key::CIRCUIT));
             if let Some(n) = super::breakers::circuit_numbers(&circuit, &panel).first() {
                 breakers.entry((panel.to_ascii_uppercase(), *n)).or_insert(e.handle);
             }
@@ -110,9 +111,9 @@ fn relink_with(d: &mut Drawing, hs: &[Handle], copies: &[Handle]) -> usize {
             }
         }
         // A typical room's device: the room it was stamped into, as the fill reads it.
-        let stamped = super::bimlook::made_tag(e, "devid")
+        let stamped = super::bimlook::made_tag(e, key::DEVID)
             .and_then(|id| lk.spec.as_ref().and_then(|sp| sp.tags.iter().find(|t| t.id == id)))
-            .and_then(|t| t.fields.get("room"))
+            .and_then(|t| t.fields.get(key::ROOM))
             .map(|f| f.value.trim().to_string())
             .filter(|r| !r.is_empty());
         derive(d, &mut ps, stamped.as_deref(), &lk, &equipment, &schedules);
@@ -138,9 +139,9 @@ fn derive(
 ) {
     let value = |ps: &Props, k: &str| ps.get(k).filter(|p| p.has_value()).map(|p| p.text().trim().to_string()).filter(|t| !t.is_empty());
     let mine = |ps: &Props, k: &str| ps.get(k).is_some_and(|p| p.source.kind == SourceKind::User);
-    let Some(circuit) = value(ps, "circuit") else {
+    let Some(circuit) = value(ps, key::CIRCUIT) else {
         // No circuit: nothing to derive links from, and none of the old ones holds.
-        if value(ps, "panel").is_none() {
+        if value(ps, key::PANEL).is_none() {
             for k in DERIVED {
                 if !mine(ps, k) {
                     ps.remove(k);
@@ -150,24 +151,24 @@ fn derive(
         return;
     };
     // The panel its label names, unless the panel is a person's own.
-    if !mine(ps, "panel")
+    if !mine(ps, key::PANEL)
         && let Some(p) = super::propfill::panel_of(&circuit)
-        && value(ps, "panel").is_none_or(|old| !old.eq_ignore_ascii_case(&p))
+        && value(ps, key::PANEL).is_none_or(|old| !old.eq_ignore_ascii_case(&p))
     {
-        ps.set("panel", Prop::new(p, Source::computed()).with_note("the panel its circuit names"));
+        ps.set(key::PANEL, Prop::new(p, Source::computed()).with_note("the panel its circuit names"));
     }
     for k in DERIVED {
         if !mine(ps, k) {
             ps.remove(k);
         }
     }
-    let panel = value(ps, "panel");
-    if !mine(ps, "fed_from") {
+    let panel = value(ps, key::PANEL);
+    if !mine(ps, key::FED_FROM) {
         let text = match &panel {
             Some(p) => format!("panel {p}, circuit {circuit}"),
             None => format!("circuit {circuit}"),
         };
-        ps.set("fed_from", Prop::new(text, Source::computed()).with_note("from its circuit and panel"));
+        ps.set(key::FED_FROM, Prop::new(text, Source::computed()).with_note("from its circuit and panel"));
     }
     let mut tally = BTreeMap::new();
     super::propfill::circuit_links(d, ps, stamped, &lk.gear, equipment, schedules, &mut tally);

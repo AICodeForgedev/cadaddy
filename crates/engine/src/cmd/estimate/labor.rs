@@ -2,6 +2,7 @@
 //! production model blended with field observations, and escalation of dated prices by index.
 //! Pure functions over the estimate's state; `price_all` applies them line by line.
 
+use cadaddy_mepfix::key;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -29,7 +30,7 @@ pub(super) fn read_factors(text: &str, notes: &mut Vec<String>) -> Map<String, V
         if name.is_empty() {
             continue;
         }
-        let kind = s(&r, "kind").to_ascii_lowercase();
+        let kind = s(&r, key::KIND).to_ascii_lowercase();
         let basis = s(&r, "basis").to_ascii_lowercase();
         let Some(m) = num(&r, "multiplier").filter(|m| *m > 0.0 && *m <= 10.0) else {
             notes.push(format!("factors: {name} needs a multiplier above 0 and at most 10"));
@@ -45,7 +46,7 @@ pub(super) fn read_factors(text: &str, notes: &mut Vec<String>) -> Map<String, V
         }
         let applies: Map<String, Value> =
             ["trade", "category", "item"].iter().filter_map(|k| r.get(*k).filter(|v| !v.is_empty()).map(|v| ((*k).to_string(), json!(v)))).collect();
-        out.insert(name, json!({ "kind": kind, "multiplier": m, "basis": basis, "source": s(&r, "source"), "applies": applies }));
+        out.insert(name, json!({ key::KIND: kind, "multiplier": m, "basis": basis, "source": s(&r, "source"), "applies": applies }));
     }
     out
 }
@@ -324,7 +325,7 @@ fn factors_for(st: &Map<String, Value>, base: &Value, key: &str, line: &Value) -
     let describe = |f: &Value, how: &str| {
         format!(
             "{}, {}: {}; {how}",
-            f["kind"].as_str().unwrap_or_default(),
+            f[key::KIND].as_str().unwrap_or_default(),
             f["basis"].as_str().unwrap_or_default(),
             f["source"].as_str().unwrap_or_default()
         )

@@ -18,6 +18,7 @@
 //!
 //! Every value comes from the documents or from `ugplan.json` (rules data, each with its source).
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_mepfix::sheet_facts::TextItem;
@@ -210,7 +211,7 @@ impl Callout {
         json!({
             "trade": self.trade, "sheet": self.sheet, "from": self.from, "mark": self.mark, "text": self.text, "what": self.what,
             "said_buried": self.said_buried, "count": self.count, "size_in": self.size_in, "material": self.material,
-            "cover_in": self.cover_in, "steel_ells": self.steel_ells, "room": self.room,
+            "cover_in": self.cover_in, "steel_ells": self.steel_ells, key::ROOM: self.room,
         })
     }
     /// How it is cited: `E-101 keynote 4`, `P-001 legend CWUS`, `E-501 note`.
@@ -484,7 +485,7 @@ pub(crate) fn callouts(sheet: &str, texts: &[TextItem]) -> Vec<Callout> {
         let c = Callout {
             trade,
             sheet: sheet.to_string(),
-            from: if mark.is_some() { "keynote" } else { "note" },
+            from: if mark.is_some() { key::KEYNOTE } else { "note" },
             mark,
             what: kind.map_or("other", |k| k.0).to_string(),
             said_buried,

@@ -9,6 +9,7 @@
 //! API: `job.start`, `job.next`, `job.answer`, `job.status`, `job.explain`, `job.rules`,
 //! `job.report`.
 
+use cadaddy_mepfix::key;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2502,7 +2503,7 @@ fn cmd_worklist(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|w| {
             json!({
                 "id": w.id,
-                "kind": w.kind,
+                key::KIND: w.kind,
                 "stage": w.stage.label(),
                 "summary": w.summary,
                 "status": w.status,

@@ -25,6 +25,7 @@
 //! Every value comes from the documents or from `sitework.json` (rules data, each with its
 //! source); every object made carries its provenance (drawn, derived, inferred) and its basis.
 
+use cadaddy_mepfix::key;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
@@ -2658,7 +2659,7 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
             sources.insert(MARK.to_string(), sheet.to_string());
             sources.insert("position".into(), format!("drawn: {placed_by}"));
             sources.insert("height".into(), format!("rule: {}", r.equipment_source));
-            sources.insert("circuit".into(), format!("drawn: the circuit tag by its symbol on {sheet}"));
+            sources.insert(key::CIRCUIT.into(), format!("drawn: the circuit tag by its symbol on {sheet}"));
             if let Some(x) = light_equip.get_mut(i) {
                 *x = Some(out.equipment.len());
             }
@@ -2734,19 +2735,19 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
             e.set("type_basis", mark_from.clone(), "schedule");
         }
         e.set(
-            "device_type",
+            key::DEVICE_TYPE,
             if l.mark.is_empty() { "luminaire (site, type not marked)".to_string() } else { format!("luminaire {}", l.mark) },
             "schedule",
         );
-        e.set("device_kind", "luminaire", "schedule");
-        e.set("ifc_class", "IfcLightFixture", "schedule");
+        e.set(key::DEVICE_KIND, "luminaire", "schedule");
+        e.set(key::IFC_CLASS, "IfcLightFixture", "schedule");
         e.set("sheet", sheet, "plan");
         e.set("symbol", l.symbol.map(|s| s.hex()).unwrap_or_default(), "plan");
         e.set(MARK, format!("drawn on {placed_by}"), "plan");
         if has_any(&words, &r.ground_words) {
             e.set("mount", "floor", "schedule");
-            e.set("mount_height_in", "0", "schedule");
-            e.set("mount_height_note", format!("at grade: {row_cite} ({})", words.trim().chars().take(80).collect::<String>()), "schedule");
+            e.set(key::MOUNT_HEIGHT_IN, "0", "schedule");
+            e.set(key::MOUNT_HEIGHT_NOTE, format!("at grade: {row_cite} ({})", words.trim().chars().take(80).collect::<String>()), "schedule");
             if let Some(x) = light_ids.get_mut(i) {
                 *x = Some(out.tags.len());
             }
@@ -2808,15 +2809,19 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
                     let mut b = ElementTag { id: format!("device:{slab}:{:.1},{:.1}", q_ft[0], q_ft[1]), at_ft: q_ft, ..e.clone() };
                     if let (true, Some(m), Some(p)) = (on_wall, pl_height, pl) {
                         b.set("mount", "wall", "schedule");
-                        b.set("mount_height_in", ft(m * 12.0), "schedule");
-                        b.set("mount_height_note", format!("schedule: {} ft above grade, {} {} ({})", ft(m), p.source, p.label, p.pole), "schedule");
+                        b.set(key::MOUNT_HEIGHT_IN, ft(m * 12.0), "schedule");
+                        b.set(
+                            key::MOUNT_HEIGHT_NOTE,
+                            format!("schedule: {} ft above grade, {} {} ({})", ft(m), p.source, p.label, p.pole),
+                            "schedule",
+                        );
                     } else if on_wall {
                         b.set("mount", "wall", "rule");
-                        b.set("mount_height_in", ft(r.building_light.wall_height_in), "rule");
-                        b.set("mount_height_note", format!("rule: {}", r.building_light.height_source), "rule");
+                        b.set(key::MOUNT_HEIGHT_IN, ft(r.building_light.wall_height_in), "rule");
+                        b.set(key::MOUNT_HEIGHT_NOTE, format!("rule: {}", r.building_light.height_source), "rule");
                     } else {
                         b.set("mount", "ceiling", "schedule");
-                        b.set("mount_height_note", format!("under the building's canopy or soffit: its height the canopy's ({row_cite})"), "rule");
+                        b.set(key::MOUNT_HEIGHT_NOTE, format!("under the building's canopy or soffit: its height the canopy's ({row_cite})"), "rule");
                     }
                     b.set(
                         "position_basis",
@@ -2920,8 +2925,8 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
         }
         let height_src = ["schedule", "plan"].into_iter().find(|w| height_from.starts_with(w)).unwrap_or("rule");
         e.set("mount", "pole", "schedule");
-        e.set("mount_height_in", ft(top_in), height_src);
-        e.set("mount_height_note", format!("on its {} ft pole ({height_from}) on its base {} in above grade", ft(pole_ft), ft(base[3])), "rule");
+        e.set(key::MOUNT_HEIGHT_IN, ft(top_in), height_src);
+        e.set(key::MOUNT_HEIGHT_NOTE, format!("on its {} ft pole ({height_from}) on its base {} in above grade", ft(pole_ft), ft(base[3])), "rule");
         e.set("above_grade_in", ft(top_in), height_src);
         e.set("grade", r.grade_unread.clone(), "rule");
         seq.poles += 1;
@@ -3447,7 +3452,7 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
         if let Some(Some(ix)) = light_ids.get(i)
             && let Some(e) = out.tags.get_mut(*ix)
         {
-            e.set("circuit", label.clone(), "plan");
+            e.set(key::CIRCUIT, label.clone(), "plan");
         }
         if let Some(Some(ix)) = light_equip.get(i)
             && let Some(e) = out.equipment.get_mut(*ix)
@@ -3507,7 +3512,7 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
             } else {
                 format!("drawn: the circuit tags by its symbol on {sheet}")
             };
-            e.sources.insert("circuit".into(), from);
+            e.sources.insert(key::CIRCUIT.into(), from);
         }
         equip_circuits.push((qi, found));
     }
@@ -3787,7 +3792,7 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
     let arm = r.head_arm_ft.max(0.0) * upf;
     for (ix, k, m, spread, away) in multi {
         let Some(first) = out.tags.get(ix).cloned() else { continue };
-        let circuit = first.fields.get("circuit").map(|f| f.value.clone());
+        let circuit = first.fields.get(key::CIRCUIT).map(|f| f.value.clone());
         for j in 0..k {
             let a = away + spread * j as f64;
             let aim = a.to_degrees().rem_euclid(360.0);

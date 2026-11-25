@@ -5,6 +5,7 @@
 //! typical room was laid in) is the design value, kept beside the built one.
 
 use cadaddy_geom::Vec2;
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::MepEquipment;
 use cadaddy_walk3d::tags::ElementTag;
 use serde_json::Value;
@@ -83,10 +84,10 @@ pub(crate) fn named(t: &ElementTag) -> Vec<String> {
             out.push(v);
         }
     };
-    if let Some(s) = field("serves") {
+    if let Some(s) = field(key::SERVES) {
         push(s.split(':').next().unwrap_or_default());
     }
-    if let Some(note) = field("mount_height_note")
+    if let Some(note) = field(key::MOUNT_HEIGHT_NOTE)
         && let Some(rest) = note.strip_prefix("connection to ")
     {
         push(rest.split(|c: char| c.is_whitespace() || c == '(' || c == ';' || c == ',').next().unwrap_or_default());

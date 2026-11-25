@@ -16,6 +16,7 @@
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Handle, Mesh, MeshFace, RawTag, Space};
 use cadaddy_geom::{Vec2, Vec3};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, DuctType, MepKind, MepRun, MepSystem, level_at};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -1588,7 +1589,7 @@ fn least_drain_fix(code: &'static str, size_in: f64) -> Option<(&'static str, ca
     Some((
         to,
         cadaddy_walk3d::RunCorrection {
-            key: "system".into(),
+            key: key::SYSTEM.into(),
             design: format!("{code} {size}"),
             corrected: format!("{to} {size}"),
             reason: format!("read as {code} drainage at {size}: no drainage line is under {least}, so a line that small in its pen is {to}"),
@@ -2819,7 +2820,7 @@ fn pipe_system_color(code: &str) -> i16 {
 
 fn run_read(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut sp, _) = current(s, "mep.read")?;
-    let only = str_param(p, "level").map(str::to_string);
+    let only = str_param(p, key::LEVEL).map(str::to_string);
     if let Some(l) = only.as_deref().filter(|l| sp.level(l).is_none()) {
         return Err(bad("mep.read", format!("there is no level named {l}")));
     }
@@ -2927,14 +2928,14 @@ fn item_json(r: &MepRun, sy: Option<&MepSystem>, sp: &BuildingSpec) -> Value {
     let level_elev = sp.level(&r.level).map_or(0.0, |l| l.elevation_ft);
     let mut v = json!({
         "id": r.id,
-        "system": r.system,
-        "level": r.level,
-        "kind": kind,
+        key::SYSTEM: r.system,
+        key::LEVEL: r.level,
+        key::KIND: kind,
         "segments": segments,
         "size_in": r.size_in,
         "bottoms_ft": r.bottoms_ft,
         "objects": &r.objects,
-        "confidence": confidence,
+        key::CONFIDENCE: confidence,
         "size_source": size_source,
         "height_source": height_source,
         "reviewed": r.reviewed,
@@ -2973,8 +2974,8 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
     // fix: Q6381), the documents' values in each run's corrections.
     let _ = super::mepedit::apply(&mut sp);
 
-    let only_level = str_param(p, "level").map(str::to_string);
-    let only_system = str_param(p, "system").map(str::to_string);
+    let only_level = str_param(p, key::LEVEL).map(str::to_string);
+    let only_system = str_param(p, key::SYSTEM).map(str::to_string);
     let guessed_only = bool_or(p, "guessed_only", false);
 
     // Collect matching runs as (system, level, id, index) for sorting.
@@ -3040,7 +3041,7 @@ fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     // Validate system name before mutating.
-    let new_system = str_param(p, "system").map(str::to_string);
+    let new_system = str_param(p, key::SYSTEM).map(str::to_string);
     if let Some(sys) = &new_system
         && !sp.mep.systems.iter().any(|s| s.name.eq_ignore_ascii_case(sys))
     {
@@ -5015,7 +5016,7 @@ pub(crate) fn run_clashes(s: &mut Session, p: &Value) -> Result<Value> {
                 None => format!("{} hangs {} below the ceiling", it.run.system, cadaddy_walk3d::inches(by)),
             };
             out.push(json!({
-                "kind": "below_ceiling", "systems": [it.run.system], "level": under.unwrap_or(&it.run.level),
+                key::KIND: "below_ceiling", "systems": [it.run.system], key::LEVEL: under.unwrap_or(&it.run.level),
                 "message": message,
                 "at": [r6(mid.x), r6(mid.y)], "by_in": r6(by), "handles": handles(it, mid),
             }));
@@ -5025,7 +5026,7 @@ pub(crate) fn run_clashes(s: &mut Session, p: &Value) -> Result<Value> {
             let structure = (above - SLAB_FT) * upf;
             if it.piece.z1 > structure + tol {
                 out.push(json!({
-                    "kind": "into_structure", "systems": [it.run.system], "level": it.run.level,
+                    key::KIND: "into_structure", "systems": [it.run.system], key::LEVEL: it.run.level,
                     "message": format!("{} reaches {} into the floor structure above", it.run.system, cadaddy_walk3d::inches((it.piece.z1 - structure) / upf * 12.0)),
                     "at": [r6(mid.x), r6(mid.y)], "by_in": r6((it.piece.z1 - structure) / upf * 12.0), "handles": handles(it, mid),
                 }));
@@ -5049,7 +5050,7 @@ pub(crate) fn run_clashes(s: &mut Session, p: &Value) -> Result<Value> {
             if dist + tol < clear {
                 let at = closest_mid(a.piece.a, a.piece.b, b.piece.a, b.piece.b);
                 out.push(json!({
-                    "kind": "crossing", "systems": [a.run.system, b.run.system], "level": a.run.level,
+                    key::KIND: "crossing", "systems": [a.run.system, b.run.system], key::LEVEL: a.run.level,
                     "message": format!("{} crosses {} ({} overlap in height)", a.run.system, b.run.system, cadaddy_walk3d::inches(zo / upf * 12.0)),
                     "at": [r6(at.x), r6(at.y)], "by_in": r6(zo / upf * 12.0),
                     "handles": handles(a, at).into_iter().chain(handles(b, at)).collect::<Vec<_>>(),
@@ -5080,7 +5081,7 @@ pub(crate) fn run_clashes(s: &mut Session, p: &Value) -> Result<Value> {
             let hits = (0..=20).any(|k| inside.contains(it.piece.a + (it.piece.b - it.piece.a) * (f64::from(k) / 20.0)));
             if hits && it.piece.z0 < *z1 && it.piece.z1 > *z0 {
                 out.push(json!({
-                    "kind": "column", "systems": [it.run.system], "level": it.run.level,
+                    key::KIND: "column", "systems": [it.run.system], key::LEVEL: it.run.level,
                     "message": format!("{} runs through a column", it.run.system),
                     "at": [r6(b.center().x), r6(b.center().y)], "by_in": 0.0,
                     "handles": handles(it, b.center()).into_iter().chain([h.hex()]).collect::<Vec<_>>(),
@@ -5094,7 +5095,7 @@ pub(crate) fn run_clashes(s: &mut Session, p: &Value) -> Result<Value> {
         let n = shaft.rects.len().max(1) as f64;
         let mid = shaft.rects.iter().fold([0.0, 0.0], |m, [a, b]| [m[0] + (a[0] + b[0]) / 2.0 / n, m[1] + (a[1] + b[1]) / 2.0 / n]);
         out.push(json!({
-            "kind": "hoistway", "systems": [r.system], "level": r.level,
+            key::KIND: "hoistway", "systems": [r.system], key::LEVEL: r.level,
             "message": format!("{} runs through the elevator hoistway ({})", r.system, shaft.name),
             "at": [r6(mid[0]), r6(mid[1])], "by_in": 0.0, "handles": run_handles(r, Vec2::new(mid[0], mid[1])),
         }));
@@ -5135,7 +5136,7 @@ pub(crate) fn run_clashes(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("same_trade").and_then(Value::as_bool).unwrap_or(true) {
         for o in super::verify::wall_overlaps(d) {
             out.push(json!({
-                "kind": "walls_overlap", "category": "same_trade", "systems": ["architecture"], "level": o.level,
+                key::KIND: "walls_overlap", "category": "same_trade", "systems": ["architecture"], key::LEVEL: o.level,
                 "message": format!("two walls overlap over {:.1} sq ft (model.issues kind walls_overlap)", o.area / (upf * upf)),
                 "at": [r6(o.at.x), r6(o.at.y)], "by_in": 0.0, "handles": o.handles.iter().map(|h| h.hex()).collect::<Vec<_>>(),
             }));
@@ -5178,8 +5179,8 @@ const TRIAGE_FIELDS: [&str; 5] = ["id", "status", "trade", "notes", "author"];
 /// involved (in any order) and the attached model's element for a reference clash, never the
 /// objects' handles (rebuilding the model or re-reading the prints gives them new ones).
 pub fn clash_match_key(c: &Value) -> String {
-    let kind = c.get("kind").and_then(Value::as_str).unwrap_or("");
-    let level = c.get("level").and_then(Value::as_str).or_else(|| c.pointer("/reference/level").and_then(Value::as_str)).unwrap_or("");
+    let kind = c.get(key::KIND).and_then(Value::as_str).unwrap_or("");
+    let level = c.get(key::LEVEL).and_then(Value::as_str).or_else(|| c.pointer("/reference/level").and_then(Value::as_str)).unwrap_or("");
     let mut systems: Vec<String> =
         c.get("systems").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_ascii_uppercase).collect();
     systems.sort();

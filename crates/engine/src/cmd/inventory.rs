@@ -13,6 +13,7 @@
 //! handle of the mark it came from), and keeps it in the drawing (`print-inventory.json`).
 //! `bim.inventory` lists the marks by sheet, level, kind and status, with the coverage.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -334,7 +335,7 @@ fn elements_by_source(d: &Drawing) -> HashMap<u64, Vec<Made>> {
         let kind = super::elemprops::element_kind(e).or_else(|| tags.first().map(|t| t.value.clone())).unwrap_or_default();
         let kind = super::elemprops::reported_kind(e, kind);
         let props = cadaddy_doc::props::read(&e.common.xdata);
-        let from = props.get("kind_source").map(|p| p.text()).unwrap_or_default();
+        let from = props.get(key::KIND_SOURCE).map(|p| p.text()).unwrap_or_default();
         out.entry(source).or_default().push((e.handle, kind, from));
     }
     out
@@ -656,7 +657,7 @@ fn rooms_by_level(job: &GuidedJob) -> BTreeMap<String, Vec<(String, String)>> {
         if number.is_empty() && name.is_empty() {
             continue;
         }
-        out.entry(text("level")).or_default().push((number, name));
+        out.entry(text(key::LEVEL)).or_default().push((number, name));
     }
     out
 }
@@ -1237,7 +1238,7 @@ fn inventory_of(s: &mut Session, rebuild: bool) -> Result<Inventory> {
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let inv = inventory_of(s, bool_or(p, "rebuild", false))?;
     let text = |k: &str| str_param(p, k).map(str::trim).filter(|v| !v.is_empty());
-    let (sheet, level, kind, status, what, reason) = (text("sheet"), text("level"), text("kind"), text("status"), text("what"), text("reason"));
+    let (sheet, level, kind, status, what, reason) = (text("sheet"), text(key::LEVEL), text(key::KIND), text("status"), text("what"), text("reason"));
     let object = p.get("object").and_then(Value::as_bool);
     let digits = |l: &str| l.chars().filter(char::is_ascii_digit).collect::<String>();
     let picked: Vec<&Mark> = inv

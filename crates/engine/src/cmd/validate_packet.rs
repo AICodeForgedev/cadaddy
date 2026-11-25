@@ -65,6 +65,7 @@
 //! legend rows, general notes), the crop is a fixed share of the sheet round the text that names
 //! the room or the mark: a reading aid, never a measurement.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -248,8 +249,8 @@ impl Area {
     fn to_json(&self) -> Value {
         let mut o = json!({
             "id": self.id,
-            "kind": self.kind,
-            "level": self.level,
+            key::KIND: self.kind,
+            key::LEVEL: self.level,
             "outline": self.outline.iter().take(MAX_OUTLINE).map(|p| pt(*p)).collect::<Vec<_>>(),
             "box": rect_json(self.bbox),
         });
@@ -261,7 +262,7 @@ impl Area {
                 m.insert("name".into(), json!(n));
             }
             if let Some(h) = &self.room {
-                m.insert("room".into(), json!(h));
+                m.insert(key::ROOM.into(), json!(h));
             }
             if let Some(s) = self.stretch {
                 m.insert("stretch".into(), json!(s));
@@ -460,7 +461,7 @@ fn four(cmd: &str, v: &Value, what: &str) -> Result<[f64; 4]> {
 
 /// The level a call names (else the only one), checked against the spec.
 fn level_param(cmd: &str, sp: &BuildingSpec, p: &Value, need: bool) -> Result<Option<String>> {
-    match str_param(p, "level").map(str::trim).filter(|l| !l.is_empty()) {
+    match str_param(p, key::LEVEL).map(str::trim).filter(|l| !l.is_empty()) {
         Some(l) => sp.level(l).map(|x| Some(x.name.clone())).ok_or_else(|| bad(cmd, format!("there is no level named {l}"))),
         None if need => match sp.levels.as_slice() {
             [only] => Ok(Some(only.name.clone())),
@@ -473,7 +474,7 @@ fn level_param(cmd: &str, sp: &BuildingSpec, p: &Value, need: bool) -> Result<Op
 
 fn run_areas(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = CMD_AREAS;
-    let kind = match str_param(p, "kind").map(|k| k.trim().to_ascii_lowercase()) {
+    let kind = match str_param(p, key::KIND).map(|k| k.trim().to_ascii_lowercase()) {
         None => None,
         Some(k) if ["room", "zone", "equipment_room", "corridor"].contains(&k.as_str()) => Some(k),
         Some(k) => return Err(bad(CMD, format!("unknown kind {k} (room, zone, equipment_room, corridor)"))),
@@ -539,7 +540,7 @@ pub(crate) fn names_room(a: &Area, r: &str) -> bool {
 /// the `room` it names (on `level` when given), as `validate` takes its scope.
 pub(crate) fn area_param(cmd: &str, sp: &BuildingSpec, p: &Value, d: &Drawing, frame: &Frame) -> Result<Area> {
     if p.get("area").is_none_or(Value::is_null)
-        && let Some(r) = number_or_name_param(p, "room")
+        && let Some(r) = number_or_name_param(p, key::ROOM)
     {
         let r = r.as_str();
         let level = level_param(cmd, sp, p, false)?;
@@ -580,7 +581,7 @@ pub(crate) fn area_param(cmd: &str, sp: &BuildingSpec, p: &Value, d: &Drawing, f
             let lv = level_param(cmd, sp, o, true)?.unwrap_or_default();
             Ok(window_area(&lv, w))
         }
-        _ if str_param(p, "level").is_some() => {
+        _ if str_param(p, key::LEVEL).is_some() => {
             Err(bad(cmd, "a packet is one area: give `area` (validate.areas {level} lists the level's) or `room`"))
         }
         _ => Err(bad(cmd, "`area` is an id from validate.areas, or {area: [x0, y0, x1, y1] (building feet), level}; or give `room`")),
@@ -736,7 +737,7 @@ impl Crop {
             "file": self.file,
             "sheet": self.sheet,
             "title": self.title,
-            "kind": self.kind,
+            key::KIND: self.kind,
             "trade": self.trade,
             "sheet_rect": json!([r4(self.rect[0]), r4(self.rect[1]), r4(self.rect[2]), r4(self.rect[3])]),
             "px": self.px,
@@ -1001,7 +1002,7 @@ pub(crate) fn layout_fit(ty: &Value, area: &Area, elements: &[(String, [f64; 2])
         .take(500)
         .filter_map(|i| {
             let (u, v) = (i.get("u")?.as_f64()?, i.get("v")?.as_f64()?);
-            let k = i.get("kind")?.as_str()?.trim().to_ascii_lowercase();
+            let k = i.get(key::KIND)?.as_str()?.trim().to_ascii_lowercase();
             (u.is_finite() && v.is_finite() && (-0.5..=1.5).contains(&u) && (-0.5..=1.5).contains(&v) && !k.is_empty()).then_some((k, [u, v]))
         })
         .collect();
@@ -1535,12 +1536,12 @@ fn nearby_json(handle: &str, r: &Resolved, mark: Option<&str>, at: [f64; 2], who
     };
     json!({
         "handle": handle,
-        "kind": r.kind,
+        key::KIND: r.kind,
         "kind_from": r.from,
         "category": r.category,
         "mark": mark,
         "at_ft": pt(at),
-        "room": room,
+        key::ROOM: room,
         "area": area,
         "why": match room.or(area) {
             Some(x) => format!("outside this area's outline, in {x}: judged there, not here"),
@@ -1676,7 +1677,7 @@ fn in_area(
         let sub = field(&props, &e.fields, &["submittal"]);
         cite(&mut cited, print_src.as_ref());
         products.push((rk.kind.clone(), e.mark.clone(), sub.clone()));
-        let mounting = field(&props, &e.fields, &["mounting"])
+        let mounting = field(&props, &e.fields, &[key::MOUNTING])
             .unwrap_or_else(|| serde_json::to_value(e.mounting).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default());
         // The wall it is on: its stored host wall's nearest piece when the model has that wall,
         // else the nearest wall of the level within reach of its centreline (a piece over an
@@ -1716,7 +1717,7 @@ fn in_area(
             failures.iter().filter(|f| f.element.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&e.id))).map(fail_json).collect();
         elements.push(json!({
             "handle": e.id,
-            "kind": rk.kind,
+            key::KIND: rk.kind,
             "kind_read": (rk.kind != e.kind).then_some(&e.kind),
             "kind_from": rk.from,
             "category": rk.category,
@@ -1724,17 +1725,17 @@ fn in_area(
             "mark": e.mark,
             "tag": e.tag,
             "name": field(&props, &e.fields, &["name", "description"]),
-            "level": e.level,
-            "room": room,
+            key::LEVEL: e.level,
+            key::ROOM: room,
             "room_by": room_by,
             "at_ft": pt(e.at),
             "height_aff_in": e.z_in.map(r2),
-            "mounting": mounting,
-            "host_wall": host,
+            key::MOUNTING: mounting,
+            key::HOST_WALL: host,
             "size": field(&props, &e.fields, &["size", "dimensions"]),
-            "system": field(&props, &e.fields, &["system"]),
-            "circuit": field(&props, &e.fields, &["circuit"]),
-            "switch_leg": field(&props, &e.fields, &["switch_leg", "switchleg", "switch"]),
+            key::SYSTEM: field(&props, &e.fields, &[key::SYSTEM]),
+            key::CIRCUIT: field(&props, &e.fields, &["circuit"]),
+            key::SWITCH_LEG: field(&props, &e.fields, &[key::SWITCH_LEG, "switchleg", "switch"]),
             "manufacturer": field(&props, &e.fields, &["manufacturer", "maker"]),
             "catalog": field(&props, &e.fields, &["catalog_number", "catalogNumber", "catalog"]),
             "submittal": sub,
@@ -1792,7 +1793,7 @@ fn in_area(
         }
         props.sort();
         let none = BTreeMap::new();
-        let mark = b.mark.clone().or_else(|| field(&props, &none, &["mark", "type_mark", "type"]));
+        let mark = b.mark.clone().or_else(|| field(&props, &none, &["mark", key::TYPE_MARK, "type"]));
         if let Some(m) = &mark {
             marks.insert(m.clone());
         }
@@ -1804,7 +1805,7 @@ fn in_area(
         let (room, room_by) = own_room(area, c, field(&props, &none, &["room"]));
         elements.push(json!({
             "handle": b.handle,
-            "kind": b.kind,
+            key::KIND: b.kind,
             "kind_read": b.kind_read,
             "kind_from": b.kind_from,
             "category": b.category,
@@ -1812,18 +1813,18 @@ fn in_area(
             "trade": trade_of(&Resolved { kind: b.kind.clone(), from: b.kind_from, category: b.category.clone() }, rules),
             "mark": mark,
             "name": field(&props, &none, &["name", "description"]),
-            "level": area.level,
-            "room": room,
+            key::LEVEL: area.level,
+            key::ROOM: room,
             "room_by": room_by,
             "at_ft": pt(c),
             "plan_box_ft": rect_json(b.rect),
             "height_aff_in": b.z_in.map(|z| z[0]),
             "top_aff_in": b.z_in.map(|z| z[1]),
-            "mounting": field(&props, &none, &["mounting"]),
+            key::MOUNTING: field(&props, &none, &[key::MOUNTING]),
             "size": field(&props, &none, &["size", "dimensions"]),
-            "system": field(&props, &none, &["system"]),
-            "circuit": field(&props, &none, &["circuit"]),
-            "switch_leg": field(&props, &none, &["switch_leg", "switchleg", "switch"]),
+            key::SYSTEM: field(&props, &none, &[key::SYSTEM]),
+            key::CIRCUIT: field(&props, &none, &["circuit"]),
+            key::SWITCH_LEG: field(&props, &none, &[key::SWITCH_LEG, "switchleg", "switch"]),
             "manufacturer": field(&props, &none, &["manufacturer", "maker"]),
             "catalog": field(&props, &none, &["catalog_number", "catalogNumber", "catalog"]),
             "submittal": sub,
@@ -1849,14 +1850,14 @@ fn in_area(
                 failures.iter().filter(|f| f.element.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&r.id))).map(fail_json).collect();
             json!({
                 "handle": r.id,
-                "kind": r.kind,
+                key::KIND: r.kind,
                 "trade": trade_of_kind(&r.kind, rules),
                 "mark": r.mark,
-                "level": r.level,
+                key::LEVEL: r.level,
                 "path_ft": r.path.iter().take(MAX_OUTLINE).map(|p| pt(*p)).collect::<Vec<_>>(),
                 "length_ft": r2(len),
                 "size": field(&props, &r.fields, &["size", "ductSize", "pipeSize", "tradeSize"]),
-                "system": field(&props, &r.fields, &["system"]),
+                key::SYSTEM: field(&props, &r.fields, &[key::SYSTEM]),
                 "homerun": r.homerun,
                 "source": {"note": r.source},
                 "failures": mine,
@@ -1904,14 +1905,14 @@ fn in_area(
         .iter()
         .map(|o| {
             kinds.insert(o.kind.clone());
-            json!({"handle": o.id, "kind": o.kind, "min_ft": pt(o.min), "max_ft": pt(o.max)})
+            json!({"handle": o.id, key::KIND: o.kind, "min_ft": pt(o.min), "max_ft": pt(o.max)})
         })
         .collect();
     let loose: Vec<Value> = failures.iter().filter(|f| f.element.is_none()).take(MAX_OBJECTS).map(fail_json).collect();
     let counts = json!({"elements": total_elements + built_listed, "nearby": nearby.len(), "runs": total_runs, "walls": walls_json.len(), "wall_spans": spans_json.len(), "walls_unmeasured": unmeasured_json.len(), "openings": openings_json.len(), "failures": failures.len()});
     let mut objects = json!({
         "area": area.id,
-        "level": area.level,
+        key::LEVEL: area.level,
         "units": "positions in building feet on the level's plan; heights in inches above the floor",
         "prints_known": prints.is_some(),
         "elements": elements,
@@ -2140,7 +2141,7 @@ struct ModelImage {
 
 impl ModelImage {
     fn to_json(&self) -> Value {
-        let mut o = json!({"file": self.file, "kind": self.kind, "what": self.what});
+        let mut o = json!({"file": self.file, key::KIND: self.kind, "what": self.what});
         if let Some(m) = o.as_object_mut() {
             if let Some(x) = &self.of {
                 m.insert("of".into(), json!(x));
@@ -3324,7 +3325,7 @@ fn plan_crops(
     for k in keynotes {
         // A gear sheet the spec has no link for (a schedule or diagram the job imported): its
         // rectangle, as a link of its own.
-        let own = (!k.kind.starts_with("keynote")).then(|| SheetLink {
+        let own = (!k.kind.starts_with(key::KEYNOTE)).then(|| SheetLink {
             number: k.sheet.clone(),
             title: k.shows.clone(),
             discipline: None,
@@ -3354,7 +3355,7 @@ fn plan_crops(
         if k.kind == "keynotes" {
             rect = texts.block(rect, sr);
         }
-        let by = if k.kind.starts_with("keynote") { "keynote" } else { "gear" };
+        let by = if k.kind.starts_with(key::KEYNOTE) { key::KEYNOTE } else { "gear" };
         let before = crops.len();
         push(&mut crops, l, k.kind, trade, rect, by, None, Some(k.shows.clone()), None);
         let why = match k.kind {
@@ -3377,7 +3378,7 @@ fn plan_crops(
             }
         }
     }
-    let plan_sheets: BTreeSet<String> = crops.iter().filter(|c| !c.kind.starts_with("keynote")).map(|c| c.sheet.clone()).collect();
+    let plan_sheets: BTreeSet<String> = crops.iter().filter(|c| !c.kind.starts_with(key::KEYNOTE)).map(|c| c.sheet.clone()).collect();
     for l in links.iter().filter(|l| l.view.is_none()) {
         let Some(sr) = l.rect.map(norm_rect) else { continue };
         let kind = sheet_kind(&l.title, l.level.is_some() || !l.levels.is_empty());
@@ -3580,7 +3581,7 @@ fn plan_crops(
     }
     // 5. The keynote lists of the packet's other sheets (a unit type's enlarged plans, a cited
     //    sheet), which no marker carried onto the plan brings in: whole, as deciding.
-    let shown: BTreeSet<String> = crops.iter().filter(|c| !c.kind.starts_with("keynote")).map(|c| c.sheet.to_ascii_uppercase()).collect();
+    let shown: BTreeSet<String> = crops.iter().filter(|c| !c.kind.starts_with(key::KEYNOTE)).map(|c| c.sheet.to_ascii_uppercase()).collect();
     let mut more = 0usize;
     for k in docs.lists {
         if more >= MAX_SHOWN_LISTS {
@@ -3606,7 +3607,7 @@ fn plan_crops(
             continue;
         }
         let before = crops.len();
-        push(&mut crops, l, "keynotes", trade, texts.block(rect, sr), "keynote", None, Some(k.shows.clone()), None);
+        push(&mut crops, l, "keynotes", trade, texts.block(rect, sr), key::KEYNOTE, None, Some(k.shows.clone()), None);
         for c in crops.iter_mut().skip(before) {
             c.deciding = Some("the keynote list of a sheet this packet shows, whole".into());
         }
@@ -4301,7 +4302,7 @@ fn run_packet(s: &mut Session, p: &Value) -> Result<Value> {
         .flatten()
         .filter_map(|e| {
             let at = e.get("at_ft")?.as_array()?;
-            Some((e.get("kind")?.as_str()?.to_string(), [at.first()?.as_f64()?, at.get(1)?.as_f64()?]))
+            Some((e.get(key::KIND)?.as_str()?.to_string(), [at.first()?.as_f64()?, at.get(1)?.as_f64()?]))
         })
         .collect();
     let fit = unit.as_ref().and_then(|u| layout_fit(&u.ty, &area, &placed));
@@ -4658,7 +4659,7 @@ fn run_packet(s: &mut Session, p: &Value) -> Result<Value> {
             rect: None,
             px: Some([1200, 900]),
             wall: None,
-            render: Some(json!({"width": 1200, "height": 900, "level": area.level, "around": around.clone()})),
+            render: Some(json!({"width": 1200, "height": 900, key::LEVEL: area.level, "around": around.clone()})),
             over: None,
         });
         let z = level_spec.map_or(0.0, |l| l.elevation_ft) * upf + 5.0 * upf;
@@ -4719,7 +4720,7 @@ fn run_packet(s: &mut Session, p: &Value) -> Result<Value> {
                 rect: None,
                 px: Some([1200, 900]),
                 wall,
-                render: Some(json!({"width": 1200, "height": 900, "level": area.level, "eye": [r2(e.x), r2(e.y), r2(z)], "target": [r2(t.x), r2(t.y), r2(z)], "around": around.clone(), "projection": "parallel"})),
+                render: Some(json!({"width": 1200, "height": 900, key::LEVEL: area.level, "eye": [r2(e.x), r2(e.y), r2(z)], "target": [r2(t.x), r2(t.y), r2(z)], "around": around.clone(), "projection": "parallel"})),
                 over: None,
             });
         }
@@ -5011,7 +5012,7 @@ fn run_packet(s: &mut Session, p: &Value) -> Result<Value> {
         let file = format!("prints/ug{:02}_{}_underground_sheet.png", k + 1, safe(number));
         if write_png(&file, png_of(d, &ents, rect, px), &mut left_out)? {
             prints_out.push(json!({
-                "file": file, "sheet": number, "title": layout, "kind": "underground_sheet", "trade": "electrical", "layout": layout,
+                "file": file, "sheet": number, "title": layout, key::KIND: "underground_sheet", "trade": "electrical", "layout": layout,
                 "sheet_rect": [r4(rect[0]), r4(rect[1]), r4(rect[2]), r4(rect[3])], "px": px, "px_per_unit": r4(ppu), "dpi": r2(ppu),
                 "placed_by": "generated", "generated": true,
             }));
@@ -5024,7 +5025,7 @@ fn run_packet(s: &mut Session, p: &Value) -> Result<Value> {
         let (r, px, t) = *part;
         if write_png(file, render_drawing(&doc.pd, r, px), &mut left_out)? {
             let mut o = json!({
-                "file": file, "sheet": doc.number, "title": doc.page, "kind": doc.kind, "trade": doc.trade,
+                "file": file, "sheet": doc.number, "title": doc.page, key::KIND: doc.kind, "trade": doc.trade,
                 "sheet_rect": [r4(r[0]), r4(r[1]), r4(r[2]), r4(r[3])], "px": px, "px_per_unit": r4(doc.ppu), "dpi": r2(doc.dpi),
                 "paper": doc.paper, "placed_by": "pdf_page", "page": doc.page, "page_units": true,
                 "shows": "the whole sheet, as its PDF page (sheet_rect in the page's own units)", "deciding": doc.why,
@@ -5175,7 +5176,7 @@ fn run_packet(s: &mut Session, p: &Value) -> Result<Value> {
         .filter_map(|o| {
             let w = o["deciding"].as_str()?;
             let page = o["page"].as_str().map(|p| format!(" (PDF page {p})")).unwrap_or_default();
-            Some((o["file"].as_str()?.to_string(), format!("sheet {} {}{page}: {w}", o["sheet"].as_str()?, o["kind"].as_str()?.replace('_', " "))))
+            Some((o["file"].as_str()?.to_string(), format!("sheet {} {}{page}: {w}", o["sheet"].as_str()?, o[key::KIND].as_str()?.replace('_', " "))))
         })
         .chain(
             subs_out.iter().map(|x| {
@@ -5239,7 +5240,7 @@ fn run_packet(s: &mut Session, p: &Value) -> Result<Value> {
             })).collect::<Vec<_>>(),
             "sheets": doc_sheets.0.iter().map(|d| json!({
                 "sheet": d.number,
-                "kind": d.kind,
+                key::KIND: d.kind,
                 "trade": d.trade,
                 "files": prints_out.iter().filter(|x| x["sheet"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(&d.number)) && (x["placed_by"] == "document" || x["placed_by"] == "pdf_page")).filter_map(|x| x["file"].as_str()).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),

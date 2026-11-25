@@ -11,6 +11,7 @@
 
 use super::super::wallnotes::{Docs, RailKind, WallNote, rail_kinds};
 use super::*;
+use cadaddy_mepfix::key;
 
 /// Whether a note covers a room: its levels and the room types it names (all of a phrase's words
 /// in the room's name, singular or plural).
@@ -90,7 +91,7 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         runs_laid += laid_here;
         feet += feet_here;
         by_note.push(json!({
-            "note": n.note.chars().take(120).collect::<String>(), "sheet": n.sheet, "kind": n.kind, "rooms": rooms.len(),
+            "note": n.note.chars().take(120).collect::<String>(), "sheet": n.sheet, key::KIND: n.kind, "rooms": rooms.len(),
             "runs": laid_here, "length_ft": (feet_here * 10.0).round() / 10.0, "levels": n.levels, "levels_by": n.levels_by,
         }));
         if rooms.is_empty() {

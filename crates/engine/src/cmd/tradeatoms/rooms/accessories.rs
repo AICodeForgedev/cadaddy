@@ -18,6 +18,7 @@
 //! wall. Every piece says where it went and why (the place, the rule, the height's source).
 
 use super::*;
+use cadaddy_mepfix::key;
 
 pub(super) mod unitfinish;
 
@@ -147,7 +148,7 @@ fn fixture_kinds(r: &Rules) -> Vec<FixtureKind> {
             let s = v.get("size_in").and_then(Value::as_array);
             let n = |i: usize| s.and_then(|a| a.get(i)).and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0);
             Some(FixtureKind {
-                kind: v.get("kind")?.as_str()?.to_string(),
+                kind: v.get(key::KIND)?.as_str()?.to_string(),
                 words: upper_words(v.get("words")),
                 long_back: v.get("back").and_then(Value::as_str) == Some("long"),
                 size_in: (n(0).unwrap_or(20.0), n(1).unwrap_or(20.0)),
@@ -181,7 +182,7 @@ pub(super) fn kinds(r: &Rules) -> Vec<Kind> {
                 })
                 .collect();
             Some(Kind {
-                kind: v.get("kind")?.as_str()?.to_string(),
+                kind: v.get(key::KIND)?.as_str()?.to_string(),
                 words: upper_words(v.get("words")),
                 min_len_in: num(v, "min_len_in"),
                 max_len_in: num(v, "max_len_in"),
@@ -265,7 +266,7 @@ pub(super) fn fixtures(d: &Drawing, r: &Rules) -> Vec<Fixture> {
     let mut out = Vec::new();
     for e in d.model.iter().filter(|e| super::super::super::wallgen::made_as(e).as_deref() == Some("device")).take(MAX_ELEMENTS) {
         let ps = props::read(&e.common.xdata);
-        let kind = ps.get("kind").map(Prop::text).unwrap_or_default();
+        let kind = ps.get(key::KIND).map(Prop::text).unwrap_or_default();
         if !kind.eq_ignore_ascii_case("plumbing_fixture") && !kind.eq_ignore_ascii_case("plumbing fixture") {
             continue;
         }
@@ -295,13 +296,13 @@ pub(super) fn fixtures(d: &Drawing, r: &Rules) -> Vec<Fixture> {
             kind: k.kind.clone(),
             accessible: names(&p, &acc),
             words,
-            mark: ps.get("type_mark").map(Prop::text).unwrap_or_default().trim().to_string(),
+            mark: ps.get(key::TYPE_MARK).map(Prop::text).unwrap_or_default().trim().to_string(),
             handle: e.handle,
             z0: lo[2],
             z1: hi[2],
             surround,
             text: text.chars().take(80).collect(),
-            room: ps.get("room").map(Prop::text).unwrap_or_default().trim().to_string(),
+            room: ps.get(key::ROOM).map(Prop::text).unwrap_or_default().trim().to_string(),
             lo: Vec2::new(lo[0], lo[1]),
             hi: Vec2::new(hi[0], hi[1]),
         });

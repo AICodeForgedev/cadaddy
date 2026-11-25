@@ -1,6 +1,7 @@
 //! Typical rooms and units: stamping a typical view's contents into every room it applies to.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// The devices of the typical-room plans (UNIT ELECTRICAL PLAN - DOUBLE QUEEN, ENLARGED ACC.
 /// QUEEN) that no plan registration placed: each put into every room of the type its view's
@@ -533,8 +534,8 @@ pub(super) fn ask_view_fits(job: &mut GuidedJob, fits: &[ViewFit]) {
             .take(MAX_ASKED_LISTED)
             .map(|f| {
                 json!({
-                    "room": f.room,
-                    "level": f.level,
+                    key::ROOM: f.room,
+                    key::LEVEL: f.level,
                     "turn": f.fit.k,
                     "other_turns": tied_turns(f.fit.ties).collect::<Vec<u8>>(),
                     "residual_in": f.fit.fine.map(|q| (q.residual_in * 100.0).round() / 100.0),
@@ -3104,10 +3105,11 @@ pub(super) fn rcp_light_step(s: &mut Session, job: &GuidedJob) -> crate::Result<
             .filter_map(|e| {
                 let ps = props::read(&e.common.xdata);
                 let text = |k: &str| ps.get(k).map(|p| p.text().to_ascii_lowercase()).unwrap_or_default();
-                let luminaire = (text("kind").contains("luminaire") && !text("kind").contains("wall")) || text("ifc_class") == "ifclightfixture";
-                (luminaire && text("mounting") == "ceiling").then_some(())?;
+                let luminaire =
+                    (text(key::KIND).contains("luminaire") && !text(key::KIND).contains("wall")) || text(key::IFC_CLASS) == "ifclightfixture";
+                (luminaire && text(key::MOUNTING) == "ceiling").then_some(())?;
                 let (b, _, _) = super::propfill::extent(d, e)?;
-                Some((e.handle, b.center() - super::bspec::stacked_by(e), super::bspec::made_level(e)?, text("room").trim().to_ascii_uppercase()))
+                Some((e.handle, b.center() - super::bspec::stacked_by(e), super::bspec::made_level(e)?, text(key::ROOM).trim().to_ascii_uppercase()))
             })
             .take(MAX_RCP_LUMINAIRES)
             .collect()
@@ -3181,7 +3183,7 @@ pub(super) fn rcp_light_step(s: &mut Session, job: &GuidedJob) -> crate::Result<
             .map(|f| (f * 10.0).round() / 10.0)
             .collect();
         if !far.is_empty() && unmatched.len() < MAX_RCP_REVIEW {
-            unmatched.push(json!({"room": room_name(*ri), "nearest_luminaire_ft": far}));
+            unmatched.push(json!({key::ROOM: room_name(*ri), "nearest_luminaire_ft": far}));
         }
     }
     let d = s.doc_mut()?;
@@ -3460,7 +3462,7 @@ pub(super) fn apply_typical_heights(sp: &mut cadaddy_walk3d::BuildingSpec, typic
         .collect();
     let mut n = 0;
     for t in sp.tags.iter_mut().filter(|t| t.id.starts_with("device:")).take(MAX_STAMPED * 4) {
-        if t.fields.get("mount_height_in").is_some_and(|f| !f.value.trim().is_empty()) {
+        if t.fields.get(key::MOUNT_HEIGHT_IN).is_some_and(|f| !f.value.trim().is_empty()) {
             continue;
         }
         let mark = t.fields.get("type").map(|f| f.value.trim().to_ascii_uppercase()).unwrap_or_default();
@@ -3469,8 +3471,8 @@ pub(super) fn apply_typical_heights(sp: &mut cadaddy_walk3d::BuildingSpec, typic
         // As written when its words say what it is measured to (`4'-0" AFF TO TOP`: 48, its top),
         // else its middle: the build reads the datum off the note.
         let inches = super::mountlist::as_written(&h.doc).map_or(h.inches, |(given, _)| given);
-        t.set("mount_height_in", format!("{}", (inches * 100.0).round() / 100.0), "note");
-        t.set("mount_height_note", h.doc.clone(), "note");
+        t.set(key::MOUNT_HEIGHT_IN, format!("{}", (inches * 100.0).round() / 100.0), "note");
+        t.set(key::MOUNT_HEIGHT_NOTE, h.doc.clone(), "note");
         n += 1;
     }
     n
@@ -4077,7 +4079,7 @@ pub(super) fn job_unit_types(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> (Vec<
             });
             let mut inst = json!({
                 "number": if number.trim().is_empty() { printed(outline).unwrap_or_else(|| stamped_room(rname, number, i)) } else { number.trim().to_string() },
-                "level": level, "type": id_of(words), "unit_type": id_of(words),
+                key::LEVEL: level, "type": id_of(words), "unit_type": id_of(words),
                 "hand": if fit.is_some_and(|f| f.k >= 4) { "mirrored" } else { "normal" },
                 "source": "guided job",
             });

@@ -4,6 +4,7 @@
 //! the duration, purchases a price × quantity. Work that implies equipment no line prices is a
 //! `missing_equipment` finding.
 
+use cadaddy_mepfix::key;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -108,7 +109,7 @@ pub(super) fn facts(sp: &cadaddy_walk3d::BuildingSpec, st: &Map<String, Value>, 
         }
     };
     for t in sp.tags.iter().filter(|t| t.kind == "homerun") {
-        if let Some(f) = t.fields.get("conductors") {
+        if let Some(f) = t.fields.get(key::CONDUCTORS) {
             let n: u32 = conductors(&f.value).iter().filter(|(_, sz, g)| !g && large(sz)).map(|(n, _, _)| *n).sum();
             if n > 0 {
                 push("large_terminations", f64::from(n) * 2.0, vec![t.id.clone()]);
@@ -306,7 +307,7 @@ pub(super) fn lines(st: &Map<String, Value>, base: &Value, facts: &Facts, requir
         let v = facts.values.get(fact).copied().unwrap_or(0.0);
         if v > 0.0 && !priced_has(kw) && !flagged(kw) {
             findings.push(json!({
-                "kind": "missing_equipment",
+                key::KIND: "missing_equipment",
                 "message": format!("{fact} = {v}: {why}, and no priced line is a {kw}"),
                 "fix": format!("add a {kw} to tool_rules.json (owned: tool charge; else rental × duration) or price it (estimate.set_price)"),
                 "elements": facts.elements.get(fact).cloned().unwrap_or_default().into_iter().take(10).collect::<Vec<_>>(),
