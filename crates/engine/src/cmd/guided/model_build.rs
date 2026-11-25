@@ -1679,6 +1679,15 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     let (found_schedule, schedule_pages) = find_plumbing_schedule(s.doc()?, job);
     // The rough-in table beside it: what sizes a fixture's waste and vent filled in.
     let rough_in = found_schedule.as_ref().map(|(_, page, _)| rough_in_table(job, page)).unwrap_or_default();
+    // read off a picture (a schedule printed as an image, Q6895): its fixtures say so
+    let schedule_picture = found_schedule.as_ref().and_then(|(sch, page, sheet)| {
+        let (all, picture, sure, _) = super::schedule_tables::picture_texts(page, Some(sch.extent));
+        super::schedule_tables::picture_basis(sheet, picture, sure, all)
+    });
+    if let Some(basis) = &schedule_picture {
+        progress_line(&format!("  plumbing fixture schedule {basis}"));
+    }
+    let schedule_sheet = found_schedule.as_ref().map(|(_, _, sheet)| sheet.clone()).unwrap_or_default();
     // The fixtures' tag as the plumbing legend draws it, where the schedule marks them with bare
     // numbers or letters other symbols share (Q6893).
     let fixture_tag = match &found_schedule {
@@ -3806,6 +3815,18 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             schedules.iter().map(|p| p.panel.as_str()).collect::<Vec<_>>().join(", ")
         ));
         result["panel_schedules"] = json!(schedules.len());
+        let off_pictures: Vec<String> = schedules
+            .iter()
+            .filter(|p| p.header.contains_key(super::schedule_tables::PICTURE_READ))
+            .map(|p| format!("{} ({})", p.panel, p.source))
+            .collect();
+        if !off_pictures.is_empty() {
+            progress_line(&format!(
+                "  panel schedules read off pictures (raster OCR of schedules printed as images; derived, flagged on each panel): {}",
+                off_pictures.join(", ")
+            ));
+            result["panel_schedules_off_pictures"] = json!(off_pictures);
+        }
         sp.mep.panel_schedules = schedules;
         // The load summaries and demand calculations beside them (the load calculation's check).
         let lc = super::loadcalc::rules();
@@ -3994,6 +4015,22 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             if let Ok((sp, _)) = super::bspec::current(s, "bim_build") {
                 let c = super::plumbing::connect(s.doc_mut()?, &sp);
                 progress_line(&format!("  plumbing fixtures connected to their lines: {c}"));
+                // typed by a schedule read off a picture: they say so (Q6895)
+                if let (Some(basis), Some(sch)) = (&schedule_picture, &schedule) {
+                    let tags: BTreeSet<String> = sch
+                        .rows
+                        .iter()
+                        .flat_map(|r| cadaddy_mepfix::fixture_schedule::tags_of(&r.tag))
+                        .map(|t| t.trim().to_ascii_uppercase())
+                        .collect();
+                    let n = super::schedule_tables::mark_picture_fixtures(
+                        s.doc_mut()?,
+                        &tags,
+                        &format!("plumbing fixture schedule {basis}"),
+                        &schedule_sheet,
+                    );
+                    progress_line(&format!("  plumbing fixtures typed by the schedule read off a picture, marked so: {n}"));
+                }
                 fixtureless_finding(job, &c, &fixtures_read);
                 result["plumbing"] = c;
             }
