@@ -2367,6 +2367,12 @@
      ]
     },
     {
+     "value": "duct_heater",
+     "any": [
+      "word:EDH"
+     ]
+    },
+    {
      "value": "outdoor_air_unit",
      "any": [
       "word:OAU",
@@ -2426,6 +2432,13 @@
       "EF ",
       "KEF-",
       "KEF "
+     ]
+    },
+    {
+     "value": "duct_heater",
+     "any": [
+      "EDH-",
+      "EDH "
      ]
     },
     {
