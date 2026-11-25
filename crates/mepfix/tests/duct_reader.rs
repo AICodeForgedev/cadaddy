@@ -765,12 +765,22 @@ fn an_unlabelled_branch_drawn_off_a_labelled_duct_to_a_grille_is_read_as_drawn_d
     let runs: Vec<String> = net
         .runs
         .iter()
-        .map(|r| format!("{:.0}x{:.0} {:?} {:?} [{}]", r.width_in, r.depth_in, r.system, r.points.iter().map(|p| (p.x.round(), p.y.round())).collect::<Vec<_>>(), r.size_basis))
+        .map(|r| {
+            format!(
+                "{:.0}x{:.0} {:?} {:?} [{}]",
+                r.width_in,
+                r.depth_in,
+                r.system,
+                r.points.iter().map(|p| (p.x.round(), p.y.round())).collect::<Vec<_>>(),
+                r.size_basis
+            )
+        })
         .collect();
     let terms: Vec<String> = net.terminals.iter().map(|t| format!("{} {} at {:?}", t.kind, t.mark, t.at)).collect();
     let branches: Vec<&duct_reader::DuctRun> = net.runs.iter().filter(|r| !r.has_tag).collect();
     // The straight branch, from the trunk's side to its grille, at the grille's 10x10.
-    let north = branches.iter().find(|r| r.points.iter().all(|p| (p.x - 200.0).abs() < 0.5 && p.y > 0.0)).unwrap_or_else(|| panic!("{runs:?} {terms:?}"));
+    let north =
+        branches.iter().find(|r| r.points.iter().all(|p| (p.x - 200.0).abs() < 0.5 && p.y > 0.0)).unwrap_or_else(|| panic!("{runs:?} {terms:?}"));
     let ys: Vec<f64> = north.points.iter().map(|p| p.y).collect();
     assert!(ys.iter().any(|y| (y - 6.0).abs() < 0.5) && ys.iter().any(|y| *y >= 35.5), "carried to the trunk's side: {runs:?}");
     assert!((north.width_in - 10.0).abs() < 0.5 && (north.depth_in - 10.0).abs() < 0.5, "{runs:?}");

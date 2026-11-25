@@ -2799,7 +2799,12 @@ fn end_meets(a: &DuctRun, k: usize, b: &DuctRun, to_side: bool) -> Option<Vec2> 
         let t = (p - e).cross(v) / sin;
         let s = (p - e).cross(u) / sin;
         let side = hb / sin.abs();
-        if !(t.is_finite() && s.is_finite()) || t < -side || t > side + ha + BRANCH_JOIN_IN || s < -(ha + BRANCH_JOIN_IN) || s > l + ha + BRANCH_JOIN_IN {
+        if !(t.is_finite() && s.is_finite())
+            || t < -side
+            || t > side + ha + BRANCH_JOIN_IN
+            || s < -(ha + BRANCH_JOIN_IN)
+            || s > l + ha + BRANCH_JOIN_IN
+        {
             continue;
         }
         let along = if to_side { (t - side).max(0.0) } else { t.max(0.0) };
@@ -2844,7 +2849,13 @@ fn device_on<'a>(r: &DuctRun, terms: &'a [DetectedTerminal], at_end: bool) -> Op
 /// a stack of parallel lines (a hood, a counter, a unit), one with lettering inside it is a tag's
 /// box, and pieces joined round in a loop are a symbol's frame: never a branch (a branch is a tree
 /// off its duct). Returns which runs are such branches.
-fn keep_drawn_branches(runs: &mut [DuctRun], contextual: &mut [bool], terms: &[DetectedTerminal], lines: &[&LineSeg], lettering: &[Vec2]) -> Vec<bool> {
+fn keep_drawn_branches(
+    runs: &mut [DuctRun],
+    contextual: &mut [bool],
+    terms: &[DetectedTerminal],
+    lines: &[&LineSeg],
+    lettering: &[Vec2],
+) -> Vec<bool> {
     let n = runs.len().min(contextual.len());
     let mut branch = vec![false; runs.len()];
     let len = |r: &DuctRun| r.points.windows(2).filter_map(|w| Some(w.first()?.dist(*w.get(1)?))).sum::<f64>();
@@ -2940,10 +2951,8 @@ fn keep_drawn_branches(runs: &mut [DuctRun], contextual: &mut [bool], terms: &[D
         }
         let tapped = members.iter().any(|&i| taps.get(i).copied().unwrap_or(false));
         // Joined round in a loop (as many joints as pieces): a symbol's frame.
-        let joints_in: std::collections::BTreeSet<(usize, usize)> = members
-            .iter()
-            .flat_map(|&i| links.get(&i).map(Vec::as_slice).unwrap_or(&[]).iter().map(move |&j| (i.min(j), i.max(j))))
-            .collect();
+        let joints_in: std::collections::BTreeSet<(usize, usize)> =
+            members.iter().flat_map(|&i| links.get(&i).map(Vec::as_slice).unwrap_or(&[]).iter().map(move |&j| (i.min(j), i.max(j)))).collect();
         if joints_in.len() >= members.len() {
             continue;
         }

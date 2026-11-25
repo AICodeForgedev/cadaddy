@@ -205,7 +205,15 @@ fn inferred_run(r: &MepRun) -> bool {
 /// a run of `sys`: its system's, and the drawn ones of a duct system that says no air of its own
 /// (`untyped`). `all`: every duct of the floor, whatever it carries (what no inferred duct may run
 /// along, Q6882).
-fn floor_ducts(sp: &BuildingSpec, sys: &str, level: &str, untyped: &[&str], ducts: &[&str], all: bool, same_floor: &dyn Fn(&str, &str) -> bool) -> Vec<MepRun> {
+fn floor_ducts(
+    sp: &BuildingSpec,
+    sys: &str,
+    level: &str,
+    untyped: &[&str],
+    ducts: &[&str],
+    all: bool,
+    same_floor: &dyn Fn(&str, &str) -> bool,
+) -> Vec<MepRun> {
     sp.mep
         .runs
         .iter()
@@ -401,7 +409,11 @@ pub(crate) fn drop_inferred_on_drawn(sp: &mut BuildingSpec, same_floor: &dyn Fn(
                 continue;
             }
             let mut c = r.clone();
-            c.bottoms_ft = if bottoms.len() + 1 == pts.len() { bottoms } else { vec![r.bottoms_ft.first().copied().unwrap_or(0.0); pts.len().saturating_sub(1).max(1)] };
+            c.bottoms_ft = if bottoms.len() + 1 == pts.len() {
+                bottoms
+            } else {
+                vec![r.bottoms_ft.first().copied().unwrap_or(0.0); pts.len().saturating_sub(1).max(1)]
+            };
             c.points = pts;
             kept.push(c);
         }
@@ -734,14 +746,16 @@ mod tests {
     /// Q6882: a restroom exhaust trunk drawn in three sizes, the two nearest the grilles typed by
     /// no system (`M-DUCT`: the reader found none), the one at the fan `EA`; a grille 11 ft off
     /// the trunk's side, another past its far end. Before the fix the grilles were fed off the
-    /// fan's 22x14 duct, carried on 26 ft along the drawn trunk at 22x14.
+    /// fan's 24x14 duct, carried on 26 ft along the drawn trunk at 24x14.
     #[test]
     fn a_terminal_is_fed_off_the_nearest_drawn_duct_never_along_one_and_at_its_own_size() {
         let mut sp = BuildingSpec { units_per_foot: 12.0, ..Default::default() };
         for (name, ty) in [("EA", Some("exhaust")), ("M-DUCT", None)] {
             sp.mep.systems.push(
-                serde_json::from_value(json!({"name": name, "layer": format!("M-{name}"), "kind": "duct", "size_in": [12, 12], "bottom_ft": 9.0, "duct_type": ty}))
-                    .unwrap_or_else(|e| panic!("{e}")),
+                serde_json::from_value(
+                    json!({"name": name, "layer": format!("M-{name}"), "kind": "duct", "size_in": [12, 12], "bottom_ft": 9.0, "duct_type": ty}),
+                )
+                .unwrap_or_else(|e| panic!("{e}")),
             );
         }
         let sized = |sys: &str, x0: f64, x1: f64, z: [f64; 2]| {
@@ -749,7 +763,8 @@ mod tests {
             r.size_in = z;
             r
         };
-        sp.mep.runs = vec![sized("M-DUCT", 94.0, 78.0, [10.0, 12.0]), sized("M-DUCT", 98.5, 95.0, [16.0, 12.0]), sized("EA", 104.0, 99.5, [22.0, 14.0])];
+        sp.mep.runs =
+            vec![sized("M-DUCT", 94.0, 78.0, [12.0, 10.0]), sized("M-DUCT", 98.5, 95.0, [18.0, 12.0]), sized("EA", 104.0, 99.5, [24.0, 14.0])];
         let t = |x: f64, y: f64| -> cadaddy_walk3d::MepTerminal {
             serde_json::from_value(json!({"system": "EA", "level": "2", "at": [x * 12.0, y * 12.0], "size_in": [10, 10], "bottom_ft": 8.5,
                 "terminal_kind": "exhaust_grille", "made": "drawn"}))
@@ -760,19 +775,25 @@ mod tests {
         let rule = super::super::provenance::rule("M-BRANCH-DUCT");
         let got = terminal_ducts(&sp, &rule, &same);
         let f = got.get(&("2".to_string(), "EA".to_string())).unwrap_or_else(|| panic!("{got:?}"));
-        let said: Vec<String> = f.runs.iter().map(|r| format!("{:?} {:?} {}", r.size_in, r.points.iter().map(|p| [p[0] / 12.0, p[1] / 12.0]).collect::<Vec<_>>(), r.size_source)).collect();
+        let said: Vec<String> = f
+            .runs
+            .iter()
+            .map(|r| format!("{:?} {:?} {}", r.size_in, r.points.iter().map(|p| [p[0] / 12.0, p[1] / 12.0]).collect::<Vec<_>>(), r.size_source))
+            .collect();
         assert_eq!((f.needs, f.served), (2, 2), "{said:?}");
         // At the grilles' size, never the fan's duct's.
         assert!(f.runs.iter().all(|r| r.size_in == [10.0, 0.0] && r.system == "EA" && r.made == Made::Inferred), "{said:?}");
         // Nothing laid along the drawn trunk (y 70 from x 78 to 104).
         let along = |r: &MepRun| {
-            r.points.windows(2).any(|w| (w[0][1] - 70.0 * 12.0).abs() < 1.0 && (w[1][1] - 70.0 * 12.0).abs() < 1.0 && {
-                let (a, b) = (w[0][0].min(w[1][0]) / 12.0, w[0][0].max(w[1][0]) / 12.0);
-                b.min(104.0) - a.max(78.0) > 0.1
+            r.points.windows(2).any(|w| {
+                (w[0][1] - 70.0 * 12.0).abs() < 1.0 && (w[1][1] - 70.0 * 12.0).abs() < 1.0 && {
+                    let (a, b) = (w[0][0].min(w[1][0]) / 12.0, w[0][0].max(w[1][0]) / 12.0);
+                    b.min(104.0) - a.max(78.0) > 0.1
+                }
             })
         };
         assert!(!f.runs.iter().any(along), "{said:?}");
-        // The one beside the trunk teed off it (11 ft down); the one past its end off the 10x12's
+        // The one beside the trunk teed off it (11 ft down); the one past its end off the 12x10's
         // end (4 ft on, 12 ft down): about 27 ft in all, not the 38 ft over the fan's duct.
         let ft = f.feet(12.0);
         assert!((ft - 27.0).abs() < 1.0, "{ft} {said:?}");
@@ -784,8 +805,10 @@ mod tests {
     fn an_inferred_duct_lying_on_a_drawn_one_is_dropped_and_reported() {
         let mut sp = BuildingSpec { units_per_foot: 12.0, ..Default::default() };
         sp.mep.systems.push(
-            serde_json::from_value(json!({"name": "EA", "layer": "M-EA", "kind": "duct", "size_in": [12, 10], "bottom_ft": 9.0, "duct_type": "exhaust"}))
-                .unwrap_or_else(|e| panic!("{e}")),
+            serde_json::from_value(
+                json!({"name": "EA", "layer": "M-EA", "kind": "duct", "size_in": [12, 10], "bottom_ft": 9.0, "duct_type": "exhaust"}),
+            )
+            .unwrap_or_else(|e| panic!("{e}")),
         );
         let mut drawn = run("EA", &[[0.0, 0.0], [40.0, 0.0]]);
         drawn.size_in = [12.0, 10.0];

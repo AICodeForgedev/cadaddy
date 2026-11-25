@@ -1348,7 +1348,8 @@ pub(crate) fn infer_clear(
                 // A main is carried on only to what a document draws, where the rules say so; off
                 // a riser to a fixture's drain connection, the leg is the fixture's arm.
                 laid.push(if off_main && !squared && (need.drawn || !ru.main_to_drawn_only) && !(need.exact && l <= 1e-9) {
-                    let (carry, at) = if ru.carry_at_need_size { ([size, 0.0], format!(" at its size, {size}\"{cut}")) } else { (t.size_in, String::new()) };
+                    let (carry, at) =
+                        if ru.carry_at_need_size { ([size, 0.0], format!(" at its size, {size}\"{cut}")) } else { (t.size_in, String::new()) };
                     (lay(vec![q, corner], carry, format!("inferred: {} ({sys} main carried on to {}{at})", ru.main_basis, need.what)), true)
                 } else {
                     (lay(vec![q, corner], [size, 0.0], branch(&need.what)), false)
