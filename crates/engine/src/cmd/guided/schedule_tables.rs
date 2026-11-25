@@ -1203,7 +1203,8 @@ pub(super) fn window_types_off_sheets(job: &GuidedJob) -> Vec<Value> {
 /// Whether a sheet of the set may print its window types, and how soon to read it (lower
 /// first): one the job's drawing doesn't hold (`loaded`) and that is no plan, titled for windows,
 /// storefront or glazing (`openings.type_sheet_words`) first, else an architectural schedule
-/// sheet (`discipline`, `kind` lower case, as the classify stage files them).
+/// sheet, else an architectural sheet of no type (`discipline`, `kind` lower case, as the
+/// classify stage files them).
 pub(super) fn window_type_sheet_rank(loaded: &BTreeSet<String>, number: &str, discipline: &str, kind: &str, title: &str) -> Option<u8> {
     if loaded.contains(&number.trim().to_ascii_uppercase()) || kind.contains("plan") {
         return None;
@@ -1213,6 +1214,10 @@ pub(super) fn window_type_sheet_rank(loaded: &BTreeSet<String>, number: &str, di
         Some(0)
     } else if kind == "schedule" && discipline.eq_ignore_ascii_case("a") {
         Some(1)
+    } else if kind == "unknown" && discipline.eq_ignore_ascii_case("a") {
+        // An architectural sheet the classifier could not type (its title misread off a note,
+        // Q6874) may be the set's schedule sheet: read after the sheets titled or typed for it.
+        Some(2)
     } else {
         None
     }

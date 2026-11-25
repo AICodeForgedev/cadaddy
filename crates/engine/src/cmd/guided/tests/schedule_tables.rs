@@ -518,6 +518,9 @@ fn a_window_schedule_sheet_the_drawing_lacks_gives_the_window_types() {
 fn a_door_schedule_sheet_the_drawing_lacks_gives_the_door_rows() {
     let loaded: BTreeSet<String> = ["QA-101".to_string()].into();
     assert_eq!(window_type_sheet_rank(&loaded, "QA-611", "a", "detail", "DOOR SCHEDULE AND DETAILS"), Some(0));
+    // A sheet of no type (its title misread off a note) is read after the typed ones.
+    assert_eq!(window_type_sheet_rank(&loaded, "QA-002", "a", "unknown", "BOTTOM OF SOFFIT"), Some(2));
+    assert_eq!(window_type_sheet_rank(&loaded, "QM-002", "m", "unknown", "BOTTOM OF SOFFIT"), None);
     let page = |marks: &[(&str, &str, &str)]| {
         let mut d = cadaddy_doc::Drawing::default();
         let mut put = |v: &str, x: f64, y: f64| {

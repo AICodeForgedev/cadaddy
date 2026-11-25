@@ -3,7 +3,8 @@
 //! centred `DOOR #`, gives all its rows with their sizes, and a detail callout column (`FRAME
 //! DETAIL` over `HEAD`, `JAMB`, `SILL`) gives no frame. On the plan a door tag drawn as an open
 //! outline that comes round to its start, or as a masking wipeout, is a tag; a room's number
-//! boxed under its name is the room's, never a second door of that mark. The build makes one
+//! boxed under its name, or with its name after it, is the room's, never a second door of that
+//! mark. The build makes one
 //! door per row at its tag, as high as its row says.
 
 use cadaddy_engine::Session;
@@ -211,9 +212,12 @@ fn plan() -> Session {
     boxed(&mut s, [252.0, 58.0], "100", true);
     boxed(&mut s, [252.0, 178.0], "103", false);
     masked(&mut s, [114.0, 224.0], "108");
-    // Room 103's label in the left room, far from any wall: its number is no door tag.
+    // Room 103's label in the left room, far from any wall: its number is no door tag; nor is
+    // room 101's in the right room, its name after it on its line.
     text(&mut s, [92.0, 128.0], "STORAGE", 6.0);
     boxed(&mut s, [108.0, 117.0], "103", true);
+    boxed(&mut s, [340.0, 120.0], "101", true);
+    text(&mut s, [355.0, 120.0], "LOBBY", 4.0);
     layer(&mut s, "A-SCHED");
     four_line_schedule(&mut s, 700.0, 300.0);
     s.execute(

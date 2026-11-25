@@ -667,8 +667,10 @@ fn frames(s: &Session, p: &Value) -> Result<Vec<Frame>> {
 
 /// A room label's name: at least this many letters.
 const MIN_NAME_LETTERS: usize = 3;
-/// How far above or below its number a room label's name stands at most, in text heights.
+/// How far above or below its number a room label's name stands at most, in text heights; and
+/// how far after it on its line.
 const ROOM_LABEL_LINES: f64 = 2.5;
+const ROOM_LABEL_GAP: f64 = 2.5;
 
 /// The vertices of a tag's outline read, at most.
 const MAX_TAG_VERTICES: usize = 512;
@@ -708,8 +710,8 @@ pub(crate) fn tags(d: &Drawing, ents: &[&Arc<Entity>], skip: &[Handle]) -> Vec<(
         !t.is_empty() && t.len() <= 6 && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
     };
     let all = texts(ents);
-    // A room's label: its name printed over (or under) its number, the number often boxed like
-    // a tag (Q6874). The names: texts of words, no mark.
+    // A room's label: its name printed over or under its number, or after it on its line, the
+    // number often boxed like a tag (Q6874). The names: texts of words, no mark.
     let names: Vec<(Vec2, f64, f64)> = all
         .iter()
         .filter(|(_, t, _, _)| t.chars().filter(char::is_ascii_alphabetic).count() >= MIN_NAME_LETTERS && !mark_like(t))
@@ -719,7 +721,10 @@ pub(crate) fn tags(d: &Drawing, ents: &[&Arc<Entity>], skip: &[Handle]) -> Vec<(
         let span = (at.x, at.x + text_width(t, ht));
         names.iter().any(|(p, nht, nw)| {
             let rise = (p.y - at.y).abs();
-            rise > 0.3 * ht && rise <= ROOM_LABEL_LINES * ht.max(*nht) && overlaps(span, (p.x, p.x + nw), -ht)
+            // Over or under it, or on its line just after it (`106 OFFICE`).
+            let stacked = rise > 0.3 * ht && rise <= ROOM_LABEL_LINES * ht.max(*nht) && overlaps(span, (p.x, p.x + nw), -ht);
+            let beside = rise <= 0.3 * ht && p.x >= span.1 - 0.5 * ht && p.x <= span.1 + ROOM_LABEL_GAP * ht.max(*nht);
+            stacked || beside
         })
     };
     let mut out = Vec::new();
