@@ -1244,6 +1244,104 @@ fn a_bare_fixture_mark_is_a_luminaire_at_its_outline() {
     assert!(job.devices.iter().all(|d| d.kind.contains("luminaire") || d.tag != "D"), "{:?}", job.devices);
 }
 
+/// fix-tagged-luminaires-dropped-ex1-regression (Q6906): every luminaire-schedule mark a lighting
+/// plan prints as a fixture tag is a luminaire at its drawing, whatever the drawing. The schedule
+/// is on a sheet not loaded; its marks are printed in brackets with no circuit label under them.
+/// An emergency twin-head type (a row whose words read as an exit sign) is a luminaire's mark, at
+/// the circle beside its tag; a strip type drawn as two long lines closed at each end (loose
+/// lines, no closed outline) is at its strip; a type whose tag stands by no drawing the readers
+/// know is placed at its tag, unsure, rather than left on no plan; a type found at its drawing
+/// elsewhere leaves its loose copy (a note) alone; a strip whose fixture a symbol read already
+/// (at the strip's end) is that one, no second. Before the fix the twin-head and the strip
+/// were dropped and the third type was on no plan.
+#[test]
+fn every_tagged_schedule_mark_is_a_luminaire_whatever_its_drawing() {
+    use cadaddy_doc::Line;
+    use cadaddy_mepfix::device_types::{Legend, LegendRow};
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheets = Some(json!({"sheets": [{"number": "E-4", "sheet_type": "plan", "discipline": "E"}]}));
+    job.sheets_loaded = true;
+    let texts: Vec<(&str, f64, f64, f64)> = vec![
+        ("LIGHTING PLAN", 300.0, 150.0, 6.0),
+        ("(EM-7)", 300.0, 500.0, 4.0),
+        ("(LS-3)", 500.0, 520.0, 4.0),
+        ("(QZ-5)", 700.0, 500.0, 4.0),
+        ("(DN-2)", 900.0, 520.0, 4.0),
+        ("(DN-2)", 1200.0, 300.0, 4.0),
+        ("(LS-3)", 600.0, 520.0, 4.0),
+    ];
+    let lo = s.doc().map_or(0, |d| d.handseed);
+    add_sheet(&mut s, &texts, &[("LS-3", 605.0, 472.0)]);
+    if let Ok(d) = s.doc_mut() {
+        let line = |a: (f64, f64), b: (f64, f64)| EntityKind::Line(Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) });
+        for k in [
+            // The twin-head unit's body beside its tag.
+            EntityKind::Circle(Circle { center: Vec3::new(292.0, 502.0, 0.0), radius: 2.5 }),
+            // The strip under its tag: two long sides and a tick across each end.
+            line((502.0, 470.0), (502.0, 517.0)),
+            line((508.0, 517.0), (508.0, 470.0)),
+            line((500.0, 517.0), (510.0, 517.0)),
+            line((510.0, 470.0), (500.0, 470.0)),
+            // A second strip, its fixture read by the symbol at its lower end.
+            line((602.0, 470.0), (602.0, 517.0)),
+            line((608.0, 517.0), (608.0, 470.0)),
+            line((600.0, 517.0), (610.0, 517.0)),
+            line((610.0, 470.0), (600.0, 470.0)),
+            // A downlight under the first DN-2.
+            EntityKind::Circle(Circle { center: Vec3::new(905.0, 512.0, 0.0), radius: 3.0 }),
+        ] {
+            d.add(&Space::Model, Common { layer: "PDF".into(), ..Common::default() }, k).ok();
+        }
+    }
+    let hi = s.doc().map_or(0, |d| d.handseed);
+    job.sheet_spans.push(SheetSpan { sheet: "E-4".into(), lo, hi });
+    job.sheet_regions.push(SheetRegion {
+        number: "E-4".into(),
+        level: "1".into(),
+        discipline: "E".into(),
+        kind: "plan".into(),
+        rect: [0.0, 0.0, 2000.0, 1000.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    });
+    let row = |d: &str| LegendRow { table: "LIGHTING FIXTURE SCHEDULE".into(), description: d.into() };
+    let rows: BTreeMap<String, LegendRow> = [
+        ("EM-7", row("COMBO EMERGENCY LED EXIT SIGN, WITH 2 LED LAMPS, SINGLE FACE, BATTERY")),
+        ("LS-3", row("LED STRIP; VAPOR TIGHT 4 FT")),
+        ("QZ-5", row("DECORATIVE PENDANT")),
+        ("DN-2", row("6 IN LED DOWNLIGHT")),
+    ]
+    .into_iter()
+    .map(|(k, r)| (k.to_string(), r))
+    .collect();
+    let schedule = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows, ..Default::default() };
+    let c = device_census(&s, &job, &[], &[("E-6".to_string(), schedule)]);
+    let second_strip = |d: &&super::super::readers::ReadDevice| d.at[0] > 590.0 && d.at[0] < 620.0;
+    assert_eq!(c.placed.iter().filter(second_strip).count(), 1, "{:?}", c.placed);
+    let mut got: Vec<(String, String, [i64; 2], bool)> = c
+        .placed
+        .iter()
+        .filter(|d| d.kind.contains("luminaire") && !second_strip(d))
+        .map(|d| {
+            let unsure = d.notes.iter().any(|(k, v)| k == "confidence" && v == "unsure");
+            (d.tag.clone(), d.kind.clone(), [d.at[0].round() as i64, d.at[1].round() as i64], unsure)
+        })
+        .collect();
+    got.sort();
+    let want: Vec<(String, String, [i64; 2], bool)> =
+        [("DN-2", [905, 512], false), ("EM-7", [292, 502], false), ("LS-3", [505, 494], false), ("QZ-5", [700, 500], true)]
+            .iter()
+            .map(|(t, p, u)| (t.to_string(), "luminaire".to_string(), *p, *u))
+            .collect();
+    assert_eq!(got, want, "{:?}", c.placed);
+    assert_eq!(c.by_type.get("EM-7"), Some(&1), "{:?}", c.by_type);
+    assert_eq!(c.by_type.get("DN-2"), Some(&1), "{:?}", c.by_type);
+}
+
 /// fix-leader-symbol-at-tag (Q6718): a wall fixture's type tag printed clear of its symbol with
 /// a leader to it names the symbol at the leader's far end. A corridor (each wall's two
 /// faces) with a wall sconce drawn as an arc on the lower wall's corridor face at four places,
@@ -3306,6 +3404,38 @@ fn the_lighting_step_gives_luminaires_their_documents_fields_links_controls_and_
     lighting_step(&mut s, &mut job, &[], &mut result).unwrap();
     let again = s.execute("rfi.list", &json!({"kind": "conflict"})).unwrap();
     assert_eq!(again["total"], rfis["total"]);
+}
+
+/// fix-tagged-luminaires-dropped-ex1-regression (Q6906): an exit sign built by its own kind (a
+/// symbol read as an exit sign) whose mark the fixture schedule lists is one of the schedule's
+/// luminaires: on the plans, unswitched by its row, never a scheduled type on no plan. Before
+/// the fix the lighting step looked at luminaire kinds only, so the type was asked about.
+#[test]
+fn a_scheduled_exit_sign_built_as_its_kind_is_on_the_plans() {
+    use cadaddy_doc::props;
+    let mut s = crate::Session::new();
+    s.execute("new", &json!({})).unwrap();
+    let row = |tag: &str, desc: &str| cadaddy_walk3d::FixtureType {
+        tag: tag.into(),
+        description: desc.into(),
+        source: "E-9 LIGHT FIXTURE SCHEDULE".into(),
+        ..Default::default()
+    };
+    let mut sp = cadaddy_walk3d::BuildingSpec { units_per_foot: 12.0, ..Default::default() };
+    sp.mep.fixture_schedule = vec![row("Q1", "OFFICE TROFFER"), row("W4", "LED EXIT SIGN, SINGLE FACE, BATTERY")];
+    s.doc_mut().unwrap().building_spec = Some(sp.to_json()).into();
+    lit_device(&mut s, "luminaire", "Q1", "A1", "", [0.0, 0.0], &[]);
+    let exit = lit_device(&mut s, "exit_sign", "W4", "A1", "", [6.0, 0.0], &[]);
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    let mut result = json!({});
+    lighting_step(&mut s, &mut job, &[], &mut result).unwrap();
+    let rfis = s.execute("rfi.list", &json!({"kind": "conflict"})).unwrap();
+    let no_plan: Vec<&Value> =
+        rfis["items"].as_array().into_iter().flatten().filter(|r| r["topic"] == "lighting: scheduled type on no plan").collect();
+    assert!(no_plan.is_empty(), "{no_plan:?}");
+    let d = s.doc().unwrap();
+    let unswitched = d.model.get(exit).and_then(|e| props::read(&e.common.xdata).get("unswitched").map(|p| p.text()));
+    assert_eq!(unswitched.as_deref(), Some("yes"), "{}", result["lighting"]);
 }
 
 /// fix-lum-schedule-type-column-wrong: a schedule with a QTY column: the takeoff shows each
