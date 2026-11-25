@@ -48,6 +48,7 @@ pub mod pdf;
 pub(crate) mod pdf_cells;
 pub(crate) mod pdf_glyphs;
 pub(crate) mod pdf_image;
+pub mod pdf_lexicon;
 pub mod pdf_markups;
 pub mod pdf_merge;
 pub mod pdf_read;
