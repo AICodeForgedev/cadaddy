@@ -2675,6 +2675,9 @@ pub struct MepTerminal {
     /// Its airflow, CFM, as its plan tag gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cfm: Option<f64>,
+    /// Its outline is drawn dashed on its plan: above the ceiling or concealed (in a chase).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub concealed: bool,
 }
 
 /// One type of air device (diffuser, register, grille) as the air device schedule prints it.

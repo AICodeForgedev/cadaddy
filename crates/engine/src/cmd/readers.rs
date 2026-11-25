@@ -739,11 +739,14 @@ pub(crate) fn duct_mep(net: &DuctNetwork, level: &str, sheet: &str, sp: &cadaddy
             terminal_kind: kind,
             objects: Vec::new(),
             source_sheet: sheet.to_string(),
-            made: Default::default(),
-            basis: String::new(),
+            // One no outline of which is drawn (its tag at a duct's open end, Q6871) is derived,
+            // with why it is there.
+            made: if dt.basis.trim().is_empty() { Default::default() } else { cadaddy_walk3d::Made::Derived },
+            basis: dt.basis.clone(),
             corrections: Vec::new(),
             tag: dt.mark.clone(),
             cfm: dt.cfm.filter(|c| c.is_finite() && *c > 0.0),
+            concealed: dt.concealed,
         });
     }
     for de in &net.equipment {

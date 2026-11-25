@@ -68,6 +68,25 @@ pub(super) fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result
         );
     }
 
+    // The air device tags that name no drawn device or duct end (Q6871): never dropped silently.
+    let unbuilt: Vec<String> =
+        read.sheets.iter().filter(|r| !r.unbuilt_air_tags.is_empty()).map(|r| format!("{}: {}", r.sheet, r.unbuilt_air_tags.join(", "))).collect();
+    if !unbuilt.is_empty() {
+        let n: usize = read.sheets.iter().map(|r| r.unbuilt_air_tags.len()).sum();
+        progress_line(&format!("  air device tags naming no drawn device or duct end, none built for them: {n} ({})", unbuilt.join("; ")));
+        job.add_finding(
+            StageName::MepRead,
+            &format!("{n} air device tag(s) on the mechanical plans name no drawn device"),
+            &format!(
+                "no outline (solid or dashed) by the tag or at its leader's end and no open duct end by it, so no device is built for it: {}",
+                unbuilt.join("; ")
+            ),
+            1,
+            vec!["Check the air devices these tags name on the mechanical plans".into()],
+            None,
+            false,
+        );
+    }
     // What the plumbing plans' pipe reading left out as their marks (Q6890).
     let marks = read.marks();
     if marks.total_ft() > 0.0 {
