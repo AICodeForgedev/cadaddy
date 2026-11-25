@@ -3163,6 +3163,48 @@
     "RAMP"
    ]
   },
+  "layers.not_wall_words": {
+   "source": "drafting convention (layer standard, NCS minor and status codes, and plain words): a layer-name part saying the layer holds something other than walls: its dimensions, annotation, tags or symbols (`A-FLOR-DIMS`, `A-ROOF-ANNO`), the walls' fill pattern (`A-WALL-PATT`: a pattern inside a wall is its fill), fixtures, equipment, counters, casework or furniture (`P-FIXT`, `A-ROOF-EQUIP`, `A-Bar Counter`), a roof plan's linework (`A-ROOF-*`), glazing or doors, or a walk-in cooler or freezer box (prefab panels: equipment, not framed walls). However its lines pair up like wall faces, such a layer is never taken for a wall layer by what it holds (autospec.rs `not_wall_word`, Q6909)",
+   "words": [
+    "DIMS",
+    "DIM",
+    "DIMENSIONS",
+    "ANNO",
+    "TEXT",
+    "NOTE",
+    "NOTES",
+    "IDEN",
+    "TAG",
+    "TAGS",
+    "KEYN",
+    "SYMB",
+    "LEGN",
+    "TTLB",
+    "PATT",
+    "HATCH",
+    "HTCH",
+    "FIXT",
+    "FIXTURES",
+    "EQUIP",
+    "EQPM",
+    "EQUIPMENT",
+    "COUNTER",
+    "COUNTERS",
+    "CASEWORK",
+    "CASE",
+    "MILLWORK",
+    "MILL",
+    "FURN",
+    "FURNITURE",
+    "ROOF",
+    "GLAZ",
+    "DOOR",
+    "DOORS",
+    "COOLER",
+    "FREEZER",
+    "WALKIN"
+   ]
+  },
   "levels.finish_floor_mark_words": {
    "source": "drafting convention: a level marker on a section or elevation that names the finished floor without a level number (`FIN. FLR. EL. 100'-0\"`); in a building of one storey it is that storey's floor. Compared word for word, punctuation and EL/ELEV ignored (Q6286)",
    "words": [

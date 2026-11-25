@@ -22,6 +22,7 @@ use crate::{Result, Session};
 mod above;
 mod cutpen;
 mod doortags;
+mod dupes;
 mod freestanding;
 mod heads;
 mod outline;
@@ -69,7 +70,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params("{} → {behind: bool (the plan had changed since the associative model was last built), rebuilt: bool}: build the model again now when edits to the plan have left it behind (it is built again anyway before the next command that reads it, and when editing stops for a moment)")
             .noundo(),
         CommandSpec::new("wallgen.plan", "Planned Walls", run_plan)
-            .params("{level: name (of the building spec), window?: [[x,y],[x,y]] (only walls with an end inside), limit?: walls listed (2000, at most 20000)} → {level, walls: [{a: [x,y], b: [x,y], thickness}], total, truncated, notes}: what the level's plan was read as — the walls model.build would build there (centrelines and thickness, sheet units, before openings are cut)")
+            .params("{level: name (of the building spec), window?: [[x,y],[x,y]] (only walls with an end inside), limit?: walls listed (2000, at most 20000)} → {level, walls: [{a: [x,y], b: [x,y], thickness, pens: [left face, right face] (the faces' line weights read, 0 none), type}], total, truncated, notes}: what the level's plan was read as — the walls model.build would build there (centrelines and thickness, sheet units, before openings are cut)")
             .noundo(),
     ]
 }
@@ -97,7 +98,7 @@ fn run_plan(s: &mut Session, p: &Value) -> Result<Value> {
         .walls
         .iter()
         .filter(|w| inside(w.a) || inside(w.b))
-        .map(|w| json!({"a": [w.a.x, w.a.y], "b": [w.b.x, w.b.y], "thickness": w.thickness}))
+        .map(|w| json!({"a": [w.a.x, w.a.y], "b": [w.b.x, w.b.y], "thickness": w.thickness, "pens": w.faces, "type": w.wall_type}))
         .collect();
     let total = walls.len();
     Ok(
@@ -4153,10 +4154,12 @@ fn plan_level_with(
     let marks: Vec<&cadaddy_walk3d::WallMark> =
         g.spec.iter().flat_map(|sp| sp.walls.iter()).filter(|m| m.level.eq_ignore_ascii_case(&level.name)).take(MAX_OBJECTS).collect();
     let fills = fills(d, &ents);
+    let stroke_grid = WallGrid::of(all_segs.iter().map(|sg| (sg.a, sg.b)), 12.0 * k);
     let keeps = |w: &PlanWall| {
         typed.iter().any(|t| (w.thickness - t).abs() <= TYPE_THICKNESS_SLACK_IN * k)
             || mark_of(&marks, w, upf).is_some()
             || w.a.dist(w.b) < sizes.room_side && poched(w, &fills, k)
+            || hatched(w, &all_segs, &stroke_grid, k)
     };
     let kept: Vec<bool> = pl.walls.iter().map(keeps).collect();
     let (hung, hung_len) = freestanding::drop_hung_on_walls(&mut pl.walls, pair_walls, &kept, &doors, &room_names(&ents), &sizes);
@@ -4168,14 +4171,43 @@ fn plan_level_with(
         ));
     }
     // Short pieces drawn lighter than the plan's wall pen, which the walls don't need: what stands
-    // below the cut (a cook line, counters, shelving), drawn light, not a cut wall (Q6857). Only
-    // on a print whose linework is on one layer: a plan whose walls are on a wall layer of their
-    // own (drawn there, or the cut lines an import sorted there by their heavy pen) is sorted.
+    // below the cut (a cook line, counters, shelving), drawn light, not a cut wall (Q6857). A
+    // print the import sorted by its pens too (Q6909): its leftover layers' light pairs (booths,
+    // benches, a cook line) are no walls either, its cut lines on the wall layer are in the wall
+    // pen; a drawing with no pens known (CAD's, by layer) is left as read.
     let kept: Vec<bool> = pl.walls.iter().map(keeps).collect();
-    let (light, light_len, pen) = if sorted {
-        (0, 0.0, 0)
-    } else {
-        cutpen::drop_light_pen(&mut pl.walls, pair_walls.saturating_sub(hung), &segs, &kept, &doors, wc.cut_pen_share, &sizes)
+    let (light, light_len, pen) = {
+        // The pieces standing inside the building (walls beyond both their faces), or out
+        // beyond it (walls beyond neither): a light one there is a counter, a shelf or a site
+        // line unless a cut wall needs it (Q6909); one on the building's outside, open on one
+        // side, is the shell's.
+        let inside: Vec<bool> = pl
+            .walls
+            .iter()
+            .map(|w| {
+                let len = w.a.dist(w.b);
+                if !(len > 1e-9 && len.is_finite()) {
+                    return false;
+                }
+                let nrm = ((w.b - w.a) * (1.0 / len)).perp();
+                let (ahead, behind) = open_sides(w.a.mid(w.b), nrm, w.thickness, k, &pl.walls, &[]);
+                ahead == behind
+            })
+            .collect();
+        // The doors that hold a light piece: a block's, a drawn swing a door wide (the swing
+        // rule's narrowest door): a cabinet's or a reach-in's leaf holds no wall, nor does the
+        // end of a run read as a storefront's (Q6909).
+        let narrowest = swings::SwingRule::load()
+            .map(|r| r.narrowest_in(g.spec.as_ref().map_or(&[], |sp| sp.schedule.rows.as_slice())) * k)
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0);
+        let door_sized: Vec<Vec2> = ops
+            .iter()
+            .filter(|o| o.swing.is_none() || o.width >= narrowest)
+            .flat_map(|o| std::iter::once(o.at).chain(o.swing.iter().flat_map(|s| s.1)))
+            .chain(drawn_swings(&ents, k).iter().filter(|sw| sw.r >= narrowest).flat_map(|sw| [sw.c, sw.ends[0], sw.ends[1]]))
+            .collect();
+        cutpen::drop_light_pen(&mut pl.walls, pair_walls.saturating_sub(hung), &segs, &kept, &door_sized, &inside, wc.cut_pen_share, &sizes)
     };
     if light > 0 {
         notes.push(format!(
@@ -4183,6 +4215,45 @@ fn plan_level_with(
             level.name,
             light_len / upf,
             f64::from(pen) / 100.0
+        ));
+    }
+    // Readings along a wall within its thickness, on a line lighter than the plan's wall pen (an
+    // equipment front or a counter edge against its face, a sill strip outside it, a shelf line
+    // in its body): one wall, on its paired heavy faces (Q6909).
+    let pen = if pen > 0 {
+        pen
+    } else {
+        let long: Vec<(f64, u16)> =
+            pl.walls.iter().filter(|w| w.a.dist(w.b) >= sizes.room_side).map(|w| (w.a.dist(w.b), w.faces[0].max(w.faces[1]))).collect();
+        cutpen::plan_wall_pen(&long, wc.cut_pen_share).unwrap_or(0)
+    };
+    let kept: Vec<bool> = pl.walls.iter().map(keeps).collect();
+    let (dupes, dupes_len) = dupes::drop_duplicates(&mut pl.walls, pen, &kept, k);
+    if dupes > 0 {
+        notes.push(format!(
+            "{}: walls dropped as duplicates: {dupes} ({:.0} ft): readings along another wall within its thickness with a face on a line lighter than the plan's wall pen ({:.2} mm: an equipment front or a counter edge against its face, a sill strip outside it, a shelf line in its body), the wall kept on its paired heavy faces.",
+            level.name,
+            dupes_len / upf,
+            f64::from(pen) / 100.0
+        ));
+    }
+    // What the plan's wall pen draws as pairs against what is built here (Q6909): the walls on
+    // two heavy faces, and all walls read from face pairs.
+    if pen > 0 {
+        let (mut heavy_len, mut read_len) = (0.0f64, 0.0f64);
+        for w in pl.walls.iter().filter(|w| w.faces.iter().all(|p| *p > 0)) {
+            let len = w.a.dist(w.b);
+            read_len += len;
+            if w.faces.iter().all(|p| *p >= pen) {
+                heavy_len += len;
+            }
+        }
+        notes.push(format!(
+            "{}: walls from face pairs {:.0} ft, of them on two faces in the plan's wall pen ({:.2} mm) {:.0} ft.",
+            level.name,
+            read_len / upf,
+            f64::from(pen) / 100.0,
+            heavy_len / upf
         ));
     }
     // Walls the plans tag: their type, and the height its rule gives there. First the walls
@@ -7438,6 +7509,65 @@ fn poched(w: &PlanWall, fills: &[(Vec2, Vec2)], k: f64) -> bool {
             && c1 - c0 <= w.thickness + slack
             && along >= 0.5 * len
     })
+}
+
+/// A wall's body hatched (Q6909): diagonal strokes of a poché pattern, at least one every this
+/// many inches along it, three at least.
+const HATCH_STROKE_EVERY_IN: f64 = 24.0;
+const HATCH_STROKES_MIN: usize = 3;
+/// A poché stroke spans at least this share of the wall's thickness across it, and this many
+/// inches (a floor pattern's specks and a symbol's marks are shorter).
+const HATCH_SPAN: (f64, f64) = (0.4, 2.0);
+/// A poché stroke runs across the wall at an angle between these, degrees (a pattern's 45°; a
+/// shelf's slats and a counter's ends square across, and its edges along, are no hatch).
+const HATCH_ANGLE_DEG: (f64, f64) = (20.0, 70.0);
+/// Strokes looked at for one wall, at most.
+const MAX_HATCH_NEAR: usize = 20_000;
+
+/// Whether the wall `w` is hatched along its body (Q6909): diagonal strokes (a poché pattern drawn
+/// as lines, as prints arrive) with both ends inside its body, spanning a good part of it across
+/// ([`HATCH_SPAN`]), at least one every
+/// [`HATCH_STROKE_EVERY_IN`] along it. A cut wall drawn light on a print (a shell's walls poché'd
+/// by the architect) is a wall all the same. `grid` indexes `segs`; `k` is drawing units an inch.
+fn hatched(w: &PlanWall, segs: &[super::perceive::geometry::Seg], grid: &WallGrid, k: f64) -> bool {
+    let len = w.a.dist(w.b);
+    if !(len > 1e-9 && len.is_finite() && w.thickness.is_finite() && w.thickness > 0.0 && k > 0.0) {
+        return false;
+    }
+    let u = (w.b - w.a) * (1.0 / len);
+    let n = u.perp();
+    let half = 0.5 * w.thickness + 0.25 * k;
+    let (sin_lo, sin_hi) = (HATCH_ANGLE_DEG.0.to_radians().sin(), HATCH_ANGLE_DEG.1.to_radians().sin());
+    let cell = grid.cell;
+    let steps = (len / cell).ceil().clamp(0.0, 4096.0) as usize;
+    let mut near: Vec<usize> = Vec::new();
+    for st in 0..=steps {
+        near.extend_from_slice(grid.at(w.a + u * (st as f64 * cell).min(len)));
+        if near.len() > MAX_HATCH_NEAR {
+            break;
+        }
+    }
+    near.sort_unstable();
+    near.dedup();
+    let inside = |p: Vec2| {
+        let (s, o) = (u.dot(p - w.a), n.dot(p - w.a));
+        s >= 0.0 && s <= len && o.abs() <= half
+    };
+    let strokes = near
+        .iter()
+        .filter_map(|&i| segs.get(i))
+        .filter(|sg| {
+            let sl = sg.a.dist(sg.b);
+            if sl <= 1e-9 || !inside(sg.a) || !inside(sg.b) {
+                return false;
+            }
+            let sin = u.cross((sg.b - sg.a) * (1.0 / sl)).abs();
+            // Across a good part of the body (a floor pattern's specks and a symbol's marks are
+            // no poché).
+            (sin_lo..=sin_hi).contains(&sin) && (n.dot(sg.b - sg.a)).abs() >= (HATCH_SPAN.0 * w.thickness).max(HATCH_SPAN.1 * k)
+        })
+        .count();
+    strokes >= HATCH_STROKES_MIN.max((len / (HATCH_STROKE_EVERY_IN * k)).floor() as usize)
 }
 
 /// A wall piece within this many inches of a legend wall type's thickness is of that type.
