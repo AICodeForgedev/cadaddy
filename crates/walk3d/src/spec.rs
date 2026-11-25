@@ -1367,6 +1367,10 @@ pub struct Schedule {
     /// The tags on the plans (a mark at a place: the opening nearest it is that row's).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<OpeningTag>,
+    /// The set's window tag symbol, as its window schedule draws the types' marks (`circle`,
+    /// `sides:6` for a hexagon): a plan's tag of a type's mark is a window's only in it (Q6910).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_tag: Option<String>,
 }
 
 impl Schedule {

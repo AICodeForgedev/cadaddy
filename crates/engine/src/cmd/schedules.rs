@@ -779,24 +779,33 @@ pub(crate) fn read_back(v: &Value) -> Option<cadaddy_walk3d::Schedule> {
         })
         .take(MAX_ROWS)
         .collect();
-    Some(cadaddy_walk3d::Schedule { rows, tags })
+    // The set's window tag symbol, as its window types' marks are drawn (Q6910).
+    let window_tag = v
+        .get("schedules")?
+        .as_array()?
+        .iter()
+        .filter(|f| f.get("kind").and_then(Value::as_str) == Some("window"))
+        .find_map(|f| f.get("tag_symbol").and_then(Value::as_str).map(str::to_string));
+    Some(cadaddy_walk3d::Schedule { rows, tags, window_tag })
 }
 
 /// WALLGEN: each opening nearest a tag (within 6 feet) takes its schedule row's kind, width and
-/// heights (sheet units above the floor), and its mark (`marks`).
+/// heights (sheet units above the floor), and its mark (`marks`). `keep` says which tags are the
+/// rows' (Q6910: a window row's mark printed in another trade's tag symbol is none of its).
 pub(crate) fn size_openings(
     sp: &cadaddy_walk3d::BuildingSpec,
     ops: &mut [super::perceive::geometry::Opening],
     fitted: &mut std::collections::HashMap<Handle, (Option<f64>, Option<f64>)>,
     marks: &mut std::collections::HashMap<Handle, String>,
     upf: f64,
+    keep: &dyn Fn(&cadaddy_walk3d::OpeningTag, &ScheduleRow) -> bool,
 ) {
     if sp.schedule.rows.is_empty() || sp.schedule.tags.is_empty() {
         return;
     }
     let k = upf / 12.0;
     for tag in &sp.schedule.tags {
-        let Some(r) = sp.schedule.row(&tag.mark) else { continue };
+        let Some(r) = sp.schedule.row(&tag.mark).filter(|r| keep(tag, r)) else { continue };
         let at = Vec2::new(tag.at[0], tag.at[1]);
         let Some(o) = ops.iter_mut().filter(|o| o.at.dist(at) <= 72.0 * k).min_by(|a, b| a.at.dist(at).total_cmp(&b.at.dist(at))) else { continue };
         o.kind = if r.kind == FamilyKind::Door { "door" } else { "window" };

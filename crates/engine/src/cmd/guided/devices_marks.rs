@@ -2812,7 +2812,7 @@ pub(super) fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value>
     // a graphical schedule or storefront elevations are no plans, so the job never loaded them
     // and every window took the default 5'-0" height. Each is read again off its file; its window
     // rows go after the plans' own (a mark a plan sheet's schedule types keeps that row).
-    let typed = window_types_off_sheets(job);
+    let typed = window_types_off_sheets(job, s.doc().ok());
     if !typed.is_empty() {
         let rows: usize = typed.iter().map(|t| t.get("rows").and_then(Value::as_array).map_or(0, Vec::len)).sum();
         let list: Vec<String> = typed
