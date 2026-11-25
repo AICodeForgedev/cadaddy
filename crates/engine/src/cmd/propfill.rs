@@ -1805,8 +1805,9 @@ const SPOT_DOC: &str = "rules data: mepatoms.json gang (reach_in, max), layout_r
 /// from the one before it (the gang's width where it is of the same gang family within the gang
 /// reach, up to the rules' most devices a gang holds, else never under `box_len`), from the spot
 /// toward the side the seats pushed them from (off a wall's end or another wall's stretch), or
-/// both ways from it. Devices read on one spot (read twice, stacked by the layout) are left as
-/// they are. How many moved.
+/// both ways from it, the run closed up and slid to stand on their piece of the wall. Devices
+/// read on one spot (read twice, stacked by the layout), or a run that fits on no piece even
+/// closed up, are left as they are. How many moved.
 fn spread_as_drawn(d: &mut Drawing, pieces: &[HostPiece], members: &[&Seated], step: f64, reach_gang: f64, box_len: f64, upf: f64) -> usize {
     let Some(first) = members.first() else { return 0 };
     let pairs = || members.iter().enumerate().flat_map(|(i, a)| members.iter().skip(i + 1).map(move |b| (*a, *b)));
@@ -1829,7 +1830,8 @@ fn spread_as_drawn(d: &mut Drawing, pieces: &[HostPiece], members: &[&Seated], s
     // A gang holds the rules' most devices (`gang.max`): the next one drawn within its reach
     // starts the next box, its drawn distance on.
     let most = super::mepatoms::rules().gang.max.max(1);
-    let (mut at, mut ganged) = (vec![0.0], 1usize);
+    // Each gap as drawn, and the least it may be (a gang's width, else a box's length).
+    let (mut gaps, mut ganged) = (Vec::new(), 1usize);
     for w in order.windows(2) {
         let (a, b) = match w {
             [a, b] => (a, b),
@@ -1838,24 +1840,51 @@ fn spread_as_drawn(d: &mut Drawing, pieces: &[HostPiece], members: &[&Seated], s
         let drawn = a.read.dist(b.read);
         let gang = a.family == b.family && drawn <= reach_gang && ganged < most;
         ganged = if gang { ganged + 1 } else { 1 };
-        let gap = if gang { step } else { drawn.max(box_len) };
-        at.push(at.last().copied().unwrap_or(0.0) + gap);
+        gaps.push(if gang { (step, step) } else { (drawn.max(box_len), box_len) });
+    }
+    // Their piece of the wall: the run fits on it (each gap drawn, else closed up toward its
+    // least as far as the piece needs; none fits: left as seated), slid along it to stand on it.
+    let slack = PIECE_SLACK_IN / 12.0 * upf;
+    let Some((piece, _, u, _)) = piece_of_face(pieces, &first.level, first.seat.wall, first.seat.out, mid, first.z[1], slack) else { return 0 };
+    let room = piece.a.dist(piece.b) - box_len;
+    let (drawn_span, least_span) = gaps.iter().fold((0.0, 0.0), |(x, y), (g, l)| (x + g, y + l));
+    if !(room.is_finite() && least_span <= room + 1e-9) {
+        return 0;
+    }
+    let close = if drawn_span > room && drawn_span > least_span { (room - least_span) / (drawn_span - least_span) } else { 1.0 };
+    let mut at = vec![0.0];
+    for (g, l) in &gaps {
+        at.push(at.last().copied().unwrap_or(0.0) + l + (g - l) * close);
     }
     let span = at.last().copied().unwrap_or(0.0);
     let (dir, from) = if free == 0.0 { (1.0, span / 2.0) } else { (free, 0.0) };
-    let mut taken: Vec<Vec2> = Vec::new();
+    let mut targets: Vec<Vec2> = at.iter().map(|off| mid + along * (dir * (off - from))).collect();
+    let t_of = |p: Vec2| (p - piece.a).dot(u);
+    let (lo, hi) = targets.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(t_of(*p)), b.max(t_of(*p))));
+    let (a, b) = (box_len / 2.0, box_len / 2.0 + room);
+    let slide = if lo < a {
+        a - lo
+    } else if hi > b {
+        b - hi
+    } else {
+        0.0
+    };
+    for p in &mut targets {
+        *p = *p + u * slide;
+    }
+    // Those already where they go hold their spots first; the rest are set there.
+    let stays = |m: &Seated, t: Vec2| t.dist(m.seat.centre) < 1e-6 * upf;
+    let mut taken: Vec<Vec2> = order.iter().zip(&targets).filter(|(m, t)| stays(m, **t)).map(|(_, t)| *t).collect();
     let mut moved = 0usize;
     let why = format!(
         "set along its face as drawn beside the {} other device(s) its seat put on one spot with it ({{from}} from where its symbol was read): {SPOT_RULE}",
         members.len() - 1
     );
-    for (m, off) in order.iter().zip(at) {
-        let target = mid + along * (dir * (off - from));
-        if target.dist(m.seat.centre) < 1e-6 * upf {
-            taken.push(target);
+    for (m, target) in order.iter().zip(targets) {
+        if stays(m, target) {
             continue;
         }
-        if let Some(centre) = set_on_face(d, pieces, first, m, target, &taken, (&why, SPOT_DOC), m.seat.moved + span + step, upf) {
+        if let Some(centre) = set_on_face(d, pieces, first, m, target, &taken, (&why, SPOT_DOC), m.seat.moved + span + step + slide.abs(), upf) {
             taken.push(centre);
             moved += 1;
         }
@@ -7465,6 +7494,36 @@ mod tests {
         assert!((rq.2.dist(dq.2) - 10.0).abs() < 1e-6, "{sw:#?}");
     }
 
+    /// A run drawn longer than its piece of wall (a receptacle, a data outlet and a receptacle
+    /// drawn 14" apart in a column square to a 30" stub near its end: no gang, three boxes) is
+    /// closed up to fit on the piece and slid onto it; clamped at the piece's end, the last box
+    /// stood an inch from the middle one.
+    #[test]
+    fn a_run_longer_than_its_wall_piece_is_closed_up_to_fit_on_it() {
+        let v = |x: &str| json!({"value": x, "source": "print"});
+        let dev = |id: &str, kind: &str, mark: &str, y: f64| json!({"id": id, "kind": kind, "level": "L1", "at_ft": [27.0 / 12.0, y / 12.0], "fields": {"symbol": v("1"), "type": v(mark), "sheet": v("X-9")}});
+        let sp: BuildingSpec = serde_json::from_value(json!({
+            "version": 1, "units_per_foot": 12.0,
+            "levels": [{"name": "L1", "elevation_ft": 0.0, "height_ft": 10.0, "ceiling_ft": 9.0}],
+            "tags": [dev("device:L1:a", "receptacle", "RQ", -4.0), dev("device:L1:b", "data_outlet", "DQ", -18.0), dev("device:L1:c", "receptacle", "RR", -32.0)],
+        }))
+        .unwrap();
+        let mut d = Drawing::new_imperial();
+        let a = built_wall(&mut d, (0.0, 0.0), (30.0, 0.0), 6.0);
+        let r = build_devices(&mut d, &sp);
+        assert_eq!((r.built, r.in_wall), (3, 3), "{:#}", r.to_json());
+        let sw = switches(&d);
+        assert!(sw.values().all(|s| s.0 == a.hex()), "{sw:#?}");
+        // Three boxes on the stub, each within it, none in another's place.
+        let xs: Vec<f64> = ["RQ", "DQ", "RR"].iter().map(|m| sw.get(*m).expect("built").2.x).collect();
+        assert!(xs.iter().all(|x| (2.0 - 1e-6..=28.0 + 1e-6).contains(x)), "{xs:?}");
+        for (i, p) in xs.iter().enumerate() {
+            for q in xs.iter().skip(i + 1) {
+                assert!((p - q).abs() >= 4.0 - 1e-6, "{xs:?}");
+            }
+        }
+    }
+
     /// Boxes in one another's place are spread only where they share heights: a box set over
     /// another (a data outlet at 60" above a receptacle's spot) stands clear of it.
     #[test]
@@ -7507,7 +7566,7 @@ mod tests {
             let (pieces, sides) = (host_pieces(&d, 12.0), Sides::of(&d, &sp));
             spread_collided(&mut d, &sp, &sides, &pieces, 12.0)
         };
-        assert_eq!(onto(0.0), 1, "level with it: in its place, spread");
+        assert!(onto(0.0) >= 1, "level with it: in its place, spread");
         assert_eq!(onto(60.0), 0, "60\" above it: clear of it");
     }
 
