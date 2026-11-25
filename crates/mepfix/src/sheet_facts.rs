@@ -60,6 +60,10 @@ pub struct SheetIdent {
     /// `title_block` (under a "DRAWING TITLE" label) or `largest_number` (the largest
     /// sheet-number lettering on the sheet).
     pub source: String,
+    /// The title was read by the looser rules of a title block lettered in strokes
+    /// ([`identify_sheet_in`]).
+    #[serde(skip)]
+    pub loose: bool,
 }
 
 /// A view drawn on the sheet, from its title.
@@ -253,30 +257,34 @@ pub fn number_candidates(d: &Drawing, texts: &[TextItem]) -> Vec<NumberCandidate
 
 /// The sheet's number, title and discipline from its title block.
 pub fn identify_sheet(texts: &[TextItem]) -> Option<SheetIdent> {
-    identify_sheet_in(texts, false)
+    identify_sheet_in(texts, &HashSet::new())
 }
 
-/// Whether most of the page's lettering is the OCR's (read off strokes or outlines: its texts in
-/// [`cadaddy_io::pdf_read::is_ocr_style`] styles): its title block is read by the looser title
-/// rules of [`identify_sheet_in`].
-pub fn lettered_in_strokes(d: &Drawing) -> bool {
-    let (mut ocr, mut all) = (0usize, 0usize);
-    for e in d.model.iter().take(MAX_TEXTS) {
-        if let EntityKind::Text(t) = &e.kind {
-            all += 1;
-            ocr += usize::from(cadaddy_io::pdf_read::is_ocr_style(&t.style));
-        }
-    }
-    all > 0 && 2 * ocr >= all
+/// Where the page's OCR lettering stands (texts read off strokes or outlines, in
+/// [`cadaddy_io::pdf_read::is_ocr_style`] styles): for [`identify_sheet_in`].
+pub fn ocr_lettering(d: &Drawing) -> HashSet<(i64, i64)> {
+    d.model
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntityKind::Text(t) if cadaddy_io::pdf_read::is_ocr_style(&t.style) => Some(spot(t.insert.xy())),
+            _ => None,
+        })
+        .take(MAX_TEXTS)
+        .collect()
 }
 
-/// [`identify_sheet`]; `stroked`: the page is lettered in strokes ([`lettered_in_strokes`]). On
-/// such a page the title block's lettering is read back line by line (its cells' spacing kept,
+/// A text's insertion point as a key of [`ocr_lettering`].
+fn spot(p: Vec2) -> (i64, i64) {
+    ((p.x * 1000.0).round() as i64, (p.y * 1000.0).round() as i64)
+}
+
+/// [`identify_sheet`]; `ocr`: where the page's OCR lettering stands ([`ocr_lettering`]). A title
+/// block whose label the OCR read is lettered in strokes, and its lettering is read back line by line (its cells' spacing kept,
 /// none of its alignment): the first title line may stand further below the label than its
 /// lines stand apart, each next one lines up with the line over it (a cell centring its lines
 /// under a label set at its left), and pieces on one baseline run on as one line (Q6905). A page
 /// lettered in text keeps the plain rules: its sheet reader reads such titles.
-pub fn identify_sheet_in(texts: &[TextItem], stroked: bool) -> Option<SheetIdent> {
+pub fn identify_sheet_in(texts: &[TextItem], ocr: &HashSet<(i64, i64)>) -> Option<SheetIdent> {
     let label = texts.iter().filter(|t| horizontal(t)).find(|t| {
         let u = t.value.to_ascii_uppercase();
         // (or SHEET NAME: the title block names the sheet under it, Q6905)
@@ -284,6 +292,7 @@ pub fn identify_sheet_in(texts: &[TextItem], stroked: bool) -> Option<SheetIdent
     });
     if let Some(l) = label {
         let h = l.height;
+        let stroked = ocr.contains(&spot(l.at));
         // The sheet number: the largest sheet-number lettering below the label, near it.
         let number = texts
             .iter()
@@ -357,6 +366,7 @@ pub fn identify_sheet_in(texts: &[TextItem], stroked: bool) -> Option<SheetIdent
                 title: title.join(" "),
                 discipline: discipline_of(number_text(&n.value)),
                 source: "title_block".into(),
+                loose: stroked,
             });
         }
     }
@@ -376,6 +386,7 @@ pub fn identify_sheet_in(texts: &[TextItem], stroked: bool) -> Option<SheetIdent
                 title: String::new(),
                 discipline: discipline_of(number_text(&n.value)),
                 source: "number_label".into(),
+                loose: false,
             });
         }
     }
@@ -400,6 +411,7 @@ pub fn identify_sheet_in(texts: &[TextItem], stroked: bool) -> Option<SheetIdent
             title: String::new(),
             discipline: discipline_of(number_text(&n.value)),
             source: "largest_number".into(),
+            loose: false,
         })
 }
 
@@ -1545,7 +1557,7 @@ pub fn only_other_views_print(d: &Drawing, k: f64, tolerance: f64) -> Option<Str
 /// The sheet and its views.
 pub fn read_sheet_facts(d: &Drawing) -> SheetFacts {
     let t = texts(d);
-    SheetFacts { sheet: identify_sheet_in(&t, lettered_in_strokes(d)), views: view_titles(d, &t) }
+    SheetFacts { sheet: identify_sheet_in(&t, &ocr_lettering(d)), views: view_titles(d, &t) }
 }
 
 #[cfg(test)]
@@ -1875,6 +1887,17 @@ mod tests {
         );
     }
 
+    /// Every text of `d` as read by the OCR (a title block lettered in strokes).
+    fn stroked_label(d: &Drawing) -> HashSet<(i64, i64)> {
+        d.model
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EntityKind::Text(t) => Some(spot(t.insert.xy())),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn a_sheet_name_label_names_the_sheet_too() {
         // Q6905: a title block labelled SHEET NAME (its number under SHEET NUMBER below): the
@@ -1890,7 +1913,7 @@ mod tests {
         text(&mut d, "Q1.0", 905.0, 30.0, 14.0);
         let s = identify_sheet(&texts(&d)).expect("title block");
         assert_eq!((s.number.as_str(), s.title.as_str(), s.source.as_str()), ("Q1.0", "MECHANICAL PLAN", "title_block"));
-        assert!(!lettered_in_strokes(&d), "lettered in text");
+        assert!(ocr_lettering(&d).is_empty(), "lettered in text");
         // the lines centred in the cell under a label at its left, the first further below it
         // than the lines stand apart; a note in the next cell over is no line of it
         let mut d = Drawing::default();
@@ -1904,10 +1927,10 @@ mod tests {
         text(&mut d, "SHEET NUMBER", 900.0, 50.0, 3.0);
         text(&mut d, "Q1.3", 905.0, 30.0, 14.0);
         // read back off strokes, its lines' spacing kept, none of its alignment
-        let s = identify_sheet_in(&texts(&d), true).expect("title block");
+        let s = identify_sheet_in(&texts(&d), &stroked_label(&d)).expect("title block");
         assert_eq!((s.number.as_str(), s.title.as_str()), ("Q1.3", "SANITARY WASTE AND VENT PLAN"));
         // lettered in text: the plain rules (the sheet reader reads such a title)
-        let s = identify_sheet_in(&texts(&d), false).expect("title block");
+        let s = identify_sheet_in(&texts(&d), &HashSet::new()).expect("title block");
         assert_eq!((s.number.as_str(), s.title.as_str()), ("Q1.3", ""));
         // two pieces on one baseline run on as one line
         let mut d = Drawing::default();
@@ -1919,7 +1942,7 @@ mod tests {
         text(&mut d, "TYPICAL", 902.0, 78.0, 6.0);
         text(&mut d, "SHEET NUMBER:", 900.0, 50.0, 3.0);
         text(&mut d, "Q5.1", 905.0, 30.0, 14.0);
-        let s = identify_sheet_in(&texts(&d), true).expect("title block");
+        let s = identify_sheet_in(&texts(&d), &stroked_label(&d)).expect("title block");
         assert_eq!(s.title, "TYPICAL DETAILS");
     }
 

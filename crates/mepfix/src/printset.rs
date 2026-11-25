@@ -1268,10 +1268,10 @@ pub fn run_classify_prints(
                     rec.number = id.number.clone();
                 }
                 // A title block's address or phone line read as its title is no title (Q6582).
-                // On a page lettered in strokes, a title block's title that is a part of the sheet
-                // reader's (its words in order, fewer of them: a line of the title read alone)
-                // leaves the reader's whole title (Q6905).
-                let part = facts.stroked && title_part_of(&id.title, &rec.title);
+                // A title block lettered in strokes whose title is a part of the sheet reader's
+                // (its words in order, fewer of them: a line of the title read alone) leaves the
+                // reader's whole title (Q6905).
+                let part = id.loose && title_part_of(&id.title, &rec.title);
                 if !id.title.is_empty() && !view && !part && !crate::sheet_facts::is_address_line(&id.title) {
                     rec.title = id.title.clone();
                 }
@@ -1714,20 +1714,16 @@ struct PageFacts {
     level_marks: Vec<LevelMark>,
     /// What its drawing area holds (Q6361: a sheet of legends and notes is no plan).
     content: crate::sheet_facts::PageContent,
-    /// Lettered in strokes ([`crate::sheet_facts::lettered_in_strokes`]): its title block was
-    /// read by the looser rules.
-    stroked: bool,
 }
 
 impl PageFacts {
     fn read_texts(d: &cadaddy_doc::Drawing, texts: &[crate::sheet_facts::TextItem]) -> PageFacts {
-        let stroked = crate::sheet_facts::lettered_in_strokes(d);
-        let ident = crate::sheet_facts::identify_sheet_in(texts, stroked);
+        let ident = crate::sheet_facts::identify_sheet_in(texts, &crate::sheet_facts::ocr_lettering(d));
         let views = crate::sheet_facts::view_titles(d, texts);
         let content = crate::sheet_facts::page_content(d, texts, &views);
         let view_titles = views.into_iter().map(|v| v.title).collect();
         let issued = texts.iter().filter_map(|t| latest_date(&t.value)).max().unwrap_or_default();
-        PageFacts { ident, view_titles, issued, level_marks: level_marks(texts), content, stroked }
+        PageFacts { ident, view_titles, issued, level_marks: level_marks(texts), content }
     }
 }
 
@@ -2042,8 +2038,13 @@ fn set_numbers(pages: &mut [ClassifyPage]) {
             None => format!("sheet number {} read at the set's sheet-number spot", c.value),
         };
         let title = r.facts.ident.as_ref().map(|id| id.title.clone()).unwrap_or_default();
-        r.facts.ident =
-            Some(sheet_facts::SheetIdent { discipline: sheet_facts::discipline_of(&c.value), number: c.value, title, source: "set_position".into() });
+        r.facts.ident = Some(sheet_facts::SheetIdent {
+            discipline: sheet_facts::discipline_of(&c.value),
+            number: c.value,
+            title,
+            source: "set_position".into(),
+            loose: false,
+        });
     }
     let picks: Vec<(String, [f64; 2], f64)> = pages
         .iter()
@@ -2080,8 +2081,13 @@ fn set_numbers(pages: &mut [ClassifyPage]) {
                     Some(_) => String::new(),
                     None => format!("sheet number {n} read at the set's sheet-number spot"),
                 };
-                r.facts.ident =
-                    Some(sheet_facts::SheetIdent { discipline: sheet_facts::discipline_of(&n), number: n, title, source: "set_position".into() });
+                r.facts.ident = Some(sheet_facts::SheetIdent {
+                    discipline: sheet_facts::discipline_of(&n),
+                    number: n,
+                    title,
+                    source: "set_position".into(),
+                    loose: false,
+                });
             }
             (None, Some((was, strength))) if strength < 2 && !designated(&was) => {
                 r.note = format!("no sheet number found: {was} names no discipline and is not where the set prints its numbers (a tag on the sheet)");
