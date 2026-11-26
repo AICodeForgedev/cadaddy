@@ -3841,111 +3841,7 @@ pub(super) fn equipment_step_reading(
     // Each load's lacks (where on the plans) and what was built for them.
     let mut lacks_of: BTreeMap<String, Vec<equipsub::Lack>> = BTreeMap::new();
     let mut built_lacks: Vec<String> = Vec::new();
-    for l in loads.iter().take(MAX_EQUIPMENT_LOADS) {
-        let (description, source_panel) = equipsub::schedule_row(&sp, &l.tag).unwrap_or_default();
-        let source_panel = if source_panel.is_empty() { branch_row.get(&l.tag).map(|r| r.0.clone()).unwrap_or_default() } else { source_panel };
-        let mut e = cadaddy_walk3d::EquipmentElectrical {
-            tag: l.tag.clone(),
-            description,
-            source_panel,
-            drawing_ocpd: l.ocpd.clone(),
-            feeder: l.feeder.clone(),
-            ..Default::default()
-        };
-        let mut scanned: Vec<String> = Vec::new();
-        let mut named = false;
-        let mut own_file = false;
-        for (f, own) in cands.get(&l.tag).cloned().unwrap_or_default() {
-            let name = std::path::Path::new(f.as_str()).file_name().map_or_else(|| f.to_string(), |n| n.to_string_lossy().to_string());
-            let text = texts.entry(f.clone()).or_insert_with(|| read(f.as_str())).clone();
-            let Some(text) = text else { continue };
-            // Its own pages (those naming it) first; the whole file only when it is its own.
-            let mine = equipsub::tag_pages(&text, &l.tag);
-            if mine.is_empty() && !own {
-                continue;
-            }
-            named = true;
-            own_file |= own;
-            if e.status.is_empty() {
-                e.status = equipsub::review_status(&text);
-            }
-            // A submittal of several models: the tag's own (its item line), else the text's data:
-            // its pages', then (its own file) the whole text's for what they don't say.
-            let mut got = equipsub::submittal_for_model(&text, &l.tag).filter(equipsub::has_data).unwrap_or_else(|| equipsub::text_electrical(&mine));
-            if own {
-                equipsub::merge(&mut got, &equipsub::text_electrical(&text));
-            }
-            if equipsub::has_data(&got) {
-                equipsub::merge(&mut e, &got);
-                equipsub::text_notes(&mut e, if own { &text } else { &mine }, &rule);
-                e.source = format!("submittal {name}");
-                break;
-            }
-            // Its own file with no data in its text: a scan, for an agent to read. A kind's
-            // submittal that names it with no data on its pages (a cover's list, a motor's own
-            // amps) is no scan.
-            if own {
-                scanned.push(name);
-            }
-        }
-        // A kind's submittal that names no page of it, or names it with no data, isn't one to
-        // check it against: nothing to say of it.
-        if !on_oneline.contains(&l.tag.to_ascii_uppercase()) && (!named || (!own_file && !equipsub::has_data(&e))) {
-            continue;
-        }
-        if !equipsub::has_data(&e) {
-            let key = format!("equip:{}", l.tag.to_ascii_uppercase());
-            // An agent's reading in this job, else the project's: `custom/equipment_electrical.<TAG>`.
-            let told = job.rules.iter().find(|r| r.key == key).and_then(|r| serde_json::from_str::<Value>(&r.value).ok()).or_else(|| {
-                let name = format!("equipment_electrical.{}", l.tag);
-                let rules = s.doc().ok()?.project_rules.list_domain(cadaddy_doc::projrules::RuleDomain::Custom);
-                let r = rules.iter().find(|r| r.key.eq_ignore_ascii_case(&name))?;
-                serde_json::from_str::<Value>(&r.active.value).ok()
-            });
-            match told {
-                Some(a) => equipsub::merge(&mut e, &equipsub::from_answer(&a)),
-                None if !scanned.is_empty() => {
-                    equipment_question(job, &l.tag, &e, &scanned);
-                    asked += 1;
-                }
-                None => {}
-            }
-        }
-        // The checks: the drawings' feeder conductors and the source's fault current.
-        let ft = types.iter().find(|t| t.tag.eq_ignore_ascii_case(&l.feeder));
-        let afc = sp
-            .mep
-            .panel_schedules
-            .iter()
-            .find(|p| p.panel.eq_ignore_ascii_case(&e.source_panel))
-            .and_then(|p| p.header.get("afc value"))
-            .and_then(|v| v.replace([',', 'A', 'a'], "").trim().parse::<f64>().ok());
-        // A branch circuit's wire (copper) where a panel schedule feeds it.
-        let wire = branch_wire.get(&l.tag).filter(|w| !w.is_empty());
-        let conductors = ft.map(|t| (t.size.as_str(), t.material.as_str())).or(wire.map(|w| (w.as_str(), "cu")));
-        for c in equipsub::check(&e, conductors, afc, &rule) {
-            conflicts_all.push((l.tag.clone(), c));
-        }
-        // An approved submittal's values are what is built; not one sent back: the drawings' stay.
-        let sent_back = e.status.to_ascii_lowercase().contains("resubmit") || e.status.to_ascii_lowercase().contains("rejected");
-        if !sent_back {
-            equipsub::correct(&mut e, conductors, &rule);
-        }
-        // Around it on its plans (Q6646): its disconnect within sight, the service receptacle and
-        // data connection its submittal asks for; what is missing is built beside it.
-        if equipsub::has_data(&e) {
-            let lacks = equipsub::lacking(&sp, &e, &rule, &disc);
-            if !lacks.is_empty() {
-                conflicts_all.extend(equipsub::lack_conflicts(&e, &lacks, &rule).into_iter().map(|c| (l.tag.clone(), c)));
-                if !sent_back {
-                    let circuit = branch_row.get(&l.tag).map(|r| r.1.clone());
-                    built_lacks.extend(equipsub::build_lacking(&mut sp, &e, &lacks, circuit.as_deref(), &rule));
-                }
-                lacks_of.insert(l.tag.clone(), lacks);
-            }
-        }
-        rows.push(e);
-    }
+    equipment_loads_read(&loads, &mut sp, &branch_row, &cands, &mut texts, read, &rule, &on_oneline, job, s, &mut asked, types, &branch_wire, &mut conflicts_all, &disc, &mut built_lacks, &mut lacks_of, &mut rows)?;
     // Its load goes on its schedule row too, for the panel's and the feeder's totals after.
     let sent_back = |e: &cadaddy_walk3d::EquipmentElectrical| {
         let st = e.status.to_ascii_lowercase();
@@ -4190,6 +4086,116 @@ pub(super) fn equipment_step_reading(
     let corrected = sp.mep.equipment_electrical.iter().filter(|e| !e.correction_reason.is_empty()).count();
     result["equipment_electrical"] =
         json!({"conflicts": conflicts_all.len(), "corrected": corrected, "rfis": rfis, "asked": asked, "built_beside": built_lacks});
+    Ok(())
+}
+
+/// Each equipment load the schedules list, onto its element: its row, panel and circuit, the loads it lacks (a step of [`equipment_step_reading`]).
+fn equipment_loads_read(loads: &[crate::cmd::equipsub::OnelineLoad], sp: &mut cadaddy_walk3d::BuildingSpec, branch_row: &BTreeMap<String, (String, String)>, cands: &BTreeMap<String, Vec<(String, bool)>>, texts: &mut BTreeMap<String, Option<String>>, read: &dyn Fn(&str) -> Option<String>, rule: &crate::cmd::coderules::CodeRule, on_oneline: &BTreeSet<String>, job: &mut GuidedJob, s: &mut Session, asked: &mut usize, types: &[crate::cmd::gearbuild::FeederType], branch_wire: &BTreeMap<String, String>, conflicts_all: &mut Vec<(String, crate::cmd::equipsub::Conflict)>, disc: &crate::cmd::equipdisc::Rule, built_lacks: &mut Vec<String>, lacks_of: &mut BTreeMap<String, Vec<crate::cmd::equipsub::Lack>>, rows: &mut Vec<cadaddy_walk3d::EquipmentElectrical>) -> Result<()> {
+    for l in loads.iter().take(MAX_EQUIPMENT_LOADS) {
+        let (description, source_panel) = equipsub::schedule_row(&sp, &l.tag).unwrap_or_default();
+        let source_panel = if source_panel.is_empty() { branch_row.get(&l.tag).map(|r| r.0.clone()).unwrap_or_default() } else { source_panel };
+        let mut e = cadaddy_walk3d::EquipmentElectrical {
+            tag: l.tag.clone(),
+            description,
+            source_panel,
+            drawing_ocpd: l.ocpd.clone(),
+            feeder: l.feeder.clone(),
+            ..Default::default()
+        };
+        let mut scanned: Vec<String> = Vec::new();
+        let mut named = false;
+        let mut own_file = false;
+        for (f, own) in cands.get(&l.tag).cloned().unwrap_or_default() {
+            let name = std::path::Path::new(f.as_str()).file_name().map_or_else(|| f.to_string(), |n| n.to_string_lossy().to_string());
+            let text = texts.entry(f.clone()).or_insert_with(|| read(f.as_str())).clone();
+            let Some(text) = text else { continue };
+            // Its own pages (those naming it) first; the whole file only when it is its own.
+            let mine = equipsub::tag_pages(&text, &l.tag);
+            if mine.is_empty() && !own {
+                continue;
+            }
+            named = true;
+            own_file |= own;
+            if e.status.is_empty() {
+                e.status = equipsub::review_status(&text);
+            }
+            // A submittal of several models: the tag's own (its item line), else the text's data:
+            // its pages', then (its own file) the whole text's for what they don't say.
+            let mut got = equipsub::submittal_for_model(&text, &l.tag).filter(equipsub::has_data).unwrap_or_else(|| equipsub::text_electrical(&mine));
+            if own {
+                equipsub::merge(&mut got, &equipsub::text_electrical(&text));
+            }
+            if equipsub::has_data(&got) {
+                equipsub::merge(&mut e, &got);
+                equipsub::text_notes(&mut e, if own { &text } else { &mine }, &rule);
+                e.source = format!("submittal {name}");
+                break;
+            }
+            // Its own file with no data in its text: a scan, for an agent to read. A kind's
+            // submittal that names it with no data on its pages (a cover's list, a motor's own
+            // amps) is no scan.
+            if own {
+                scanned.push(name);
+            }
+        }
+        // A kind's submittal that names no page of it, or names it with no data, isn't one to
+        // check it against: nothing to say of it.
+        if !on_oneline.contains(&l.tag.to_ascii_uppercase()) && (!named || (!own_file && !equipsub::has_data(&e))) {
+            continue;
+        }
+        if !equipsub::has_data(&e) {
+            let key = format!("equip:{}", l.tag.to_ascii_uppercase());
+            // An agent's reading in this job, else the project's: `custom/equipment_electrical.<TAG>`.
+            let told = job.rules.iter().find(|r| r.key == key).and_then(|r| serde_json::from_str::<Value>(&r.value).ok()).or_else(|| {
+                let name = format!("equipment_electrical.{}", l.tag);
+                let rules = s.doc().ok()?.project_rules.list_domain(cadaddy_doc::projrules::RuleDomain::Custom);
+                let r = rules.iter().find(|r| r.key.eq_ignore_ascii_case(&name))?;
+                serde_json::from_str::<Value>(&r.active.value).ok()
+            });
+            match told {
+                Some(a) => equipsub::merge(&mut e, &equipsub::from_answer(&a)),
+                None if !scanned.is_empty() => {
+                    equipment_question(job, &l.tag, &e, &scanned);
+                    *asked += 1;
+                }
+                None => {}
+            }
+        }
+        // The checks: the drawings' feeder conductors and the source's fault current.
+        let ft = types.iter().find(|t| t.tag.eq_ignore_ascii_case(&l.feeder));
+        let afc = sp
+            .mep
+            .panel_schedules
+            .iter()
+            .find(|p| p.panel.eq_ignore_ascii_case(&e.source_panel))
+            .and_then(|p| p.header.get("afc value"))
+            .and_then(|v| v.replace([',', 'A', 'a'], "").trim().parse::<f64>().ok());
+        // A branch circuit's wire (copper) where a panel schedule feeds it.
+        let wire = branch_wire.get(&l.tag).filter(|w| !w.is_empty());
+        let conductors = ft.map(|t| (t.size.as_str(), t.material.as_str())).or(wire.map(|w| (w.as_str(), "cu")));
+        for c in equipsub::check(&e, conductors, afc, &rule) {
+            conflicts_all.push((l.tag.clone(), c));
+        }
+        // An approved submittal's values are what is built; not one sent back: the drawings' stay.
+        let sent_back = e.status.to_ascii_lowercase().contains("resubmit") || e.status.to_ascii_lowercase().contains("rejected");
+        if !sent_back {
+            equipsub::correct(&mut e, conductors, &rule);
+        }
+        // Around it on its plans (Q6646): its disconnect within sight, the service receptacle and
+        // data connection its submittal asks for; what is missing is built beside it.
+        if equipsub::has_data(&e) {
+            let lacks = equipsub::lacking(&sp, &e, &rule, &disc);
+            if !lacks.is_empty() {
+                conflicts_all.extend(equipsub::lack_conflicts(&e, &lacks, &rule).into_iter().map(|c| (l.tag.clone(), c)));
+                if !sent_back {
+                    let circuit = branch_row.get(&l.tag).map(|r| r.1.clone());
+                    built_lacks.extend(equipsub::build_lacking(sp, &e, &lacks, circuit.as_deref(), &rule));
+                }
+                lacks_of.insert(l.tag.clone(), lacks);
+            }
+        }
+        rows.push(e);
+    }
     Ok(())
 }
 
