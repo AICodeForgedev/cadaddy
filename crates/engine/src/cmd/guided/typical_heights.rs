@@ -117,7 +117,7 @@ pub(super) fn typical_heights_sheet(
     if notes.is_empty() {
         return;
     }
-    let (views, _) = room_views(&sub, &texts, &types, &vocabulary, &rooms);
+    let (views, _) = room_views(&sub, &texts, types, vocabulary, rooms);
     if views.is_empty() {
         return;
     }
@@ -146,123 +146,7 @@ pub(super) fn typical_heights_sheet(
     // The round symbols the notes are on.
     let mut noted_rounds: BTreeSet<usize> = BTreeSet::new();
     for (t, h) in &notes {
-        let Some((vi, (title, view, words))) = views
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, r, _))| inside(r, t.at))
-            .min_by(|a, b| ((a.1.1[2] - a.1.1[0]) * (a.1.1[3] - a.1.1[1])).total_cmp(&((b.1.1[2] - b.1.1[0]) * (b.1.1[3] - b.1.1[1]))))
-        else {
-            continue;
-        };
-        out.notes += 1;
-        // The note's box (its lettering along its direction).
-        let th = t.height.max(1e-9);
-        let dir = cadaddy_geom::Vec2::from_angle(t.rotation);
-        let end = t.at + dir * (NOTE_CHAR_W * th * t.value.chars().count() as f64);
-        let near_note = |p: cadaddy_geom::Vec2| {
-            let ab = end - t.at;
-            let len2 = ab.x * ab.x + ab.y * ab.y;
-            let u = if len2 > 0.0 { (((p - t.at).x * ab.x + (p - t.at).y * ab.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
-            p.dist(t.at + ab * u) <= 1.5 * th
-        };
-        // A leader from the note (or from its label's line just over it: `MICROWAVE` over
-        // `65" AFF`): its far end. Else the round symbol nearest the note.
-        let label = texts
-            .iter()
-            .filter(|o| {
-                let dy = o.at.y - t.at.y;
-                dy > 0.5 * th && dy <= NOTE_BLOCK_GAP * th && (o.at.x - t.at.x).abs() <= 1.5 * th && (o.height - th).abs() <= 0.25 * th
-            })
-            .min_by(|a, b| (a.at.y - t.at.y).total_cmp(&(b.at.y - t.at.y)));
-        let label_box =
-            label.map(|o| (o.at, o.at + cadaddy_geom::Vec2::from_angle(o.rotation) * (NOTE_CHAR_W * th * o.value.chars().count() as f64)));
-        let near_label = |p: cadaddy_geom::Vec2| {
-            label_box.is_some_and(|(s0, s1)| {
-                let ab = s1 - s0;
-                let len2 = ab.x * ab.x + ab.y * ab.y;
-                let u = if len2 > 0.0 { (((p - s0).x * ab.x + (p - s0).y * ab.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
-                p.dist(s0 + ab * u) <= 1.5 * th
-            })
-        };
-        let near_note = |p: cadaddy_geom::Vec2| near_note(p) || near_label(p);
-        let leader = segs
-            .iter()
-            .filter_map(|sg| {
-                let (a, b) = (cadaddy_geom::Vec2::new(sg[0][0], sg[0][1]), cadaddy_geom::Vec2::new(sg[1][0], sg[1][1]));
-                if a.dist(b) < 2.0 * th {
-                    return None;
-                }
-                if near_note(a) && !near_note(b) {
-                    Some(b)
-                } else if near_note(b) && !near_note(a) {
-                    Some(a)
-                } else {
-                    None
-                }
-            })
-            .max_by(|x, y| x.dist(t.at).total_cmp(&y.dist(t.at)));
-        let reach = AFF_SYMBOL_FT * ft;
-        let symbol = |p: cadaddy_geom::Vec2, r: f64| {
-            rounds
-                .iter()
-                .enumerate()
-                .map(|(i, (c, _))| (i, cadaddy_geom::Vec2::new(c[0], c[1])))
-                .filter(|(_, c)| c.dist(p) <= r)
-                .min_by(|a, b| a.1.dist(p).total_cmp(&b.1.dist(p)))
-        };
-        let found = match leader {
-            Some(tip) => symbol(tip, 0.5 * reach),
-            None => symbol(t.at, reach),
-        };
-        if let Some((i, _)) = found {
-            noted_rounds.insert(i);
-        }
-        // Its device lettered as one gang of several marks (`$$`, `S-S`) by it, or at its
-        // leader's end, nearer this note than any other height note: the gang's middle is the
-        // spot when no round symbol is (Q6675).
-        let gang = texts
-            .iter()
-            .filter(|o| o.height <= NOTE_SIZE_RATIO * th && o.height * NOTE_SIZE_RATIO >= th && o.at.is_finite())
-            .filter_map(|o| Some((lettering_middle(o), gang_marks(&o.value)?)))
-            .filter(|(c, _)| {
-                let mine = note_box_dist(*c, t);
-                (mine <= GANG_MARK_GAP * th || leader.is_some_and(|tip| tip.dist(*c) <= GANG_MARK_GAP * th))
-                    && !notes.iter().any(|(o, _)| !std::ptr::eq(*o, *t) && note_box_dist(*c, o) < mine)
-            })
-            .min_by(|a, b| note_box_dist(a.0, t).total_cmp(&note_box_dist(b.0, t)));
-        let at = match (found, gang) {
-            (Some(f), _) => f.1,
-            (None, Some((c, _))) => c,
-            (None, None) => leader.unwrap_or(t.at),
-        };
-        let note = format!("{} on {}", t.value.trim(), sh.number);
-        // Its words and its label's naming an appliance: the height of the appliance's
-        // receptacle (or connection), no switch's.
-        let named = spaced_words(&format!("{} {}", label.map_or("", |o| o.value.as_str()), t.value));
-        let appliance = cadaddy_mepfix::wordrules::words("notes.appliance_words").iter().any(|w| named.contains(&spaced_words(w)));
-        // Which appliance (`MICROWAVE`: its receptacle is the one on the microwave's circuit).
-        let which = if appliance { appliance_named(&named) } else { String::new() };
-        let mark = |v: &mut NotedView| {
-            if let Some((_, g)) = gang {
-                v.gangs.insert(v.notes.len(), g);
-            }
-        };
-        match noted.iter_mut().find(|v| v.index == vi) {
-            Some(v) => {
-                mark(v);
-                v.notes.push((at, *h, note, appliance, which));
-            }
-            None => noted.push(NotedView {
-                index: vi,
-                title: title.clone(),
-                view: *view,
-                words: words.clone(),
-                notes: vec![(at, *h, note, appliance, which)],
-                others: Vec::new(),
-                dimensioned: BTreeMap::new(),
-                gangs: gang.map(|(_, g)| (0, g)).into_iter().collect(),
-            }),
-        }
+        typical_height_note(&views, inside, t, out, &texts, &segs, ft, &rounds, &mut noted_rounds, &notes, sh, &mut noted, h);
     }
     if noted.is_empty() {
         return;
@@ -352,6 +236,140 @@ pub(super) fn typical_heights_sheet(
     sheets.push(NotedSheet { number: sh.number.clone(), architecture: sh.discipline.eq_ignore_ascii_case("A"), views: noted, lines });
 }
 
+/// One height note of a sheet: the devices it marks (by leader, by distance, in its view), given the note's height (a step of [`typical_heights_sheet`]).
+fn typical_height_note(
+    views: &[(String, [f64; 4], BTreeSet<String>)],
+    inside: &dyn Fn(&[f64; 4], cadaddy_geom::Vec2) -> bool,
+    t: &&cadaddy_mepfix::sheet_facts::TextItem,
+    out: &mut TypicalNotes,
+    texts: &[cadaddy_mepfix::sheet_facts::TextItem],
+    segs: &[[[f64; 2]; 2]],
+    ft: f64,
+    rounds: &[([f64; 2], f64)],
+    noted_rounds: &mut BTreeSet<usize>,
+    notes: &[(&cadaddy_mepfix::sheet_facts::TextItem, f64)],
+    sh: &crate::cmd::printmep::SheetRef,
+    noted: &mut Vec<NotedView>,
+    h: &f64,
+) {
+    let Some((vi, (title, view, words))) = views
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, r, _))| inside(r, t.at))
+        .min_by(|a, b| ((a.1.1[2] - a.1.1[0]) * (a.1.1[3] - a.1.1[1])).total_cmp(&((b.1.1[2] - b.1.1[0]) * (b.1.1[3] - b.1.1[1]))))
+    else {
+        return;
+    };
+    out.notes += 1;
+    // The note's box (its lettering along its direction).
+    let th = t.height.max(1e-9);
+    let dir = cadaddy_geom::Vec2::from_angle(t.rotation);
+    let end = t.at + dir * (NOTE_CHAR_W * th * t.value.chars().count() as f64);
+    let near_note = |p: cadaddy_geom::Vec2| {
+        let ab = end - t.at;
+        let len2 = ab.x * ab.x + ab.y * ab.y;
+        let u = if len2 > 0.0 { (((p - t.at).x * ab.x + (p - t.at).y * ab.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        p.dist(t.at + ab * u) <= 1.5 * th
+    };
+    // A leader from the note (or from its label's line just over it: `MICROWAVE` over
+    // `65" AFF`): its far end. Else the round symbol nearest the note.
+    let label = texts
+        .iter()
+        .filter(|o| {
+            let dy = o.at.y - t.at.y;
+            dy > 0.5 * th && dy <= NOTE_BLOCK_GAP * th && (o.at.x - t.at.x).abs() <= 1.5 * th && (o.height - th).abs() <= 0.25 * th
+        })
+        .min_by(|a, b| (a.at.y - t.at.y).total_cmp(&(b.at.y - t.at.y)));
+    let label_box = label.map(|o| (o.at, o.at + cadaddy_geom::Vec2::from_angle(o.rotation) * (NOTE_CHAR_W * th * o.value.chars().count() as f64)));
+    let near_label = |p: cadaddy_geom::Vec2| {
+        label_box.is_some_and(|(s0, s1)| {
+            let ab = s1 - s0;
+            let len2 = ab.x * ab.x + ab.y * ab.y;
+            let u = if len2 > 0.0 { (((p - s0).x * ab.x + (p - s0).y * ab.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
+            p.dist(s0 + ab * u) <= 1.5 * th
+        })
+    };
+    let near_note = |p: cadaddy_geom::Vec2| near_note(p) || near_label(p);
+    let leader = segs
+        .iter()
+        .filter_map(|sg| {
+            let (a, b) = (cadaddy_geom::Vec2::new(sg[0][0], sg[0][1]), cadaddy_geom::Vec2::new(sg[1][0], sg[1][1]));
+            if a.dist(b) < 2.0 * th {
+                return None;
+            }
+            if near_note(a) && !near_note(b) {
+                Some(b)
+            } else if near_note(b) && !near_note(a) {
+                Some(a)
+            } else {
+                None
+            }
+        })
+        .max_by(|x, y| x.dist(t.at).total_cmp(&y.dist(t.at)));
+    let reach = AFF_SYMBOL_FT * ft;
+    let symbol = |p: cadaddy_geom::Vec2, r: f64| {
+        rounds
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| (i, cadaddy_geom::Vec2::new(c[0], c[1])))
+            .filter(|(_, c)| c.dist(p) <= r)
+            .min_by(|a, b| a.1.dist(p).total_cmp(&b.1.dist(p)))
+    };
+    let found = match leader {
+        Some(tip) => symbol(tip, 0.5 * reach),
+        None => symbol(t.at, reach),
+    };
+    if let Some((i, _)) = found {
+        noted_rounds.insert(i);
+    }
+    // Its device lettered as one gang of several marks (`$$`, `S-S`) by it, or at its
+    // leader's end, nearer this note than any other height note: the gang's middle is the
+    // spot when no round symbol is (Q6675).
+    let gang = texts
+        .iter()
+        .filter(|o| o.height <= NOTE_SIZE_RATIO * th && o.height * NOTE_SIZE_RATIO >= th && o.at.is_finite())
+        .filter_map(|o| Some((lettering_middle(o), gang_marks(&o.value)?)))
+        .filter(|(c, _)| {
+            let mine = note_box_dist(*c, t);
+            (mine <= GANG_MARK_GAP * th || leader.is_some_and(|tip| tip.dist(*c) <= GANG_MARK_GAP * th))
+                && !notes.iter().any(|(o, _)| !std::ptr::eq(*o, *t) && note_box_dist(*c, o) < mine)
+        })
+        .min_by(|a, b| note_box_dist(a.0, t).total_cmp(&note_box_dist(b.0, t)));
+    let at = match (found, gang) {
+        (Some(f), _) => f.1,
+        (None, Some((c, _))) => c,
+        (None, None) => leader.unwrap_or(t.at),
+    };
+    let note = format!("{} on {}", t.value.trim(), sh.number);
+    // Its words and its label's naming an appliance: the height of the appliance's
+    // receptacle (or connection), no switch's.
+    let named = spaced_words(&format!("{} {}", label.map_or("", |o| o.value.as_str()), t.value));
+    let appliance = cadaddy_mepfix::wordrules::words("notes.appliance_words").iter().any(|w| named.contains(&spaced_words(w)));
+    // Which appliance (`MICROWAVE`: its receptacle is the one on the microwave's circuit).
+    let which = if appliance { appliance_named(&named) } else { String::new() };
+    let mark = |v: &mut NotedView| {
+        if let Some((_, g)) = gang {
+            v.gangs.insert(v.notes.len(), g);
+        }
+    };
+    match noted.iter_mut().find(|v| v.index == vi) {
+        Some(v) => {
+            mark(v);
+            v.notes.push((at, *h, note, appliance, which));
+        }
+        None => noted.push(NotedView {
+            index: vi,
+            title: title.clone(),
+            view: *view,
+            words: words.clone(),
+            notes: vec![(at, *h, note, appliance, which)],
+            others: Vec::new(),
+            dimensioned: BTreeMap::new(),
+            gangs: gang.map(|(_, g)| (0, g)).into_iter().collect(),
+        }),
+    }
+}
+
 /// One pass of the typical rooms' height notes over the devices: the architecture's plans first (the sheets that defer to them), then the rest (a step of [`typical_heights`]).
 pub(super) fn typical_heights_pass(
     first: bool,
@@ -375,279 +393,315 @@ pub(super) fn typical_heights_pass(
         return;
     }
     for (si, sheet) in sheets.iter().enumerate() {
-        if first && !sheet.architecture {
-            continue;
-        }
-        let reach = if first { AFF_DEFERRED_FT * ft } else { AFF_DEVICE_FT * ft };
-        for (vi, (v, lines)) in sheet.views.iter().zip(&sheet.lines).enumerate() {
-            for (ri, (name, level, outline, number)) in rooms.iter().enumerate().filter(|(_, (n, _, _, _))| type_words(n, None) == v.words) {
-                let b = bbox(outline);
-                // Only where the view lies on the room by its lines: a share of its box is no
-                // place to tell one device from the next.
-                let fit = *fits
-                    .entry((si, vi, ri))
-                    .or_insert_with(|| rigid_room_fit(lines, v.view, b, &floor_lines, ROOM_FIT_MARGIN_FT * ft, 6.0 * k_in).map(|f| f.0));
-                let Some(fit) = fit else { continue };
-                let label = stamped_room(name, number, ri);
-                // The devices given a spot here (a ganged one with its partner's).
-                let mut done: BTreeSet<usize> = BTreeSet::new();
-                // The notes first; then, on the architecture's plan for a sheet sending its
-                // locations there, its un-noted symbols for the devices still without one
-                // (index `notes.len() + i`; near a wall only, and nearer: a device on a wall).
-                for unnoted in [false, true] {
-                    if unnoted && !first {
-                        continue;
-                    }
-                    let on_wall = |q: cadaddy_geom::Vec2| super::archauthority::wall_dist(q, outline).is_some_and(|w| w <= ROOM_WALL_FT * ft);
-                    let from = if unnoted { v.notes.len() } else { 0 };
-                    let spots: Vec<(usize, cadaddy_geom::Vec2)> = if unnoted { v.others.as_slice() } else { &[] }
-                        .iter()
-                        .copied()
-                        .chain(v.notes.iter().filter(|_| !unnoted).map(|n| n.0))
-                        .enumerate()
-                        .map(|(i, at)| (i + from, at))
-                        .filter(|(ni, _)| !used.contains(&(si, vi, *ni, ri)))
-                        .filter_map(|(ni, at)| {
-                            let q = place_in_room([at.x, at.y], v.view, b, fit)?;
-                            let q = cadaddy_geom::Vec2::new(q[0], q[1]);
-                            (!unnoted || on_wall(q)).then_some((ni, q))
-                        })
-                        .collect();
-                    if spots.is_empty() {
-                        continue;
-                    }
-                    let reach = if unnoted { reach.min(UNNOTED_FT * ft) } else { reach };
-                    let mine: Vec<usize> = devices
-                        .iter()
-                        .enumerate()
-                        .filter(|(j, dv)| dv.room == label && dv.level == *level && !ceiling_kind(device_kind_of(dv)) && !done.contains(j))
-                        .filter(|(_, dv)| {
-                            if first {
-                                deferral(dv).is_some() && !dv.aff_note.contains(AFF_ARCH_MARK) && dv.located.is_empty()
-                            } else {
-                                // (A device whose sheet sends its spots there had the architecture's turn.)
-                                dv.aff_in.is_none() && !(sheet.architecture && deferral(dv).is_some())
-                            }
-                        })
-                        .map(|(j, _)| j)
-                        .collect();
-                    if mine.is_empty() {
-                        continue;
-                    }
-                    let at_of = |j: usize| {
-                        let now =
-                            devices.get(j).map_or(cadaddy_geom::Vec2::new(f64::NAN, f64::NAN), |dv| cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]));
-                        if sheet.architecture { now } else { drawn.get(j).copied().unwrap_or(now) }
-                    };
-                    let points: Vec<cadaddy_geom::Vec2> = mine.iter().map(|j| at_of(*j)).collect();
-                    let note_points: Vec<cadaddy_geom::Vec2> = spots.iter().map(|s| s.1).collect();
-                    let wall = |i: usize, j: usize| match (note_points.get(i), points.get(j)) {
-                        (Some(p), Some(q)) => super::archauthority::same_wall(*p, *q, outline, ROOM_WALL_FT * ft, ft),
-                        _ => false,
-                    };
-                    // The appliance each device's circuit feeds, by its schedule line
-                    // (`U-4`: panel U circuit 4, `MICROWAVE`); empty when the line names none.
-                    let fed: Vec<String> =
-                        mine.iter().map(|k| devices.get(*k).map_or_else(String::new, |dv| circuit_appliance(&dv.circuit, schedules))).collect();
-                    // Paired nearest first; when a gang takes a device another pair wanted, the
-                    // rest are paired again without it.
-                    let mut spot_free = vec![true; spots.len()];
-                    for _ in 0..MAX_PAIR_ROUNDS {
-                        // An appliance's note goes to a receptacle or connection: the one on the
-                        // circuit the schedule gives that appliance when the room has it, never
-                        // one whose circuit the schedule gives another appliance (Q6344).
-                        let fits_kind = |i: usize, j: usize| {
-                            let fed_j = fed.get(j).map_or("", String::as_str);
-                            // The receptacle on an appliance's circuit is kept for that
-                            // appliance's note when the view has one: no other note takes it.
-                            let kept = |n: &(cadaddy_geom::Vec2, f64, String, bool, String)| {
-                                !fed_j.is_empty() && v.notes.iter().any(|o| o.3 && o.4 == fed_j) && !(n.3 && n.4 == fed_j)
-                            };
-                            let Some(n) = spots.get(i).and_then(|(ni, _)| v.notes.get(*ni)) else {
-                                return fed_j.is_empty() || !v.notes.iter().any(|o| o.3 && o.4 == fed_j);
-                            };
-                            if kept(n) {
-                                return false;
-                            }
-                            if !n.3 {
-                                return true;
-                            }
-                            mine.get(j).and_then(|k| devices.get(*k)).is_some_and(feeds_appliance) && appliance_fits(&n.4, fed_j, &fed)
-                        };
-                        // An appliance's note and the room's receptacle on that appliance's
-                        // circuit are one device wherever the two plans draw it: the
-                        // architecture's spot is where it goes, on whichever wall.
-                        let by_circuit = |i: usize, j: usize| {
-                            spots
-                                .get(i)
-                                .and_then(|(ni, _)| v.notes.get(*ni))
-                                .is_some_and(|n| n.3 && !n.4.is_empty() && fed.get(j).is_some_and(|f| *f == n.4))
-                        };
-                        let near = |i: usize, j: usize| note_points.get(i).zip(points.get(j)).is_some_and(|(p, q)| p.dist(*q) <= reach) && wall(i, j);
-                        let free = |i: usize, j: usize| {
-                            spot_free.get(i).copied().unwrap_or(false)
-                                && mine.get(j).is_some_and(|k| !done.contains(k))
-                                && (near(i, j) || by_circuit(i, j))
-                                && fits_kind(i, j)
-                        };
-                        let pairs = super::archauthority::pair(&note_points, &points, f64::MAX, free);
-                        if pairs.is_empty() {
-                            break;
-                        }
-                        let mut stale = false;
-                        for (i, j) in pairs {
-                            let (Some((ni, q)), Some(&dj)) = (spots.get(i), mine.get(j)) else { continue };
-                            if done.contains(&dj) {
-                                stale = true;
-                                break;
-                            }
-                            if let Some(f) = spot_free.get_mut(i) {
-                                *f = false;
-                            }
-                            used.insert((si, vi, *ni, ri));
-                            // A symbol with no note: only a spot (on the architecture's plan, for a
-                            // sheet sending its locations there).
-                            let noted = v.notes.get(*ni);
-                            if noted.is_none() && !first {
-                                continue;
-                            }
-                            let Some(&was) = points.get(j) else { continue };
-                            // The devices ganged with it (its spot) take the same note.
-                            let gang: Vec<usize> = mine
-                                .iter()
-                                .zip(&points)
-                                .filter(|(k, p)| {
-                                    **k == dj
-                                        || (p.dist(was) <= GANG_FT * ft && super::archauthority::same_wall(**p, was, outline, ROOM_WALL_FT * ft, ft))
-                                })
-                                .map(|(k, _)| *k)
-                                .filter(|k| !done.contains(k))
-                                .collect();
-                            // The plan letters its device as one gang of several (`$$` under
-                            // the note, Q6675): the devices of that family nearest its spot on
-                            // its wall, within reach, are that gang's others: each takes the
-                            // note, the spot and one gang key.
-                            let mut gang = gang;
-                            let lettered =
-                                v.gangs.get(ni).copied().filter(|(_, fam)| devices.get(dj).is_some_and(|dv| gang_family(&read_kind(dv)) == *fam));
-                            if let (Some((count, fam)), Some(&spot)) = (lettered, note_points.get(i)) {
-                                let mut others: Vec<(f64, usize)> = mine
-                                    .iter()
-                                    .zip(&points)
-                                    .filter(|(k, p)| {
-                                        !gang.contains(k)
-                                            && !done.contains(k)
-                                            && devices.get(**k).is_some_and(|dv| gang_family(&read_kind(dv)) == fam)
-                                            && p.dist(spot) <= reach
-                                            && super::archauthority::same_wall(spot, **p, outline, ROOM_WALL_FT * ft, ft)
-                                    })
-                                    .map(|(k, p)| (p.dist(spot), *k))
-                                    .collect();
-                                others.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-                                gang.extend(others.into_iter().map(|(_, k)| k).take(count.saturating_sub(gang.len())));
-                            }
-                            let lettered = lettered.filter(|_| gang.len() >= 2);
-                            // Where each of a lettered gang stands: side by side along its wall
-                            // at the spot, the box's per-gang width apart, in the order its own
-                            // sheet drew them.
-                            let mut slots: BTreeMap<usize, cadaddy_geom::Vec2> = BTreeMap::new();
-                            let mut gang_key = String::new();
-                            if lettered.is_some() {
-                                let along = super::archauthority::wall_along(*q, outline).unwrap_or(cadaddy_geom::Vec2::new(1.0, 0.0));
-                                let drawn_at = |k: usize| mine.iter().position(|m| *m == k).and_then(|x| points.get(x)).map_or(0.0, |p| p.dot(along));
-                                let mut order = gang.clone();
-                                order.sort_by(|a, b| drawn_at(*a).total_cmp(&drawn_at(*b)).then(a.cmp(b)));
-                                let step = super::walllayout::box_per_gang_in() * k_in;
-                                let mid = (order.len() as f64 - 1.0) / 2.0;
-                                for (rank, k) in order.iter().enumerate() {
-                                    slots.insert(*k, *q + along * ((rank as f64 - mid) * step));
-                                }
-                                gang_key = format!(
-                                    "{} gang of {} under {} at {:.1},{:.1} {label} {level}",
-                                    sheet.number,
-                                    gang.len(),
-                                    noted.map_or("", |n| n.2.as_str()),
-                                    q.x,
-                                    q.y
-                                );
-                                out.lettered_gangs += 1;
-                            }
-                            done.extend(gang.iter().copied());
-                            for k in gang {
-                                let Some(dv) = devices.get_mut(k) else { continue };
-                                if !first && dv.aff_in.is_some() {
-                                    continue;
-                                }
-                                if !gang_key.is_empty() && dv.gang.is_empty() {
-                                    dv.gang.clone_from(&gang_key);
-                                }
-                                let said = defers.get(&sheet_key(&dv.sheet));
-                                if first {
-                                    let Some(said) = said else { continue };
-                                    let why = format!("{AFF_ARCH_MARK} {}: {}", sheet_key(&dv.sheet), said.note);
-                                    let one_of = lettered.map_or_else(String::new, |(_, fam)| {
-                                        format!("; one {fam} of the gang of {} its plan letters under the note, in one box", slots.len())
-                                    });
-                                    if let Some((_, h, note, _, _)) = noted
-                                        && (said.heights || dv.aff_in.is_none())
-                                    {
-                                        dv.aff_in = Some(*h);
-                                        dv.aff_note = format!("{note} ({why}){one_of}");
-                                        out.set += 1;
-                                        out.from_architecture += 1;
-                                    }
-                                    if said.locations {
-                                        let to = slots.get(&k).copied().unwrap_or(*q);
-                                        let moved = cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]).dist(to) / ft;
-                                        if moved > 0.05 {
-                                            dv.located = format!(
-                                                "at its symbol on {} ({}) ({why}); the electrical plan's spot was {:.1} ft away at [{:.2}, {:.2}] ft",
-                                                sheet.number,
-                                                v.title,
-                                                moved,
-                                                dv.at[0] / ft,
-                                                dv.at[1] / ft
-                                            );
-                                            if let Some(why) = v.dimensioned.get(ni) {
-                                                dv.located.push_str(&format!("; at its dimensioned spot, not its drawn symbol: {why}"));
-                                                out.dimensioned += 1;
-                                            }
-                                            dv.located.push_str(&one_of);
-                                            let off = cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]) - was;
-                                            dv.at = match slots.get(&k) {
-                                                Some(slot) => [slot.x, slot.y],
-                                                None => [q.x + off.x, q.y + off.y],
-                                            };
-                                            out.moved += 1;
-                                        }
-                                    }
-                                } else if let Some((_, h, note, _, _)) = noted {
-                                    dv.aff_in = Some(*h);
-                                    dv.aff_note.clone_from(note);
-                                    if let Some((_, fam)) = lettered {
-                                        dv.aff_note.push_str(&format!(
-                                            "; one {fam} of the gang of {} its plan letters under the note, in one box",
-                                            slots.len()
-                                        ));
-                                    }
-                                    out.set += 1;
-                                }
-                            }
-                        }
-                        if !stale {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        typical_heights_pass_sheet(
+            first,
+            sheet,
+            ft,
+            rooms,
+            bbox,
+            fits,
+            si,
+            floor_lines,
+            k_in,
+            used,
+            devices,
+            drawn,
+            schedules,
+            out,
+            defers,
+            &deferral,
+        );
     }
     // Then the architecture's interior elevations, for the devices whose sheets send their
     // heights there and still have none.
     if first {
         out.from_elevations +=
-            elevation_heights(devices, &rooms, &elevations, &sheets, fits, &floor_lines, k_in, |dv| deferral(dv).is_some_and(|w| w.heights));
-        out.from_elevations += elevation_luminaires(devices, &rooms, &elevations, |dv| deferral(dv).is_some_and(|w| w.heights));
+            elevation_heights(devices, rooms, elevations, sheets, fits, floor_lines, k_in, |dv| deferral(dv).is_some_and(|w| w.heights));
+        out.from_elevations += elevation_luminaires(devices, rooms, elevations, |dv| deferral(dv).is_some_and(|w| w.heights));
+    }
+}
+
+/// One sheet of a pass of the typical rooms' height notes: each noted view's devices given their heights by the note's text, the room fits and the elevations (a step of [`typical_heights_pass`]).
+fn typical_heights_pass_sheet<'d>(
+    first: bool,
+    sheet: &NotedSheet,
+    ft: f64,
+    rooms: &[(String, String, Vec<cadaddy_geom::Vec2>, String)],
+    bbox: &dyn Fn(&[cadaddy_geom::Vec2]) -> [f64; 4],
+    fits: &mut BTreeMap<(usize, usize, usize), Option<RoomFit>>,
+    si: usize,
+    floor_lines: &crate::cmd::guided::registration::FloorLines,
+    k_in: f64,
+    used: &mut BTreeSet<(usize, usize, usize, usize)>,
+    devices: &mut [crate::cmd::readers::ReadDevice],
+    drawn: &[cadaddy_geom::Vec2],
+    schedules: &[cadaddy_walk3d::PanelSchedule],
+    out: &mut TypicalNotes,
+    defers: &BTreeMap<String, crate::cmd::archauthority::Deferral>,
+    deferral: &dyn Fn(&crate::cmd::readers::ReadDevice) -> Option<&'d crate::cmd::archauthority::Deferral>,
+) {
+    if first && !sheet.architecture {
+        return;
+    }
+    let reach = if first { AFF_DEFERRED_FT * ft } else { AFF_DEVICE_FT * ft };
+    for (vi, (v, lines)) in sheet.views.iter().zip(&sheet.lines).enumerate() {
+        for (ri, (name, level, outline, number)) in rooms.iter().enumerate().filter(|(_, (n, _, _, _))| type_words(n, None) == v.words) {
+            let b = bbox(outline);
+            // Only where the view lies on the room by its lines: a share of its box is no
+            // place to tell one device from the next.
+            let fit = *fits
+                .entry((si, vi, ri))
+                .or_insert_with(|| rigid_room_fit(lines, v.view, b, floor_lines, ROOM_FIT_MARGIN_FT * ft, 6.0 * k_in).map(|f| f.0));
+            let Some(fit) = fit else { continue };
+            let label = stamped_room(name, number, ri);
+            // The devices given a spot here (a ganged one with its partner's).
+            let mut done: BTreeSet<usize> = BTreeSet::new();
+            // The notes first; then, on the architecture's plan for a sheet sending its
+            // locations there, its un-noted symbols for the devices still without one
+            // (index `notes.len() + i`; near a wall only, and nearer: a device on a wall).
+            for unnoted in [false, true] {
+                if unnoted && !first {
+                    continue;
+                }
+                let on_wall = |q: cadaddy_geom::Vec2| super::archauthority::wall_dist(q, outline).is_some_and(|w| w <= ROOM_WALL_FT * ft);
+                let from = if unnoted { v.notes.len() } else { 0 };
+                let spots: Vec<(usize, cadaddy_geom::Vec2)> = if unnoted { v.others.as_slice() } else { &[] }
+                    .iter()
+                    .copied()
+                    .chain(v.notes.iter().filter(|_| !unnoted).map(|n| n.0))
+                    .enumerate()
+                    .map(|(i, at)| (i + from, at))
+                    .filter(|(ni, _)| !used.contains(&(si, vi, *ni, ri)))
+                    .filter_map(|(ni, at)| {
+                        let q = place_in_room([at.x, at.y], v.view, b, fit)?;
+                        let q = cadaddy_geom::Vec2::new(q[0], q[1]);
+                        (!unnoted || on_wall(q)).then_some((ni, q))
+                    })
+                    .collect();
+                if spots.is_empty() {
+                    continue;
+                }
+                let reach = if unnoted { reach.min(UNNOTED_FT * ft) } else { reach };
+                let mine: Vec<usize> = devices
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, dv)| dv.room == label && dv.level == *level && !ceiling_kind(device_kind_of(dv)) && !done.contains(j))
+                    .filter(|(_, dv)| {
+                        if first {
+                            deferral(dv).is_some() && !dv.aff_note.contains(AFF_ARCH_MARK) && dv.located.is_empty()
+                        } else {
+                            // (A device whose sheet sends its spots there had the architecture's turn.)
+                            dv.aff_in.is_none() && !(sheet.architecture && deferral(dv).is_some())
+                        }
+                    })
+                    .map(|(j, _)| j)
+                    .collect();
+                if mine.is_empty() {
+                    continue;
+                }
+                let at_of = |j: usize| {
+                    let now = devices.get(j).map_or(cadaddy_geom::Vec2::new(f64::NAN, f64::NAN), |dv| cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]));
+                    if sheet.architecture { now } else { drawn.get(j).copied().unwrap_or(now) }
+                };
+                let points: Vec<cadaddy_geom::Vec2> = mine.iter().map(|j| at_of(*j)).collect();
+                let note_points: Vec<cadaddy_geom::Vec2> = spots.iter().map(|s| s.1).collect();
+                let wall = |i: usize, j: usize| match (note_points.get(i), points.get(j)) {
+                    (Some(p), Some(q)) => super::archauthority::same_wall(*p, *q, outline, ROOM_WALL_FT * ft, ft),
+                    _ => false,
+                };
+                // The appliance each device's circuit feeds, by its schedule line
+                // (`U-4`: panel U circuit 4, `MICROWAVE`); empty when the line names none.
+                let fed: Vec<String> =
+                    mine.iter().map(|k| devices.get(*k).map_or_else(String::new, |dv| circuit_appliance(&dv.circuit, schedules))).collect();
+                // Paired nearest first; when a gang takes a device another pair wanted, the
+                // rest are paired again without it.
+                let mut spot_free = vec![true; spots.len()];
+                for _ in 0..MAX_PAIR_ROUNDS {
+                    // An appliance's note goes to a receptacle or connection: the one on the
+                    // circuit the schedule gives that appliance when the room has it, never
+                    // one whose circuit the schedule gives another appliance (Q6344).
+                    let fits_kind = |i: usize, j: usize| {
+                        let fed_j = fed.get(j).map_or("", String::as_str);
+                        // The receptacle on an appliance's circuit is kept for that
+                        // appliance's note when the view has one: no other note takes it.
+                        let kept = |n: &(cadaddy_geom::Vec2, f64, String, bool, String)| {
+                            !fed_j.is_empty() && v.notes.iter().any(|o| o.3 && o.4 == fed_j) && !(n.3 && n.4 == fed_j)
+                        };
+                        let Some(n) = spots.get(i).and_then(|(ni, _)| v.notes.get(*ni)) else {
+                            return fed_j.is_empty() || !v.notes.iter().any(|o| o.3 && o.4 == fed_j);
+                        };
+                        if kept(n) {
+                            return false;
+                        }
+                        if !n.3 {
+                            return true;
+                        }
+                        mine.get(j).and_then(|k| devices.get(*k)).is_some_and(feeds_appliance) && appliance_fits(&n.4, fed_j, &fed)
+                    };
+                    // An appliance's note and the room's receptacle on that appliance's
+                    // circuit are one device wherever the two plans draw it: the
+                    // architecture's spot is where it goes, on whichever wall.
+                    let by_circuit = |i: usize, j: usize| {
+                        spots
+                            .get(i)
+                            .and_then(|(ni, _)| v.notes.get(*ni))
+                            .is_some_and(|n| n.3 && !n.4.is_empty() && fed.get(j).is_some_and(|f| *f == n.4))
+                    };
+                    let near = |i: usize, j: usize| note_points.get(i).zip(points.get(j)).is_some_and(|(p, q)| p.dist(*q) <= reach) && wall(i, j);
+                    let free = |i: usize, j: usize| {
+                        spot_free.get(i).copied().unwrap_or(false)
+                            && mine.get(j).is_some_and(|k| !done.contains(k))
+                            && (near(i, j) || by_circuit(i, j))
+                            && fits_kind(i, j)
+                    };
+                    let pairs = super::archauthority::pair(&note_points, &points, f64::MAX, free);
+                    if pairs.is_empty() {
+                        break;
+                    }
+                    let mut stale = false;
+                    for (i, j) in pairs {
+                        let (Some((ni, q)), Some(&dj)) = (spots.get(i), mine.get(j)) else { continue };
+                        if done.contains(&dj) {
+                            stale = true;
+                            break;
+                        }
+                        if let Some(f) = spot_free.get_mut(i) {
+                            *f = false;
+                        }
+                        used.insert((si, vi, *ni, ri));
+                        // A symbol with no note: only a spot (on the architecture's plan, for a
+                        // sheet sending its locations there).
+                        let noted = v.notes.get(*ni);
+                        if noted.is_none() && !first {
+                            continue;
+                        }
+                        let Some(&was) = points.get(j) else { continue };
+                        // The devices ganged with it (its spot) take the same note.
+                        let gang: Vec<usize> = mine
+                            .iter()
+                            .zip(&points)
+                            .filter(|(k, p)| {
+                                **k == dj
+                                    || (p.dist(was) <= GANG_FT * ft && super::archauthority::same_wall(**p, was, outline, ROOM_WALL_FT * ft, ft))
+                            })
+                            .map(|(k, _)| *k)
+                            .filter(|k| !done.contains(k))
+                            .collect();
+                        // The plan letters its device as one gang of several (`$$` under
+                        // the note, Q6675): the devices of that family nearest its spot on
+                        // its wall, within reach, are that gang's others: each takes the
+                        // note, the spot and one gang key.
+                        let mut gang = gang;
+                        let lettered =
+                            v.gangs.get(ni).copied().filter(|(_, fam)| devices.get(dj).is_some_and(|dv| gang_family(&read_kind(dv)) == *fam));
+                        if let (Some((count, fam)), Some(&spot)) = (lettered, note_points.get(i)) {
+                            let mut others: Vec<(f64, usize)> = mine
+                                .iter()
+                                .zip(&points)
+                                .filter(|(k, p)| {
+                                    !gang.contains(k)
+                                        && !done.contains(k)
+                                        && devices.get(**k).is_some_and(|dv| gang_family(&read_kind(dv)) == fam)
+                                        && p.dist(spot) <= reach
+                                        && super::archauthority::same_wall(spot, **p, outline, ROOM_WALL_FT * ft, ft)
+                                })
+                                .map(|(k, p)| (p.dist(spot), *k))
+                                .collect();
+                            others.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                            gang.extend(others.into_iter().map(|(_, k)| k).take(count.saturating_sub(gang.len())));
+                        }
+                        let lettered = lettered.filter(|_| gang.len() >= 2);
+                        // Where each of a lettered gang stands: side by side along its wall
+                        // at the spot, the box's per-gang width apart, in the order its own
+                        // sheet drew them.
+                        let mut slots: BTreeMap<usize, cadaddy_geom::Vec2> = BTreeMap::new();
+                        let mut gang_key = String::new();
+                        if lettered.is_some() {
+                            let along = super::archauthority::wall_along(*q, outline).unwrap_or(cadaddy_geom::Vec2::new(1.0, 0.0));
+                            let drawn_at = |k: usize| mine.iter().position(|m| *m == k).and_then(|x| points.get(x)).map_or(0.0, |p| p.dot(along));
+                            let mut order = gang.clone();
+                            order.sort_by(|a, b| drawn_at(*a).total_cmp(&drawn_at(*b)).then(a.cmp(b)));
+                            let step = super::walllayout::box_per_gang_in() * k_in;
+                            let mid = (order.len() as f64 - 1.0) / 2.0;
+                            for (rank, k) in order.iter().enumerate() {
+                                slots.insert(*k, *q + along * ((rank as f64 - mid) * step));
+                            }
+                            gang_key = format!(
+                                "{} gang of {} under {} at {:.1},{:.1} {label} {level}",
+                                sheet.number,
+                                gang.len(),
+                                noted.map_or("", |n| n.2.as_str()),
+                                q.x,
+                                q.y
+                            );
+                            out.lettered_gangs += 1;
+                        }
+                        done.extend(gang.iter().copied());
+                        for k in gang {
+                            let Some(dv) = devices.get_mut(k) else { continue };
+                            if !first && dv.aff_in.is_some() {
+                                continue;
+                            }
+                            if !gang_key.is_empty() && dv.gang.is_empty() {
+                                dv.gang.clone_from(&gang_key);
+                            }
+                            let said = defers.get(&sheet_key(&dv.sheet));
+                            if first {
+                                let Some(said) = said else { continue };
+                                let why = format!("{AFF_ARCH_MARK} {}: {}", sheet_key(&dv.sheet), said.note);
+                                let one_of = lettered.map_or_else(String::new, |(_, fam)| {
+                                    format!("; one {fam} of the gang of {} its plan letters under the note, in one box", slots.len())
+                                });
+                                if let Some((_, h, note, _, _)) = noted
+                                    && (said.heights || dv.aff_in.is_none())
+                                {
+                                    dv.aff_in = Some(*h);
+                                    dv.aff_note = format!("{note} ({why}){one_of}");
+                                    out.set += 1;
+                                    out.from_architecture += 1;
+                                }
+                                if said.locations {
+                                    let to = slots.get(&k).copied().unwrap_or(*q);
+                                    let moved = cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]).dist(to) / ft;
+                                    if moved > 0.05 {
+                                        dv.located = format!(
+                                            "at its symbol on {} ({}) ({why}); the electrical plan's spot was {:.1} ft away at [{:.2}, {:.2}] ft",
+                                            sheet.number,
+                                            v.title,
+                                            moved,
+                                            dv.at[0] / ft,
+                                            dv.at[1] / ft
+                                        );
+                                        if let Some(why) = v.dimensioned.get(ni) {
+                                            dv.located.push_str(&format!("; at its dimensioned spot, not its drawn symbol: {why}"));
+                                            out.dimensioned += 1;
+                                        }
+                                        dv.located.push_str(&one_of);
+                                        let off = cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]) - was;
+                                        dv.at = match slots.get(&k) {
+                                            Some(slot) => [slot.x, slot.y],
+                                            None => [q.x + off.x, q.y + off.y],
+                                        };
+                                        out.moved += 1;
+                                    }
+                                }
+                            } else if let Some((_, h, note, _, _)) = noted {
+                                dv.aff_in = Some(*h);
+                                dv.aff_note.clone_from(note);
+                                if let Some((_, fam)) = lettered {
+                                    dv.aff_note
+                                        .push_str(&format!("; one {fam} of the gang of {} its plan letters under the note, in one box", slots.len()));
+                                }
+                                out.set += 1;
+                            }
+                        }
+                    }
+                    if !stale {
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 

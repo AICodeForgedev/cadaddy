@@ -745,12 +745,12 @@ pub(super) fn site_civil_read(
                 .iter()
                 .find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number))
                 .is_some_and(|x| x.scale > 1.0);
-            let read = sitework::read(&r.number, &page, area, &lum_types, upf);
-            let fit = sitework::register(&read, &sp, &slab, sheet_real);
+            let read = sitework::read(&r.number, &page, area, lum_types, upf);
+            let fit = sitework::register(&read, sp, slab, sheet_real);
             // A building outline drawn in pieces (no closed line its size): by its linework.
-            let fit = if fit.fitted() { fit } else { super::civilsvc::register_by_linework(&read, &texts, &sp, &slab, sheet_real).unwrap_or(fit) };
+            let fit = if fit.fitted() { fit } else { super::civilsvc::register_by_linework(&read, &texts, sp, slab, sheet_real).unwrap_or(fit) };
             if site_refs.len() < super::sitereg::rules().max_ref_sheets.max(1)
-                && let Some(x) = super::sitereg::site_ref(&read, &fit, &sp, &slab)
+                && let Some(x) = super::sitereg::site_ref(&read, &fit, sp, slab)
             {
                 site_refs.push(x);
             }
@@ -788,7 +788,7 @@ pub(super) fn site_sheets_read(
             let imported = job.sheet_scales.iter().find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number));
             // A sheet printing its site plan beside its photometric plan: each view read and laid
             // by itself, the site plan first (fix-site-poles-followup); else the sheet whole.
-            let views = sitework::site_views(&page, area, &lum_types);
+            let views = sitework::site_views(&page, area, lum_types);
             // A sheet that is a photometric plan whole (its title, or its views' titles all name
             // one): laid on another sheet's site plan below.
             let sheet_photometric = sitework::photometric_title(&title_of(&r.number)) || {
@@ -801,7 +801,7 @@ pub(super) fn site_sheets_read(
             let first = reads.len();
             let has_site_view = areas.iter().any(|(_, p)| !*p);
             for (view_area, photometric_view) in areas {
-                let (mut read, fit) = sitework::read_laid(&r.number, &page, view_area, &lum_types, &sp, &slab, imported, &site_refs);
+                let (mut read, fit) = sitework::read_laid(&r.number, &page, view_area, lum_types, sp, slab, imported, site_refs);
                 read.photometric_view = photometric_view;
                 // A photometric plan beside the site plan: laid onto the site plan's view by the
                 // poles both draw, its poles that site plan's (else laid by itself below).
@@ -822,7 +822,7 @@ pub(super) fn site_sheets_read(
                 // A site plan that is a luminaire table's photometric plan: its pole lights at the
                 // heads its labels mark (Q6787).
                 if pole_sources.contains(&r.number.split('/').next().unwrap_or(&r.number).trim().to_ascii_uppercase()) {
-                    let drawn = pole_lights_drawn(&page, &r.number, view_area, &pole_labels, read.upf);
+                    let drawn = pole_lights_drawn(&page, &r.number, view_area, pole_labels, read.upf);
                     if !drawn.is_empty() {
                         read.lights.retain(|l| !pole_labels.contains_key(&l.mark));
                         read.lights.extend(drawn);
@@ -860,7 +860,7 @@ pub(super) fn site_built(
     all: &mut super::sitework::Built,
     lines: &mut Vec<String>,
     photometric: &[(String, super::sitework::SiteRead, super::sitework::Fit)],
-    reads: &Vec<(String, super::sitework::SiteRead, super::sitework::Fit)>,
+    reads: &[(String, super::sitework::SiteRead, super::sitework::Fit)],
     seq: &mut super::sitework::Seq,
     slab: &str,
     stale_outlines: &mut Vec<(String, super::sitework::Fit)>,
@@ -869,7 +869,7 @@ pub(super) fn site_built(
 ) -> Result<()> {
     {
         for (number, read, fit) in reads.iter().chain(photometric.iter()) {
-            let built = sitework::plan(&sp, read, fit, &slab, seq);
+            let built = sitework::plan(sp, read, fit, slab, seq);
             if !fit.fitted() {
                 unfitted.push(format!("{number}: {}", fit.why));
             }
@@ -973,7 +973,7 @@ pub(super) fn site_tags_into_spec(
             .model
             .iter()
             .filter(|e| super::wallgen::made_as(e).as_deref() == Some("room"))
-            .find(|e| super::bspec::made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(&slab)))
+            .find(|e| super::bspec::made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(slab)))
             .map(|e| super::bspec::stacked_by(e))
             .unwrap_or(cadaddy_geom::Vec2::ZERO);
         if off.len() > 1e-9 {
@@ -1015,7 +1015,7 @@ pub(super) fn site_civil_built(
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         for (_, i) in candidates.into_iter().take(civilsvc::rules().max_sheets.max(1)) {
             let (Some(r), Some((read, texts, fit))) = (job.sheet_regions.get(i), civil_read.get(&i)) else { continue };
-            let built = civilsvc::runs(&sp, read, texts, fit, &slab);
+            let built = civilsvc::runs(sp, read, texts, fit, slab);
             civil_lines.push(format!("{}: laid on {slab} by {} ({}); {} run(s)", r.number, fit.method, fit.why, built.runs.len()));
             // A line an earlier sheet built (the same service on two sheets) once.
             let earlier = civil_runs.len();

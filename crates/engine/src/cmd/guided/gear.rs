@@ -624,7 +624,7 @@ pub(super) fn gear_built(
     let top = d.model.iter().map(|e| e.handle.0).max().unwrap_or(0);
     let site_pads = if pads_only.concrete.pads.is_empty() { Value::Null } else { super::concrete::build(d, &pads_only) };
     let pad_parts: Vec<cadaddy_doc::Handle> = d.model.iter().filter(|e| e.handle.0 > top).map(|e| e.handle).collect();
-    let mut built = super::mep::build_equipment(d, &sp, Some(&new_tags));
+    let mut built = super::mep::build_equipment(d, sp, Some(new_tags));
     built.extend(pad_parts);
     for h in built {
         let level = d.model.iter().find(|e| e.handle == h).and_then(|e| super::bspec::made_level(e));
@@ -640,7 +640,7 @@ pub(super) fn gear_built(
     s.touch();
     // Pipe and duct through the dedicated space of the gear laid out or moved here: offset past
     // it as the build does for the rest, those runs built again.
-    gear_space_after_layout(s, job, sp, &new_tags)?;
+    gear_space_after_layout(s, job, sp, new_tags)?;
     // The gear checked against what lands on it; each failure an RFI.
     let review = s.execute("gear.review", &json!({})).unwrap_or_else(|e| json!({"error": e.to_string()}));
     let findings: Vec<&Value> = review.get("findings").and_then(Value::as_array).into_iter().flatten().collect();
@@ -876,7 +876,7 @@ pub(super) fn gear_findings(
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     let d = s.doc_mut()?;
     let offset_of = |l: &str| rooms.iter().find(|r| r.level.eq_ignore_ascii_case(l)).map_or(cadaddy_geom::Vec2::ZERO, |r| r.offset);
-    for h in super::mep::build_equipment(d, &sp, Some(&wireway_tags)) {
+    for h in super::mep::build_equipment(d, sp, Some(&wireway_tags)) {
         let off =
             d.model.iter().find(|e| e.handle == h).and_then(|e| super::bspec::made_level(e)).map_or(cadaddy_geom::Vec2::ZERO, |l| offset_of(&l));
         if off.len() > 1e-9 {

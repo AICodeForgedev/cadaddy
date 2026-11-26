@@ -559,7 +559,7 @@ fn keynote_lists_read(
 fn keynote_boxes_into_spec(
     sp: &mut cadaddy_walk3d::BuildingSpec,
     upf: f64,
-    boxes: &mut Vec<KeynoteBox>,
+    boxes: &mut [KeynoteBox],
     said: &dyn Fn(&KeynoteBox, &str, &str) -> Vec<(&'static str, String)>,
     system_of: &dyn Fn(&keynotes::Work) -> String,
     at_tags: &mut usize,
@@ -573,7 +573,7 @@ fn keynote_boxes_into_spec(
         let why = format!("{} keynote {}: {}", b.sheet, b.number, b.text);
         let size = b.work.box_in.map(fmt_in).unwrap_or_default();
         let kind = b.work.box_kind();
-        let (ceiling, ceiling_from, _) = ceiling_at(&sp, &b.level, b.plan);
+        let (ceiling, ceiling_from, _) = ceiling_at(sp, &b.level, b.plan);
         box_top.push(ceiling + b.work.box_in.map_or(0.0, |bx| bx[2] / 12.0));
         match b.device.and_then(|i| sp.tags.get_mut(i)) {
             Some(t) => {
@@ -647,12 +647,12 @@ fn keynote_boxes_into_spec(
 fn keynote_conduit_laid(
     sp: &cadaddy_walk3d::BuildingSpec,
     upf: f64,
-    boxes: &mut Vec<KeynoteBox>,
+    boxes: &mut [KeynoteBox],
     lanes: &dyn Fn(&str, &str) -> Vec<[[f64; 2]; 2]>,
     level_of: &dyn Fn(&str) -> Option<cadaddy_walk3d::Level>,
     system_of: &dyn Fn(&keynotes::Work) -> String,
     above_in: f64,
-    box_top: &mut Vec<f64>,
+    box_top: &mut [f64],
     hard_lid: &mut [f64; 3],
     risers: &mut usize,
     rooms: &[(String, String, Vec<cadaddy_geom::Vec2>)],
@@ -687,7 +687,7 @@ fn keynote_conduit_laid(
                         .filter(|(_, o, ol)| ol.elevation_ft > lv.elevation_ft + 1.0 && (o.plan - corner(ol) - here).len() <= RISER_REACH_FT * upf)
                         .min_by(|a, b| a.2.elevation_ft.total_cmp(&b.2.elevation_ft));
                     let Some((oi, o, ol)) = above else { continue };
-                    let (o_ceiling, _, _) = ceiling_at(&sp, &o.level, o.plan);
+                    let (o_ceiling, _, _) = ceiling_at(sp, &o.level, o.plan);
                     r.points = vec![[b.plan.x, b.plan.y]];
                     r.top_ft = Some(ol.elevation_ft - lv.elevation_ft + o_ceiling);
                     r.height_source =
@@ -731,7 +731,7 @@ fn keynote_conduit_laid(
                         continue;
                     }
                     let end = edge + dir * (STUB_INTO_FT * upf / dir.len());
-                    let (c_end, _, _) = ceiling_at(&sp, &b.level, end);
+                    let (c_end, _, _) = ceiling_at(sp, &b.level, end);
                     r.points = vec![[b.plan.x, b.plan.y], [end.x, end.y]];
                     r.bottoms_ft = vec![top_here.max(c_end + above_in / 12.0)];
                     how = format!("stubbed into the {}", room.to_ascii_lowercase());
@@ -793,7 +793,7 @@ fn keynote_conduit_laid(
                     r.points.dedup();
                     let (top, from) = pts
                         .iter()
-                        .map(|p| ceiling_at(&sp, &b.level, *p))
+                        .map(|p| ceiling_at(sp, &b.level, *p))
                         .fold((0.0f64, String::new()), |(m, f), (c, cf, _)| if c > m { (c, cf) } else { (m, f) });
                     let z = (top + above_in / 12.0).max(top_here);
                     r.bottoms_ft = vec![z; r.points.len().saturating_sub(1).max(1)];
@@ -803,7 +803,7 @@ fn keynote_conduit_laid(
                         let [p, q] = w else { continue };
                         let len = (q[0] - p[0]).hypot(q[1] - p[1]) / upf;
                         let mid = Vec2::new((p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0);
-                        let slot = match ceiling_at(&sp, &b.level, mid).2 {
+                        let slot = match ceiling_at(sp, &b.level, mid).2 {
                             Some(true) => 0,
                             Some(false) => 1,
                             None => 2,
@@ -848,7 +848,7 @@ fn keynote_conduit_laid(
 /// [`keynote_step`]).
 fn keynote_systems(
     sp: &mut cadaddy_walk3d::BuildingSpec,
-    all_notes: &mut Vec<(String, String, String)>,
+    all_notes: &mut [(String, String, String)],
     systems_out: &mut serde_json::Map<String, Value>,
     systems: &BTreeSet<String>,
     undecided: &mut Vec<Value>,
@@ -947,8 +947,8 @@ fn keynote_props_written(
     box_said: &mut BTreeMap<String, Vec<(&'static str, String)>>,
     levels_of: &cadaddy_walk3d::BuildingSpec,
     made: Vec<cadaddy_doc::Handle>,
-    run_pens: &mut Vec<usize>,
-    runs: &mut Vec<KeynoteRun>,
+    run_pens: &mut [usize],
+    runs: &mut [KeynoteRun],
 ) -> Result<()> {
     use cadaddy_doc::props::{self, Prop, Source, SourceKind};
 
@@ -1013,7 +1013,7 @@ fn keynote_props_written(
             // The plan's junction box that is a note's ceiling box: up in the ceiling.
             if device
                 && said.iter().any(|(k, v)| *k == "mounting" && v == "ceiling")
-                && super::propfill::hang_at_ceiling(d, &levels_of, h, &format!("{cite} keynote {num}: a ceiling-mounted box"))
+                && super::propfill::hang_at_ceiling(d, levels_of, h, &format!("{cite} keynote {num}: a ceiling-mounted box"))
             {
                 hung += 1;
             }

@@ -15,7 +15,7 @@ pub(super) fn symbol_table_step(
         let symbols_clock = web_time::Instant::now();
         let lib = super::symtable::library(None);
         let folder = crate::control_auth::config_dir().map(|d| d.join("symbols"));
-        let found = plan_symbols(s, job, &legend_pages, &typical, &lib, folder.as_deref())?;
+        let found = plan_symbols(s, job, legend_pages, typical, &lib, folder.as_deref())?;
         let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
         let mut derived = 0usize;
         for dv in &found.added {
@@ -133,7 +133,7 @@ pub(super) fn plumbing_fixtures_from_schedule(
         let (fixtures, left) = if read_rows.rows.is_empty() {
             (Vec::new(), Vec::new())
         } else {
-            plumbing_fixtures_in(s.doc()?, job, &read_rows, &sheet_views, fixture_tag.as_ref())
+            plumbing_fixtures_in(s.doc()?, job, &read_rows, sheet_views, fixture_tag.as_ref())
         };
         progress_line(&format!(
             "  plumbing fixture schedule: {} tags; fixtures the plumbing plans tag: {}; tags that are no fixture (in a riser, isometric, schedule or detail view; a keynote's marker): {}",
@@ -269,7 +269,7 @@ pub(super) fn devices_onto_plans(
                     loop_corners,
                     left_out,
                     &all_devices,
-                    &typical,
+                    typical,
                     &mut feeder_marks,
                 )?;
                 let stamp_clock = web_time::Instant::now();
@@ -367,7 +367,7 @@ pub(super) fn devices_onto_plans(
                     e_pages,
                 )?;
                 devices_once_each(s, job, &mut out, stamped, &all_devices, &mut counts, upf_dev, &report, &authority, connected, schedule)?;
-                fixtures_onto_drawn_fixtures(s, job, &mut out, schedule, upf_dev, fixture_fits, &fixture_tag)?;
+                fixtures_onto_drawn_fixtures(s, job, &mut out, schedule, upf_dev, fixture_fits, fixture_tag)?;
                 out
             }
             _ => all_devices.clone(),
@@ -376,7 +376,7 @@ pub(super) fn devices_onto_plans(
             s,
             job,
             devices,
-            &tags_by_mark,
+            tags_by_mark,
             &panel_rooms,
             &room_panels,
             &derived_panels,
@@ -384,17 +384,17 @@ pub(super) fn devices_onto_plans(
             &feeder_marks,
             &unit_footprints,
             devices_clock,
-            &legend_pages,
+            legend_pages,
             placer,
             shells,
             fa_shop_inputs,
         )?;
         let mut devices =
-            devices_stacks_and_drains(s, job, devices, fixture_fits, shells, circulation, no_water_levels, fed_water, schedule, &rough_in)?;
+            devices_stacks_and_drains(s, job, devices, fixture_fits, shells, circulation, no_water_levels, fed_water, schedule, rough_in)?;
         let (unit_table, plumbing_sets, plumbing_off, placed_now, stack_fittings) = devices_placed_in_model(
             s,
             job,
-            &typical,
+            typical,
             &mut devices,
             &merged,
             devices_clock,
@@ -412,14 +412,14 @@ pub(super) fn devices_onto_plans(
             placed_now,
             stack_fittings,
             counts,
-            &typical,
+            typical,
             &unit_table,
             &plumbing_sets,
             &plumbing_off,
             placed,
             panel_top,
             schedule,
-            &prefix_rows,
+            prefix_rows,
             fixture_fits,
             &sleeping,
         )?;
@@ -465,18 +465,18 @@ pub(super) fn placed_devices_reviewed(
     // A stamped room's circuits are its own (a guest room's own panel, in the room's wall):
     // their routes in the room, where the sheet's reading can't put them.
     if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
-        let (mut gear, room_panels) = super::printcond::room_panel_equipment(&room_panels, &panel_rooms, sp.units_per_foot);
-        mark_derived_panels(&mut gear, &derived_panels);
+        let (mut gear, room_panels) = super::printcond::room_panel_equipment(room_panels, panel_rooms, sp.units_per_foot);
+        mark_derived_panels(&mut gear, derived_panels);
         if !derived_panels.is_empty() {
             progress_line(&format!(
                 "  guest rooms of a type no typical plan is drawn for: {} took the unit panel of the type they vary",
                 derived_panels.len()
             ));
         }
-        *unit_panels = unit_panel_check(job, &gear, &panel_rooms);
+        *unit_panels = unit_panel_check(job, &gear, panel_rooms);
         // Each copy of a typical panel takes the breaker label lettered in its room (Q6436).
         if !feeder_marks.is_empty() {
-            let rep = super::gearbuild::label_typical_copies(&mut gear, &feeder_marks, &panel_rooms, &unit_footprints, sp.units_per_foot);
+            let rep = super::gearbuild::label_typical_copies(&mut gear, feeder_marks, panel_rooms, unit_footprints, sp.units_per_foot);
             progress_line(&format!(
                 "  typical panels' feeder labels: {} copies took the label lettered by them; {} labels no copy took {:?}",
                 rep.labelled, rep.unmatched, rep.misses
@@ -519,7 +519,7 @@ pub(super) fn placed_devices_reviewed(
         progress_line(&format!("  circuit names by a keynote's box (its number in it), not receptacles: {} left out", before_boxes - devices.len()));
     }
     // What each device is, by the legend row its symbol is.
-    let legend = legend_symbols_on(&legend_pages);
+    let legend = legend_symbols_on(legend_pages);
     if !legend.is_empty() {
         let n = kinds_from_legend(s.doc()?, &legend, &mut devices);
         let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
@@ -671,8 +671,7 @@ pub(super) fn devices_stacks_and_drains(
         _ => BuildingFootprint::none(),
     };
     if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
-        let inferred =
-            infer_missing_water(job, &mut sp, &footprint, &no_water_levels, &fed_water, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
+        let inferred = infer_missing_water(job, &mut sp, &footprint, no_water_levels, fed_water, &devices, fixture_fits, schedule.as_ref(), rough_in);
         if inferred.as_object().is_some_and(|o| !o.is_empty()) {
             s.doc_mut()?.building_spec = Some(sp.to_json()).into();
         }
@@ -680,7 +679,7 @@ pub(super) fn devices_stacks_and_drains(
     // The rest of the fill-in pass (Q6216): each fixture's waste and vent no drain or vent
     // line of its floor reaches, each air terminal no duct of its system reaches.
     if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
-        let filled = fill_in_rest(job, &mut sp, &footprint, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
+        let filled = fill_in_rest(job, &mut sp, &footprint, &devices, fixture_fits, schedule.as_ref(), rough_in);
         let cut = filled.pointer("/inferred_duct_on_drawn/runs_cut").and_then(Value::as_u64).unwrap_or(0);
         if filled.get("runs").and_then(Value::as_u64).unwrap_or(0) > 0 || cut > 0 {
             s.doc_mut()?.building_spec = Some(sp.to_json()).into();
@@ -741,7 +740,7 @@ pub(super) fn devices_stacks_and_drains(
         // connection, and up through the roof, before the fixtures' vents look for them.
         let vents = super::plumbing::vent_stacks(&mut sp, &same_storey);
         progress_line(&format!("  vent stacks: {vents}"));
-        let legs = fixture_legs_step(job, s.doc().ok(), &mut sp, &footprint, &devices, &fixture_fits, schedule.as_ref(), &rough_in, &slopes);
+        let legs = fixture_legs_step(job, s.doc().ok(), &mut sp, &footprint, &devices, fixture_fits, schedule.as_ref(), rough_in, &slopes);
         let bases = super::plumbing::vent_stack_bases(&mut sp, &same_storey);
         progress_line(&format!("  vent stack branches and bases: {bases}"));
         vent_stack_finding(job, &vents, &bases);
@@ -805,7 +804,7 @@ pub(super) fn devices_placed_in_model(
     Value,
 )> {
     // Each unit type: what its views show by kind against what each of its rooms holds.
-    let unit_table = unit_type_table(job, &typical, &devices, &merged);
+    let unit_table = unit_type_table(job, typical, devices, merged);
     if !unit_table.is_empty() {
         progress_line(&format!("  unit types' devices counted at {:.1} s", devices_clock.elapsed().as_secs_f64()));
     }
@@ -828,7 +827,7 @@ pub(super) fn devices_placed_in_model(
     // naming the rooms, never only a count in the log.
     let fixture_names: BTreeMap<String, String> =
         schedule.as_ref().map(|sch| sch.rows.iter().map(|r| (r.tag.trim().to_string(), r.fixture.clone())).collect()).unwrap_or_default();
-    let (plumbing_sets, plumbing_off) = unit_plumbing_check(job, &devices, &fixture_names);
+    let (plumbing_sets, plumbing_off) = unit_plumbing_check(job, devices, &fixture_names);
     for set in &plumbing_sets {
         let off: Vec<String> = plumbing_off.iter().filter(|o| o.unit_type == set.unit_type).map(|o| format!("{} {}", o.level, o.room)).collect();
         progress_line(&format!(
@@ -872,7 +871,7 @@ pub(super) fn devices_placed_in_model(
         shells.as_deref().unwrap_or(&[]),
         reference.as_deref().unwrap_or("A"),
         &typical.views,
-        &sheet_views,
+        sheet_views,
     ) {
         Ok(v) => {
             progress_line(&format!(
@@ -895,7 +894,7 @@ pub(super) fn devices_placed_in_model(
         let ex = keynote_exclusions(&e_pages, job, &rooms, &place, devices);
         *exclusions_report = exclusions_record(job, &ex);
     }
-    let placed_now = super::readers::place_devices(s, &devices, "guided job");
+    let placed_now = super::readers::place_devices(s, devices, "guided job");
     // A unit whose receptacle its keynote puts in its sub-base sits on that sub-base.
     if placed_now.is_ok()
         && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
@@ -935,7 +934,7 @@ pub(super) fn devices_placement_result(
     panel_top: &mut Option<(f64, String)>,
     schedule: &Option<cadaddy_mepfix::fixture_schedule::FixtureSchedule>,
     prefix_rows: &super::plumbing_fixtures::TagPrefixRows,
-    fixture_fits: &mut Vec<super::fixturefit::Fit>,
+    fixture_fits: &mut [super::fixturefit::Fit],
     sleeping: &[(String, Vec<cadaddy_geom::Vec2>)],
 ) -> Result<()> {
     match placed_now {
@@ -1043,7 +1042,7 @@ pub(super) fn devices_placement_result(
                 let n = super::readers::plumbing_onto_fixtures(&mut sp, &sch.rows, &prefix_rows.basis);
                 // One RFI for the tags no schedule row was read for (Q6878).
                 if n > 0
-                    && let Some(id) = prefix_rows_rfi(&mut sp, &prefix_rows)
+                    && let Some(id) = prefix_rows_rfi(&mut sp, prefix_rows)
                 {
                     progress_line(&format!("  plumbing fixture tags with no schedule row asked by {id}: {}", prefix_rows.rows.len()));
                 }
@@ -1056,7 +1055,7 @@ pub(super) fn devices_placement_result(
             if !fixture_fits.is_empty()
                 && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
             {
-                let n = super::fixturefit::record(&mut sp, &fixture_fits);
+                let n = super::fixturefit::record(&mut sp, fixture_fits);
                 if n > 0 {
                     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
                 }
@@ -1066,7 +1065,7 @@ pub(super) fn devices_placement_result(
             if !sleeping.is_empty()
                 && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
             {
-                let (n, rooms) = super::readers::tamper_resistant_in_rooms(&mut sp, &sleeping);
+                let (n, rooms) = super::readers::tamper_resistant_in_rooms(&mut sp, sleeping);
                 if n > 0 {
                     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
                     progress_line(&format!("  tamper-resistant receptacles (NEC 406.12): {n} in {rooms} guest rooms"));
@@ -1141,7 +1140,7 @@ pub(super) fn devices_placed_by_registration<'d>(
     if placer.is_none() {
         let shell = shells
             .get_or_insert_with(|| {
-                let (shells, found, corners) = building_shells(s, &sp, job);
+                let (shells, found, corners) = building_shells(s, sp, job);
                 *circulation = found;
                 *loop_corners = corners;
                 shells
@@ -1149,12 +1148,12 @@ pub(super) fn devices_placed_by_registration<'d>(
             .clone();
         let (place, log) = arch_placer(
             s.doc()?,
-            &sp,
+            sp,
             &shell,
             enlarged_fits(job),
             &sheet_import_scales(job),
             reference.as_deref().unwrap_or("A"),
-            &sheet_views,
+            sheet_views,
             room_types(&job_rooms(job)),
         );
         let place = answered_placer(job, place, &log);
@@ -1182,7 +1181,7 @@ pub(super) fn devices_placed_by_registration<'d>(
         let _ = placeable(dv);
     }
     let placer_said: Vec<Value> = placer_log.as_ref().and_then(|l| l.lock().ok().map(|l| l.clone())).unwrap_or_default();
-    let sheet_boxes = super::identity::sheets_of(Some(&sp));
+    let sheet_boxes = super::identity::sheets_of(Some(sp));
     let titled: std::cell::RefCell<BTreeMap<String, TitledViews>> = Default::default();
     let doc_now = s.doc()?;
     let unplaced_said = |dv: &super::readers::ReadDevice| -> String {
@@ -1192,13 +1191,13 @@ pub(super) fn devices_placed_by_registration<'d>(
             sheet_boxes
                 .iter()
                 .find(|b| sheet_key(&b.number) == sheet_key(&dv.sheet))
-                .map_or_else(TitledViews::default, |b| own_views_titled(&sheet_views, doc_now, &b.rect))
+                .map_or_else(TitledViews::default, |b| own_views_titled(sheet_views, doc_now, &b.rect))
         });
         unplaced_why(&placer_said, sheet, if dv.level.is_empty() { "?" } else { &dv.level }, &view_said(sheet, dv.at, views))
     };
     // Each sheet's registration as the devices go through it: what Validate's overlay
     // maps the sheets' symbols through (Q6645).
-    job.device_placement = Some(device_placement(all_devices.get(..job.devices.len()).unwrap_or(&all_devices), |dv| {
+    job.device_placement = Some(device_placement(all_devices.get(..job.devices.len()).unwrap_or(all_devices), |dv| {
         if typical.holds(dv) || in_view(dv) {
             Placed::Stamped
         } else {
@@ -1223,7 +1222,7 @@ pub(super) fn devices_placed_by_registration<'d>(
             sheet_boxes
                 .iter()
                 .find(|b| sheet_key(&b.number) == sheet_key(&dv.sheet))
-                .map_or_else(TitledViews::default, |b| own_views_titled(&sheet_views, doc_now, &b.rect))
+                .map_or_else(TitledViews::default, |b| own_views_titled(sheet_views, doc_now, &b.rect))
         });
         let inside =
             |r: &[f64; 4]| dv.at[0] >= r[0].min(r[2]) && dv.at[0] <= r[0].max(r[2]) && dv.at[1] >= r[1].min(r[3]) && dv.at[1] <= r[1].max(r[3]);
@@ -1256,7 +1255,7 @@ pub(super) fn devices_placed_by_registration<'d>(
     // copy of a lighting plan's fixture is not built again.
     let out = drop_photometric_copies(job, out, &photometric_flags, shells.as_deref().unwrap_or(&[]), upf_dev, left_out);
     let placed_n = out.len();
-    let plan_regions = level_plan_regions(&sp);
+    let plan_regions = level_plan_regions(sp);
     let out: Vec<_> = out
         .into_iter()
         .filter(|dv| {
@@ -1415,7 +1414,7 @@ pub(super) fn stamped_devices_connected(
     // connection on the circuit the room's panel schedule names it on.
     // (The panel schedules, read above.)
     drop(e_pages);
-    let scheduled = scheduled_connections(&schedules, &sp.mep.equipment, &stamped);
+    let scheduled = scheduled_connections(schedules, &sp.mep.equipment, stamped);
     if !scheduled.is_empty() {
         progress_line(&format!("  equipment connections from the unit panel's schedule: {}", scheduled.len()));
         stamped.extend(scheduled);
@@ -1429,7 +1428,7 @@ pub(super) fn stamped_devices_connected(
     }
     // A typical room's device its circuit's line in the room's panel schedule limits to
     // one floor (`WET BAR (THIRD FLOOR ONLY)`) goes only into that floor's rooms.
-    let limited = floor_limited(&schedules, stamped);
+    let limited = floor_limited(schedules, stamped);
     if !limited.is_empty() {
         let n: usize = limited.values().sum();
         progress_line(&format!("  typical-room devices a note limits to another floor, left out of these rooms: {n} ({limited:?})"));
@@ -1482,7 +1481,7 @@ pub(super) fn stamped_devices_connected(
     // tags it (above); one whose view's label no schedule row or plan of its level
     // supports is asked about.
     let own_labels = stamped.iter().filter(|dv| !dv.circuit_basis.is_empty()).count();
-    let (by_row, asked) = template_label_review(stamped, &out, &schedules);
+    let (by_row, asked) = template_label_review(stamped, out, schedules);
     if own_labels + by_row + asked > 0 {
         progress_line(&format!(
             "  typical views' copies on their room's own floor plan's circuit: {own_labels}; on their level's schedule row for the same use: {by_row}; view labels no schedule row or plan of the room's level supports (asked): {asked}"
@@ -1521,7 +1520,7 @@ pub(super) fn stamped_devices_connected(
     // Each unit's type (the words of its name: SINGLE Q), for the fixtures its type has.
     let unit_types: BTreeMap<String, BTreeSet<String>> =
         job_rooms(job).iter().enumerate().map(|(i, (name, _, _, number))| (stamped_room(name, number, i), type_words(name, None))).collect();
-    let booked = book_into_units(out, &footprints, &own, &fed, &unit_types, NEIGHBOUR_FIXTURE_FT * upf_dev);
+    let booked = book_into_units(out, footprints, &own, &fed, &unit_types, NEIGHBOUR_FIXTURE_FT * upf_dev);
     if booked > 0 {
         progress_line(&format!("  devices booked to their unit by its plan's footprint (bath, entry): {booked}"));
     }
@@ -1639,7 +1638,7 @@ pub(super) fn devices_once_each(
     // their type that the plans do.
     let fixture_kinds: BTreeMap<String, String> =
         schedule.as_ref().map(|sch| sch.rows.iter().map(|r| (r.tag.trim().to_string(), r.fixture.clone())).collect()).unwrap_or_default();
-    let (fixture_copies, fixture_report) = copy_room_fixtures(s.doc()?, job, &out, &stamped, &fixture_kinds);
+    let (fixture_copies, fixture_report) = copy_room_fixtures(s.doc()?, job, out, &stamped, &fixture_kinds);
     if !fixture_copies.is_empty() {
         progress_line(&format!("  plumbing fixtures laid into the rooms of their type: {} ({fixture_report:?})", fixture_copies.len()));
         stamped.extend(fixture_copies);
@@ -1651,7 +1650,7 @@ pub(super) fn devices_once_each(
     // (Counted here: the steps above leave devices out of their own.)
     let before = out.len();
     out.retain(|dv| {
-        let Some((level, outline, _)) = room_plan_over(&authority, dv) else {
+        let Some((level, outline, _)) = room_plan_over(authority, dv) else {
             return true;
         };
         // The room plan's own copy: the stamped device of its mark nearest it in the room.
@@ -1733,7 +1732,7 @@ pub(super) fn fixtures_onto_drawn_fixtures(
         // them, is a note's number (Q6705): unless it is drawn in the fixture tag the
         // legend shows, which says it is a fixture's whether or not the architectural
         // plan draws one there (Q6893: a sink the architect left off is still tagged).
-        let notes = if fixture_tag.is_some() { Vec::new() } else { numbered_marks_off_fixtures(&out, &fixture_fits, rules.reach_ft) };
+        let notes = if fixture_tag.is_some() { Vec::new() } else { numbered_marks_off_fixtures(out, fixture_fits, rules.reach_ft) };
         if !notes.is_empty() {
             let gone: BTreeSet<usize> = notes.iter().map(|(i, _)| *i).collect();
             for (i, why) in &notes {
@@ -1756,7 +1755,7 @@ pub(super) fn fixtures_onto_drawn_fixtures(
         // A receptacle read inside a drawn tub or shower is one of the fixture's own
         // marks (its drain) that a circuit label printed over the fixture named: no
         // receptacle symbol is drawn inside a tub (NEC 406.9(C)).
-        let inside = super::fixturefit::receptacles_inside(&fixture_fits, &out, upf_dev, rules);
+        let inside = super::fixturefit::receptacles_inside(fixture_fits, out, upf_dev, rules);
         if !inside.is_empty() {
             let gone: BTreeSet<usize> = inside.iter().map(|i| i.index).collect();
             // A symbol copied into several rooms stays an object while one copy stays.

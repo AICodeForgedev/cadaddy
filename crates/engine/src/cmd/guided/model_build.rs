@@ -1797,8 +1797,8 @@ fn architect_objects_built(
     let mut added = 0usize;
     for o in &done.open {
         let es = engineer_sheets(o.kind, &o.level);
-        lines.push(cd::line(o, &objs, &rooms, rules, &es));
-        let Some(mut rfi) = cd::to_rfi(o, &objs, &rooms, rules, &es, upf) else { continue };
+        lines.push(cd::line(o, objs, rooms, rules, &es));
+        let Some(mut rfi) = cd::to_rfi(o, objs, rooms, rules, &es, upf) else { continue };
         if sketches < rules.max_sketches {
             let first = o.architect.iter().find_map(|&i| origin.get(i).copied().flatten());
             if let Some((at, Some(span))) = first
@@ -1812,7 +1812,7 @@ fn architect_objects_built(
         if let Some(rule) = rules.kinds.get(o.kind)
             && let Some(build) = &rule.build
         {
-            let p = cd::proposal(o, &objs, rule, upf).unwrap_or_default();
+            let p = cd::proposal(o, objs, rule, upf).unwrap_or_default();
             let needs = rule.requires.join(", ");
             for &i in &o.architect {
                 // (A device read off the architect's sheet is built already.)

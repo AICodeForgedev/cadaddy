@@ -1324,7 +1324,7 @@ fn dampers_onto_walls(s: &mut Session, job: &mut GuidedJob, r: &'static super::d
             .collect()
     };
     *tags_read = found.len();
-    (*placed, *unplaced) = dampers::place(std::mem::take(found), ducts.get(..n_drawn).unwrap_or(&ducts), &walls, upf);
+    (*placed, *unplaced) = dampers::place(std::mem::take(found), ducts.get(..n_drawn).unwrap_or(ducts), walls, upf);
     // A code the trades also mark air devices with (`SD`), read by the rules data alone: a damper
     // only in a duct at a rated wall; elsewhere the air device the plans tag (Q6698).
     {
@@ -1348,7 +1348,7 @@ fn dampers_onto_walls(s: &mut Session, job: &mut GuidedJob, r: &'static super::d
             keep
         });
     }
-    *all_crossings = dampers::crossings(&ducts, &walls);
+    *all_crossings = dampers::crossings(ducts, walls);
     // A rated damper with no wall in reach: the rated wall along its duct, else the architectural
     // plans' rated wall type tag there that the model has without its rating (or not at all).
     let lonely = placed.iter().any(|p| p.wall.is_none() && dampers::kind_rule(&p.found.kind).is_some_and(|k| k.rated));
@@ -1391,7 +1391,7 @@ fn dampers_onto_walls(s: &mut Session, job: &mut GuidedJob, r: &'static super::d
     } else {
         Vec::new()
     };
-    *wall_model = dampers::walls_along_ducts(placed, &ducts, &walls, &all_crossings, &wall_tags, upf);
+    *wall_model = dampers::walls_along_ducts(placed, ducts, walls, all_crossings, wall_tags, upf);
     Ok(())
 }
 
@@ -1444,7 +1444,7 @@ fn dampers_built(
             return Value::Null;
         }
         let far = 3.0 * r.along_duct_reach_ft * upf;
-        let met: Vec<Value> = dampers::crossings_along(&ducts, &all_crossings, p, far, upf)
+        let met: Vec<Value> = dampers::crossings_along(ducts, all_crossings, p, far, upf)
             .into_iter()
             .take(8)
             .filter_map(|(ci, d)| {
@@ -1647,20 +1647,20 @@ fn dampers_built(
             control_modules,
             monitor_modules,
             chose_tied,
-            &circuit_notes,
-            &ducts,
-            &fa,
+            circuit_notes,
+            ducts,
+            fa,
             listed,
             new_equipment,
             on_circuit,
-            &panel_places,
-            &schedule_circuits,
+            panel_places,
+            schedule_circuits,
             &mut seq,
             tied,
             unpowered,
             &used,
-            &wall_model,
-            &walls,
+            wall_model,
+            walls,
             &bounds,
             &keys_at,
             &room_at,
@@ -1705,13 +1705,13 @@ fn dampers_circuits_and_checks(s: &mut Session, job: &mut GuidedJob, r: &'static
     } = st;
     let upf = *upf;
     *home_runs = Vec::new();
-    let open = dampers::unprotected(&ducts, &walls, &placed, upf, &all_crossings);
+    let open = dampers::unprotected(ducts, walls, placed, upf, all_crossings);
     for ((panel, circuit, level), list) in on_circuit {
         let gear = sp
             .mep
             .equipment
             .iter()
-            .find(|e| e.tag.eq_ignore_ascii_case(&panel) && same_level_name(&e.level, &level))
+            .find(|e| e.tag.eq_ignore_ascii_case(panel) && same_level_name(&e.level, level))
             .map(|e| Vec2::new((e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0));
         let mut from = gear.or_else(|| list.first().map(|b| b.1));
         if gear.is_none() {
@@ -1724,7 +1724,7 @@ fn dampers_circuits_and_checks(s: &mut Session, job: &mut GuidedJob, r: &'static
             let b = list.remove(i);
             if (b.1 - f).len() > 1e-6 {
                 let pts = vec![[f.x, f.y], [b.1.x, f.y], [b.1.x, b.1.y]];
-                let mut run = super::printcond::run("E-DAMPER", &level, "", pts, r.power.conduit_in, b.2 + 0.5);
+                let mut run = super::printcond::run("E-DAMPER", level, "", pts, r.power.conduit_in, b.2 + 0.5);
                 run.id = format!("{}{panel}-{circuit}:{level}:{k}", super::dampers::RUN_PREFIX);
                 run.size_source = format!("rules data: {}", r.power.source);
                 run.height_source = "rule: above the dampers' ducts".into();
@@ -1805,7 +1805,7 @@ fn dampers_circuits_and_checks(s: &mut Session, job: &mut GuidedJob, r: &'static
     }
     // The model's new elements.
     *n_runs = runs.len();
-    let made = build_new_mep(s, sp.clone(), std::mem::take(runs), &new_equipment)?;
+    let made = build_new_mep(s, sp.clone(), std::mem::take(runs), new_equipment)?;
     let _ = made;
     // Findings, RFIs.
     if !unplaced.is_empty() {
@@ -2039,7 +2039,7 @@ fn dampers_findings(
         .collect();
     let whips = boxes as f64 * r.power.whip_ft;
     let wire_ft = (conduit_ft + whips) * f64::from(r.power.conductors);
-    let counts = dampers::by_level_kind(&placed);
+    let counts = dampers::by_level_kind(placed);
     let line = format!(
         "  dampers: {} tags read ({} on registered sheets), {} dampers in their ducts ({} at a wall, {} rated), {} not in a duct; by level {:?}; {} power boxes ({} with no circuit named, {} on tied circuits), {:.0} ft branch conduit; fire alarm modules {} control, {} monitor; {} ducts through rated walls with no damper; {} moved along their ducts to a rated wall, {} wall-model findings, {} tags merged ({:.1} s)",
         read_on.values().sum::<usize>(),
@@ -2067,7 +2067,7 @@ fn dampers_findings(
         "read_on": read_on, "tags_placed_on_plans": tags_read, "count": placed.len(), "by_level_kind": counts, "dampers": listed,
         "not_in_a_duct": unplaced.iter().take(200).map(|(f, why)| json!({"sheet": f.sheet, "code": f.code, "level": f.level, "kind": f.kind, "at_ft": [(f.tag_at.x / upf * 10.0).round() / 10.0, (f.tag_at.y / upf * 10.0).round() / 10.0], "why": why})).collect::<Vec<_>>(),
         "not_registered": unregistered, "not_dampers": not_dampers.iter().map(|(c, (n, src))| json!({"code": c, "tags": n, "source": src})).collect::<Vec<_>>(),
-        "keynotes_naming_dampers": keynote_dampers.into_iter().take(100).collect::<Vec<_>>(),
+        "keynotes_naming_dampers": keynote_dampers.iter_mut().take(100).collect::<Vec<_>>(),
         "wall_model": wall_model.len(), "tied_circuits": tied.iter().map(|((k, c), (t, w))| json!({"kind": k, "candidates": c, "dampers": t, "why": w})).collect::<Vec<_>>(),
         "panel_places": panel_places.iter().map(|p| json!({"panel": p.panel, "level": p.level, "level_source": p.level_source, "area": p.area})).collect::<Vec<_>>(),
         "circuit_notes": circuit_notes.iter().map(|n| json!({"kind": n.kind, "panel": n.panel, "circuit": n.circuit, "sheet": n.sheet, "level": n.level, "text": n.text})).collect::<Vec<_>>(),
@@ -2268,7 +2268,7 @@ fn damper_placed(
         keys_at,
     )?;
     // Fire alarm modules.
-    let (control, monitor, why) = dampers::fa_modules(&kind.kind, &fa);
+    let (control, monitor, why) = dampers::fa_modules(&kind.kind, fa);
     for (i, (n, kind_m, name)) in
         [(control, &r.fire_alarm.control, &r.fire_alarm.control_name), (monitor, &r.fire_alarm.monitor, &r.fire_alarm.monitor_name)]
             .into_iter()
@@ -2386,7 +2386,7 @@ fn damper_power(
                     }
                 }
             }
-            match dampers::pick_circuit(&kind.kind, &p.found.level, &keys, &schedule_circuits, &panel_places) {
+            match dampers::pick_circuit(&kind.kind, &p.found.level, &keys, schedule_circuits, panel_places) {
                 dampers::CircuitPick::One { circuit, why } => {
                     schedule_circuits.get(circuit).map(|c| (c.panel.clone(), c.circuit.clone(), format!("{} (chosen: {why})", c.source)))
                 }

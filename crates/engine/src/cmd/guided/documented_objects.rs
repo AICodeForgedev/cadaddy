@@ -327,17 +327,17 @@ pub(super) fn doc_objects_sheets_read(
         // (sheet point, how, code, number, meaning, source, keynote) of each mark.
         let mut marks: Vec<(Vec2, How, String, String, String, String, Option<(String, String)>, &'static dob::Class)> = Vec::new();
         let known = |c: &str| {
-            dob::meaning(c, &sh.r.number, &sh.r.discipline, &rows)
+            dob::meaning(c, &sh.r.number, &sh.r.discipline, rows)
                 .and_then(|e| dob::class_of(&e.meaning))
                 .is_some_and(|k| k.from_tags && dob::tagged_on(k, &sh.r.discipline))
         };
         let mine = own_rows.get(&sh.r.number).cloned().unwrap_or_default();
         // Every tag of the sheet a legend gives a meaning (another step's objects too): a keynote
         // marker beside one describes that object (`RATED DAMPER …` beside an `FSD` tag).
-        let any_code = |c: &str| dob::meaning(c, &sh.r.number, &sh.r.discipline, &rows).is_some();
+        let any_code = |c: &str| dob::meaning(c, &sh.r.number, &sh.r.discipline, rows).is_some();
         let described: Vec<(Vec2, f64, String)> = super::dampers::tags(&sh.texts, &sh.segs, &sh.rounds, &mine, &any_code)
             .into_iter()
-            .filter_map(|g| dob::meaning(&g.code, &sh.r.number, &sh.r.discipline, &rows).map(|e| (g.at, g.height, e.meaning.to_ascii_uppercase())))
+            .filter_map(|g| dob::meaning(&g.code, &sh.r.number, &sh.r.discipline, rows).map(|e| (g.at, g.height, e.meaning.to_ascii_uppercase())))
             .collect();
         let lists = super::keynotes::lists(&sh.texts);
         let mut ktags: Vec<(String, String, Vec2)> = Vec::new();
@@ -382,9 +382,9 @@ pub(super) fn doc_objects_sheets_read(
             }
         }
         for tag in super::dampers::tags(&sh.texts, &sh.segs, &sh.rounds, &mine, &known) {
-            let Some(e) = dob::meaning(&tag.code, &sh.r.number, &sh.r.discipline, &rows) else { continue };
+            let Some(e) = dob::meaning(&tag.code, &sh.r.number, &sh.r.discipline, rows) else { continue };
             let Some(class) = dob::class_of(&e.meaning).filter(|c| c.from_tags && dob::tagged_on(c, &sh.r.discipline)) else { continue };
-            if let Some(title) = dob::of_another_schedule(&tag.code, &tag.number, class, &scheduled) {
+            if let Some(title) = dob::of_another_schedule(&tag.code, &tag.number, class, scheduled) {
                 *of_other_schedules.entry(format!("{}-{} ({title})", tag.code, tag.number)).or_default() += 1;
                 continue;
             }
@@ -734,13 +734,13 @@ pub(super) fn doc_objects_notes_called(s: &mut Session, r: &'static super::doc_o
     let hosts: Vec<HostEl> = if notes.iter().any(|(_, _, t)| dob::note_objects(t).iter().any(|n| n.calls && n.host.as_ref().is_some_and(host_rule)))
         || found.iter().any(|f| keynote_host(f).is_some())
     {
-        model_hosts(s.doc()?, &sp, upf, &rooms)
+        model_hosts(s.doc()?, sp, upf, rooms)
     } else {
         Vec::new()
     };
     // A keynote's object its note puts at a host (`… ACCESS POINT MOUNTED OVER OUTLET`): at the
     // nearest such host by its marker in its own room (fix-note-device-per-instance).
-    *keynote_hosted = if hosts.is_empty() { 0 } else { keynote_objects_to_hosts(found, &hosts, &rooms, r.keynote_reach_ft.max(0.0) * upf, upf) };
+    *keynote_hosted = if hosts.is_empty() { 0 } else { keynote_objects_to_hosts(found, &hosts, rooms, r.keynote_reach_ft.max(0.0) * upf, upf) };
     *host_calls = Vec::new();
     *no_host = Vec::new();
     for (number, level, text) in notes.iter() {
@@ -748,7 +748,7 @@ pub(super) fn doc_objects_notes_called(s: &mut Session, r: &'static super::doc_o
             let (class, n, via) = (nm.class, nm.count, nm.via);
             let cite = format!("{number} note: {}", text.chars().take(KEYNOTE_TEXT_CHARS).collect::<String>());
             if !via.is_empty() {
-                let pc = circuit_of(text, &panels);
+                let pc = circuit_of(text, panels);
                 connected.entry(class.kind.clone()).or_insert((via.to_string(), cite.clone(), pc));
             }
             if nm.all {
@@ -766,7 +766,7 @@ pub(super) fn doc_objects_notes_called(s: &mut Session, r: &'static super::doc_o
             // room as below. A note whose hosts the model hasn't is listed and read on as a note
             // naming the class (fix-note-device-per-instance).
             if let Some(h) = nm.host.as_ref().filter(|h| host_rule(h)) {
-                let placed = place_at_hosts(&HostCall { class, n, host: h, level, number, cite: &cite, via }, &hosts, &rooms, &existing, found, upf);
+                let placed = place_at_hosts(&HostCall { class, n, host: h, level, number, cite: &cite, via }, &hosts, rooms, existing, found, upf);
                 if ["placed", "already_there"].iter().any(|k| placed.get(*k).and_then(Value::as_u64).unwrap_or(0) > 0) {
                     if host_calls.len() < 100 {
                         host_calls.push(placed);
@@ -778,7 +778,7 @@ pub(super) fn doc_objects_notes_called(s: &mut Session, r: &'static super::doc_o
                 }
             }
             // `IN EACH GUEST SUITE`: one (or the note's count) in every room of that type.
-            let hits = dob::rooms_of_type(&nm.rooms, &rooms);
+            let hits = dob::rooms_of_type(&nm.rooms, rooms);
             if !hits.is_empty() {
                 if !room_calls.iter().any(|c| c.0 == class.kind && c.6 == hits) && room_calls.len() < 200 {
                     room_calls.push((class.kind.clone(), n, via.to_string(), number.clone(), cite, nm.rooms.join(" "), hits));
@@ -886,7 +886,7 @@ pub(super) fn doc_objects_counts_against_notes(r: &'static super::doc_objects::R
         // No plan draws where they go: each in a room of the kind's own by trade practice (a
         // range in a kitchen), one a room, never at a stand-in place (beside a panel, the plan's
         // middle: fix-objects-far-outside-building). The rest asked about.
-        let fits = dob::place_rooms(class, &rooms, (!level.is_empty()).then_some(level.as_str()));
+        let fits = dob::place_rooms(class, rooms, (!level.is_empty()).then_some(level.as_str()));
         let mut placed = 0u32;
         for i in fits {
             if placed >= *n {
@@ -1061,7 +1061,7 @@ pub(super) fn doc_objects_built(s: &mut Session, result: &mut Value, r: &'static
     // A class mounted on the site (an EV charger, a site camera) is site work: on the slab level,
     // where its plan draws it, marked so, never a storey's equipment outside its walls
     // (fix-objects-far-outside-building).
-    let slab = super::ugplan::slab_level(&sp).unwrap_or_else(|| lowest.clone());
+    let slab = super::ugplan::slab_level(sp).unwrap_or_else(|| lowest.clone());
     let on_site = |kind: &str| dob::class_by_kind(kind).is_some_and(|c| c.mount == "site");
     for f in found.iter_mut().filter(|f| on_site(&f.kind)) {
         f.level = slab.clone();
@@ -1603,7 +1603,7 @@ pub(super) fn doc_object_connected(
             conn = json!({"via": "data", "host": f.host, "source": f.source});
         }
         "power" => {
-            let pc = circuit_of(&f.via_source, &panels);
+            let pc = circuit_of(&f.via_source, panels);
             let mut extra = BTreeMap::new();
             match &pc {
                 Some((p, c)) => {
@@ -1611,7 +1611,7 @@ pub(super) fn doc_object_connected(
                     extra.insert("CIRCUIT".into(), c.clone());
                     props.insert("POWER".into(), format!("panel {p}, circuit {c}"));
                 }
-                None => match spare_on_nearest_panel(&sp, &f.level, [at.x, at.y], spares_taken) {
+                None => match spare_on_nearest_panel(sp, &f.level, [at.x, at.y], spares_taken) {
                     // The field puts it on a spare of the nearest panel of its level (Q6216).
                     Some((p, c, breaker)) => {
                         let basis = uncircuited.basis_for(&format!("panel {p}, {breaker}"));
@@ -1763,7 +1763,7 @@ pub(super) fn doc_objects_typical_and_hosts(
             load_checks.push(json!({"kind": kind, "built": n, "load_calculation": counted, "agrees": agrees, "lines": lines}));
         }
     }
-    let made = build_new_mep(s, std::mem::take(sp), Vec::new(), &new_equipment)?;
+    let made = build_new_mep(s, std::mem::take(sp), Vec::new(), new_equipment)?;
     // Each drawn receptacle a typical room's keynote makes an object's: the note's rating on it
     // (the drawn value kept beside it), the object it feeds, the note's mounting (Q6547).
     if !receptacle_fixes.is_empty() {

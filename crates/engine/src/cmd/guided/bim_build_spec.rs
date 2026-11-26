@@ -251,7 +251,7 @@ pub(super) fn mep_onto_plans(s: &mut Session, job: &mut GuidedJob, cx: &mut Buil
             })
             .clone();
         let (place, log) =
-            arch_placer(s.doc()?, &sp, &shell, enlarged_fits(job), &sheet_import_scales(job), reference, &sheet_views, room_types(&job_rooms(job)));
+            arch_placer(s.doc()?, &sp, &shell, enlarged_fits(job), &sheet_import_scales(job), reference, sheet_views, room_types(&job_rooms(job)));
         let place = answered_placer(job, place, &log);
         *placer_log = Some(log);
         let sim = placer.insert(held_placer(place));
@@ -397,7 +397,7 @@ pub(super) fn mep_runs_onto_plans(
     // A typical room's plan's pipes and ducts (ENLARGED GUESTROOM - SANITARY): into each
     // room of its type, as its devices are.
     let lost: Vec<cadaddy_walk3d::MepRun> = lost_runs.iter().map(|(_, _, r)| r.clone()).collect();
-    let typical = if lost.is_empty() { StampedRuns::default() } else { stamp_typical_runs(s.doc()?, job, &sp, &lost) };
+    let typical = if lost.is_empty() { StampedRuns::default() } else { stamp_typical_runs(s.doc()?, job, sp, &lost) };
     for ((key, ft, _), taken) in lost_runs.iter().zip(typical.taken.iter().copied().chain(std::iter::repeat(false))) {
         if !taken {
             let e = unplaced.entry(key.clone()).or_default();
@@ -417,14 +417,14 @@ pub(super) fn mep_runs_onto_plans(
     // Why each sheet's drawn runs were left out, once every run was asked (the placer's
     // log names the registrations it made on the way).
     let placer_said: Vec<Value> = placer_log.as_ref().and_then(|l| l.lock().ok().map(|l| l.clone())).unwrap_or_default();
-    let sheet_boxes = super::identity::sheets_of(Some(&sp));
+    let sheet_boxes = super::identity::sheets_of(Some(sp));
     let run_why: BTreeMap<(bool, String), String> = run_miss
         .iter()
         .filter(|((est, _), _)| !*est)
         .map(|(k, (sheet, level, p))| {
             let views = s.doc().ok().and_then(|d| {
                 let b = sheet_boxes.iter().find(|b| sheet_key(&b.number) == sheet_key(sheet))?;
-                Some(own_views_titled(&sheet_views, d, &b.rect))
+                Some(own_views_titled(sheet_views, d, &b.rect))
             });
             let sheet = if sheet.is_empty() { "?" } else { sheet.as_str() };
             (k.clone(), unplaced_why(&placer_said, sheet, level, &view_said(sheet, *p, &views.unwrap_or_default())))
@@ -565,7 +565,7 @@ pub(super) fn runs_tidied_and_water_derived(
         progress_line(&format!("  {level}: drainage drawn, no domestic water drawn"));
         let key = storey_key(&level);
         let learned = job.rules.iter().find(|r| r.key == format!("{WATER_FEED_RULE}{key}")).map(|r| r.value.clone());
-        let derived = match planless_water(&sp, &layout_rooms, &level, &feed_notes, learned.as_deref(), &floor_plan, &fill) {
+        let derived = match planless_water(sp, &layout_rooms, &level, &feed_notes, learned.as_deref(), &floor_plan, &fill) {
             PlanlessWater::Fed { from, basis } => {
                 progress_line(&format!("  {level}: fed from {from}'s water service by the notes: no mains copied ({basis})"));
                 fed_water.insert(key.clone(), (from.clone(), basis.clone()));
@@ -661,7 +661,7 @@ pub(super) fn runs_tidied_and_water_derived(
     }
     // An elevator hoistway is closed floor to roof: a duct, pipe or conduit through
     // one is a clash.
-    let through = runs_through_hoistways(&sp.mep.runs, &circulation, upf_runs);
+    let through = runs_through_hoistways(&sp.mep.runs, circulation, upf_runs);
     if !through.is_empty() {
         let mut by: BTreeMap<String, usize> = BTreeMap::new();
         for r in through.iter().filter_map(|i| sp.mep.runs.get(*i)) {
@@ -703,12 +703,12 @@ pub(super) fn ceilings_and_typical_mech(
             Some((level, outline.iter().map(|v| [v.x, v.y]).collect(), if n.trim().is_empty() { name } else { n }))
         })
         .collect();
-    let (mut areas, read) = rcp_ceiling_areas(s.doc()?, &sp, &rcp_sheets, &traced);
+    let (mut areas, read) = rcp_ceiling_areas(s.doc()?, sp, &rcp_sheets, &traced);
     for line in &read {
         progress_line(&format!("  RCP {line}"));
     }
     // And the typical rooms' own ceiling plans, into every room of their type.
-    let (typical, tags) = typical_rcp_areas(s.doc()?, &sp, job);
+    let (typical, tags) = typical_rcp_areas(s.doc()?, sp, job);
     if tags > 0 {
         progress_line(&format!("  RCP typical rooms: {tags} height tags read, {} areas set", typical.len()));
     }
@@ -723,8 +723,8 @@ pub(super) fn ceilings_and_typical_mech(
     // unit RCP of its type, its ceiling type's legend, a section or elevation, only
     // then derived (inferred, asked).
     let rule = super::ceilheight::Rule::load();
-    let (cands, other_level) = room_ceiling_candidates(&sp, &areas, &typical, &measured, job);
-    let room_levels = spec_room_levels(&sp, job);
+    let (cands, other_level) = room_ceiling_candidates(sp, &areas, &typical, &measured, job);
+    let room_levels = spec_room_levels(sp, job);
     let settled = super::ceilheight::settle(sp, &cands, &rule, &room_levels);
     progress_line(&format!(
         "  room ceiling heights by rule {} ({} rooms): {:?}; {} left at the level's ceiling (no level); {} where a lower source disagrees; {} rooms of an RCP area's name on another level not given its height",
@@ -818,7 +818,7 @@ pub(super) fn ceilings_and_typical_mech(
     // The typical rooms' mechanical views: each room's PTAC and exhaust fan (with its
     // duct), in their rooms' ceilings now those are known. A PTAC's face grille read as
     // a return grille isn't one.
-    let mech = stamp_typical_mech(s.doc()?, &sp, job);
+    let mech = stamp_typical_mech(s.doc()?, sp, job);
     if !mech.equipment.is_empty() {
         let ptacs: Vec<([f64; 2], [f64; 2], String)> =
             sp.mep.equipment.iter().chain(mech.equipment.iter()).filter(|e| e.kind == "ptac").map(|e| (e.min, e.max, e.level.clone())).collect();
@@ -878,7 +878,7 @@ pub(super) fn scheduled_equipment_read(
     if job_sheet_refs(job).iter().any(|r| r.discipline.eq_ignore_ascii_case("P") && r.builds()) {
         m_pages.extend(non_plan_pages(job, "P"));
     }
-    let found = scheduled_equipment(s, job, &sp, &m_pages);
+    let found = scheduled_equipment(s, job, sp, &m_pages);
     m_pages.truncate(m_count);
     let mut found = found?;
     // The air device schedule (Q6318): each diffuser, register and grille type by
@@ -1020,7 +1020,7 @@ pub(super) fn scheduled_equipment_joined(
     // A rooftop unit a floor plan tags (at its duct drop, by its sensor) is on the roof,
     // never on the floor below: the roof's unit kept, else moved over the tag, its drops
     // built from the floor's drawn ducts (Q6897).
-    let roof_units = crate::cmd::roofunits::to_roof(sp, &found.rows, &roof_read);
+    let roof_units = crate::cmd::roofunits::to_roof(sp, &found.rows, roof_read);
     if !roof_units.is_empty() {
         progress_line(&format!("  rooftop units the floor plans tag: {}", roof_units.to_json()));
         if !roof_units.moved.is_empty() {
@@ -1155,7 +1155,7 @@ pub(super) fn scheduled_equipment_joined(
         let hoods: BTreeSet<String> =
             sp.mep.equipment.iter().filter(|e| e.kind == "relief_hood").map(|e| e.tag.trim().to_ascii_uppercase()).collect();
         let hoods: Vec<String> = hoods.into_iter().collect();
-        let details = super::exhaustrisers::riser_details(&m_pages, &hoods);
+        let details = super::exhaustrisers::riser_details(m_pages, &hoods);
         if !details.is_empty() {
             let d = s.doc()?;
             // Each mechanical plan's whole sheet (its notes stand beside its views).

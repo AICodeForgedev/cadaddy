@@ -323,7 +323,7 @@ pub(super) fn equipment_step_reading(
 
 /// The equipment's connection rows onto their elements: the loads, the corrections the submittals make and the rows sent back (a step of [`equipment_step_reading`]).
 pub(super) fn equipment_rows_onto_elements(
-    rows: &mut Vec<cadaddy_walk3d::EquipmentElectrical>,
+    rows: &mut [cadaddy_walk3d::EquipmentElectrical],
     sent_back: &dyn Fn(&cadaddy_walk3d::EquipmentElectrical) -> bool,
     sp: &mut cadaddy_walk3d::BuildingSpec,
     job: &mut GuidedJob,
@@ -487,7 +487,7 @@ pub(super) fn equipment_loads_read(
     rows: &mut Vec<cadaddy_walk3d::EquipmentElectrical>,
 ) -> Result<()> {
     for l in loads.iter().take(MAX_EQUIPMENT_LOADS) {
-        let (description, source_panel) = equipsub::schedule_row(&sp, &l.tag).unwrap_or_default();
+        let (description, source_panel) = equipsub::schedule_row(sp, &l.tag).unwrap_or_default();
         let source_panel = if source_panel.is_empty() { branch_row.get(&l.tag).map(|r| r.0.clone()).unwrap_or_default() } else { source_panel };
         let mut e = cadaddy_walk3d::EquipmentElectrical {
             tag: l.tag.clone(),
@@ -522,7 +522,7 @@ pub(super) fn equipment_loads_read(
             }
             if equipsub::has_data(&got) {
                 equipsub::merge(&mut e, &got);
-                equipsub::text_notes(&mut e, if own { &text } else { &mine }, &rule);
+                equipsub::text_notes(&mut e, if own { &text } else { &mine }, rule);
                 e.source = format!("submittal {name}");
                 break;
             }
@@ -568,23 +568,23 @@ pub(super) fn equipment_loads_read(
         // A branch circuit's wire (copper) where a panel schedule feeds it.
         let wire = branch_wire.get(&l.tag).filter(|w| !w.is_empty());
         let conductors = ft.map(|t| (t.size.as_str(), t.material.as_str())).or(wire.map(|w| (w.as_str(), "cu")));
-        for c in equipsub::check(&e, conductors, afc, &rule) {
+        for c in equipsub::check(&e, conductors, afc, rule) {
             conflicts_all.push((l.tag.clone(), c));
         }
         // An approved submittal's values are what is built; not one sent back: the drawings' stay.
         let sent_back = e.status.to_ascii_lowercase().contains("resubmit") || e.status.to_ascii_lowercase().contains("rejected");
         if !sent_back {
-            equipsub::correct(&mut e, conductors, &rule);
+            equipsub::correct(&mut e, conductors, rule);
         }
         // Around it on its plans (Q6646): its disconnect within sight, the service receptacle and
         // data connection its submittal asks for; what is missing is built beside it.
         if equipsub::has_data(&e) {
-            let lacks = equipsub::lacking(&sp, &e, &rule, &disc);
+            let lacks = equipsub::lacking(sp, &e, rule, disc);
             if !lacks.is_empty() {
-                conflicts_all.extend(equipsub::lack_conflicts(&e, &lacks, &rule).into_iter().map(|c| (l.tag.clone(), c)));
+                conflicts_all.extend(equipsub::lack_conflicts(&e, &lacks, rule).into_iter().map(|c| (l.tag.clone(), c)));
                 if !sent_back {
                     let circuit = branch_row.get(&l.tag).map(|r| r.1.clone());
-                    built_lacks.extend(equipsub::build_lacking(sp, &e, &lacks, circuit.as_deref(), &rule));
+                    built_lacks.extend(equipsub::build_lacking(sp, &e, &lacks, circuit.as_deref(), rule));
                 }
                 lacks_of.insert(l.tag.clone(), lacks);
             }

@@ -298,11 +298,11 @@ fn stamp_sheet_views(
                     super::grids::line_samples(&mine, FIT_SAMPLE_IN * k_in)
                 });
                 let margin = ROOM_FIT_MARGIN_FT * 12.0 * k_in;
-                if let Some((fit, _)) = rigid_room_fit(lines, *view, bbox(outline), &floor_lines, margin, 6.0 * k_in) {
+                if let Some((fit, _)) = rigid_room_fit(lines, *view, bbox(outline), floor_lines, margin, 6.0 * k_in) {
                     // A symmetric room: the door swings choose the turn where they can.
                     let (tied, k0) = (fit.ties, fit.k);
                     let others: Vec<RoomFit> = tied_turns(tied)
-                        .filter_map(|t| rigid_room_fit_turns(lines, *view, bbox(outline), &floor_lines, margin, 6.0 * k_in, &[t]).map(|f| f.0))
+                        .filter_map(|t| rigid_room_fit_turns(lines, *view, bbox(outline), floor_lines, margin, 6.0 * k_in, &[t]).map(|f| f.0))
                         .collect();
                     let (fit, settled) = settle_tie(
                         fit,
@@ -310,7 +310,7 @@ fn stamp_sheet_views(
                         *view,
                         bbox(outline),
                         &hinges_in(&sheet_hinges, *view, 0.0),
-                        &hinges_in(&floor_hinges, bbox(outline), near),
+                        &hinges_in(floor_hinges, bbox(outline), near),
                         SWING_MATCH_IN * k_in,
                     );
                     let lost = if settled { (tied | (1 << k0)) & !(1 << fit.k) } else { 0 };
@@ -322,7 +322,7 @@ fn stamp_sheet_views(
                     *view,
                     bbox(outline),
                     &hinges_in(&sheet_hinges, *view, 0.0),
-                    &hinges_in(&floor_hinges, bbox(outline), near),
+                    &hinges_in(floor_hinges, bbox(outline), near),
                     &mine,
                     outline,
                     reach,
@@ -359,7 +359,7 @@ fn stamp_sheet_views(
         }
         panels.insert(room, at);
     };
-    let (views, one_room) = room_views(&sub, &sheet_texts, &types, &vocabulary, &rooms);
+    let (views, one_room) = room_views(&sub, &sheet_texts, types, vocabulary, rooms);
     let area = |r: &[f64; 4]| (r[2] - r[0]) * (r[3] - r[1]);
     for dv in devices {
         let inside = |r: &[f64; 4]| dv.at[0] >= r[0] && dv.at[0] <= r[2] && dv.at[1] >= r[1] && dv.at[1] <= r[3];

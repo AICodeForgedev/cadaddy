@@ -206,7 +206,7 @@ pub(super) fn census_questions(
         }
         if !listed.is_empty() {
             results["schedules_not_loaded"] = schedule_legends_json(&unloaded);
-            *census = device_census(s, job, &bubbles, &unloaded);
+            *census = device_census(s, job, bubbles, &unloaded);
         }
     }
     // Inside a registered enlarged plan's boundary its sheet is the authority: its devices move

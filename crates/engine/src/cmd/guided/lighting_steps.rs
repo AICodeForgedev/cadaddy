@@ -399,7 +399,7 @@ pub(super) fn lighting_fields_onto_elements(
         }
         let before = store.clone();
         // Its documents' fields, its schedule row's own (shared with `bim.props.fill`, Q6590).
-        let fcs = lt::apply_row(&mut store, row, &spec_says, &submittal_name, &doc_order.id);
+        let fcs = lt::apply_row(&mut store, row, spec_says, submittal_name, &doc_order.id);
         if store != before {
             changes.push((e.handle, store));
         }
@@ -439,7 +439,7 @@ pub(super) fn lighting_links_written(
     let ctrl_hexes: BTreeSet<&String> = ctrls.iter().map(|c| &c.h).collect();
     // What the specification's lighting control section says powers its sensors (a separate
     // power pack, Q6352): on each sensor, for the power pack rule.
-    let spec_pack = super::powerpacks::spec_says(&super::powerpacks::rule(), &control_lines);
+    let spec_pack = super::powerpacks::spec_says(&super::powerpacks::rule(), control_lines);
     let sensor_hexes: BTreeSet<&String> =
         ctrls.iter().filter(|c| matches!(c.kind.as_str(), "occupancy_sensor" | "vacancy_sensor")).map(|c| &c.h).collect();
     let linked: BTreeSet<&String> =

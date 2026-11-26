@@ -672,7 +672,7 @@ fn sheets_rescaled_said(
     stage: StageName,
     rescaled: &[crate::cmd::planscale::Rescaled],
     s: &mut Session,
-    regions: &mut Vec<SheetRegion>,
+    regions: &mut [SheetRegion],
     clock: &mut crate::cmd::guided::StepClock,
 ) -> Result<f64> {
     if fits.thinned > 0 {

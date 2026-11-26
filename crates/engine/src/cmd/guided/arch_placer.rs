@@ -369,9 +369,9 @@ where
     wanted.extend(plans.iter().filter_map(|(_, r)| sheets.iter().find(|b| inside(&b.rect, mid(r))).map(|b| b.rect)));
     drop(sheet_views.of(d, &wanted));
     lap("sheets' views read");
-    let mut grid_views = sheet_plan_views(sheet_views, d, &others);
+    let mut grid_views = sheet_plan_views(sheet_views, d, others);
     grid_views.extend(view_rects.iter().map(|(_, r)| *r));
-    let grid = std::sync::Arc::new(super::grids::GridPlacer::new(d, upf, &plans, &others, &grid_views));
+    let grid = std::sync::Arc::new(super::grids::GridPlacer::new(d, upf, plans, others, &grid_views));
     // A view's own grid lines place its points on a sheet placed view by view too (Q6887).
     let grid_v = grid.clone();
     lap("grid intersections read");
@@ -403,7 +403,7 @@ where
     L: Fn(&str),
     K: Fn(&str) -> String,
 {
-    let backgrounds = super::grids::Backgrounds::new(d, &others);
+    let backgrounds = super::grids::Backgrounds::new(d, others);
     lap("backgrounds grouped");
     // Each level's floor plan linework (points every foot), for laying a view's background on it.
     let k_in = super::perceive::units_per_inch(d);
@@ -572,7 +572,7 @@ pub(super) fn frame_holds_of<T>(
 where
     T: Fn(&str) -> Vec<cadaddy_geom::Vec2>,
 {
-    let frame_holds = move |i: usize, onto_i: usize, number: &str, onto: &str, level: &str, key: &str, m: &cadaddy_mepfix::tagid::Sim| -> bool {
+    move |i: usize, onto_i: usize, number: &str, onto: &str, level: &str, key: &str, m: &cadaddy_mepfix::tagid::Sim| -> bool {
         let id = (i, key.to_string());
         if let Some(h) = frame_checks.lock().ok().and_then(|c| c.get(&id).copied()) {
             return h;
@@ -612,8 +612,7 @@ where
             c.insert(id, holds);
         }
         holds
-    };
-    frame_holds
+    }
 }
 
 pub(super) fn place_by_registration<H, I, R, K>(
@@ -636,7 +635,7 @@ where
     R: Fn(&super::identity::SheetBox) -> bool,
     K: Fn(&str) -> String,
 {
-    let place = move |p: [f64; 2], level: &str| -> Option<cadaddy_mepfix::tagid::Sim> {
+    move |p: [f64; 2], level: &str| -> Option<cadaddy_mepfix::tagid::Sim> {
         if not_plan.iter().any(|r| inside(r, p)) && !plan_views.iter().any(|r| inside(r, p)) {
             return None;
         }
@@ -687,8 +686,7 @@ where
         // The plan itself, or a sheet whose linework lies on it there.
         let ai = sheets.iter().position(|b| std::ptr::eq(b, arch)).unwrap_or(si);
         (std::ptr::eq(arch, sheet) || frame_holds(si, ai, &sheet.number, &arch.number, level, &level_key(level), &m)).then_some(m)
-    };
-    place
+    }
 }
 
 pub(super) fn view_level_of_views<C, T, K>(
@@ -704,7 +702,7 @@ where
     T: Fn(&str) -> Vec<cadaddy_geom::Vec2> + Clone,
     K: Fn(&str) -> String,
 {
-    let view_level_of = {
+    {
         let (cut_of, target, log, names) = (cut_of.clone(), target_v.clone(), log.clone(), sheet_names.to_vec());
         let memo: std::sync::Mutex<std::collections::HashMap<(usize, String, Option<usize>), ViewLevel>> = Default::default();
         let said: std::sync::Mutex<BTreeSet<(usize, String)>> = Default::default();
@@ -742,8 +740,7 @@ where
             }
             v
         })
-    };
-    view_level_of
+    }
 }
 
 pub(super) fn placed_on_plans<I, K, D, O, P, F, W>(
@@ -769,7 +766,7 @@ where
     F: Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::Sim>,
     W: Fn(usize, Option<[f64; 2]>, &str) -> ViewLevel,
 {
-    let placed = move |p: [f64; 2], level: &str| {
+    move |p: [f64; 2], level: &str| {
         let key = level_key(level);
         let rule = lines_pl.sheet_at(p).map_or(ViewLevel::Free, |i| view_level_of(i, Some(p), level));
         if rule == ViewLevel::Never {
@@ -806,8 +803,7 @@ where
                 .or_else(|| view_fit(p, level).filter(|m| lands(m)))
         };
         ways(&lands).or_else(|| if shelled.contains(&key) { ways(&on_plan) } else { None })
-    };
-    placed
+    }
 }
 
 pub(super) fn level_view_fit_of(
@@ -816,7 +812,7 @@ pub(super) fn level_view_fit_of(
     plan_lines_v: Vec<(String, Vec<cadaddy_geom::Vec2>)>,
     k_in: f64,
 ) -> std::sync::Arc<impl Fn(usize, &str) -> Option<cadaddy_mepfix::tagid::Sim> + use<>> {
-    let level_view_fit = {
+    {
         let level_views = level_views.clone();
         std::sync::Arc::new(move |i: usize, level: &str| -> Option<cadaddy_mepfix::tagid::Sim> {
             if let Some(f) = view_fits.lock().ok()?.get(&i) {
@@ -876,8 +872,7 @@ pub(super) fn level_view_fit_of(
             view_fits.lock().ok()?.insert(i, got);
             got
         })
-    };
-    level_view_fit
+    }
 }
 
 pub(super) fn own_fit_of<P, T>(
@@ -895,7 +890,7 @@ where
     P: Fn(&str) -> Option<usize>,
     T: Fn(&str) -> Vec<cadaddy_geom::Vec2>,
 {
-    let own_fit = {
+    {
         let lines = lines.clone();
         let log_p = log_p.clone();
         let sheet_names = sheet_names.to_vec();
@@ -969,8 +964,7 @@ where
             sheet_fits.lock().ok()?.insert(id, got);
             got
         }
-    };
-    own_fit
+    }
 }
 
 pub(super) fn beside_fit_of<I, K>(
@@ -985,7 +979,7 @@ where
     I: Fn(&[f64; 4], [f64; 2]) -> bool,
     K: Fn(&str) -> String,
 {
-    let beside_fit = {
+    {
         let (log, names) = (log.clone(), sheet_names.to_vec());
         let fits: std::sync::Mutex<std::collections::HashMap<(usize, usize), Option<cadaddy_mepfix::tagid::Sim>>> = Default::default();
         move |p: [f64; 2], level: &str| -> Option<cadaddy_mepfix::tagid::Sim> {
@@ -1034,8 +1028,7 @@ where
             fits.lock().ok()?.insert((bi, vi), got);
             got
         }
-    };
-    beside_fit
+    }
 }
 
 pub(super) fn fit_of_sheets<I, M, D, V, O, P, W>(
@@ -1064,7 +1057,7 @@ where
     P: Fn(&str) -> Option<usize>,
     W: Fn(usize, Option<[f64; 2]>, &str) -> ViewLevel,
 {
-    let fit_of = move |i: usize, level: &str, key: &str| -> Option<cadaddy_mepfix::tagid::Sim> {
+    move |i: usize, level: &str, key: &str| -> Option<cadaddy_mepfix::tagid::Sim> {
         let id = (i, key.to_string());
         if let Some(f) = chained.lock().ok()?.get(&id) {
             return *f;
@@ -1153,8 +1146,7 @@ where
         };
         chained.lock().ok()?.insert(id, got);
         got
-    };
-    fit_of
+    }
 }
 
 pub(super) fn place_by_fits<B, F, I, L, P, R, K>(
@@ -1183,7 +1175,7 @@ where
     R: Fn(usize, &str) -> f64,
     K: Fn(&str) -> String,
 {
-    let place = move |p: [f64; 2], level: &str, lands: &dyn Fn(&cadaddy_mepfix::tagid::Sim) -> bool| {
+    move |p: [f64; 2], level: &str, lands: &dyn Fn(&cadaddy_mepfix::tagid::Sim) -> bool| {
         place(p, level)
             .filter(|m| lands(m))
             .or_else(|| {
@@ -1283,8 +1275,7 @@ where
                 let i = lines.sheet_at(p)?;
                 fit_of(i, level, &level_key(level)).filter(|m| lands(m))
             })
-    };
-    place
+    }
 }
 
 pub(super) fn view_fit_of<C, I, M, P, T, K>(
@@ -1312,7 +1303,7 @@ where
     P: Fn(&str) -> Option<usize>,
     T: Fn(&str) -> Vec<cadaddy_geom::Vec2>,
 {
-    let view_fit = {
+    {
         let (lines, log, names) = (lines.clone(), log.clone(), sheet_names.to_vec());
         let view_rects = view_rects_v;
         let fits: std::sync::Mutex<std::collections::HashMap<(usize, usize, String), Option<cadaddy_mepfix::tagid::Sim>>> = Default::default();
@@ -1394,8 +1385,7 @@ where
             fits.lock().ok()?.insert(id, got);
             got
         }
-    };
-    view_fit
+    }
 }
 
 /// A level's plan sheet's other plan views of the same floor (Q6641), each with its linework,

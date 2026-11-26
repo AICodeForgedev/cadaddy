@@ -199,7 +199,7 @@ pub(super) fn device_census(
         refused: &refused,
         ceiling_plans: &ceiling_plans,
         glyphs: &glyphs,
-        bubbles: &bubbles,
+        bubbles,
         building_at: &building_at,
         trade_of: &trade_of,
         luminaire_mark: &luminaire_mark,
@@ -877,7 +877,7 @@ pub(super) fn census_finish(
         *c.by_type.entry(dv.tag.clone()).or_default() += 1;
         c.placed.push(dv);
     }
-    lighting_controls_on_luminaire_circuits(&mut c.placed, &label_h);
+    lighting_controls_on_luminaire_circuits(&mut c.placed, label_h);
     // Replicate devices on typical-floor sheets: a sheet covering levels [2,3,4] places its
     // devices on each of those levels (the primary is already placed; clone for the rest).
     let mut extras: Vec<super::readers::ReadDevice> = Vec::new();
@@ -974,7 +974,7 @@ pub(super) fn census_sheet(
         }
         return;
     }
-    let legend = legends.get(g).unwrap_or(&none);
+    let legend = legends.get(g).unwrap_or(none);
     let sheet_of_g = spans.get(g).map_or_else(String::new, |sp| sp.sheet.clone());
     let fire_alarm_g = fire_alarm.contains(&sheet_of_g.split('/').next().unwrap_or(&sheet_of_g).trim().to_ascii_uppercase());
     // A civil or landscape sheet's own legend must list devices for its marks to be any
@@ -1003,7 +1003,7 @@ pub(super) fn census_sheet(
         }
         return;
     }
-    let circuits: Vec<&TextItem> = texts.get(g).into_iter().flatten().filter(|t| circuit_text(&t.value, &sheet_numbers)).collect();
+    let circuits: Vec<&TextItem> = texts.get(g).into_iter().flatten().filter(|t| circuit_text(&t.value, sheet_numbers)).collect();
     let sheet = spans.get(g).map_or_else(String::new, |sp| sp.sheet.clone());
     if let Some(h) = median_height(&circuits) {
         label_h.entry(sheet.clone()).or_insert(h);
@@ -1070,7 +1070,7 @@ pub(super) fn census_sheet(
                     && !circuit_like(&t.value)
                     && !labelled_apart(t, label)
             })
-            .filter_map(|t| match device_types::tag_verdict(&t.value, &legend_types, learned, &sheet_numbers) {
+            .filter_map(|t| match device_types::tag_verdict(&t.value, &legend_types, learned, sheet_numbers) {
                 TagVerdict::Device(m) => Some((t, m)),
                 // A luminaire schedule's mark is a type mark whatever its shape (`EM-2`, Q6885).
                 _ if luminaire_mark(&t.value) => Some((t, cadaddy_walk3d::marks::bare_mark(&t.value).to_string())),
@@ -1111,7 +1111,7 @@ pub(super) fn census_sheet(
             let Some(e) = d.model.get(*h) else { continue };
             let cadaddy_doc::EntityKind::Insert(ins) = &e.kind else { continue };
             let text_h = tag_at.map_or(0.0, |(_, th)| th);
-            let verdict = glyph_of.entry(ins.block.clone()).or_insert_with(|| labelled_glyph(d, e, &glyphs, text_h));
+            let verdict = glyph_of.entry(ins.block.clone()).or_insert_with(|| labelled_glyph(d, e, glyphs, text_h));
             outlets_here |= *verdict == LabelledGlyph::Outlet;
         }
     }
@@ -1208,7 +1208,7 @@ pub(super) fn census_symbol<'b>(
         c.fates.push((h.0, MarkFate::not_object(&super::spelled::Spelled::why(word))));
         return;
     }
-    if off_views(&sheet, *at) && off_views(&sheet, printed) {
+    if off_views(sheet, *at) && off_views(sheet, printed) {
         *c.not_device.entry(OFF_VIEWS_WHY).or_default() += 1;
         c.fates.push((h.0, MarkFate::not_object(OFF_VIEWS_WHY)));
         return;
@@ -1216,12 +1216,12 @@ pub(super) fn census_symbol<'b>(
     // (On an electrical plan only: another trade's tags read like circuits, `P-3`. And a
     // luminaire's mark only, one the lighting submittals list: a note by a receptacle,
     // `HOR`, is no type.)
-    let marked = if electrical(&sheet) && kind.is_empty() && circuit_tag(tag) && !legend.covers(*at) && !refused.contains(tag.as_str()) {
+    let marked = if electrical(sheet) && kind.is_empty() && circuit_tag(tag) && !legend.covers(*at) && !refused.contains(tag.as_str()) {
         type_mark_by(*at, *h, *tag_at).filter(|m| luminaire_mark(m))
     } else {
         None
     };
-    if let Some(t) = marked.filter(|_| building_at(&sheet, [at.x, at.y])) {
+    if let Some(t) = marked.filter(|_| building_at(sheet, [at.x, at.y])) {
         let (lum, source) = luminaire_of(&t);
         // A junction box lettered at the symbol (`J` in its circle): the luminaire's
         // connection, the luminaire built into casework or millwork.
@@ -1229,7 +1229,7 @@ pub(super) fn census_symbol<'b>(
         let connection = page_texts
             .iter()
             .find(|x| junction_lettering(&x.value) && x.at.dist(*at) <= JUNCTION_LETTER_H * label_h)
-            .map(|x| junction_connection(&sheet, x.value.trim(), &t, tag))
+            .map(|x| junction_connection(sheet, x.value.trim(), &t, tag))
             .unwrap_or_default();
         c.placed.push(super::readers::ReadDevice {
             tag: t.clone(),
@@ -1254,7 +1254,7 @@ pub(super) fn census_symbol<'b>(
         c.untagged += 1;
         c.fates.push((h.0, MarkFate::unexplained("a repeated symbol with no mark by it: nothing says what it is")));
     } else if circuit_tag(tag) {
-        census_circuit_label(cx, &sx, c, g, syms, tag, at, h, tag_at, outlets_here, glyph_of);
+        census_circuit_label(cx, sx, c, g, syms, tag, at, h, tag_at, outlets_here, glyph_of);
     } else if refused.contains(tag.as_str()) {
         *c.not_device.entry("not a device (answered)").or_default() += 1;
         c.fates.push((h.0, MarkFate::not_object("answered: not a device")));
@@ -1268,7 +1268,7 @@ pub(super) fn census_symbol<'b>(
         *c.not_device.entry("a line label or plant key on a civil or landscape sheet").or_default() += 1;
         c.fates.push((h.0, MarkFate::not_object("a line label or plant key on a civil or landscape sheet: a mark its device legend doesn't list")));
     } else {
-        census_tag(cx, &sx, c, g, syms, tag, at, h, tag_at, bubbles_here, electrical_drawn, electrical_listed, unlisted);
+        census_tag(cx, sx, c, g, syms, tag, at, h, tag_at, bubbles_here, electrical_drawn, electrical_listed, unlisted);
     }
 }
 
@@ -1280,7 +1280,7 @@ pub(super) fn census_circuit_label(
     c: &mut DeviceCensus,
     g: usize,
     syms: &[CensusSymbol],
-    tag: &String,
+    tag: &str,
     at: &cadaddy_geom::Vec2,
     h: &cadaddy_doc::Handle,
     tag_at: &Option<(cadaddy_geom::Vec2, f64)>,
@@ -1293,7 +1293,7 @@ pub(super) fn census_circuit_label(
     c.circuit += 1;
     // On an electrical plan a symbol only its circuit labels is a receptacle on that
     // circuit (a GFCI one when GFCI is printed by it): receptacles carry no type mark.
-    let building = building_at(&sheet, [at.x, at.y]);
+    let building = building_at(sheet, [at.x, at.y]);
     // A bubble the import made a symbol of: the sheet it points at is the symbol's tag.
     // (A "bubble" whose number is a device's type mark, `E` over `A-1`, is that
     // device's mark over its circuit.)
@@ -1301,7 +1301,7 @@ pub(super) fn census_circuit_label(
         r.is_finite()
             && (at.x - mid[0]).hypot(at.y - mid[1]) <= 1.5 * r.max(0.0)
             && cadaddy_mepfix::printlinks::norm_sheet(target) == cadaddy_mepfix::printlinks::norm_sheet(tag)
-            && !matches!(device_types::tag_verdict(detail, &c.legend_types, learned, &sheet_numbers), TagVerdict::Device(_))
+            && !matches!(device_types::tag_verdict(detail, &c.legend_types, learned, sheet_numbers), TagVerdict::Device(_))
     });
     // A circuit label with a device's type mark printed over it (`F` over `Q-3`: a
     // luminaire's label, set clear of the light with a leader to it, often over a tub)
@@ -1317,7 +1317,7 @@ pub(super) fn census_circuit_label(
                 && height <= TYPE_MARK_MAX_H * lh
                 && !circuit_like(v)
                 && receptacle_designations(&[v]).is_empty()
-                && (matches!(device_types::tag_verdict(v, &c.legend_types, learned, &sheet_numbers), TagVerdict::Device(_))
+                && (matches!(device_types::tag_verdict(v, &c.legend_types, learned, sheet_numbers), TagVerdict::Device(_))
                     || luminaire_mark(v))
                 // A mark with another circuit label of its own under it (`H` over
                 // `K-1,a`) is that label's, not this one's.
@@ -1359,17 +1359,17 @@ pub(super) fn census_circuit_label(
     // On a lighting plan (Q6885) a circuit label is wiring annotation (a homerun's,
     // a fixture's): it makes a receptacle only by the legend's receptacle drawing or
     // a receptacle's designation printed by it.
-    let lighting_label = lighting_plans.contains(&sheet.split('/').next().unwrap_or(&sheet).trim().to_ascii_uppercase())
+    let lighting_label = lighting_plans.contains(&sheet.split('/').next().unwrap_or(sheet).trim().to_ascii_uppercase())
         && marks.is_empty()
         && drawn_as != Some(&LabelledGlyph::Outlet);
     let not_outlet = not_outlet.or_else(|| lighting_label.then(|| LIGHTING_LABEL_WHY.to_string()));
     let fate = if bubble {
         MarkFate::not_object("a callout bubble: its sheet reference reads like a circuit")
-    } else if !electrical(&sheet) {
+    } else if !electrical(sheet) {
         MarkFate::not_object("a circuit-like label on a sheet that isn't electrical")
     } else if !kind.is_empty() {
         MarkFate::not_object("a circuit label on a fire alarm plan")
-    } else if !circuit_text(tag, &sheet_numbers) {
+    } else if !circuit_text(tag, sheet_numbers) {
         MarkFate::not_object("a sheet number by a symbol")
     } else if let Some(m) = &mark_over {
         MarkFate::not_object(&format!("a circuit label under the type mark {m}: that device's label (its mark over its circuit), not a receptacle's"))
@@ -1386,13 +1386,7 @@ pub(super) fn census_circuit_label(
     } else if not_outlet.is_some() {
         *c.not_device.entry("a circuit label by another drawing than the legend's receptacle").or_default() += 1;
     }
-    if electrical(&sheet)
-        && kind.is_empty()
-        && building
-        && !bubble
-        && mark_over.is_none()
-        && not_outlet.is_none()
-        && circuit_text(tag, &sheet_numbers)
+    if electrical(sheet) && kind.is_empty() && building && !bubble && mark_over.is_none() && not_outlet.is_none() && circuit_text(tag, sheet_numbers)
     {
         // Its designations printed by it, else a plain one.
         let mark = if marks.is_empty() { "REC".to_string() } else { marks.join("/") };
@@ -1402,7 +1396,7 @@ pub(super) fn census_circuit_label(
             at: [at.x, at.y],
             sheet: sheet.clone(),
             level: job.level_at([at.x, at.y]).map_or_else(String::new, |r| r.level.clone()),
-            circuit: tag.clone(),
+            circuit: tag.to_string(),
             handle: h.hex(),
             kind: "receptacle".into(),
             leg: String::new(),
@@ -1447,7 +1441,7 @@ pub(super) fn census_tag(
     c: &mut DeviceCensus,
     g: usize,
     syms: &[CensusSymbol],
-    tag: &String,
+    tag: &str,
     at: &cadaddy_geom::Vec2,
     h: &cadaddy_doc::Handle,
     tag_at: &Option<(cadaddy_geom::Vec2, f64)>,
@@ -1463,11 +1457,11 @@ pub(super) fn census_tag(
     // So is a luminaire type in a circuit's shape (Q6887), the submittals' or the
     // schedules'.
     let raw = if compound.contains_key(h) {
-        TagVerdict::Device(tag.clone())
+        TagVerdict::Device(tag.to_string())
     } else if scheduled_type(tag) && !sheet_numbers.contains(tag.trim()) {
         TagVerdict::Device(cadaddy_walk3d::marks::bare_mark(tag).to_string())
     } else {
-        device_types::tag_verdict_listed(tag, &listed, !c.legend_types.is_empty(), learned, &sheet_numbers)
+        device_types::tag_verdict_listed(tag, listed, !c.legend_types.is_empty(), learned, sheet_numbers)
     };
     // A mark no legend lists, on an electrical plan, by a keynote's marker whose note
     // names a device (`6` by `AC`: AIR CURTAIN RECEPTACLE ...) is that device, the note
@@ -1476,10 +1470,10 @@ pub(super) fn census_tag(
     // is no device's mark: the device is the symbol it is printed by.
     let note = match &raw {
         TagVerdict::Unlisted(_)
-            if electrical(&sheet)
+            if electrical(sheet)
                 && kind.is_empty()
-                && building_at(&sheet, [at.x, at.y])
-                && receptacle_designations(&[tag.as_str()]).is_empty()
+                && building_at(sheet, [at.x, at.y])
+                && receptacle_designations(&[tag]).is_empty()
                 && super::readers::switch_designation(tag).is_none() =>
         {
             let extent =
@@ -1497,13 +1491,13 @@ pub(super) fn census_tag(
             // On an electrical plan a mechanical equipment's tag by its number (`HP` over
             // `3`, not a room's name by its room number) is that equipment's connection.
             TagVerdict::Unlisted(t)
-                if electrical(&sheet) && equipment_of(&t, texts.get(g).map_or(&[][..], Vec::as_slice), *tag_at).is_some_and(|e| e.contains('-')) =>
+                if electrical(sheet) && equipment_of(&t, texts.get(g).map_or(&[][..], Vec::as_slice), *tag_at).is_some_and(|e| e.contains('-')) =>
             {
                 TagVerdict::Device(t)
             }
             // A data outlet's drop count printed by its symbol (`2D`) on a sheet of a
             // trade that draws devices: that outlet.
-            TagVerdict::NotDevice(_) if drop_count(tag).is_some() && device_trade(&sheet) => TagVerdict::Device(tag.trim().to_string()),
+            TagVerdict::NotDevice(_) if drop_count(tag).is_some() && device_trade(sheet) => TagVerdict::Device(tag.trim().to_string()),
             v => v,
         }
     };
@@ -1511,7 +1505,7 @@ pub(super) fn census_tag(
         // A switch mark is an electrical plan's (Q6797): on another trade's plan only
         // where its legends list it.
         TagVerdict::Device(t)
-            if !electrical(&sheet) && kind.is_empty() && super::readers::device_kind(&t) == "switch" && !listed.contains(t.as_str()) =>
+            if !electrical(sheet) && kind.is_empty() && super::readers::device_kind(&t) == "switch" && !listed.contains(t.as_str()) =>
         {
             *c.not_device.entry(NOT_ELECTRICAL_SWITCH_WHY).or_default() += 1;
             c.fates.push((h.0, MarkFate::not_object(NOT_ELECTRICAL_SWITCH_WHY)));
@@ -1520,7 +1514,7 @@ pub(super) fn census_tag(
         // that isn't electrical, label the line, even where a legend lists them as
         // its line type (Q6894).
         TagVerdict::Device(t)
-            if !electrical(&sheet)
+            if !electrical(sheet)
                 && !fire_alarm_sheet
                 && pipe_line_label(&t, legend.rows.get(&t).or_else(|| shared_rows.get(&t).map(|(_, r)| r)), plumbing) =>
         {
@@ -1529,7 +1523,7 @@ pub(super) fn census_tag(
         }
         // A sheet of no level (uncertain, not answered) or on the site datum is a
         // reference sheet: nothing on it is a model element.
-        TagVerdict::Device(t) if !building_at(&sheet, [at.x, at.y]) => {
+        TagVerdict::Device(t) if !building_at(sheet, [at.x, at.y]) => {
             *c.not_device.entry("on a sheet of no building level").or_default() += 1;
             let k = kind_of_tag(&t);
             let k = if k.is_empty() { super::readers::device_kind(&t).to_string() } else { k };
@@ -1540,7 +1534,7 @@ pub(super) fn census_tag(
         // that off the bubble onto the linework beside it).
         TagVerdict::Device(t)
             if bubbles_here
-                .get_or_insert_with(|| super::grids::grid_bubbles(d, objects.get(g).map_or(&[][..], Vec::as_slice), k_in, electrical(&sheet)))
+                .get_or_insert_with(|| super::grids::grid_bubbles(d, objects.get(g).map_or(&[][..], Vec::as_slice), k_in, electrical(sheet)))
                 .iter()
                 .any(|(o, r, label)| {
                     let printed = [Some(*at), tag_at.map(|(p, _)| p), symbol_insert(d, *h)];
@@ -1577,7 +1571,7 @@ pub(super) fn census_device<'b>(
     c: &mut DeviceCensus,
     g: usize,
     syms: &[CensusSymbol],
-    tag: &String,
+    tag: &str,
     at: &cadaddy_geom::Vec2,
     h: &cadaddy_doc::Handle,
     tag_at: &Option<(cadaddy_geom::Vec2, f64)>,
@@ -1595,7 +1589,7 @@ pub(super) fn census_device<'b>(
         at: [at.x, at.y],
         sheet: sheet.clone(),
         level: job.level_at([at.x, at.y]).map_or_else(String::new, |r| r.level.clone()),
-        circuit: super::readers::circuit_of(sheet_texts, &circuits, tag, *tag_at, *at),
+        circuit: super::readers::circuit_of(sheet_texts, circuits, tag, *tag_at, *at),
         handle: h.hex(),
         kind: kind_of_tag(&t),
         ..super::readers::ReadDevice::default()
@@ -1605,11 +1599,11 @@ pub(super) fn census_device<'b>(
     // The set's own luminaire schedule speaks before the marks every set uses:
     // on its electrical plans a mark it lists (`S`, a strip light type) is
     // that luminaire, not the switch the mark usually is.
-    let scheduled = electrical(&sheet) && own.or(other).is_some_and(|(_, r)| super::lightsched::is_luminaire_title(&r.table, true));
+    let scheduled = electrical(sheet) && own.or(other).is_some_and(|(_, r)| super::lightsched::is_luminaire_title(&r.table, true));
     // On a low-voltage sheet its legend's row says what a mark is, before what
     // the mark usually is on an electrical plan (`PS` a door power supply
     // there, not an occupancy sensor's power pack).
-    let lv_row = super::doc_objects::trade_of_discipline(&trade_of(&sheet)) == "low voltage"
+    let lv_row = super::doc_objects::trade_of_discipline(&trade_of(sheet)) == "low voltage"
         && own.or(other).is_some_and(|(_, r)| row_kind(r, plumbing).is_some());
     if let Some(k) = note.filter(|_| dv.kind.is_empty())
         && let Some((kind, ifc)) = k.kind
@@ -1656,7 +1650,7 @@ pub(super) fn census_device<'b>(
     // where an electrical sheet lists its mark, and there the electrical
     // plan's own copy, where one draws it on this level, is the connection.
     if dv.kind == "equipment connection"
-        && !electrical(&sheet)
+        && !electrical(sheet)
         && dv.equipment.is_empty()
         && let Some((row_sheet, r)) = own.or(other).filter(|(_, r)| unpowered_equipment_row(r))
     {
@@ -1679,15 +1673,15 @@ pub(super) fn census_device<'b>(
     // casework or millwork, which the plan draws only as its box. Built as
     // that luminaire there, on that circuit (Q6354).
     let junction = super::readers::device_kind(&t).contains("junction") || dv.kind.contains("junction");
-    if junction && electrical(&sheet) && kind.is_empty() {
+    if junction && electrical(sheet) && kind.is_empty() {
         let others: Vec<cadaddy_geom::Vec2> = syms.iter().filter(|(_, _, oh, _)| oh != h).map(|(_, o, _, _)| *o).collect();
         let label_h = tag_at.map_or(DEFAULT_MARK_HEIGHT, |(_, lh)| lh);
-        if let Some((m, label)) = junction_luminaire(*at, label_h, sheet_texts, &luminaire_mark, &sheet_numbers, &others) {
+        if let Some((m, label)) = junction_luminaire(*at, label_h, sheet_texts, &luminaire_mark, sheet_numbers, &others) {
             let (lum, source) = luminaire_of(&m);
             if let Some(l) = label {
                 dv.circuit = l;
             }
-            dv.connection = junction_connection(&sheet, &t, &m, &dv.circuit);
+            dv.connection = junction_connection(sheet, &t, &m, &dv.circuit);
             dv.tag = m;
             dv.kind = lum;
             dv.kind_source = source;
@@ -1781,7 +1775,7 @@ pub(super) fn census_adopted_marks(
 ) {
     let SheetCensus { sheet, kind, legend, page_texts, circuits, .. } = *sx;
     let Census { job, d, every_row, building_at, luminaire_mark, luminaire_of, electrical, .. } = *cx;
-    if electrical(&sheet) && kind.is_empty() {
+    if electrical(sheet) && kind.is_empty() {
         // Which list a mark is a row of: the submittals', else its schedule or legend table.
         let submitted = |m: &str| {
             job.luminaire_types.iter().chain(&job.wall_luminaire_types).any(|l| cadaddy_walk3d::marks::bare_mark(l).eq_ignore_ascii_case(m))
@@ -1817,7 +1811,7 @@ pub(super) fn census_adopted_marks(
             if let Some((p, lh)) = sized
                 && !bare.is_empty()
                 && !legend.covers(*at)
-                && (luminaire || (unlisted_here.contains(&h.0) && building_at(&sheet, [at.x, at.y])))
+                && (luminaire || (unlisted_here.contains(&h.0) && building_at(sheet, [at.x, at.y])))
             {
                 cands.push(InnerLabelSymbol { handle: *h, label: bare.clone(), label_at: p, label_h: lh, extent });
             }
@@ -1877,7 +1871,7 @@ pub(super) fn census_adopted_marks(
                         at: [at.x, at.y],
                         sheet: sheet.clone(),
                         level: job.level_at([at.x, at.y]).map_or_else(String::new, |r| r.level.clone()),
-                        circuit: super::readers::circuit_of(page_texts, &circuits, &cand.label, tag_at, at),
+                        circuit: super::readers::circuit_of(page_texts, circuits, &cand.label, tag_at, at),
                         handle: hex.clone(),
                         kind: lum.clone(),
                         kind_source: source.clone(),
@@ -1943,7 +1937,7 @@ pub(super) fn census_lone_marks<'b>(
     c: &mut DeviceCensus,
     g: usize,
     syms: &[CensusSymbol],
-    adopted_marks: &mut Vec<cadaddy_geom::Vec2>,
+    adopted_marks: &mut [cadaddy_geom::Vec2],
     bubbles_here: &mut Option<Vec<(cadaddy_geom::Vec2, f64, String)>>,
     unlocated: &mut Vec<super::readers::ReadDevice>,
     leaders_of: &dyn Fn(f64) -> &'b super::labelspot::Leaders,
@@ -1955,7 +1949,7 @@ pub(super) fn census_lone_marks<'b>(
     // list) printed alone with a circuit label just under it (`H` over `G-1,a`), no device
     // read beside it: a luminaire there on that circuit. The mark as the schedule prints it:
     // a lower-case letter is a switch leg (`d` of `Q-11 d,e`), never a fixture type.
-    if electrical(&sheet) && kind.is_empty() {
+    if electrical(sheet) && kind.is_empty() {
         let luminaire = |v: &str| luminaire_mark(v);
         let sheet_texts: &[TextItem] = texts.get(g).map_or(&[][..], Vec::as_slice);
         // The labels the read symbols carry as their tags: each is its own device's (one label
@@ -1971,12 +1965,12 @@ pub(super) fn census_lone_marks<'b>(
         let mut lone: Vec<super::readers::ReadDevice> = Vec::new();
         // Mark-shaped lettering printed on the plan that no loaded legend lists: a fixture
         // schedule on a sheet not loaded may list it (the devices stage reads those then).
-        for t in sheet_texts.iter().filter(|t| !legend.covers(t.at) && !off_views(&sheet, t.at) && type_mark_shaped(&t.value) && !luminaire(&t.value))
+        for t in sheet_texts.iter().filter(|t| !legend.covers(t.at) && !off_views(sheet, t.at) && type_mark_shaped(&t.value) && !luminaire(&t.value))
         {
             let v = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
             // A mark lettered like a circuit (`LA-1`, `EX-1`, `OC-32`) is still a mark when a
             // circuit label sits just under it (`LA-1` over `P1-6`): the schedule then decides.
-            if sheet_numbers.contains(&v) || (circuit_text(&v, &sheet_numbers) && !over_circuit_label(t, sheet_texts, &sheet_numbers)) {
+            if sheet_numbers.contains(&v) || (circuit_text(&v, sheet_numbers) && !over_circuit_label(t, sheet_texts, sheet_numbers)) {
                 continue;
             }
             if c.unread_marks.len() < MAX_UNREAD_MARKS || c.unread_marks.contains_key(&v) {
@@ -2001,7 +1995,7 @@ pub(super) fn census_lone_marks<'b>(
                 out
             })
         };
-        for t in sheet_texts.iter().filter(|t| luminaire(&t.value) && !legend.covers(t.at) && !off_views(&sheet, t.at)) {
+        for t in sheet_texts.iter().filter(|t| luminaire(&t.value) && !legend.covers(t.at) && !off_views(sheet, t.at)) {
             census_lone_luminaire(cx, sx, c, g, t, sheet_texts, &taken_labels, &mut lone, bubbles_here, unlocated, leaders_of, &outlines, &pieces);
         }
         for dv in lone.into_iter().take(MAX_LONE_MARKS) {
@@ -2046,7 +2040,7 @@ pub(super) fn census_lone_luminaire<'b, 'l>(
     let label = sheet_texts
         .iter()
         .filter(|o| {
-            circuit_text(&o.value, &sheet_numbers)
+            circuit_text(&o.value, sheet_numbers)
                 && o.at.y < t.at.y
                 && o.at.dist(t.at) <= reach
                 && t.height <= LONE_MARK_SIZE * o.height
@@ -2157,7 +2151,7 @@ pub(super) fn census_lone_luminaire<'b, 'l>(
         .iter()
         .filter(|x| junction_lettering(&x.value) && x.at.dist(spot) <= reach && !legend.covers(x.at))
         .min_by(|a, b| a.at.dist(spot).total_cmp(&b.at.dist(spot)));
-    let connection = jbox.map(|x| junction_connection(&sheet, x.value.trim(), &tag, &circuit)).unwrap_or_default();
+    let connection = jbox.map(|x| junction_connection(sheet, x.value.trim(), &tag, &circuit)).unwrap_or_default();
     // Where the symbol is drawn: the box, when lettered; else where a leader from the
     // mark or its label ends (Q6337); else between them, where a symbol so lettered is
     // drawn.
@@ -2173,7 +2167,7 @@ pub(super) fn census_lone_luminaire<'b, 'l>(
         ),
         None => match super::labelspot::locate(label, &[t], Some(leaders_of(label.height)), &[], 0.0) {
             (p, super::labelspot::Spot::Leader) => {
-                (p, super::labelspot::Spot::Leader.basis(&format!("{} {}", t.value.trim(), label.value.trim()), &sheet))
+                (p, super::labelspot::Spot::Leader.basis(&format!("{} {}", t.value.trim(), label.value.trim()), sheet))
             }
             _ => (
                 spot,
@@ -2215,7 +2209,7 @@ pub(super) fn census_symbol_lettering<'b>(
     // Switches, by the designation printed by the switch symbol on an electrical sheet
     // (`D,b` a dimmer on leg b, `3,a` a 3-way on leg a, a lone `c`): the switch and the leg
     // of fixtures it controls. A lone leg letter by an occupancy sensor is the sensor's leg.
-    if electrical(&sheet) && kind.is_empty() {
+    if electrical(sheet) && kind.is_empty() {
         let page: Vec<&TextItem> = texts.get(g).into_iter().flatten().collect();
         // The sheet's short strokes, for switch symbols drawn as loose linework (Q6602), read
         // once; and where a device stands already (no second one takes its symbol).
@@ -2232,7 +2226,7 @@ pub(super) fn census_symbol_lettering<'b>(
             let text_handle = text_handles.get(g).and_then(|v| v.get(i)).copied().unwrap_or(0);
             // A fixture's tag (`X-1 K7,b`: its circuit, its type the documents list, its
             // switch leg) is no switch's designation (Q6719).
-            if super::unitmarks::fixture_tag(t, &page, luminaire_mark, &sheet_numbers) {
+            if super::unitmarks::fixture_tag(t, &page, luminaire_mark, sheet_numbers) {
                 if text_handle != 0 {
                     c.fates
                         .push((text_handle, MarkFate::not_object("a fixture's tag (its circuit, type and switch leg), not a switch's designation")));
@@ -2240,7 +2234,7 @@ pub(super) fn census_symbol_lettering<'b>(
                 continue;
             }
             let level = job.level_at([t.at.x, t.at.y]);
-            if legend.covers(t.at) || off_views(&sheet, t.at) || level.is_some_and(|r| !super::printmep::building_level(&r.level)) {
+            if legend.covers(t.at) || off_views(sheet, t.at) || level.is_some_and(|r| !super::printmep::building_level(&r.level)) {
                 continue;
             }
             let reach = SENSOR_LEG_H * t.height;
@@ -2286,7 +2280,7 @@ pub(super) fn census_symbol_lettering<'b>(
                 kind,
                 kind_source,
                 label_at: Some([t.at.x, t.at.y]),
-                spot: spot.basis(&t.value, &sheet),
+                spot: spot.basis(&t.value, sheet),
                 ..super::readers::ReadDevice::default()
             });
             *c.by_type.entry(tag).or_default() += 1;

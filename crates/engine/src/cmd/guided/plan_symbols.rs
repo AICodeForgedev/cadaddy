@@ -796,13 +796,13 @@ pub(super) fn plan_symbols_sheet(
         tags: symbol_lettering(sub.model.iter().map(|e| &**e)),
     };
     let lettering_h = scene.units.lettering_h.unwrap_or(DEFAULT_MARK_HEIGHT);
-    let mut found = super::symtable::search(&table, &scene);
+    let mut found = super::symtable::search(table, &scene);
     if !extra.is_empty() {
         let (main_area, main_exclude) = (scene.area, std::mem::replace(&mut scene.exclude, extra_exclude));
         let inside = |r: &[f64; 4], p: cadaddy_geom::Vec2| p.x >= r[0] && p.x <= r[2] && p.y >= r[1] && p.y <= r[3];
         for r in &extra {
             scene.area = *r;
-            let more = super::symtable::search(&table, &scene);
+            let more = super::symtable::search(table, &scene);
             out.uncued += more.uncued;
             found.hits.extend(more.hits.into_iter().filter(|h| !inside(&main_area, h.at)));
         }
@@ -814,18 +814,18 @@ pub(super) fn plan_symbols_sheet(
     counts[0] += found.hits.len();
     // The luminaire schedule's marks printed with the shared library's copies (a low-voltage
     // plan draws low-voltage devices: a letter by its outlet is the outlet's).
-    let marked = if low_voltage_plan { BTreeMap::new() } else { library_copy_marks(d, &found.hits, &table.entries, &scene.texts, &sub, &scheduled) };
+    let marked = if low_voltage_plan { BTreeMap::new() } else { library_copy_marks(d, &found.hits, &table.entries, &scene.texts, &sub, scheduled) };
     // The sheet's circuit labels (Q6884): a text that is one, a panel's name over its number
     // (checked by the set's panel schedules); each one a leader from it ends on a copy (or on a
     // device read already) is that one's, whatever is nearer; the others each the nearest
     // device's within its reach, one label to one device.
-    let circuit_of = |v: &str| circuit_text(v, &sheet_numbers);
-    let mut labels = super::circuit_labels::sheet_labels(&scene.texts, circuit_of, &sheet_numbers, &super::circuit_labels::PanelRows::default());
+    let circuit_of = |v: &str| circuit_text(v, sheet_numbers);
+    let mut labels = super::circuit_labels::sheet_labels(&scene.texts, circuit_of, sheet_numbers, &super::circuit_labels::PanelRows::default());
     if labels.iter().any(|l| l.stacked) {
         let rows =
             panel_rows.get_or_insert_with(|| super::circuit_labels::PanelRows::of(&with_answered_panels(job, panel_schedules(&panel_pages(d, job)))));
         if !rows.is_empty() {
-            labels = super::circuit_labels::sheet_labels(&scene.texts, circuit_of, &sheet_numbers, rows);
+            labels = super::circuit_labels::sheet_labels(&scene.texts, circuit_of, sheet_numbers, rows);
         }
     }
     let read_on_sheet: Vec<&ReadMark> = read_marks.get(&key).into_iter().flatten().collect();

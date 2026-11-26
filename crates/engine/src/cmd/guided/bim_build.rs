@@ -513,7 +513,7 @@ pub(super) fn step_model_built(
     if !circuits.is_empty()
         && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
     {
-        super::printcond::store_circuits(&mut sp, &circuits);
+        super::printcond::store_circuits(&mut sp, circuits);
         s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     }
     // The mounting heights the notes of the sheets it didn't import list (a legend sheet's
@@ -582,17 +582,17 @@ pub(super) fn step_model_built(
     // the model ends with (= bim.tree), the build's would be a second, earlier set.
     // The specification's wiring methods by area, minimum raceway and circuits per homerun: what
     // the build routes the circuits by (Q6152).
-    route_methods_step(s, job, &scope_docs);
+    route_methods_step(s, job, scope_docs);
     // The specifications' insulation schedules and hanger tables (Q6868): what the build lays
     // on every pipe and duct.
     crate::cmd::pipeaccess::job_step(s, &job_specs(job));
     // The documents' low-voltage pathways (Q6203): what the build routes each outlet's by.
-    lv_pathways_step(s, job, &scope_docs);
+    lv_pathways_step(s, job, scope_docs);
     documents_before_model(s, job, drain_slope)?;
     *result = s.execute("model.build", &json!({"budget_s": budget_s, "echo": false}))?;
     result["scheduled_specialties"] = scheduled_specialties;
     result["unit_codes"] = unit_codes;
-    few_openings_findings(job, &result);
+    few_openings_findings(job, result);
     result["scope"] = scope_summary;
     // Foreign pipe and duct out of electrical gear's dedicated space (NEC 110.26(E)(1)): what the
     // plans run through it the build offset past the gear's side as the field installs it, the
@@ -629,7 +629,7 @@ pub(super) fn spec_before_model(
     // pieces a few feet out pulled the corner, and the storey, 4-7 ft). A level given a base
     // keeps it.
     if let Some(sh) = shells.as_ref() {
-        stack_storeys(s, job, sh, &loop_corners)?;
+        stack_storeys(s, job, sh, loop_corners)?;
     }
     // Each fuel-burning appliance's vent and combustion-air intake (Q6813): what the plans draw
     // joined to it and ended at its termination, what they don't built as the field runs it
@@ -899,7 +899,7 @@ pub(super) fn step_circuits_and_model_rooms(
         ..
     } = cx;
     // Door hardware, furniture and casework: read and built, or why none (Q6835).
-    let furnishings = furnishings_summary(&result);
+    let furnishings = furnishings_summary(result);
     progress_line(&furnishings_line(&furnishings));
     result["furnishings"] = furnishings;
     result["left_out"] = json!(left_out);
@@ -919,7 +919,7 @@ pub(super) fn step_circuits_and_model_rooms(
     }
     result["typical_plan_diffs"] = json!(plan_diffs.iter().take(MAX_PLAN_DIFFS).collect::<Vec<_>>());
     if !unit_panels.is_null() {
-        unit_panel_findings(job, &unit_panels);
+        unit_panel_findings(job, unit_panels);
         result["unit_panels"] = std::mem::take(unit_panels);
     }
     if let Some(db) = result.get("deviceBuild") {
@@ -1002,7 +1002,7 @@ pub(super) fn step_circuits_and_model_rooms(
     if !circuits.is_empty()
         && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
     {
-        super::printcond::store_circuits(&mut sp, &circuits);
+        super::printcond::store_circuits(&mut sp, circuits);
         s.doc_mut()?.building_spec = Some(sp.to_json()).into();
         result["circuits"] = json!(circuits.len());
     }
@@ -1235,7 +1235,7 @@ pub(super) fn step_electrical_gear(
     let t = web_time::Instant::now();
     // Q6763: a plan keynote by a unit's tag that says its disconnect comes with it (`CONNECT TO
     // FACTORY MOUNTED DISCONNECT`) onto the unit's record: no field disconnect is added for it.
-    match equipment_keynotes(s, job, &pages) {
+    match equipment_keynotes(s, job, pages) {
         Ok(n) if n > 0 => {
             progress_line(&format!("  equipment keynotes saying the unit brings its own disconnect: {n}"));
             result["equipment_integral_disconnects"] = json!(n);
@@ -1243,7 +1243,7 @@ pub(super) fn step_electrical_gear(
         Ok(_) => {}
         Err(e) => result["equipment_keynotes_error"] = json!(e.to_string()),
     }
-    if let Err(e) = gear_step(s, job, &pages, placer.as_deref(), result) {
+    if let Err(e) = gear_step(s, job, pages, placer.as_deref(), result) {
         result["gear_error"] = json!(e.to_string());
     }
     bim_step(s, job, "electrical gear", t);
@@ -1284,7 +1284,7 @@ pub(super) fn step_fire_alarm_panels(s: &mut Session, job: &mut GuidedJob, cx: &
     let BuildCtx { scope_docs, result, .. } = cx;
     // The fire alarm panels where the documents put them (proposed, in their rooms).
     let t = web_time::Instant::now();
-    fa_panels_step(s, job, &scope_docs, result);
+    fa_panels_step(s, job, scope_docs, result);
     bim_step(s, job, "fire alarm panels", t);
     Ok(())
 }
@@ -1298,7 +1298,7 @@ pub(super) fn step_keynotes(
     let BuildCtx { result, .. } = cx;
     // What the electrical keynotes ask built (a BDA system's boxes and conduit).
     let t = web_time::Instant::now();
-    if let Err(e) = keynote_step(s, job, &pages, result) {
+    if let Err(e) = keynote_step(s, job, pages, result) {
         result["keynotes_error"] = json!(e.to_string());
     }
     bim_step(s, job, "keynotes", t);
@@ -1310,7 +1310,7 @@ pub(super) fn step_dampers(s: &mut Session, job: &mut GuidedJob, cx: &mut BuildC
     // The dampers the mechanical plans tag, in their ducts, with their power and fire alarm
     // modules (Q6182).
     let t = web_time::Instant::now();
-    if let Err(e) = dampers_step(s, job, &pages, placer.as_deref(), result) {
+    if let Err(e) = dampers_step(s, job, pages, placer.as_deref(), result) {
         result["dampers_error"] = json!(e.to_string());
     }
     bim_step(s, job, "dampers", t);
@@ -1324,7 +1324,7 @@ pub(super) fn step_fire_alarm_outputs(
     pages: &Kept<Vec<(String, cadaddy_doc::Drawing)>>,
 ) -> Result<()> {
     let BuildCtx { placer, result, .. } = cx;
-    site_then_documented_objects(s, job, &pages, placer.as_deref(), result);
+    site_then_documented_objects(s, job, pages, placer.as_deref(), result);
     // What the fire alarm's sequence calls for, completed where the drawings show no relay (Q6647).
     let t = web_time::Instant::now();
     if let Err(e) = fa_outputs_step(s, result) {
@@ -1338,7 +1338,7 @@ pub(super) fn step_sprinkler_switches(s: &mut Session, job: &mut GuidedJob, cx: 
     let BuildCtx { fa_shop_inputs, result, .. } = cx;
     // The sprinkler valves' tamper and waterflow switches, each on its fire alarm input (Q6811).
     let t = web_time::Instant::now();
-    if let Err(e) = fa_supervisory_step(s, job, &fa_shop_inputs, result) {
+    if let Err(e) = fa_supervisory_step(s, job, fa_shop_inputs, result) {
         result["fa_supervisory_error"] = json!(e.to_string());
     }
     bim_step(s, job, "sprinkler supervisory switches", t);
@@ -1381,7 +1381,7 @@ pub(super) fn step_underground(
     let BuildCtx { result, .. } = cx;
     // Buried work the set issues no plan for: its underground sheets generated.
     let t = web_time::Instant::now();
-    if let Err(e) = underground_step(s, job, &pages, result) {
+    if let Err(e) = underground_step(s, job, pages, result) {
         result["underground_error"] = json!(e.to_string());
     }
     bim_step(s, job, "underground", t);
@@ -1469,11 +1469,11 @@ pub(super) fn step_properties_filled(s: &mut Session, job: &mut GuidedJob, cx: &
                         s.doc_mut()?,
                         &tags,
                         &format!("plumbing fixture schedule {basis}"),
-                        &schedule_sheet,
+                        schedule_sheet,
                     );
                     progress_line(&format!("  plumbing fixtures typed by the schedule read off a picture, marked so: {n}"));
                 }
-                fixtureless_finding(job, &c, &fixtures_read);
+                fixtureless_finding(job, &c, fixtures_read);
                 result["plumbing"] = c;
             }
             // The toilet accessories again, now every room is built (the rooms built from the
@@ -1491,7 +1491,7 @@ pub(super) fn step_properties_filled(s: &mut Session, job: &mut GuidedJob, cx: &
             match s.execute("bim.atoms.build", &json!({"trades": ["openings"]})) {
                 Ok(r) => {
                     result["tradeChecks"]["doorHardware"] = r["checks"]["doorHardware"].clone();
-                    let furnishings = furnishings_summary(&result);
+                    let furnishings = furnishings_summary(result);
                     progress_line(&format!("  laid again with the doors' numbers and schedule rows:{}", furnishings_line(&furnishings)));
                     result["furnishings"] = furnishings;
                 }
@@ -1601,7 +1601,7 @@ pub(super) fn step_room_wide_keynotes(
     // The keynotes over a kind of device in some rooms (`ALL … RECEPTACLES SHALL BE …`), onto
     // every such device there, before the code rules read what the documents say of them.
     let t = web_time::Instant::now();
-    if let Err(e) = scoped_keynotes_step(s, &pages, result) {
+    if let Err(e) = scoped_keynotes_step(s, pages, result) {
         result["keynote_scopes_error"] = json!(e.to_string());
     }
     bim_step(s, job, "room-wide keynotes", t);
@@ -1724,7 +1724,7 @@ pub(super) fn step_lighting(
     // The light fixture schedule on each luminaire, and the lighting documents checked against
     // each other (plans, schedule, submittal).
     let t = web_time::Instant::now();
-    if let Err(e) = lighting_step(s, job, &pages, result) {
+    if let Err(e) = lighting_step(s, job, pages, result) {
         result["lighting_error"] = json!(e.to_string());
     }
     bim_step(s, job, "lighting", t);
