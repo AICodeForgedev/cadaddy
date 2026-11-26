@@ -180,7 +180,7 @@ impl Settled {
             "disagree": self.disagree.iter().take(MAX_LISTED).map(|(r, a, af, b, bf)| json!({key::ROOM: r, "taken": a, "taken_ft": r2(*af), "passed_over": b, "passed_over_ft": r2(*bf)})).collect::<Vec<_>>(),
             "disagree_total": self.disagree.len(),
             "unset": self.unset,
-            "rejected": self.rejected.iter().take(MAX_LISTED).map(|(l, r, ft, kept)| json!({"level": l, "room": r, "derived_ft": r2(*ft), "left_at_ft": r2(*kept)})).collect::<Vec<_>>(),
+            "rejected": self.rejected.iter().take(MAX_LISTED).map(|(l, r, ft, kept)| json!({key::LEVEL: l, key::ROOM: r, "derived_ft": r2(*ft), "left_at_ft": r2(*kept)})).collect::<Vec<_>>(),
             "rejected_total": self.rejected.len(),
         })
     }
