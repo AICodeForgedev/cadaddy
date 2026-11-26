@@ -58,10 +58,10 @@ use super::{
 #[cfg(test)]
 use super::agentready;
 
-pub(crate) use self::bim_build::*;
+use self::bim_build::*;
 pub(crate) use self::bim_build_checks::*;
-pub(crate) use self::bim_build_devices::*;
-pub(crate) use self::bim_build_spec::*;
+use self::bim_build_devices::*;
+use self::bim_build_spec::*;
 pub use self::devices_marks::*;
 pub(crate) use self::keynote_steps::keynote_marker_shapes;
 use self::keynote_steps::*;
