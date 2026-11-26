@@ -318,7 +318,7 @@ pub(super) fn step_devices_placed(s: &mut Session, job: &mut GuidedJob, cx: &mut
     // The plumbing fixtures the plumbing plans tag (named by the set's fixture schedule) go in
     // with the devices: placed by their sheets the same way. The schedule may be on any trade's
     // sheet. What was found, for the finding when piped floors get no fixtures.
-    let (found_schedule, schedule_pages, listed_now) = super::plumbing_runs::find_plumbing_schedule_added(s.doc()?, job);
+    let (found_schedule, schedule_pages, listed_now) = super::plumbing_fixtures::find_plumbing_schedule_added(s.doc()?, job);
     *listed = listed_now;
     if let Some((_, _, sheet)) = &found_schedule
         && !listed.is_empty()

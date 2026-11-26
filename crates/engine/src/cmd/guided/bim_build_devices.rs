@@ -121,7 +121,7 @@ pub(super) fn plumbing_fixtures_from_schedule(
     schedule_read: bool,
     sheet_views: &SheetViews,
     fixture_tag: &Option<super::fixturetags::LegendTag>,
-    prefix_rows: &super::plumbing_runs::TagPrefixRows,
+    prefix_rows: &super::plumbing_fixtures::TagPrefixRows,
     schedule_pages: usize,
 ) -> Result<()> {
     if let Some(sch) = &schedule {
@@ -213,7 +213,7 @@ pub(super) fn devices_onto_plans(
     tags_by_mark: &BTreeMap<String, usize>,
     rough_in: &[cadaddy_mepfix::fixture_schedule::ConnectionRow],
     fixture_tag: &Option<super::fixturetags::LegendTag>,
-    prefix_rows: &super::plumbing_runs::TagPrefixRows,
+    prefix_rows: &super::plumbing_fixtures::TagPrefixRows,
     devices_clock: web_time::Instant,
 ) -> Result<()> {
     let BuildCtx {
@@ -934,7 +934,7 @@ pub(super) fn devices_placement_result(
     placed: &mut Option<Value>,
     panel_top: &mut Option<(f64, String)>,
     schedule: &Option<cadaddy_mepfix::fixture_schedule::FixtureSchedule>,
-    prefix_rows: &super::plumbing_runs::TagPrefixRows,
+    prefix_rows: &super::plumbing_fixtures::TagPrefixRows,
     fixture_fits: &mut Vec<super::fixturefit::Fit>,
     sleeping: &[(String, Vec<cadaddy_geom::Vec2>)],
 ) -> Result<()> {
