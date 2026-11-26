@@ -2346,7 +2346,13 @@ pub(super) fn plumbing_fixtures_in(
 }
 
 /// The fixture tags a plumbing plan letters after its last mark's column, kept where they lie by a drawn fixture (a step of [`plumbing_fixtures_in`]).
-fn fixture_tags_after_last_mark(last_mark: Option<u32>, found: &mut Vec<(String, [f64; 2], f64, String, cadaddy_doc::Handle)>, job: &GuidedJob, d: &cadaddy_doc::Drawing, left: &mut Vec<(String, String)>) {
+fn fixture_tags_after_last_mark(
+    last_mark: Option<u32>,
+    found: &mut Vec<(String, [f64; 2], f64, String, cadaddy_doc::Handle)>,
+    job: &GuidedJob,
+    d: &cadaddy_doc::Drawing,
+    left: &mut Vec<(String, String)>,
+) {
     if let Some(last) = last_mark {
         let marks_on: BTreeMap<String, Vec<f64>> =
             found.iter().filter(|f| cadaddy_mepfix::fixture_schedule::is_numbered_tag(&f.0)).fold(BTreeMap::new(), |mut m, f| {

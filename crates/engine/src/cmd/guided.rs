@@ -1802,6 +1802,46 @@ fn cmd_start_inner(s: &mut Session, p: &Value) -> Result<Value> {
     let refresh = parse_refresh(p)?;
     // A checkpoint whose drawing another build read: the job starts again from the prints.
     let mut started_over: Option<Value> = None;
+    if let Some(status) = resume_job(any, &mut job, pdfs, refresh, s, &mut started_over)? {
+        return Ok(status);
+    }
+    let units_note = prints_units(s)?;
+    if let Some(n) = &units_note {
+        s.echo(format!("job: {n}"));
+    }
+    job.audit("job_start", "pipeline", None, None, Some(json!({"pdfs": pdfs, "goal": goal_str, "auto": job.auto, "units_note": units_note})));
+    // The project the prints belong to: asked for its latest documents before they are read.
+    super::docsource::attach(s, &mut job);
+
+    // Run the pipeline until it pauses or finishes.
+    advance_pipeline(s, &mut job)?;
+    save_job(s, &job)?;
+
+    let stats = model_stats_from_session(s);
+    let mut status = job_status_value(&job, stats.as_ref());
+    add_inconsistencies(s, &job, &mut status);
+    if let Some(n) = units_note {
+        status["units_note"] = json!(n);
+    }
+    if let Some(r) = started_over {
+        status["resumed"] = json!(false);
+        if let Some(n) = r.get("why").and_then(Value::as_str) {
+            status["resume_note"] = json!(format!("the checkpoint {n}: the job started again from the prints, keeping its answers"));
+        }
+        status["refreshed"] = r;
+    }
+    Ok(status)
+}
+
+/// Resume a job from its checkpoint when asked to: the stages it holds kept, the refreshed ones run again, and its status said (a step of [`cmd_start_inner`]).
+fn resume_job(
+    any: Option<bool>,
+    job: &mut GuidedJob,
+    pdfs: &str,
+    refresh: Refresh,
+    s: &mut Session,
+    started_over: &mut Option<Value>,
+) -> Result<Option<Value>> {
     if let Some(any) = any
         && let Some(path) = job.checkpoint.clone()
         && let Some(mut saved) = read_checkpoint(&path, &job.goal)
@@ -1851,7 +1891,7 @@ fn cmd_start_inner(s: &mut Session, p: &Value) -> Result<Value> {
             // Its drawing is that build's reading of the plans too: this build reads the prints
             // again, as a whole job does, and the answers carry over.
             let why = why(from);
-            carry_into(&mut job, &saved);
+            carry_into(job, &saved);
             let line = format!(
                 "job: the checkpoint {path} {why}: the job starts again from the prints, keeping its answers (writing over the checkpoint){}",
                 note.as_deref().map_or_else(String::new, |n| format!("; {n}"))
@@ -1860,7 +1900,7 @@ fn cmd_start_inner(s: &mut Session, p: &Value) -> Result<Value> {
             report_progress(s, data, &line);
             s.echo(line);
             job.audit("job_refreshed", "pipeline", None, Some(from), Some(json!({"checkpoint": path, "other_build": labels(&other), "why": why})));
-            started_over = Some(json!({"from": from.label(), "other_build": labels(&other), "started_over": true, "why": why, "prints_note": note}));
+            *started_over = Some(json!({"from": from.label(), "other_build": labels(&other), "started_over": true, "why": why, "prints_note": note}));
         } else {
             let (d, seed) = checkpoint_drawing(&path)?;
             *s.doc_mut()? = d;
@@ -1970,35 +2010,10 @@ fn cmd_start_inner(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(r) = refreshed {
                 status["refreshed"] = r;
             }
-            return Ok(status);
+            return Ok(Some(status));
         }
     }
-    let units_note = prints_units(s)?;
-    if let Some(n) = &units_note {
-        s.echo(format!("job: {n}"));
-    }
-    job.audit("job_start", "pipeline", None, None, Some(json!({"pdfs": pdfs, "goal": goal_str, "auto": job.auto, "units_note": units_note})));
-    // The project the prints belong to: asked for its latest documents before they are read.
-    super::docsource::attach(s, &mut job);
-
-    // Run the pipeline until it pauses or finishes.
-    advance_pipeline(s, &mut job)?;
-    save_job(s, &job)?;
-
-    let stats = model_stats_from_session(s);
-    let mut status = job_status_value(&job, stats.as_ref());
-    add_inconsistencies(s, &job, &mut status);
-    if let Some(n) = units_note {
-        status["units_note"] = json!(n);
-    }
-    if let Some(r) = started_over {
-        status["resumed"] = json!(false);
-        if let Some(n) = r.get("why").and_then(Value::as_str) {
-            status["resume_note"] = json!(format!("the checkpoint {n}: the job started again from the prints, keeping its answers"));
-        }
-        status["refreshed"] = r;
-    }
-    Ok(status)
+    Ok(None)
 }
 
 /// The job's drawing in the prints' units. The sheets are read in inches and every reader's
