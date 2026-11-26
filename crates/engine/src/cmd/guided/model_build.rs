@@ -3430,6 +3430,19 @@ fn devices_placed_by_registration<'d>(
         }
         progress_line(&format!("  feeder breaker labels on the plans (typical panels' feeders): {n} read, {} placed", feeder_marks.len()));
     }
+    let unplaced = devices_left_out(job, all_devices, &placeable, &unplaced_said, left_out);
+    Ok((out, upf_dev, schedules, unplaced))
+}
+
+/// The devices no registration places, each with why, told and left out (a step of
+/// [`devices_placed_by_registration`]).
+fn devices_left_out<'d>(
+    job: &mut GuidedJob,
+    all_devices: &'d [super::readers::ReadDevice],
+    placeable: &dyn Fn(&super::readers::ReadDevice) -> Option<cadaddy_mepfix::tagid::Sim>,
+    unplaced_said: &dyn Fn(&super::readers::ReadDevice) -> String,
+    left_out: &mut Vec<Value>,
+) -> Vec<&'d super::readers::ReadDevice> {
     let mut why: BTreeMap<String, usize> = BTreeMap::new();
     // By sheet on level and why (a sheet can have both: marks in a view no registration
     // places, and marks its registration puts off the plan).
@@ -3456,7 +3469,7 @@ fn devices_placed_by_registration<'d>(
     for (handle, kind, said) in &fates {
         fate(job, handle, MarkFate::left_out(kind, super::inventory::NOT_PLACEABLE, said));
     }
-    Ok((out, upf_dev, schedules, unplaced))
+    unplaced
 }
 
 /// The stamped and placed devices connected to the equipment they serve, the equipment marks and
@@ -3895,6 +3908,115 @@ fn step_model_built(
         progress_line(&format!("  typical units' finish codes not read: {e}"));
         json!({"error": e.to_string()})
     });
+    spec_before_model(s, job, placer, shells, loop_corners, circulation)?;
+    // The branch circuits (their runs went in with the MEP parts): one tag each, for the takeoff;
+    // not the typical-room views' (each room's own circuits are those). In the spec before the
+    // build, so each piece of a run knows its circuit, panel and conductors (Q6157).
+    *circuits = job.circuits.iter().filter(|c| !room_view_circuits.contains(&c.id)).cloned().collect();
+    if !circuits.is_empty()
+        && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
+    {
+        super::printcond::store_circuits(&mut sp, &circuits);
+        s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    }
+    // The mounting heights the notes of the sheets it didn't import list (a legend sheet's
+    // general notes, an accessibility sheet): the devices' heights after their own notes, the
+    // elevations, the enlarged plans and the legends (Q6158).
+    let t_notes = web_time::Instant::now();
+    let notes = mount_notes(job);
+    if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
+        let sheets: BTreeSet<&str> = notes.iter().map(|n| n.sheet.as_str()).collect();
+        progress_line(&format!(
+            "  mounting heights the sheets' notes list: {} on {} ({:.1} s)",
+            notes.len(),
+            if sheets.is_empty() { "no sheet".to_string() } else { sheets.into_iter().collect::<Vec<_>>().join(", ") },
+            t_notes.elapsed().as_secs_f64()
+        ));
+        sp.mount_notes = notes;
+        s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    }
+    // The trades' documents (Q6162): the submittals' and specification sections' facts every
+    // trade's pieces are laid out from (concrete mix, PT design, joists, trusses, hardware sets,
+    // accessories…). Read once: a resumed job keeps what it read. A job given no submittals
+    // still reads its specifications (Q6835: a project manual's door hardware sets).
+    let trade_specs = job_specs(job);
+    if (!job.submittals.is_empty() || !trade_specs.is_empty())
+        && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
+    {
+        let t_docs = web_time::Instant::now();
+        let line = match prev_trades.take() {
+            Some(prev) => {
+                sp.trades = prev;
+                "kept from the job's earlier read".to_string()
+            }
+            None => {
+                let mut paths = job.submittals.clone();
+                paths.extend(trade_specs);
+                super::tradeatoms::read_documents(s, &mut sp, &paths)
+            }
+        };
+        progress_line(&format!("  trade documents: {line} ({:.1} s)", t_docs.elapsed().as_secs_f64()));
+        s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    }
+    // The opening headers the structural sheets give (Q6741): the header schedule's column per
+    // stud wall and the typical opening details naming a header for a kind of room. Read every
+    // run (a resumed job's spec may predate the reader).
+    let structural_texts = header_documents_step(s, job)?;
+    // The shear walls (Q6790): the shear wall and anchor schedules, the wall sheathing note and the
+    // framing plans' shear wall and hold-down tags put onto their levels' plans.
+    shear_documents_step(s, job, placer.as_deref(), structural_texts)?;
+    // The layer values the legends and typical details state (Q6780): an R-value legend, the
+    // board behind a tub or shower, the blocking's mineral wool, the floor/ceiling rating. Read
+    // every run, before the build lays the trades' pieces out. The window details and approved
+    // window submittals too: each window's frame depth and plane (Q6828).
+    layer_documents_step(s, job)?;
+    // What a general note calls for at every exposed corner (Q6869: corner guards), before the
+    // build lays the specialties out.
+    corner_documents_step(s, job)?;
+    // Whose work each element is (Q6167): the notes, specifications and submittals read for who
+    // furnishes and installs what another trade may own, the fire alarm devices given their kinds
+    // by the legends. Before the build: its pieces leave out a box that isn't ours.
+    let t_scope = web_time::Instant::now();
+    let (scope_summary, scope_docs_read) = scope_step(s, job);
+    *scope_docs = scope_docs_read;
+    progress_line(&format!("  whose work: read in {:.1} s", t_scope.elapsed().as_secs_f64()));
+    let budget_s = super::bspec::BUILD_BUDGET_S;
+    // The job merges walls read off several sheets after the build: its own line says the counts
+    // the model ends with (= bim.tree), the build's would be a second, earlier set.
+    // The specification's wiring methods by area, minimum raceway and circuits per homerun: what
+    // the build routes the circuits by (Q6152).
+    route_methods_step(s, job, &scope_docs);
+    // The specifications' insulation schedules and hanger tables (Q6868): what the build lays
+    // on every pipe and duct.
+    crate::cmd::pipeaccess::job_step(s, &job_specs(job));
+    // The documents' low-voltage pathways (Q6203): what the build routes each outlet's by.
+    lv_pathways_step(s, job, &scope_docs);
+    documents_before_model(s, job, drain_slope)?;
+    *result = s.execute("model.build", &json!({"budget_s": budget_s, "echo": false}))?;
+    result["scheduled_specialties"] = scheduled_specialties;
+    result["unit_codes"] = unit_codes;
+    few_openings_findings(job, &result);
+    result["scope"] = scope_summary;
+    // Foreign pipe and duct out of electrical gear's dedicated space (NEC 110.26(E)(1)): what the
+    // plans run through it the build offset past the gear's side as the field installs it, the
+    // drawn route kept on the run beside the corrected one.
+    gear_space_finding(job, &result["gearSpace"], "");
+    window_tag_findings(job, &result["window_tags"]);
+    bim_step(s, job, "model built", t);
+    Ok(schedule_no_subs)
+}
+
+/// The spec completed before the model is built: circulation and shells, the storeys stacked, the
+/// plans' walls and the legend's wall types, the wall buildups and the walls' heights (a step of
+/// [`step_model_built`]).
+fn spec_before_model(
+    s: &mut Session,
+    job: &mut GuidedJob,
+    placer: &Option<SheetPlacer>,
+    shells: &Option<Vec<(String, Vec<[cadaddy_geom::Vec2; 2]>)>>,
+    loop_corners: &[(String, cadaddy_geom::Vec2)],
+    circulation: &mut Vec<cadaddy_walk3d::Circulation>,
+) -> Result<()> {
     // The circulation goes in the spec before the rooms are traced: they are traced in what it
     // leaves.
     if !circulation.is_empty()
@@ -4069,88 +4191,13 @@ fn step_model_built(
             s.doc_mut()?.building_spec = Some(sp.to_json()).into();
         }
     }
-    // The branch circuits (their runs went in with the MEP parts): one tag each, for the takeoff;
-    // not the typical-room views' (each room's own circuits are those). In the spec before the
-    // build, so each piece of a run knows its circuit, panel and conductors (Q6157).
-    *circuits = job.circuits.iter().filter(|c| !room_view_circuits.contains(&c.id)).cloned().collect();
-    if !circuits.is_empty()
-        && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
-    {
-        super::printcond::store_circuits(&mut sp, &circuits);
-        s.doc_mut()?.building_spec = Some(sp.to_json()).into();
-    }
-    // The mounting heights the notes of the sheets it didn't import list (a legend sheet's
-    // general notes, an accessibility sheet): the devices' heights after their own notes, the
-    // elevations, the enlarged plans and the legends (Q6158).
-    let t_notes = web_time::Instant::now();
-    let notes = mount_notes(job);
-    if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
-        let sheets: BTreeSet<&str> = notes.iter().map(|n| n.sheet.as_str()).collect();
-        progress_line(&format!(
-            "  mounting heights the sheets' notes list: {} on {} ({:.1} s)",
-            notes.len(),
-            if sheets.is_empty() { "no sheet".to_string() } else { sheets.into_iter().collect::<Vec<_>>().join(", ") },
-            t_notes.elapsed().as_secs_f64()
-        ));
-        sp.mount_notes = notes;
-        s.doc_mut()?.building_spec = Some(sp.to_json()).into();
-    }
-    // The trades' documents (Q6162): the submittals' and specification sections' facts every
-    // trade's pieces are laid out from (concrete mix, PT design, joists, trusses, hardware sets,
-    // accessories…). Read once: a resumed job keeps what it read. A job given no submittals
-    // still reads its specifications (Q6835: a project manual's door hardware sets).
-    let trade_specs = job_specs(job);
-    if (!job.submittals.is_empty() || !trade_specs.is_empty())
-        && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
-    {
-        let t_docs = web_time::Instant::now();
-        let line = match prev_trades.take() {
-            Some(prev) => {
-                sp.trades = prev;
-                "kept from the job's earlier read".to_string()
-            }
-            None => {
-                let mut paths = job.submittals.clone();
-                paths.extend(trade_specs);
-                super::tradeatoms::read_documents(s, &mut sp, &paths)
-            }
-        };
-        progress_line(&format!("  trade documents: {line} ({:.1} s)", t_docs.elapsed().as_secs_f64()));
-        s.doc_mut()?.building_spec = Some(sp.to_json()).into();
-    }
-    // The opening headers the structural sheets give (Q6741): the header schedule's column per
-    // stud wall and the typical opening details naming a header for a kind of room. Read every
-    // run (a resumed job's spec may predate the reader).
-    let structural_texts = header_documents_step(s, job)?;
-    // The shear walls (Q6790): the shear wall and anchor schedules, the wall sheathing note and the
-    // framing plans' shear wall and hold-down tags put onto their levels' plans.
-    shear_documents_step(s, job, placer.as_deref(), structural_texts)?;
-    // The layer values the legends and typical details state (Q6780): an R-value legend, the
-    // board behind a tub or shower, the blocking's mineral wool, the floor/ceiling rating. Read
-    // every run, before the build lays the trades' pieces out. The window details and approved
-    // window submittals too: each window's frame depth and plane (Q6828).
-    layer_documents_step(s, job)?;
-    // What a general note calls for at every exposed corner (Q6869: corner guards), before the
-    // build lays the specialties out.
-    corner_documents_step(s, job)?;
-    // Whose work each element is (Q6167): the notes, specifications and submittals read for who
-    // furnishes and installs what another trade may own, the fire alarm devices given their kinds
-    // by the legends. Before the build: its pieces leave out a box that isn't ours.
-    let t_scope = web_time::Instant::now();
-    let (scope_summary, scope_docs_read) = scope_step(s, job);
-    *scope_docs = scope_docs_read;
-    progress_line(&format!("  whose work: read in {:.1} s", t_scope.elapsed().as_secs_f64()));
-    let budget_s = super::bspec::BUILD_BUDGET_S;
-    // The job merges walls read off several sheets after the build: its own line says the counts
-    // the model ends with (= bim.tree), the build's would be a second, earlier set.
-    // The specification's wiring methods by area, minimum raceway and circuits per homerun: what
-    // the build routes the circuits by (Q6152).
-    route_methods_step(s, job, &scope_docs);
-    // The specifications' insulation schedules and hanger tables (Q6868): what the build lays
-    // on every pipe and duct.
-    crate::cmd::pipeaccess::job_step(s, &job_specs(job));
-    // The documents' low-voltage pathways (Q6203): what the build routes each outlet's by.
-    lv_pathways_step(s, job, &scope_docs);
+    Ok(())
+}
+
+/// The slab level's drains under its floor, and the trades' documents read into the spec (kept from
+/// a resumed job's earlier read, or read now), before the model is built (a step of
+/// [`step_model_built`]).
+fn documents_before_model(s: &mut Session, job: &mut GuidedJob, drain_slope: &mut Value) -> Result<()> {
     // The slab level's drains its plans give no height (Q6148): under its floor to the building
     // drain, built there, not in its ceiling.
     *drain_slope = Value::Null;
@@ -4229,18 +4276,7 @@ fn step_model_built(
             Err(e) => progress_line(&format!("  slab and foundation design not read: {e}")),
         }
     }
-    *result = s.execute("model.build", &json!({"budget_s": budget_s, "echo": false}))?;
-    result["scheduled_specialties"] = scheduled_specialties;
-    result["unit_codes"] = unit_codes;
-    few_openings_findings(job, &result);
-    result["scope"] = scope_summary;
-    // Foreign pipe and duct out of electrical gear's dedicated space (NEC 110.26(E)(1)): what the
-    // plans run through it the build offset past the gear's side as the field installs it, the
-    // drawn route kept on the run beside the corrected one.
-    gear_space_finding(job, &result["gearSpace"], "");
-    window_tag_findings(job, &result["window_tags"]);
-    bim_step(s, job, "model built", t);
-    Ok(schedule_no_subs)
+    Ok(())
 }
 
 fn step_circuits_and_model_rooms(s: &mut Session, job: &mut GuidedJob, cx: &mut BuildCtx, schedule_no_subs: crate::Result<bool>) -> Result<()> {
@@ -4350,6 +4386,44 @@ fn step_circuits_and_model_rooms(s: &mut Session, job: &mut GuidedJob, cx: &mut 
         let trade_rooms = name_rooms_from_other_trades(s, job, place)?;
         result["trade_rooms"] = trade_rooms;
     }
+    model_rooms_tidied(s, job, shells, result)?;
+    let t = web_time::Instant::now();
+    if let Some(v) = placed.take() {
+        result["devices"] = v;
+    }
+    result["symbol_table"] = std::mem::take(symbol_report);
+    result["architect_objects"] = std::mem::take(architect_report);
+    if !exclusions_report.is_null() {
+        result["keynote_exclusions"] = std::mem::take(exclusions_report);
+    }
+    // The circuits stay in the spec after the build's own steps.
+    if !circuits.is_empty()
+        && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
+    {
+        super::printcond::store_circuits(&mut sp, &circuits);
+        s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+        result["circuits"] = json!(circuits.len());
+    }
+    // The model's rooms are the job's rooms on the levels it built.
+    if let Some(by_level) = rooms_from_model(s, job)
+        && let Some(o) = result.as_object_mut()
+    {
+        o.insert("rooms_by_level".into(), by_level);
+    }
+    // Q6002: the rooms as elements, then what the readers found on every element.
+    bim_step(s, job, "circuits and model rooms", t);
+    Ok(())
+}
+
+/// The built model's rooms tidied: numbered scraps dropped, rooms kept to the shell and numbered
+/// by storey, the kept rooms traced, tags read against built, finishes stamped, unnumbered rooms
+/// asked (a step of [`step_circuits_and_model_rooms`]).
+fn model_rooms_tidied(
+    s: &mut Session,
+    job: &mut GuidedJob,
+    shells: &Option<Vec<(String, Vec<[cadaddy_geom::Vec2; 2]>)>>,
+    result: &mut Value,
+) -> Result<()> {
     let scraps = drop_numbered_scraps(s)?;
     if scraps > 0 {
         progress_line(&format!("  room scraps dropped (under {SCRAP_SF} sf, a bigger room of the level has their number): {scraps}"));
@@ -4423,31 +4497,6 @@ fn step_circuits_and_model_rooms(s: &mut Session, job: &mut GuidedJob, cx: &mut 
         progress_line(&format!("  rooms of a numbered name with no number (asked which): {}", unnumbered.len()));
         result["rooms_unnumbered"] = json!(unnumbered.len());
     }
-    let t = web_time::Instant::now();
-    if let Some(v) = placed.take() {
-        result["devices"] = v;
-    }
-    result["symbol_table"] = std::mem::take(symbol_report);
-    result["architect_objects"] = std::mem::take(architect_report);
-    if !exclusions_report.is_null() {
-        result["keynote_exclusions"] = std::mem::take(exclusions_report);
-    }
-    // The circuits stay in the spec after the build's own steps.
-    if !circuits.is_empty()
-        && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
-    {
-        super::printcond::store_circuits(&mut sp, &circuits);
-        s.doc_mut()?.building_spec = Some(sp.to_json()).into();
-        result["circuits"] = json!(circuits.len());
-    }
-    // The model's rooms are the job's rooms on the levels it built.
-    if let Some(by_level) = rooms_from_model(s, job)
-        && let Some(o) = result.as_object_mut()
-    {
-        o.insert("rooms_by_level".into(), by_level);
-    }
-    // Q6002: the rooms as elements, then what the readers found on every element.
-    bim_step(s, job, "circuits and model rooms", t);
     Ok(())
 }
 
@@ -7151,6 +7200,43 @@ pub(super) fn architect_objects_step(
     }
     let rooms: Vec<cd::Room> = job_rooms(job).into_iter().map(|(name, level, outline, number)| cd::Room { level, name, number, outline }).collect();
     let done = cd::complete(&objs, &rooms, rules, upf);
+    let (rfis, lines, sketches, added) = architect_objects_built(s, job, rules, &done, &objs, &origin, &rooms, upf, devices)?;
+    // What was required of the architect's objects, per kind: completed by an electrical sheet, or open.
+    report["requirements"] = json!(rules
+        .kinds
+        .iter()
+        .filter_map(|k| {
+            let (a, e) = done.objects.get(&k.name).copied().unwrap_or_default();
+            let completed = done.completed.get(&k.name).copied().unwrap_or_default();
+            (a > 0).then(|| (k.name.clone(), json!({"requires": k.requires, "architect": a, "completed_by_electrical": completed, "open": a.saturating_sub(completed), "electrical": e})))
+        })
+        .collect::<serde_json::Map<String, Value>>());
+    report["objects"] =
+        json!(done.objects.iter().map(|(k, (a, e))| (k.clone(), json!({"architect": a, "engineer": e}))).collect::<serde_json::Map<String, Value>>());
+    report["roomless"] = json!({"architect": done.roomless.0, "engineer": done.roomless.1});
+    report["open_groups"] = json!(done.open.len());
+    report["lines"] = json!(lines.iter().take(MAX_COORDINATION_LISTED).collect::<Vec<_>>());
+    report["built"] = json!(added);
+    report["rfis"] = json!(rfis.len());
+    report["sketches"] = json!(sketches);
+    report["seconds"] = json!((clock.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+    Ok(report)
+}
+
+/// Each open group of the architect's and engineers' objects built (sketched, asked or listed),
+/// the requirements' RFIs into the spec (a step of [`architect_objects_step`]).
+fn architect_objects_built(
+    s: &mut Session,
+    job: &mut GuidedJob,
+    rules: &super::crossdisc::Rules,
+    done: &super::crossdisc::Completion,
+    objs: &[super::crossdisc::Obj],
+    origin: &[Option<([f64; 2], Option<(u64, u64)>)>],
+    rooms: &[super::crossdisc::Room],
+    upf: f64,
+    devices: &mut Vec<super::readers::ReadDevice>,
+) -> Result<(Vec<cadaddy_walk3d::Rfi>, Vec<String>, usize, usize)> {
+    use super::crossdisc as cd;
     // The engineer's sheets of a level, for the group's other side.
     let engineer_sheets = |kind: usize, level: &str| -> Vec<String> {
         let key = cd::level_key(level);
@@ -7266,26 +7352,7 @@ pub(super) fn architect_objects_step(
             false,
         );
     }
-    // What was required of the architect's objects, per kind: completed by an electrical sheet, or open.
-    report["requirements"] = json!(rules
-        .kinds
-        .iter()
-        .filter_map(|k| {
-            let (a, e) = done.objects.get(&k.name).copied().unwrap_or_default();
-            let completed = done.completed.get(&k.name).copied().unwrap_or_default();
-            (a > 0).then(|| (k.name.clone(), json!({"requires": k.requires, "architect": a, "completed_by_electrical": completed, "open": a.saturating_sub(completed), "electrical": e})))
-        })
-        .collect::<serde_json::Map<String, Value>>());
-    report["objects"] =
-        json!(done.objects.iter().map(|(k, (a, e))| (k.clone(), json!({"architect": a, "engineer": e}))).collect::<serde_json::Map<String, Value>>());
-    report["roomless"] = json!({"architect": done.roomless.0, "engineer": done.roomless.1});
-    report["open_groups"] = json!(done.open.len());
-    report["lines"] = json!(lines.iter().take(MAX_COORDINATION_LISTED).collect::<Vec<_>>());
-    report["built"] = json!(added);
-    report["rfis"] = json!(rfis.len());
-    report["sketches"] = json!(sketches);
-    report["seconds"] = json!((clock.elapsed().as_secs_f64() * 10.0).round() / 10.0);
-    Ok(report)
+    Ok((rfis, lines, sketches, added))
 }
 
 /// Open groups the job's report lists, at most.
