@@ -1,4 +1,5 @@
-//! MEP runs: MEP read, gear and equipment, feeders, routes, site work and underground.
+//! MEP runs: the MEP read stage, the load and value steps, routes and pathways, feeders and the
+//! new MEP built (the gear, site work, underground and equipment steps have files of their own).
 
 use super::*;
 

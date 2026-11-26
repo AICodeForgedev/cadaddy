@@ -1,4 +1,6 @@
-//! The model build stage (`bim.build` with the job's steps) and its checks.
+//! The model build stage's other steps: fire protection, buildings, inventory and forms, scope,
+//! products, misplaced and submittals, identity, the architect's objects, fill-in and fire alarm
+//! (the driver and its steps are in bim_build*.rs).
 
 use super::*;
 

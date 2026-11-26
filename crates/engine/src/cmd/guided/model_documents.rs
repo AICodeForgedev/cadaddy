@@ -1,4 +1,5 @@
-//! Documented objects: objects from the documents placed at their hosts, and the structural documents.
+//! Documented objects at their hosts, the typical rooms' keynote objects, and the structural
+//! documents (headers, shear, corners, roof and floor framing).
 
 use super::*;
 

@@ -1,4 +1,5 @@
-//! Devices and marks: the device census, symbols, marks and their placement.
+//! Devices and marks: the marks' readers the census and the build share (circuit labels, type marks,
+//! fixture outlines, junctions, keynoted devices, exclusions, unit booking, the fire alarm sheets).
 
 use super::*;
 
