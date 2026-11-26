@@ -1809,7 +1809,7 @@ pub(crate) fn outline_round_label_within(
 const LABEL_LINES_FT: f64 = 3.0;
 
 /// Whether a room label names a room outside the building (rule data `rooms.exterior_words`, a
-/// word of it: `OUTDOOR PATIO`, `DECK`).
+/// word of it: `COVERED TERRACE`, `DECK`).
 fn exterior_label(text: &str) -> bool {
     let list = cadaddy_mepfix::wordrules::words("rooms.exterior_words");
     text.to_ascii_uppercase().split(|c: char| !c.is_ascii_alphanumeric()).any(|w| !w.is_empty() && list.iter().any(|x| x.eq_ignore_ascii_case(w)))
