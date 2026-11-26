@@ -3263,6 +3263,30 @@
     "RAMP"
    ]
   },
+  "stairs.clear_words": {
+   "source": "drafting convention: a dimension's note that it is the clear (finished-face to finished-face) size (`6'-2\" CLEAR`, `4'-0\" CLR`); on a stair's landing it is the landing's depth (stairs.rs `read_build`, Q6923)",
+   "words": ["CLEAR", "CLR"]
+  },
+  "stairs.riser_words": {
+   "source": "drafting convention: the word or letter after a number that makes it a riser count (`18 EQ. RISERS`, `UP 18R`) (stairs.rs `read_build`, Q6923)",
+   "words": ["R", "RISER", "RISERS"]
+  },
+  "stairs.riser_skip_words": {
+   "source": "drafting convention: words between a riser count and its riser word (`18 EQ. RISERS`, `17 EQUAL RISERS`) (stairs.rs `read_build`, Q6923)",
+   "words": ["EQ", "EQUAL", "EQUALLY", "SPACED"]
+  },
+  "stairs.stringer_words": {
+   "source": "construction terms: the members a stair's treads bear on (stringers, carriages); a note naming them says the stair is built of treads and risers on stringers, open under the flights unless the underside is boarded (stairs.rs `read_build`, Q6923)",
+   "words": ["STRINGER", "STRINGERS", "STRINGR", "STRGR", "CARRIAGE", "CARRIAGES"]
+  },
+  "stairs.underside_words": {
+   "source": "construction terms: a note's word for the underside of a stair's flights (stairs.rs `read_build`, Q6923)",
+   "words": ["UNDERSIDE", "SOFFIT", "U/S"]
+  },
+  "stairs.board_words": {
+   "source": "construction terms and abbreviations: a board finish (gypsum board) a note puts on a stair's underside (stairs.rs `read_build`, Q6923)",
+   "words": ["GYP", "GYPSUM", "GWB", "DRYWALL", "BOARD", "BD"]
+  },
   "layers.not_wall_words": {
    "source": "drafting convention (layer standard, NCS minor and status codes, and plain words): a layer-name part saying the layer holds something other than walls: its dimensions, annotation, tags or symbols (`A-FLOR-DIMS`, `A-ROOF-ANNO`), the walls' fill pattern (`A-WALL-PATT`: a pattern inside a wall is its fill), fixtures, equipment, counters, casework or furniture (`P-FIXT`, `A-ROOF-EQUIP`, `A-Bar Counter`), a roof plan's linework (`A-ROOF-*`), glazing or doors, or a walk-in cooler or freezer box (prefab panels: equipment, not framed walls). However its lines pair up like wall faces, such a layer is never taken for a wall layer by what it holds (autospec.rs `not_wall_word`, Q6909)",
    "words": [
