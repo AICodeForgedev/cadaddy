@@ -6,7 +6,7 @@
 
 use cadaddy_mepfix::duct_reader::{self, DuctNetwork};
 use cadaddy_mepfix::printset::{self as mep_printset, PrintSetProject};
-use cadaddy_walk3d::{DuctType, MepEquipment, MepKind, MepRun, MepSystem, MepTerminal};
+use cadaddy_walk3d::{DuctType, Made, MepEquipment, MepKind, MepRun, MepSystem, MepTerminal};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -57,7 +57,8 @@ fn read_print_set(s: &mut Session, trade: MepKind, level: Option<&str>, apply: b
             .map_or(12.0, |(sp, stored)| if stored && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 });
         // (The pipe plans with the line types the set's plumbing legend letters, Q6872.)
         let legend = if trade == MepKind::Pipe { super::guided::plumbing_line_legend(s.doc()?, &job) } else { Default::default() };
-        (super::printmep::read_sheets_with(s.doc()?, &refs, upf, Some(trade), &legend), "job drawing", true)
+        let sp = super::bspec::current(s, "print-set read").ok().map(|(sp, _)| sp);
+        (super::printmep::read_sheets_with(s.doc()?, &refs, upf, Some(trade), &legend, sp.as_ref()), "job drawing", true)
     } else if let Ok(pr) = project(s) {
         let empty = s.doc().map_or(true, |d| d.model.is_empty());
         if !empty && other_trade_sheet(s, want, "").is_none() {
@@ -673,6 +674,28 @@ fn apply_duct_network(s: &mut Session, net: &DuctNetwork, level_filter: Option<&
 
 /// A duct network as the spec's MEP parts on `level`: its systems, runs (from `sheet` when
 /// known), air terminals and equipment, at the spec's elevation bands (else the defaults).
+/// A duct system named `name` (`SA`, `RA`, `EA`, `OA`: its duct type and colour; any other
+/// untyped), its ducts `size_in`, 10 ft up.
+pub(crate) fn duct_system(name: &str, size_in: [f64; 2]) -> MepSystem {
+    let duct_type = match name {
+        "SA" => Some(DuctType::Supply),
+        "RA" => Some(DuctType::Return),
+        "EA" => Some(DuctType::Exhaust),
+        "OA" => Some(DuctType::OutsideAir),
+        _ => None,
+    };
+    MepSystem {
+        name: name.to_string(),
+        layer: format!("M-{name}"),
+        kind: MepKind::Duct,
+        size_in,
+        bottom_ft: 10.0,
+        show: true,
+        duct_type,
+        color_index: duct_type.map_or(4, |dt| dt.default_color()),
+    }
+}
+
 pub(crate) fn duct_mep(net: &DuctNetwork, level: &str, sheet: &str, sp: &cadaddy_walk3d::BuildingSpec) -> cadaddy_walk3d::Mep {
     let duct_bottom_ft = sp.mep.band_bottom_ft("duct").unwrap_or(10.0);
     let terminal_bottom_ft = sp.mep.band_bottom_ft("terminal").unwrap_or(8.5);
@@ -684,25 +707,9 @@ pub(crate) fn duct_mep(net: &DuctNetwork, level: &str, sheet: &str, sp: &cadaddy
     let mut sys_map: BTreeMap<String, MepSystem> = BTreeMap::new();
     for run in &net.runs {
         let sys_name = run.system.clone().unwrap_or_else(|| "M-DUCT".to_string());
-        sys_map.entry(sys_name.clone()).or_insert_with(|| {
-            let duct_type = match sys_name.as_str() {
-                "SA" => Some(DuctType::Supply),
-                "RA" => Some(DuctType::Return),
-                "EA" => Some(DuctType::Exhaust),
-                "OA" => Some(DuctType::OutsideAir),
-                _ => None,
-            };
-            MepSystem {
-                name: sys_name.clone(),
-                layer: format!("M-{sys_name}"),
-                kind: MepKind::Duct,
-                size_in: [run.width_in, run.depth_in],
-                bottom_ft: run.bottom_ft.unwrap_or(10.0),
-                show: true,
-                duct_type,
-                color_index: duct_type.map_or(4, |dt| dt.default_color()),
-            }
-        });
+        sys_map
+            .entry(sys_name.clone())
+            .or_insert_with(|| MepSystem { bottom_ft: run.bottom_ft.unwrap_or(10.0), ..duct_system(&sys_name, [run.width_in, run.depth_in]) });
         mep.runs.push(MepRun {
             system: sys_name,
             level: level.to_string(),
@@ -726,8 +733,8 @@ pub(crate) fn duct_mep(net: &DuctNetwork, level: &str, sheet: &str, sp: &cadaddy
             top_ft: None,
             source_sheet: run.source_sheet.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| sheet.to_string()),
             slope_in_per_ft: 0.0,
-            made: Default::default(),
-            basis: String::new(),
+            made: run.made,
+            basis: run.basis.clone(),
             corrections: Vec::new(),
             storey_points: Default::default(),
         });
@@ -735,6 +742,38 @@ pub(crate) fn duct_mep(net: &DuctNetwork, level: &str, sheet: &str, sp: &cadaddy
     mep.systems = sys_map.into_values().collect();
     // Geometry noise in the traced centrelines (jogs, hooks, a bend in pieces) is no fitting.
     mep.runs = super::runtidy::tidy_runs(std::mem::take(&mut mep.runs), sp.units_per_foot);
+    // Each runout's drop from the duct's height to its air device at the ceiling (Q6875).
+    for run in net.runs.iter().filter(|r| r.runout) {
+        let Some(at) = run.points.last() else { continue };
+        let sys = run.system.clone().unwrap_or_else(|| "M-DUCT".to_string());
+        let top = run.bottom_ft.unwrap_or(duct_bottom_ft);
+        if !(top.is_finite() && top > terminal_bottom_ft) {
+            continue;
+        }
+        mep.runs.push(MepRun {
+            system: sys,
+            level: level.to_string(),
+            points: vec![[at.x, at.y]],
+            size_in: [run.width_in, run.depth_in],
+            bottoms_ft: vec![terminal_bottom_ft],
+            objects: Vec::new(),
+            id: String::new(),
+            encased: false,
+            size_source: "tag".into(),
+            height_source: "rule".into(),
+            reviewed: false,
+            edited_by: String::new(),
+            top_ft: Some(top),
+            source_sheet: run.source_sheet.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| sheet.to_string()),
+            slope_in_per_ft: 0.0,
+            made: Made::Inferred,
+            basis: format!(
+                "the runout's drop from the duct's height ({top:.2} ft) to its air device at {terminal_bottom_ft:.2} ft (trade practice: a runout runs at its trunk's height and drops to the device's neck at the ceiling)"
+            ),
+            corrections: Vec::new(),
+            storey_points: Default::default(),
+        });
+    }
     for dt in &net.terminals {
         // The type mark's letters say which air it moves (`SD`: supply, `RG`: return), over
         // what its symbol looks like.
@@ -803,7 +842,62 @@ pub(crate) fn duct_mep(net: &DuctNetwork, level: &str, sheet: &str, sp: &cadaddy
             ..MepEquipment::default()
         });
     }
+    // The controls the units' tags label (a space sensor with `RTU-1` printed by it): each built
+    // where its mark is, serving its unit, never the unit itself (Q6897).
+    for c in net.controls.iter().filter(|c| c.at.x.is_finite() && c.at.y.is_finite()) {
+        mep.equipment.push(control_equipment(c, level, sheet, ceiling_ft, sp.units_per_foot));
+    }
     mep
+}
+
+/// A control a unit's tag labels on a plan, as the piece of equipment the model holds: of its
+/// mark's kind, at its mark (the kind's usual size), at its kind's mounting height
+/// (`M-EQUIP-MOUNT`), `SERVES` its unit; drawn (Q6897).
+pub(crate) fn control_equipment(c: &duct_reader::DetectedControl, level: &str, sheet: &str, ceiling_ft: f64, upf: f64) -> MepEquipment {
+    let upf = if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
+    let size = cadaddy_mepfix::equip_reader::rule_size(&c.kind);
+    let (hx, hy) = (size[0] * upf / 2.0, size[1] * upf / 2.0);
+    let mut sources = BTreeMap::new();
+    if !sheet.is_empty() {
+        sources.insert("sheet".to_string(), sheet.to_string());
+    }
+    let place = if sheet.is_empty() { String::new() } else { format!(" on {sheet}") };
+    sources.insert("position".to_string(), format!("drawn: its mark {}{place}, by the tag {} of the unit it serves", c.mark, c.serves));
+    let words = format!("{} {}", c.kind.replace('_', " "), c.mark);
+    let (bottom_ft, height_ft) = match super::schedequip::mounting(&c.kind, &words, ceiling_ft, None) {
+        Some(m) => {
+            sources.insert("elevation".to_string(), m.basis.clone());
+            (m.bottom_ft, m.height_ft.unwrap_or(size[2]))
+        }
+        None => {
+            sources.insert("elevation".to_string(), "on the floor".to_string());
+            (0.0, size[2])
+        }
+    };
+    sources.insert("height".to_string(), "rule: the usual size of its kind".to_string());
+    let mut properties = BTreeMap::new();
+    properties.insert("SERVES".to_string(), c.serves.clone());
+    properties.insert("STATUS".to_string(), "drawn".to_string());
+    properties.insert(
+        "BASIS".to_string(),
+        format!(
+            "drafting practice: a unit's tag printed by a control's mark ({} by {}) names the unit that control serves; the control is built there, not the unit",
+            c.serves, c.mark
+        ),
+    );
+    MepEquipment {
+        tag: c.mark.clone(),
+        kind: c.kind.clone(),
+        level: level.to_string(),
+        min: [c.at.x - hx, c.at.y - hy],
+        max: [c.at.x + hx, c.at.y + hy],
+        bottom_ft,
+        height_ft,
+        confidence: 0.6,
+        sources,
+        properties,
+        ..MepEquipment::default()
+    }
 }
 
 // ─── pipes.read ──────────────────────────────────────────────────────────────

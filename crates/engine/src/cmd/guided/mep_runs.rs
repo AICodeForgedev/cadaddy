@@ -25,7 +25,7 @@ pub(super) fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result
     let upf = job_units_per_foot(s);
     // The line types the set's plumbing legend letters (Q6872: `—— D —— CONDENSATE LINE (D)`).
     let legend = plumbing_line_legend(s.doc()?, job);
-    let read = super::printmep::read_sheets_with(s.doc()?, &refs, upf, None, &legend);
+    let read = super::printmep::read_sheets_with(s.doc()?, &refs, upf, None, &legend, None);
     // The plans' drainage read too small to be drainage, built as what it is (Q6872): the log
     // says so, each run keeping what was read beside it.
     for w in read.warnings.iter().filter(|w| read.mep.runs.iter().any(|r| r.corrections.iter().any(|c| c.key == "system" && w.contains(&c.design)))) {
@@ -2141,7 +2141,7 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
                 .sum::<f64>()
                 / upf;
             lines.push(format!(
-                "{} ({}): {} luminaire(s) ({} luminaire(s) and {} equipment on the building left to its plans, {} of the luminaires mounted on it), {} pole(s) and base(s) carrying {} head(s), {} existing left out, {} site equipment ({} moved to where it is drawn), {} drawn run(s), {} called, {} inferred, {:.0} ft of buried conduit; circuits {:?}; sizes on the sheet {}",
+                "{} ({}): {} luminaire(s) ({} luminaire(s) and {} equipment on the building left to its plans, {} of the luminaires mounted on it), {} pole(s) and base(s) carrying {} head(s), {} existing left out, {} site equipment ({} moved to where it is drawn; {} box mark(s) read: {} box(es) built one per drawn symbol, {} at an outline no box symbol's size and {} with no symbol by them not built, {} in a legend or note), {} drawn run(s), {} called, {} inferred, {:.0} ft of buried conduit; circuits {:?}; sizes on the sheet {}",
                 number,
                 fit.method,
                 built.tags.len(),
@@ -2153,6 +2153,11 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
                 built.existing,
                 built.equipment.iter().filter(|e| e.kind != "pole").count() + built.moved.len(),
                 built.moved.len(),
+                read.boxes.read,
+                read.boxes.built,
+                read.boxes.refused,
+                read.boxes.bare,
+                read.boxes.legend,
                 built.drawn_runs,
                 built.called_runs,
                 built.inferred_runs,

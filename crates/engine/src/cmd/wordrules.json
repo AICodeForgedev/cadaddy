@@ -1549,6 +1549,44 @@
     "air_conditioning"
    ]
   },
+  "equipment.control_kinds": {
+   "source": "drafting practice: the control a mark beside a unit's tag is (`T` a thermostat, `S` a space sensor); the first row with the mark (the whole mark) decides; it is built where its mark is, serving the unit the tag names (Q6897)",
+   "rules": [
+    {
+     "value": "thermostat",
+     "any": [
+      "T",
+      "TS",
+      "TSTAT",
+      "T-STAT",
+      "THERMOSTAT",
+      "TH"
+     ]
+    },
+    {
+     "value": "humidistat",
+     "any": [
+      "H",
+      "HS",
+      "HUMIDISTAT"
+     ]
+    },
+    {
+     "value": "co2_sensor",
+     "any": [
+      "CO2"
+     ]
+    },
+    {
+     "value": "space_sensor",
+     "any": [
+      "S",
+      "SS",
+      "SENSOR"
+     ]
+    }
+   ]
+  },
   "equipment.control_marks": {
    "source": "drafting practice: the marks of the controls and sensors a unit's tag labels when printed beside them (a thermostat, a humidistat, a sensor, a switch: `FCU-1 T` is the thermostat of FCU-1, not the unit) (fix-symbol-misread)",
    "words": [
@@ -2239,38 +2277,77 @@
     "SPLIT SYSTEM"
    ]
   },
+  "equipment.rooftop_marks": {
+   "source": "trade practice: the marks of equipment that stands on the roof (a rooftop unit, a make-up or outdoor air unit, a kitchen exhaust fan): a floor plan printing one names the unit above it (at its duct drop, by its sensor), never a unit on that floor; a schedule row whose location or mounting names a place inside the building overrides it. A condensing unit (CU) is not here: it stands on the roof or on a pad at grade, so only its schedule row's location (`equipment.rooftop_words`) puts it on the roof (Q6897)",
+   "words": [
+    "RTU",
+    "MAU",
+    "MUA",
+    "HMUA",
+    "OAU",
+    "DOAS",
+    "KEF"
+   ]
+  },
+  "equipment.rooftop_words": {
+   "source": "trade practice: the words a schedule row says a unit stands on the roof by (its location, mounting or type: ROOF, ROOFTOP, CURB, UPBLAST); `equipment.indoor_words` say it is inside the building (Q6897)",
+   "words": [
+    "ROOF",
+    "ROOFTOP",
+    "ROOF CURB",
+    "CURB",
+    "UPBLAST"
+   ]
+  },
+  "equipment.indoor_words": {
+   "source": "trade practice: the words of a schedule row's location or mounting that put a unit inside the building (a room, a ceiling, a closet), so a roof mark doesn't send it to the roof (Q6897)",
+   "words": [
+    "MECH ROOM",
+    "MECHANICAL ROOM",
+    "MECH. ROOM",
+    "CLOSET",
+    "CEILING",
+    "ABOVE CEILING",
+    "INDOOR",
+    "INTERIOR",
+    "ATTIC",
+    "MEZZANINE",
+    "FLOOR MOUNTED",
+    "BASEMENT"
+   ]
+  },
   "equipment.tag_kind": {
-   "source": "trade practice: the kind of equipment a tag beside a duct-plan box names; the first row whose word the tag has decides (`word:EF` a whole word, else a part of the tag) (moved from duct_reader.rs)",
+   "source": "trade practice: the kind of equipment a tag beside a duct-plan box names; the first row whose word the tag has decides (`word:EF` a whole word, digits after it allowed, else a part of the tag); a unit's mark is a whole word, never letters inside another word (`SERVICES` in a stamp holds no ERV, Q6897) (moved from duct_reader.rs)",
    "rules": [
     {
      "value": "ahu",
      "any": [
-      "AHU"
+      "word:AHU"
      ]
     },
     {
      "value": "rtu",
      "any": [
-      "RTU"
+      "word:RTU"
      ]
     },
     {
      "value": "ptac",
      "any": [
-      "PTAC"
+      "word:PTAC"
      ]
     },
     {
      "value": "vav",
      "any": [
-      "VAV",
-      "VB"
+      "word:VAV",
+      "word:VB"
      ]
     },
     {
      "value": "fan_coil_unit",
      "any": [
-      "FCU",
+      "word:FCU",
       "FAN COIL"
      ]
     },
@@ -2278,6 +2355,7 @@
      "value": "exhaust_fan",
      "any": [
       "word:EF",
+      "word:KEF",
       "EXHAUST FAN"
      ]
     },
@@ -2289,11 +2367,24 @@
      ]
     },
     {
+     "value": "duct_heater",
+     "any": [
+      "word:EDH"
+     ]
+    },
+    {
+     "value": "outdoor_air_unit",
+     "any": [
+      "word:OAU",
+      "word:DOAS"
+     ]
+    },
+    {
      "value": "ventilation_unit",
      "any": [
-      "ERV",
-      "HRV",
-      "MAU"
+      "word:ERV",
+      "word:HRV",
+      "word:MAU"
      ]
     }
    ]
@@ -2338,7 +2429,16 @@
      "value": "exhaust_fan",
      "any": [
       "EF-",
-      "EF "
+      "EF ",
+      "KEF-",
+      "KEF "
+     ]
+    },
+    {
+     "value": "duct_heater",
+     "any": [
+      "EDH-",
+      "EDH "
      ]
     },
     {
@@ -3163,6 +3263,30 @@
     "RAMP"
    ]
   },
+  "stairs.clear_words": {
+   "source": "drafting convention: a dimension's note that it is the clear (finished-face to finished-face) size (`6'-2\" CLEAR`, `4'-0\" CLR`); on a stair's landing it is the landing's depth (stairs.rs `read_build`, Q6923)",
+   "words": ["CLEAR", "CLR"]
+  },
+  "stairs.riser_words": {
+   "source": "drafting convention: the word or letter after a number that makes it a riser count (`18 EQ. RISERS`, `UP 18R`) (stairs.rs `read_build`, Q6923)",
+   "words": ["R", "RISER", "RISERS"]
+  },
+  "stairs.riser_skip_words": {
+   "source": "drafting convention: words between a riser count and its riser word (`18 EQ. RISERS`, `17 EQUAL RISERS`) (stairs.rs `read_build`, Q6923)",
+   "words": ["EQ", "EQUAL", "EQUALLY", "SPACED"]
+  },
+  "stairs.stringer_words": {
+   "source": "construction terms: the members a stair's treads bear on (stringers, carriages); a note naming them says the stair is built of treads and risers on stringers, open under the flights unless the underside is boarded (stairs.rs `read_build`, Q6923)",
+   "words": ["STRINGER", "STRINGERS", "STRINGR", "STRGR", "CARRIAGE", "CARRIAGES"]
+  },
+  "stairs.underside_words": {
+   "source": "construction terms: a note's word for the underside of a stair's flights (stairs.rs `read_build`, Q6923)",
+   "words": ["UNDERSIDE", "SOFFIT", "U/S"]
+  },
+  "stairs.board_words": {
+   "source": "construction terms and abbreviations: a board finish (gypsum board) a note puts on a stair's underside (stairs.rs `read_build`, Q6923)",
+   "words": ["GYP", "GYPSUM", "GWB", "DRYWALL", "BOARD", "BD"]
+  },
   "layers.not_wall_words": {
    "source": "drafting convention (layer standard, NCS minor and status codes, and plain words): a layer-name part saying the layer holds something other than walls: its dimensions, annotation, tags or symbols (`A-FLOR-DIMS`, `A-ROOF-ANNO`), the walls' fill pattern (`A-WALL-PATT`: a pattern inside a wall is its fill), fixtures, equipment, counters, casework or furniture (`P-FIXT`, `A-ROOF-EQUIP`, `A-Bar Counter`), a roof plan's linework (`A-ROOF-*`), glazing or doors, or a walk-in cooler or freezer box (prefab panels: equipment, not framed walls). However its lines pair up like wall faces, such a layer is never taken for a wall layer by what it holds (autospec.rs `not_wall_word`, Q6909)",
    "words": [
@@ -3243,12 +3367,49 @@
    ]
   },
   "levels.open_below_words": {
-   "source": "drafting convention: a label on a mezzanine's (or any upper floor's) plan marking a space with no floor, open to the storey under it (`OPEN TO BELOW`); the space is left out of the level's floor slab (Q6322, wallgen.rs). Compared word for word, punctuation ignored",
+   "source": "drafting convention: a label on a mezzanine's (or any upper floor's) plan marking a space with no floor, open to the storey under it (`OPEN TO BELOW`), or no room of the deck (`UNOCCUPIED`, `VOID`, `OPEN`: Q6879); the space is left out of the level's floor slab (Q6322, wallgen.rs). Compared word for word, punctuation ignored",
    "words": [
     "OPEN TO BELOW",
     "OPEN BELOW",
     "OPEN TO FLOOR BELOW",
-    "OPEN TO LEVEL BELOW"
+    "OPEN TO LEVEL BELOW",
+    "OPEN",
+    "OPEN AREA",
+    "VOID",
+    "UNOCCUPIED",
+    "UNOCCUPIED SPACE",
+    "UNOCCUPIED AREA"
+   ]
+  },
+  "levels.printed_area_words": {
+   "source": "drafting convention: the heading a cover or code sheet prints each storey's floor area under (`ACTUAL AREA:` then `FIRST FLOOR: 4,814 SF`); the built floor is reported beside each storey's figure (Q6879, floorcheck.rs). The heading's words, punctuation ignored",
+   "words": [
+    "ACTUAL AREA",
+    "ACTUAL AREAS",
+    "ACTUAL BUILDING AREA",
+    "BUILDING AREA",
+    "BUILDING AREAS",
+    "GROSS AREA",
+    "GROSS FLOOR AREA",
+    "GROSS BUILDING AREA",
+    "FLOOR AREA",
+    "FLOOR AREAS"
+   ]
+  },
+  "levels.outdoor_room_words": {
+   "source": "drafting convention and trade practice: a room tagged with one of these words is an outdoor space with a slab or deck of its own where the plan draws it (`UPPER PATIO 126`), never part of the storey's floor inside its exterior walls (Q6879, wallgen.rs `outdoor_room`). A word of the room's name",
+   "words": [
+    "PATIO",
+    "TERRACE",
+    "PORCH",
+    "STOOP",
+    "BALCONY",
+    "VERANDA",
+    "VERANDAH",
+    "LANAI",
+    "COURTYARD",
+    "PLAZA",
+    "YARD"
    ]
   },
   "levels.plate_mark_words": {
@@ -3574,6 +3735,10 @@
     ]
    ]
   },
+  "pipes.legend_line_words": {
+   "source": "drafting convention: a plumbing or mechanical legend row naming a line type (`FW  FILTERED WATER PIPING`, `GW  GREASE WASTE PIPING`) keys the letters printed in that line's breaks and along it: the line's label, never a device or fixture mark (Q6894)",
+   "words": ["PIPING", "PIPE"]
+  },
   "pipes.water_systems": {
    "source": "(trade practice: the water systems a floor's plumbing plan draws; moved from guided.rs `WATER`)",
    "words": [
@@ -3752,6 +3917,20 @@
     "MECHANICAL",
     "ELEC",
     "EQUIPMENT"
+   ]
+  },
+  "rooms.ceiling_height_words": {
+   "source": "drafting convention: the ceiling words a plan prints on their own beside a ceiling height (above finished floor, ceiling, ceiling height), so the height beside one is read as the room's ceiling (Q6898; moved from guided/walls_rooms.rs `is_ceiling_word`)",
+   "words": [
+    "AFF",
+    "AFF.",
+    "A.F.F.",
+    "A.F.F",
+    "CLG",
+    "CLG.",
+    "CEILING",
+    "CLG HT",
+    "CLG. HT."
    ]
   },
   "rooms.finish_codes": {
@@ -3969,7 +4148,8 @@
     "EQ",
     "SIM",
     "DN",
-    "SIZE"
+    "SIZE",
+    "UNOCCUPIED"
    ]
   },
   "rooms.no_fixture_rooms": {

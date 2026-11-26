@@ -164,6 +164,7 @@ mod spectag;
 mod stackcopyrows;
 mod stackfeeds;
 mod stair_treads_walls;
+mod stairbuild;
 mod stairs;
 mod stud_boxes;
 mod stud_packs;

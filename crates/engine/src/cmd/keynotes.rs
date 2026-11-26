@@ -892,7 +892,8 @@ const BARE_LEFT_H: f64 = 5.0;
 const BARE_GAP_H: f64 = 6.0;
 
 /// A bare note number (`6`, one or two digits, no dot): a number whose note starts on its line
-/// just right of it (a capital first), within [`NOTE_INDENT`] of its height.
+/// just right of it (a capital first, or a size callout: [`starts_a_note`]), within [`NOTE_INDENT`]
+/// of its height.
 fn bare_numbered(t: &TextItem, flat: &[&TextItem]) -> Option<(String, String)> {
     let v = t.value.trim();
     if v.is_empty() || v.len() > 2 || !v.chars().all(|c| c.is_ascii_digit()) {
@@ -902,12 +903,21 @@ fn bare_numbered(t: &TextItem, flat: &[&TextItem]) -> Option<(String, String)> {
     flat.iter()
         .any(|o| {
             let dx = o.at.x - t.at.x;
-            (o.at.y - t.at.y).abs() < 0.3 * h
-                && dx > 0.5 * h
-                && dx <= (NOTE_INDENT + 1.0) * h
-                && o.value.trim().starts_with(|c: char| c.is_ascii_uppercase())
+            (o.at.y - t.at.y).abs() < 0.3 * h && dx > 0.5 * h && dx <= (NOTE_INDENT + 1.0) * h && starts_a_note(&o.value)
         })
         .then(|| (v.to_string(), String::new()))
+}
+
+/// Whether a line starts a note's words: a capital first, or a size callout and then a capital
+/// word (`6"Ø OUTDOOR AIR DUCT …`, `3/4" CONDENSATE …`; Q6875).
+fn starts_a_note(line: &str) -> bool {
+    let t = line.trim();
+    if t.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return true;
+    }
+    let mut words = t.split_whitespace();
+    let size = words.next().is_some_and(|w| w.starts_with(|c: char| c.is_ascii_digit()) && (w.contains('"') || w.contains('\'')));
+    size && words.next().is_some_and(|w| w.starts_with(|c: char| c.is_ascii_uppercase()))
 }
 
 /// The numbered lists under the headings `heading` takes (its upper-case text): a sheet's
@@ -917,7 +927,7 @@ pub(crate) fn lists_under(texts: &[TextItem], heading: impl Fn(&str) -> bool) ->
 }
 
 /// [`lists_under`], the notes numbered `3.` and, with `bare`, a bare `3` ([`bare_numbered`]).
-fn lists_numbered(texts: &[TextItem], heading: impl Fn(&str) -> bool, bare: bool) -> Vec<List> {
+pub(crate) fn lists_numbered(texts: &[TextItem], heading: impl Fn(&str) -> bool, bare: bool) -> Vec<List> {
     let flat: Vec<&TextItem> =
         texts.iter().filter(|t| t.rotation.abs() < 0.05 && t.height > 0.0 && t.at.x.is_finite() && t.at.y.is_finite()).collect();
     let number_of = |t: &TextItem| numbered(&t.value).or_else(|| if bare { bare_numbered(t, &flat) } else { None });
@@ -1838,6 +1848,30 @@ mod tests {
         );
         assert!(lists(&texts).is_empty());
         assert!(lists_under(&texts, keynote_heading).is_empty(), "the dotted reader is unchanged");
+    }
+
+    /// Q6875: a bare-numbered note whose first line starts with a size callout (`6"Ø OUTDOOR AIR
+    /// DUCT …`) is a note of its own, not the run-on of the note before it.
+    #[test]
+    fn a_bare_numbered_note_may_start_with_a_size() {
+        let texts = vec![
+            t(900.0, 600.0, "MECHANICAL KEY NOTES", 4.0),
+            t(887.5, 590.0, "5", 2.0),
+            t(895.0, 590.0, "INSULATE EXTERIOR WALL BEHIND THERMOSTAT.", 2.0),
+            t(887.5, 580.0, "6", 2.0),
+            t(895.0, 580.0, "6\"Ø OUTDOOR AIR DUCT UP THROUGH ROOF. PROVIDE", 2.0),
+            t(895.0, 576.5, "MOTORIZED DAMPER AS INDICATED.", 2.0),
+        ];
+        let l = any_lists(&texts);
+        let notes: Vec<(&str, &str)> = l.first().map(|l| l.notes.iter().map(|n| (n.number.as_str(), n.text.as_str())).collect()).unwrap_or_default();
+        assert_eq!(
+            notes,
+            [
+                ("5", "INSULATE EXTERIOR WALL BEHIND THERMOSTAT."),
+                ("6", "6\"Ø OUTDOOR AIR DUCT UP THROUGH ROOF. PROVIDE MOTORIZED DAMPER AS INDICATED.")
+            ]
+        );
+        assert!(starts_a_note("3/4\" CONDENSATE TO MOP SINK") && !starts_a_note("12'-0\"") && !starts_a_note("2 3"));
     }
 
     /// A sheet's keynotes (as E-3 prints them, its lines one text each) and the plan's tags.

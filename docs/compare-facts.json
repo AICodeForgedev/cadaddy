@@ -1,7 +1,7 @@
 {
   "commands": {
-    "callableAsJson": 1309,
-    "count": 1309,
+    "callableAsJson": 1310,
+    "count": 1310,
     "ids": [
       "-attedit",
       "-block",
@@ -1092,6 +1092,7 @@
       "ssx",
       "stairs.confirm",
       "stairs.detect",
+      "stairs.edit",
       "stairs.list",
       "standards",
       "status",

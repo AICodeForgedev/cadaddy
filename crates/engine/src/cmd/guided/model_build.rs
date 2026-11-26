@@ -987,6 +987,10 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                     }
                     None => false,
                 });
+                // The units the roof plans read, before their sheets are placed: a tag the floors
+                // print once that the roof reads is the roof's unit though its sheet won't line up
+                // (Q6897).
+                let roof_read = crate::cmd::roofunits::roof_marks(&sp.mep.equipment);
                 sp.mep.equipment.retain_mut(|e| match sim(e.min, &e.level) {
                     Some(m) => {
                         let (a, b) = (m.apply(e.min), m.apply(e.max));
@@ -1209,8 +1213,15 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                 // height of its own sits over the highest ceiling it passes under, and each
                 // diffuser is in its area's ceiling.
                 sp.circulation = circulation.clone();
-                let rcp_sheets: Vec<[f64; 4]> = job.sheet_regions.iter().filter(|r| r.kind == "rcp").map(|r| r.rect).collect();
-                let (mut areas, read) = rcp_ceiling_areas(s.doc()?, &sp, &rcp_sheets);
+                let rcp_sheets: Vec<&SheetRegion> = job.sheet_regions.iter().filter(|r| r.kind == "rcp").collect();
+                let traced: Vec<(String, Vec<[f64; 2]>, String)> = job_rooms(job)
+                    .into_iter()
+                    .filter_map(|(name, l, outline, n)| {
+                        let level = sp.level(&l)?.name.clone();
+                        Some((level, outline.iter().map(|v| [v.x, v.y]).collect(), if n.trim().is_empty() { name } else { n }))
+                    })
+                    .collect();
+                let (mut areas, read) = rcp_ceiling_areas(s.doc()?, &sp, &rcp_sheets, &traced);
                 for line in &read {
                     progress_line(&format!("  RCP {line}"));
                 }
@@ -1245,6 +1256,53 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                     other_level
                 ));
                 job.audit("ceiling_heights", "pipeline", None, Some(StageName::BimBuild), Some(settled.to_json()));
+                // Each rejected room asked (Q6898), at its place on the plan.
+                let placed: Vec<(String, Option<String>, [f64; 2], String)> = job_rooms(job)
+                    .into_iter()
+                    .map(|(name, l, outline, n)| {
+                        let k = outline.len().max(1) as f64;
+                        let at = [outline.iter().map(|p| p.x).sum::<f64>() / k, outline.iter().map(|p| p.y).sum::<f64>() / k];
+                        (name, sp.level(&l).map(|x| x.name.clone()), at, n)
+                    })
+                    .collect();
+                let at_of = |level: &str, room: &str| -> Option<[f64; 2]> {
+                    placed
+                        .iter()
+                        .find(|(name, l, _, n)| {
+                            (n.trim().eq_ignore_ascii_case(room) || (n.trim().is_empty() && name.trim().eq_ignore_ascii_case(room)))
+                                && l.as_deref().is_none_or(|x| x.eq_ignore_ascii_case(level))
+                        })
+                        .map(|(_, _, at, _)| *at)
+                };
+                let asked = super::ceilheight::raise_rfis(&mut sp, &settled, &rule, &at_of);
+                if asked > 0 {
+                    progress_line(&format!("  room ceiling heights not derived (over a one-storey building's most): {asked} rooms asked"));
+                }
+                if !settled.rejected.is_empty() {
+                    let first = settled.rejected.iter().take(12).map(|(_, r, _, _)| r.clone()).collect::<Vec<_>>().join(", ");
+                    let (most, kept) =
+                        settled.rejected.iter().fold((0.0f64, f64::NAN), |(m, k), (_, _, ft, left)| (m.max(*ft), if k.is_nan() { *left } else { k }));
+                    job.add_finding(
+                        StageName::BimBuild,
+                        &format!(
+                            "Ceiling heights not derived for {} rooms: the storey runs up to {} over them, more than a one-storey building's ceiling",
+                            settled.rejected.len(),
+                            ft_in_label(most)
+                        ),
+                        &format!(
+                            "No reflected ceiling plan, unit RCP, legend or section gives these rooms a ceiling height ({first}{}), and the underside of what is over them ({} at most) is the roof, parapet or canopy of a one-storey building, not a ceiling: over {} no ceiling is derived where no RCP prints it. They are left at the level's ceiling ({}), marked inferred: {}. The architect should give the heights (optional; alternative: the RCP's heights, or the structure left exposed if the rooms have no ceiling)",
+                            if settled.rejected.len() > 12 { ", …" } else { "" },
+                            ft_in_label(most),
+                            ft_in_label(rule.one_storey_most_ft),
+                            if kept.is_finite() { ft_in_label(kept) } else { "none".to_string() },
+                            rule.basis
+                        ),
+                        2,
+                        vec!["Give the rooms' ceiling heights (rcp.read or bspec.set rooms ceiling_ft)".into(), "Confirm the level's ceiling height".into()],
+                        None,
+                        false,
+                    );
+                }
                 if !settled.derived.is_empty() {
                     let mut by: BTreeMap<String, (usize, f64)> = BTreeMap::new();
                     for (level, _, ft, _) in &settled.derived {
@@ -1466,6 +1524,27 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                         merged.iter().take(10).cloned().collect::<Vec<_>>().join(", ")
                     ));
                 }
+                // A rooftop unit a floor plan tags (at its duct drop, by its sensor) is on the roof,
+                // never on the floor below: the roof's unit kept, else moved over the tag, its drops
+                // built from the floor's drawn ducts (Q6897).
+                let roof_units = crate::cmd::roofunits::to_roof(&mut sp, &found.rows, &roof_read);
+                if !roof_units.is_empty() {
+                    progress_line(&format!("  rooftop units the floor plans tag: {}", roof_units.to_json()));
+                    if !roof_units.moved.is_empty() {
+                        job.add_finding(
+                            StageName::BimBuild,
+                            &format!("{} rooftop unit(s) only a floor plan tags, set on the roof over the tag", roof_units.moved.len()),
+                            &format!(
+                                "a rooftop unit stands on the roof over the drops its floor plan tags (M-ROOF-UNIT); no roof plan places these, so each is on the roof over its floor tag (inferred): {}",
+                                roof_units.moved.iter().take(20).cloned().collect::<Vec<_>>().join("; ")
+                            ),
+                            1,
+                            vec!["Check each unit's place on the roof plan".into()],
+                            None,
+                            false,
+                        );
+                    }
+                }
                 // The equipment built some other way (a typical room's stamped fan) that a
                 // schedule row lists or whose kind's row serves its room: that row's type and
                 // data on it (Q6316).
@@ -1676,7 +1755,17 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     // The plumbing fixtures the plumbing plans tag (named by the set's fixture schedule) go in
     // with the devices: placed by their sheets the same way. The schedule may be on any trade's
     // sheet. What was found, for the finding when piped floors get no fixtures.
-    let (found_schedule, schedule_pages) = find_plumbing_schedule(s.doc()?, job);
+    let (found_schedule, schedule_pages, listed) = super::plumbing_runs::find_plumbing_schedule_added(s.doc()?, job);
+    if let Some((_, _, sheet)) = &found_schedule
+        && !listed.is_empty()
+    {
+        let said: Vec<String> = listed.iter().take(50).map(|f| format!("{} {} ({} {})", f.tag, f.fixture, f.sheet, f.title)).collect();
+        progress_line(&format!(
+            "  plumbing fixture schedule on {sheet}: rows it has none for, named by the plumbing sheets' fixture tables: {} [{}]",
+            listed.len(),
+            said.join("; ")
+        ));
+    }
     // The rough-in table beside it: what sizes a fixture's waste and vent filled in.
     let rough_in = found_schedule.as_ref().map(|(_, page, _)| rough_in_table(job, page)).unwrap_or_default();
     // read off a picture (a schedule printed as an image, Q6895): its fixtures say so
@@ -1805,6 +1894,11 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             found.asked,
             symbols_clock.elapsed().as_secs_f64()
         ));
+        // Q6884: how the copies found their printed circuits.
+        progress_line(&format!(
+            "  circuit labels by leader: {}, by distance: {}, unread: {} (devices found by their drawings; unread = plan labels no device took)",
+            found.circuits_by_leader, found.circuits_by_distance, found.circuit_labels_unread
+        ));
         if !found.enlarged_by.is_empty() {
             progress_line(&format!("  overall plan copies an enlarged plan shows, by kind and sheet: {:?}", found.enlarged_by));
         }
@@ -1839,6 +1933,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             "derived": derived,
             "by_kind": kinds,
             "keyed": found.keyed,
+            "circuit_labels": {"by_leader": found.circuits_by_leader, "by_distance": found.circuits_by_distance, "unread": found.circuit_labels_unread},
             "read_already": found.read_already,
             "enlarged_plan_copies": found.enlarged_authority,
             "no_second_cue": found.uncued,
@@ -2027,10 +2122,46 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                         sim_sheet(dv.at, &dv.level).map_or_else(|| Placed::Nowhere(unplaced_said(dv)), Placed::By)
                     }
                 }));
+                // A photometric plan's luminaires (its sheet's title, or the view of its sheet they
+                // lie in, names one): the lighting designer's copy for the light calculation (Q6888).
+                let photometric_sheets: BTreeSet<String> = job
+                    .sheets
+                    .as_ref()
+                    .and_then(|v| v.get("sheets"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| c.get("title").and_then(Value::as_str).is_some_and(crate::cmd::sitework::photometric_title))
+                    .filter_map(|c| c.get("number").and_then(Value::as_str).map(sheet_key))
+                    .collect();
+                let photometric_view = |dv: &super::readers::ReadDevice| {
+                    let mut titled = titled.borrow_mut();
+                    let views = titled.entry(sheet_key(&dv.sheet)).or_insert_with(|| {
+                        sheet_boxes
+                            .iter()
+                            .find(|b| sheet_key(&b.number) == sheet_key(&dv.sheet))
+                            .map_or_else(TitledViews::default, |b| own_views_titled(&sheet_views, doc_now, &b.rect))
+                    });
+                    let inside = |r: &[f64; 4]| {
+                        dv.at[0] >= r[0].min(r[2]) && dv.at[0] <= r[0].max(r[2]) && dv.at[1] >= r[1].min(r[3]) && dv.at[1] <= r[1].max(r[3])
+                    };
+                    let area = |r: &[f64; 4]| ((r[2] - r[0]) * (r[3] - r[1])).abs();
+                    views
+                        .0
+                        .iter()
+                        .filter(|(r, _)| inside(r))
+                        .min_by(|a, b| area(&a.0).total_cmp(&area(&b.0)))
+                        .is_some_and(|(_, t)| crate::cmd::sitework::photometric_title(t))
+                };
+                let from_photometric = |dv: &super::readers::ReadDevice| {
+                    super::devices_marks::read_luminaire(dv) && (photometric_sheets.contains(&sheet_key(&dv.sheet)) || photometric_view(dv))
+                };
+                let mut photometric_flags: Vec<bool> = Vec::new();
                 let out: Vec<_> = all_devices
                     .iter()
                     .filter_map(|dv| {
                         let m = placeable(dv)?;
+                        photometric_flags.push(from_photometric(dv));
                         let mut dv = dv.clone();
                         dv.at = m.apply(dv.at);
                         Some(dv)
@@ -2039,6 +2170,9 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                 progress_line(&format!("  devices onto the plans: {} placed, {} not placeable", out.len(), all_devices.len() - out.len()));
                 // Nothing more than 5' outside its storey's shell (as for the MEP).
                 let upf_dev = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+                // A photometric plan adds only the luminaires no lighting plan covers (Q6888): its
+                // copy of a lighting plan's fixture is not built again.
+                let out = drop_photometric_copies(job, out, &photometric_flags, shells.as_deref().unwrap_or(&[]), upf_dev, &mut left_out);
                 let placed_n = out.len();
                 let plan_regions = level_plan_regions(&sp);
                 let out: Vec<_> = out
@@ -4625,6 +4759,9 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     // A storey whose rooms cover far less than its floor: rooms built to their casework, or left
     // out (Q6487).
     under_roomed_check(s, job, &mut result)?;
+    // Every room on its storey's floor, and each storey's floor beside the area its code sheet
+    // prints (Q6879).
+    floor_check(s, job, &mut result)?;
     bim_step(s, job, "wall plausibility", t);
     Ok(result)
 }
@@ -4779,6 +4916,98 @@ pub(super) fn under_roomed_check(s: &Session, job: &mut GuidedJob, result: &mut 
                 .collect::<Vec<_>>()
         );
     }
+    Ok(())
+}
+
+/// Each storey's floor against its rooms and the area its documents print (Q6879): the rooms with
+/// no floor under most of them ([`super::floorcheck::off_floor`]) a finding, each level's floor
+/// area beside the cover or code sheet's figure ([`super::floorcheck::printed_level_areas`]).
+pub(super) fn floor_check(s: &Session, job: &mut GuidedJob, result: &mut Value) -> Result<()> {
+    use super::floorcheck as fc;
+    let d = s.doc()?;
+    let upf = super::elemprops::units_per_foot(d);
+    if !(upf.is_finite() && upf > 0.0) {
+        return Ok(());
+    }
+    // Each level's floor: its area and its up-facing triangles in plan.
+    let mut floors: std::collections::BTreeMap<String, (f64, Vec<[cadaddy_geom::Vec2; 3]>)> = std::collections::BTreeMap::new();
+    for e in super::bimwork::elements(d).iter().filter(|e| e.category == "floor") {
+        let Some(x) = d.entity(e.handle) else { continue };
+        let cadaddy_doc::EntityKind::Mesh(m) = &x.kind else { continue };
+        let entry = floors.entry(e.level.clone()).or_default();
+        // An outdoor room's slab of its own is under its room, not the storey's floor.
+        if !x.common.xdata.iter().any(|t| t.code == 1000 && t.value.starts_with("outdoor:")) {
+            entry.0 += super::bimlook::plan_area(m) / (upf * upf);
+        }
+        for t in m.triangles().into_iter().take(400_000) {
+            let n = (t[1] - t[0]).cross(t[2] - t[0]);
+            if n.is_finite() && n.len() > 0.0 && n.z / n.len() > 0.7 {
+                entry.1.push([t[0].xy(), t[1].xy(), t[2].xy()]);
+            }
+        }
+    }
+    if floors.is_empty() {
+        return Ok(());
+    }
+    // The rooms off their floor.
+    let mut off: Vec<String> = Vec::new();
+    for r in super::bspec::room_elements(d) {
+        let Some((_, tris)) = floors.get(&r.level) else { continue };
+        if let Some(share) = fc::share_on_floor(&r.outline, tris, upf)
+            && fc::off_floor(share)
+        {
+            let label = r.number.as_deref().map_or_else(|| r.name.clone(), |n| format!("{} {n}", r.name));
+            off.push(format!("{} {label} ({:.0}% on the floor)", r.level, 100.0 * share));
+        }
+    }
+    if !off.is_empty() {
+        let each: Vec<String> = off.iter().take(MAX_QUESTIONS_PER_STAGE).cloned().collect();
+        progress_line(&format!("  rooms not over their floor: {}", each.join("; ")));
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} room(s) with no floor under most of them", off.len()),
+            &format!(
+                "Every room of a storey stands on its floor: the floor's outline left these out (an outside wall the plan's linework leaves open, a room traced outdoors): {}",
+                each.join("; ")
+            ),
+            3,
+            vec!["Check the level's outside walls (wallgen.plan) and the room's outline (rooms.list)".into()],
+            None,
+            false,
+        );
+        result["rooms_off_floor"] = json!(each);
+    }
+    // Each storey's floor beside the area its documents print.
+    let ents: Vec<&std::sync::Arc<cadaddy_doc::Entity>> = d
+        .model
+        .iter()
+        .filter(|e| super::wallgen::made_as(e).is_none() && matches!(e.kind, cadaddy_doc::EntityKind::Text(_) | cadaddy_doc::EntityKind::MText(_)))
+        .collect();
+    let texts: Vec<(String, cadaddy_geom::Vec2, f64)> = super::perceive::texts(&ents).into_iter().map(|(_, t, at, h)| (t, at, h)).collect();
+    let printed = fc::printed_level_areas(&texts);
+    let mut each = Vec::new();
+    let mut said = Vec::new();
+    for (level, (sq_ft, _)) in &floors {
+        let key = cadaddy_walk3d::levels::canonical_level(level).map(|(c, _)| c);
+        let p = key.as_ref().and_then(|k| printed.iter().find(|p| p.level == *k));
+        match p {
+            Some(p) => {
+                each.push(format!(
+                    "{level} {sq_ft:.0} sq ft (printed {:.0} sq ft, {}: {:+.0}%)",
+                    p.sq_ft,
+                    p.label,
+                    100.0 * (sq_ft - p.sq_ft) / p.sq_ft
+                ));
+                said.push(json!({"level": level, "floor_sq_ft": sq_ft.round(), "printed_sq_ft": p.sq_ft.round(), "printed_as": p.label}));
+            }
+            None => {
+                each.push(format!("{level} {sq_ft:.0} sq ft"));
+                said.push(json!({"level": level, "floor_sq_ft": sq_ft.round()}));
+            }
+        }
+    }
+    progress_line(&format!("  floors by level: {}", each.join("; ")));
+    result["floors_by_level"] = json!(said);
     Ok(())
 }
 
@@ -5113,6 +5342,73 @@ pub(super) struct SprinklerFa {
 }
 
 /// What a read device is: its sheet's or legend's kind, else its mark's.
+/// The placed devices less the photometric plans' copies of the lighting plans' luminaires
+/// (Q6888, [`crate::cmd::sitework::photometric_copies`]): `photometric` says, device by device,
+/// which were read off a photometric plan; each copy's fate says why it is not built, and the log
+/// counts them by sheet and mark.
+pub(super) fn drop_photometric_copies(
+    job: &mut GuidedJob,
+    out: Vec<super::readers::ReadDevice>,
+    photometric: &[bool],
+    shells: &[(String, Vec<[cadaddy_geom::Vec2; 2]>)],
+    upf: f64,
+    left_out: &mut Vec<Value>,
+) -> Vec<super::readers::ReadDevice> {
+    if !photometric.iter().any(|p| *p) {
+        return out;
+    }
+    let keys: Vec<String> = out.iter().map(|dv| plan_level_key(&dv.level)).collect();
+    let lights: Vec<crate::cmd::sitework::PlacedLight<'_>> = out
+        .iter()
+        .zip(&keys)
+        .enumerate()
+        .filter(|(i, (dv, _))| super::devices_marks::read_luminaire(dv) || photometric.get(*i).copied().unwrap_or(false))
+        .map(|(i, (dv, k))| crate::cmd::sitework::PlacedLight {
+            mark: dv.tag.as_str(),
+            level: k.as_str(),
+            at: dv.at,
+            photometric: photometric.get(i).copied().unwrap_or(false),
+        })
+        .collect();
+    // Which of `out` each light is.
+    let index: Vec<usize> = (0..out.len())
+        .filter(|i| out.get(*i).is_some_and(super::devices_marks::read_luminaire) || photometric.get(*i).copied().unwrap_or(false))
+        .collect();
+    let inside = |key: &str, p: [f64; 2]| {
+        shells
+            .iter()
+            .filter(|(l, _)| plan_level_key(l) == key)
+            .any(|(_, rects)| rects.iter().any(|[a, b]| p[0] >= a.x.min(b.x) && p[0] <= a.x.max(b.x) && p[1] >= a.y.min(b.y) && p[1] <= a.y.max(b.y)))
+    };
+    let copies: BTreeMap<usize, String> =
+        crate::cmd::sitework::photometric_copies(&lights, &inside, upf).into_iter().filter_map(|(i, why)| index.get(i).map(|j| (*j, why))).collect();
+    if copies.is_empty() {
+        return out;
+    }
+    let mut by: BTreeMap<String, usize> = BTreeMap::new();
+    let mut kept = Vec::with_capacity(out.len());
+    for (i, dv) in out.into_iter().enumerate() {
+        match copies.get(&i) {
+            Some(why) => {
+                *by.entry(format!("{} {}", dv.sheet, dv.tag)).or_default() += 1;
+                fate(job, &dv.handle, MarkFate::not_object(why));
+            }
+            None => kept.push(dv),
+        }
+    }
+    let n: usize = by.values().sum();
+    progress_line(&format!(
+        "  photometric plans' copies of the lighting plans' luminaires, not built again: {n} {by:?} ({})",
+        crate::cmd::sitework::rules().photometric_copy_source
+    ));
+    left_out.push(json!({
+        "what": "photometric plan luminaires",
+        "count": n,
+        "why": "a photometric plan's copy of a luminaire its level's lighting plan draws: the same fixture, built once from the lighting plan",
+    }));
+    kept
+}
+
 pub(crate) fn device_kind_of(dv: &super::readers::ReadDevice) -> &str {
     if dv.kind.is_empty() { super::readers::device_kind(&dv.tag) } else { &dv.kind }
 }

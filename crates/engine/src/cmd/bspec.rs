@@ -1529,7 +1529,20 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
     }
     // Numbers still in another room's trace: rooms open to each other (no door, no wall across)
     // traced as one floor, divided between their tags (Q6708).
-    let divided = divide_open_floors(&mut out, &carve, &mut floors, sp, &floor_labels, &mut claimed, tagged);
+    // The room areas the plans print (`245 SF` under a tag): each divided room's share (Q6856).
+    let printed_areas: Vec<(Vec2, f64)> = if carve.is_empty() {
+        Vec::new()
+    } else {
+        let t: Vec<&Arc<Entity>> = ents.iter().copied().filter(|e| matches!(e.kind, EntityKind::Text(_) | EntityKind::MText(_))).collect();
+        super::perceive::texts(&t)
+            .into_iter()
+            .filter(|(_, _, at, _)| at.is_finite())
+            .filter_map(|(_, tx, at, _)| super::perceive::geometry::area_figure_sf(&tx).map(|sf| (at, sf)))
+            .take(MAX_OBJECTS)
+            .collect()
+    };
+    let printed = PrintedAreas { at: &printed_areas, tags: &number_tags, upf: sp_upf(sp) };
+    let divided = divide_open_floors(&mut out, &carve, &mut floors, sp, &floor_labels, &mut claimed, tagged, &printed);
     if divided > 0 {
         notes.push(format!(
             "{divided} room(s) open to the next room (no door or wall across, no wall line to close it) were divided from the floor they share at the narrowest place between their tags (a room separation line across the opening)."
@@ -1860,7 +1873,9 @@ fn carve_rooms(
 /// by its number or that name. The room keeps the part its own tag is on and the name there. Only
 /// numbers of the spec's rooms divide a floor (or, with no spec rooms, numbers on a room tag
 /// layer: `tagged`): a stray number on the plan (a keynote's, a detail's) makes no room. How many
-/// rooms were made (Q6708).
+/// rooms were made (Q6708). Where the plan prints the rooms' areas (`printed`), the floor is
+/// shared out to them ([`wallgen::Floors::divide`], Q6856).
+#[allow(clippy::too_many_arguments)]
 fn divide_open_floors(
     out: &mut Vec<Traced>,
     carve: &[(String, Vec2)],
@@ -1869,6 +1884,7 @@ fn divide_open_floors(
     labels: &[(String, usize, String, Vec2)],
     claimed: &mut std::collections::HashSet<usize>,
     tagged: bool,
+    printed: &PrintedAreas,
 ) -> usize {
     let listed = |num: &str| sp.rooms.iter().any(|r| numbers_room(r, num)) || (tagged && sp.rooms.is_empty());
     // (level key, floor room) -> the numbers on it, each once.
@@ -1900,10 +1916,13 @@ fn divide_open_floors(
         }
         let Some(Some(f)) = floors.get_mut(&key) else { continue };
         let on_n = |t: &Traced| t.on_floor && !t.circulation && t.floor_room == Some(n) && t.level.eq_ignore_ascii_case(&key);
-        let Some((host_at, level)) = out.iter().find(|t| on_n(t)).map(|t| (t.at, t.level.clone())) else { continue };
+        let Some((host_at, level, host_num)) = out.iter().find(|t| on_n(t)).map(|t| (t.at, t.level.clone(), t.number.clone())) else { continue };
         let mut seeds = vec![host_at];
         seeds.extend(nums.iter().map(|(_, at)| *at));
-        let got = f.divide(n, &seeds);
+        let owns = std::iter::once(host_num.as_deref()).chain(nums.iter().map(|(num, _)| Some(num.as_str())));
+        let sf: Vec<Option<f64>> = seeds.iter().zip(owns).map(|(at, own)| printed.of(*at, own, &seeds)).collect();
+        let got = f.divide(n, &seeds, &sf, super::wallcheck::rules().printed_area_gap);
+        let to_printed = sf.iter().all(Option::is_some);
         if got.is_empty() {
             continue;
         }
@@ -1955,8 +1974,12 @@ fn divide_open_floors(
                 on_floor: true,
                 floor_room: Some(*m),
                 basis: Some(
-                    "open to the next room with no door, wall or wall line across; the floor they share divided at the narrowest place between their tags (a room separation line across the opening)"
-                        .into(),
+                    if to_printed {
+                        "open to the next room with no door, wall or wall line across; the floor they share divided to the areas printed in their tags: at the narrowest place between their tags where its parts agree with those areas, else by straight lines across the open floor (a room separation line)"
+                    } else {
+                        "open to the next room with no door, wall or wall line across; the floor they share divided at the narrowest place between their tags (a room separation line across the opening)"
+                    }
+                    .into(),
                 ),
                 exterior: false,
             });
@@ -1968,6 +1991,54 @@ fn divide_open_floors(
 
 /// How far outside its outline a room's number tag may sit, feet (a tag set in the doorway).
 const NUMBER_REACH_FT: f64 = 3.0;
+
+/// The room areas a plan prints (`245 SF` in a room's tag) and the room tags they may belong
+/// to ([`divide_open_floors`], Q6856).
+struct PrintedAreas<'a> {
+    /// Each printed area: where, square feet.
+    at: &'a [(Vec2, f64)],
+    /// The plans' room number tags: a figure nearer another room's tag is that room's.
+    tags: &'a [(String, Vec2)],
+    upf: f64,
+}
+
+impl PrintedAreas<'_> {
+    /// The area printed in the tag at `at` of room `own` (one of `seeds`, the tags dividing a
+    /// floor; its tag the label or the number, and its own number printed beside it counts as its
+    /// tag too): the figure within [`PRINTED_AREA_REACH_FT`] of its tag nearest it, that no
+    /// other room's tag (of these or the plans') stands nearer.
+    fn of(&self, at: Vec2, own: Option<&str>, seeds: &[Vec2]) -> Option<f64> {
+        let reach = PRINTED_AREA_REACH_FT * self.upf;
+        let mine = |num: &str| own.is_some_and(|o| o.trim().eq_ignore_ascii_case(num.trim()));
+        let anchors: Vec<Vec2> =
+            std::iter::once(at).chain(self.tags.iter().filter(|(num, p)| mine(num) && p.dist(at) <= reach).map(|(_, p)| *p)).collect();
+        let near = |p: Vec2| anchors.iter().map(|a| p.dist(*a)).fold(f64::INFINITY, f64::min);
+        let others: Vec<Vec2> = seeds
+            .iter()
+            .copied()
+            .chain(self.tags.iter().filter(|(num, _)| !mine(num)).map(|(_, t)| *t))
+            .filter(|o| anchors.iter().all(|a| o.dist(*a) >= 1e-6))
+            .collect();
+        self.at
+            .iter()
+            .filter(|(p, _)| near(*p) <= reach)
+            .filter(|(p, _)| {
+                let d = near(*p);
+                others.iter().all(|o| p.dist(*o) >= d)
+            })
+            .min_by(|a, b| near(a.0).total_cmp(&near(b.0)))
+            .map(|(_, sf)| *sf)
+    }
+}
+
+/// How far from its room tag's number or name a printed room area may be, feet (the tag's
+/// lines stacked: name, number, area).
+const PRINTED_AREA_REACH_FT: f64 = 4.0;
+
+/// The spec's drawing units in a foot (12, inches, when it doesn't say).
+fn sp_upf(sp: &BuildingSpec) -> f64 {
+    if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 }
+}
 
 /// Each traced room (not circulation) without a name of its own, whose spec room is known by its
 /// number alone (the rooms of a unit type: the type is every one's name), takes the best room
@@ -3179,6 +3250,28 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
     let mut notes: Vec<String> = Vec::new();
     s.event("build.progress", json!({"step": "trace_rooms", "detail": "tracing room outlines"}));
     let mut rooms = trace_rooms(s, &sp, &mut notes)?;
+    // A room traced in a space its upper floor's plan labels open to below or unoccupied (Q6879):
+    // that space has no floor, so no room (here, and again for a room traced on the built walls).
+    let open_labels: Vec<(String, Vec<Vec2>)> = {
+        let d = s.doc()?;
+        let levels = g.rules.levels.iter().filter(|l| l.sheet.is_none());
+        let lowest = levels.clone().map(|l| l.elevation_ft).fold(f64::INFINITY, f64::min);
+        levels
+            .filter(|l| l.elevation_ft > lowest + 1e-6)
+            .map(|l| (l.name.clone(), wallgen::open_below_labels(d, l)))
+            .filter(|(_, at)| !at.is_empty())
+            .collect()
+    };
+    let in_open_space =
+        |t: &Traced| open_labels.iter().any(|(level, at)| *level == t.level && at.iter().any(|p| cadaddy_geom::point_in_polygon(&t.outline, *p)));
+    let before = rooms.len();
+    rooms.retain(|t| !in_open_space(t));
+    if rooms.len() < before {
+        notes.push(format!(
+            "{} room(s) traced in a space the plan labels open to below or unoccupied left out: no floor there, no room.",
+            before - rooms.len()
+        ));
+    }
     build_step(s, "rooms traced", build_start);
     let trace_ms = build_start.elapsed().as_millis();
     s.event("build.progress", json!({"step": "trace_rooms_done", "rooms": rooms.len(), "ms": trace_ms}));
@@ -3206,7 +3299,20 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
             Some(wallgen::RoomCeiling { level: t.level.clone(), outline: t.outline.clone(), area: t.cached_area, ceiling_ft, source })
         })
         .collect();
-    let mut r = wallgen::build_with_progress(s, g, &deadline, &ceilings)?;
+    // The traced rooms the floors are under (Q6879): an outdoor one (a patio, a terrace) on a
+    // slab of its own.
+    let floors_under: Vec<wallgen::RoomFloor> = rooms
+        .iter()
+        .map(|t| {
+            let name = t.room.and_then(|i| sp.rooms.get(i)).map(|r| r.name.as_str()).or(t.name.as_deref()).unwrap_or_default();
+            let label = match t.number.as_deref().filter(|n| !n.trim().is_empty()) {
+                Some(n) => format!("{name} {n}"),
+                None => name.to_string(),
+            };
+            wallgen::RoomFloor { level: t.level.clone(), outline: t.outline.clone(), outdoor: wallgen::outdoor_room(name), name: label }
+        })
+        .collect();
+    let mut r = wallgen::build_with_progress(s, g, &deadline, &ceilings, &floors_under)?;
     build_step(s, "walls built", build_start);
     let wall_ms = build_start.elapsed().as_millis();
     s.event("build.progress", json!({"step": "walls_done", "ms": wall_ms, "walls": r["walls"]}));
@@ -3280,8 +3386,9 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
     let rooms: Vec<&Traced> = rooms
         .iter()
         .filter(|t| {
-            // A roof plan has no rooms (its title block, a curb's box).
-            if wallgen::roof_level(&sp.levels, &t.level) {
+            // A roof plan has no rooms (its title block, a curb's box), nor a space its plan labels
+            // open to below (Q6879).
+            if wallgen::roof_level(&sp.levels, &t.level) || in_open_space(t) {
                 return false;
             }
             let b = cadaddy_geom::Bounds2::from_points(t.outline.iter().copied());

@@ -298,3 +298,52 @@ fn the_door_schedule_is_told_against_the_doors_built() {
     let none = door_schedule_tally(&[], &[], &built);
     assert_eq!(none.line(), "door schedule rows: 0 (no door schedule read), built doors no row names: 4");
 }
+
+/// Q6888: a photometric plan's luminaires that copy the lighting plan's (the same mark a few feet
+/// off, or anything inside the walls of a level a lighting plan covers) are not built again; a
+/// site light only the photometric plan draws, and a level no lighting plan covers, keep theirs.
+#[test]
+fn photometric_plan_copies_of_lighting_plan_luminaires_are_built_once() {
+    let lum = |tag: &str, sheet: &str, level: &str, x: f64, y: f64, handle: &str| super::super::readers::ReadDevice {
+        tag: tag.into(),
+        at: [x, y],
+        sheet: sheet.into(),
+        level: level.into(),
+        handle: handle.into(),
+        kind: "luminaire".into(),
+        ..Default::default()
+    };
+    // Inches; the level's walls a 600 x 400 box.
+    let out = vec![
+        lum("A1", "E-1", "Level 1", 100.0, 100.0, "10"),
+        lum("A1", "E-1", "Level 1", 300.0, 100.0, "11"),
+        lum("W2", "E-1", "Level 1", 604.0, 200.0, "12"),
+        // The photometric plan's copies: A1 2 ft from the plan's, W2 just outside the wall where
+        // the plan draws it, a B3 inside the walls the lighting plan shows as something else.
+        lum("A1", "E-9", "Level 1", 124.0, 100.0, "20"),
+        lum("W2", "E-9", "Level 1", 610.0, 210.0, "21"),
+        lum("B3", "E-9", "Level 1", 450.0, 300.0, "22"),
+        // Only the photometric plan draws these: a wall pack on the far side, out of reach of
+        // any plan W2, and a light on a level no lighting plan covers.
+        lum("W2", "E-9", "Level 1", -4.0, 50.0, "23"),
+        lum("A1", "E-9", "Level 2", 100.0, 100.0, "24"),
+    ];
+    let photometric = [false, false, false, true, true, true, true, true];
+    let shells = vec![("Level 1".to_string(), vec![[cadaddy_geom::Vec2::new(0.0, 0.0), cadaddy_geom::Vec2::new(600.0, 400.0)]])];
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    let mut left_out = Vec::new();
+    let kept = drop_photometric_copies(&mut job, out, &photometric, &shells, 12.0, &mut left_out);
+    let handles: Vec<&str> = kept.iter().map(|d| d.handle.as_str()).collect();
+    assert_eq!(handles, ["10", "11", "12", "23", "24"], "{kept:?}");
+    for h in ["20", "21", "22"] {
+        let f = job.mark_fates.get(h).map(|f| format!("{f:?}")).unwrap_or_default();
+        assert!(f.contains("photometric plan's copy"), "{h}: {f}");
+    }
+    assert!(job.mark_fates.get("20").is_some_and(|f| format!("{f:?}").contains("A1 2.0 ft")), "{:?}", job.mark_fates.get("20"));
+    assert_eq!(left_out.first().and_then(|v| v["count"].as_u64()), Some(3), "{left_out:?}");
+    // No photometric plan: nothing is dropped, nothing logged.
+    let mut left_out = Vec::new();
+    let plain = vec![lum("A1", "E-1", "Level 1", 100.0, 100.0, "10"), lum("A1", "E-1", "Level 1", 101.0, 100.0, "11")];
+    assert_eq!(drop_photometric_copies(&mut job, plain, &[false, false], &shells, 12.0, &mut left_out).len(), 2);
+    assert!(left_out.is_empty());
+}
