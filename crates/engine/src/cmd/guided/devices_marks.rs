@@ -5966,14 +5966,224 @@ pub(super) fn fire_alarm_subscripts(
 /// energy code a review item of kind `conflict` citing both sides. The report: luminaires and
 /// switches per level and per guest-room type against the plans' symbols, the conflicts by kind.
 pub(super) fn lighting_step(s: &mut Session, job: &mut GuidedJob, pages: &[(String, cadaddy_doc::Drawing)], result: &mut Value) -> crate::Result<()> {
-    use super::lighting::{self as lt, Conflict, Dev};
-    use cadaddy_doc::props::{self, Prop, Source, SourceKind};
+    use super::lighting::{self as lt, Conflict};
     let Ok((sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let (mut types, mut no_subs) = (sp.mep.fixture_schedule.clone(), result["fixture_schedule_no_substitutions"].as_bool().unwrap_or(false));
     if types.is_empty() {
         (types, no_subs) = fixture_schedule(pages, &|_| true, &plan_device_tags(job));
     }
+    let (spec_light, control_lines, spec_says, submitted, submitted_qty, submittal_name) = lighting_documents(job, result, &types);
+    let (on_plans, field_conflicts, lums, ctrls, others, handles, given_row, header_says) =
+        lighting_fields_onto_elements(s, &types, &submittal_name, &spec_says, result)?;
+    // The documents against each other: the types, each type's fields.
+    let read = read_luminaires(job);
+    let mut conflicts: Vec<Conflict> = lt::type_conflicts(&lt::TypeCheck {
+        schedule: &types,
+        submitted: &submitted,
+        on_plans: &on_plans,
+        read: &read,
+        submitted_qty: &submitted_qty,
+        submittal_name: &submittal_name,
+    });
+    for (ty, (named, why, doc, hs)) in &header_says {
+        let Some(row) = types.iter().find(|t| &t.tag == ty) else { continue };
+        conflicts.push(lt::header_conflict(ty, named, why, doc, row, hs));
+    }
+    for (ty, fcs) in &field_conflicts {
+        let mut cs = lt::field_conflicts(ty, fcs, on_plans.get(ty).map_or(&[][..], Vec::as_slice));
+        if no_subs {
+            for c in cs.iter_mut().filter(|c| c.topic == "maker" || c.topic == "catalog number") {
+                c.issue.push_str("; the schedule's notes allow no substitutions unless approved");
+            }
+        }
+        conflicts.extend(cs);
+    }
+    // The controls.
+    let mut codes: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for p in &sp.mep.panel_schedules {
+        for c in &p.circuits {
+            codes.insert((p.panel.to_ascii_uppercase(), c.number.clone()), c.protection.clone());
+        }
+    }
+    let emergency: BTreeMap<String, lt::Emergency> = types.iter().filter_map(|t| Some((t.tag.clone(), lt::emergency_type(t)?))).collect();
+    let plans = "the electrical plans";
+    let emergency_circuits = lt::emergency_circuits(&sp);
+    let links = lt::link_controls(
+        &lums,
+        &ctrls,
+        &others,
+        &lt::ControlDocs { codes: &codes, emergency: &emergency, emergency_circuits: &emergency_circuits, plans },
+    );
+    conflicts.extend(links.conflicts.iter().cloned());
+    // Sensors the energy code or the specification asks for, and guest rooms' master controls.
+    let rule = lt::sensor_rule();
+    let year = {
+        let d = s.doc()?;
+        let mut texts: Vec<String> =
+            pages.iter().flat_map(|(_, p)| cadaddy_mepfix::sheet_facts::texts(p).into_iter().map(|t| t.value)).take(500_000).collect();
+        let mut y = lt::energy_code_year(texts.iter().map(String::as_str));
+        if y.is_none() {
+            texts = cadaddy_mepfix::sheet_facts::texts(d).into_iter().map(|t| t.value).take(2_000_000).collect();
+            y = lt::energy_code_year(texts.iter().map(String::as_str));
+        }
+        if y.is_none() {
+            for disc in ["G", "A"] {
+                let pg = non_plan_pages(job, disc);
+                y = lt::energy_code_year(
+                    pg.iter()
+                        .flat_map(|(_, p)| cadaddy_mepfix::sheet_facts::texts(p).into_iter().map(|t| t.value))
+                        .collect::<Vec<_>>()
+                        .iter()
+                        .map(String::as_str),
+                );
+                if y.is_some() {
+                    break;
+                }
+            }
+        }
+        y
+    };
+    let units: BTreeMap<String, String> = sp
+        .unit_instances
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| {
+            Some((i.get("number")?.as_str()?.trim().to_ascii_uppercase(), i.get("type").and_then(Value::as_str).unwrap_or_default().to_string()))
+        })
+        .collect();
+    let rooms: Vec<lt::SensorRoom> = job_rooms(job)
+        .into_iter()
+        .filter(|(_, _, _, n)| !n.is_empty())
+        .map(|(name, level, _, number)| {
+            let unit_type = units.get(&number.to_ascii_uppercase()).cloned().filter(|t| !t.is_empty());
+            lt::SensorRoom { number: number.to_ascii_uppercase(), name, level: level_key(&level), unit_type }
+        })
+        .collect();
+    let spec_spaces = lt::spec_sensor_spaces(&rule, &control_lines);
+    conflicts.extend(lt::sensor_conflicts(&rule, year.as_deref(), &spec_spaces, &rooms, &lums, &ctrls, plans));
+    // The enlarged unit plans against the floor plans (read when the typical rooms were stamped).
+    let diffs: Vec<lt::PlanDiff> =
+        result["typical_plan_diffs"].as_array().into_iter().flatten().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
+    conflicts.extend(lt::plan_diff_conflicts(&diffs));
+    lighting_links_written(s, &links, &ctrls, &handles, &control_lines)?;
+    // What the documents answer themselves (an approved substitution, a copied page header, a
+    // code minimum exceeded, Q6653) is recorded, never asked.
+    let (records, conflicts): (Vec<Conflict>, Vec<Conflict>) = conflicts.into_iter().partition(|c| c.record);
+    let per_record = lt::by_topic(&records);
+    for (topic, n) in &per_record {
+        let mine: Vec<&Conflict> = records.iter().filter(|c| &c.topic == topic).collect();
+        let shown: Vec<String> = mine.iter().take(6).map(|c| c.issue.clone()).collect();
+        let more = if mine.len() > shown.len() { format!(" (and {} more)", mine.len() - shown.len()) } else { String::new() };
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("Lighting records, {topic}: {n}: {}{more}", shown.join("; ")),
+            "the documents answer these themselves: recorded, not a question for the design team",
+            1,
+            Vec::new(),
+            None,
+            false,
+        );
+    }
+    // Every conflict a review item (an RFI of kind `conflict`): this build's replace the last
+    // build's open ones; answered ones stay.
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
+    sp.rfis.retain(|r| {
+        let ours = r.kind == Some(cadaddy_walk3d::RfiKind::Lighting)
+            || (r.kind == Some(cadaddy_walk3d::RfiKind::Conflict) && r.topic.starts_with("lighting:"));
+        !(ours && r.status == cadaddy_walk3d::RfiStatus::Open)
+    });
+    let per_topic = lt::by_topic(&conflicts);
+    let mut kept: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut rfis = 0usize;
+    for c in &conflicts {
+        let n = kept.entry(c.topic.as_str()).or_default();
+        *n += 1;
+        if *n > lt::MAX_PER_TOPIC || sp.rfis.len() >= cadaddy_walk3d::rfi::MAX_RFIS {
+            continue;
+        }
+        let mut r = c.to_rfi("lighting");
+        r.at = c.at.map_or([0.0, 0.0], |p| [p[0] * upf, p[1] * upf]);
+        if !sp.rfis.iter().any(|x| x.id == r.id) {
+            sp.rfis.push(r);
+            rfis += 1;
+        }
+    }
+    // One job finding per kind of conflict; a field the documents disagree on is built with the
+    // approved submittal's value, the schedule's kept beside it (corrected for the field).
+    let field_topics: BTreeSet<&str> = lt::FIELDS.iter().map(|(_, l)| *l).collect();
+    for (topic, n) in &per_topic {
+        let mine: Vec<&Conflict> = conflicts.iter().filter(|c| &c.topic == topic).collect();
+        let shown: Vec<String> = mine.iter().take(6).map(|c| c.issue.clone()).collect();
+        let more = if mine.len() > shown.len() { format!(" (and {} more)", mine.len() - shown.len()) } else { String::new() };
+        let fix = mine.first().map(|c| c.fix.clone()).unwrap_or_default();
+        let fixed = if field_topics.contains(topic.as_str()) { *n } else { 0 };
+        job.add_conflict(
+            StageName::BimBuild,
+            &format!("Lighting conflicts, {topic}: {n}: {}{more}", shown.join("; ")),
+            if fixed > 0 {
+                "the lighting documents disagree: each luminaire is built with the approved submittal's value, the schedule's kept beside it as the design value (tradepractice.json G-DOC-ORDER)"
+            } else {
+                "the lighting documents disagree"
+            },
+            1,
+            vec![fix],
+            *n,
+            fixed,
+        );
+    }
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    s.touch();
+    let (by_level, by_type) = lighting_counts(job, result, &lums, &ctrls, &units);
+    let line = format!(
+        "  lighting: fixture schedule {} types ({}){}; luminaires given their row {given_row}; on the plans {:?}; controls {:?}; unswitched {}; 3-way pairs {}; energy code {}; conflicts {} ({rfis} review items): {:?}",
+        types.len(),
+        types.iter().map(|t| t.tag.as_str()).collect::<Vec<_>>().join(", "),
+        if no_subs { ", no substitutions" } else { "" },
+        on_plans.iter().map(|(k, v)| (k.clone(), v.len())).collect::<BTreeMap<_, _>>(),
+        links.tally,
+        links.unswitched.len(),
+        links.three_way_with.len() / 2,
+        year.as_deref().unwrap_or("not named"),
+        conflicts.len(),
+        per_topic
+    );
+    report_progress(s, json!({"step": "lighting"}), &line);
+    s.echo(line);
+    result["lighting"] = json!({
+        "types": types.len(),
+        "luminaires": given_row,
+        "on_plans": on_plans.iter().map(|(k, v)| (k.clone(), v.len())).collect::<BTreeMap<_, _>>(),
+        "spec_section": spec_light.section,
+        "energy_code": year,
+        "controls": links.tally,
+        "unswitched": links.unswitched.len(),
+        "three_way": links.three_way_with.len(),
+        "by_level": by_level,
+        "by_unit_type": by_type,
+        "conflicts": per_topic,
+        "records": per_record,
+        "review_items": rfis,
+    });
+    Ok(())
+}
+
+/// The specification's luminaire and lighting control sections read, and the luminaire submittals'
+/// products by mark with their quantities (a step of [`lighting_step`]).
+fn lighting_documents(
+    job: &GuidedJob,
+    result: &Value,
+    types: &[cadaddy_walk3d::FixtureType],
+) -> (
+    super::lighting::SpecLighting,
+    Vec<(String, String)>,
+    BTreeMap<&'static str, super::lighting::Said>,
+    BTreeMap<String, (String, String, String)>,
+    BTreeMap<String, (u32, String)>,
+    String,
+) {
+    use super::lighting as lt;
     // The specification's luminaire and lighting control sections (`26 51 xx`, `26 09 xx`).
     let specs = job_specs(job);
     let mut spec_light = lt::SpecLighting::default();
@@ -6032,6 +6242,30 @@ pub(super) fn lighting_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Stri
         .map(|(_, _, doc)| doc.split(" p.").next().unwrap_or(doc).trim().to_string())
         .find(|d| !d.is_empty())
         .unwrap_or_else(|| "the submittals".to_string());
+    (spec_light, control_lines, spec_says, submitted, submitted_qty, submittal_name)
+}
+
+/// Each luminaire and control element: its fields from the documents in order (schedule,
+/// submittal, specification), with their sources, written onto it; the devices sorted for the
+/// checks (a step of [`lighting_step`]).
+fn lighting_fields_onto_elements(
+    s: &mut Session,
+    types: &[cadaddy_walk3d::FixtureType],
+    submittal_name: &str,
+    spec_says: &BTreeMap<&'static str, super::lighting::Said>,
+    result: &mut Value,
+) -> Result<(
+    BTreeMap<String, Vec<String>>,
+    BTreeMap<String, Vec<super::lighting::FieldConflict>>,
+    Vec<super::lighting::Dev>,
+    Vec<super::lighting::Dev>,
+    Vec<super::lighting::Dev>,
+    BTreeMap<String, cadaddy_doc::Handle>,
+    usize,
+    BTreeMap<String, (String, String, String, Vec<String>)>,
+)> {
+    use super::lighting::{self as lt, Dev};
+    use cadaddy_doc::props::{self, SourceKind};
     // Each luminaire: its fields from the documents in order, with their sources.
     let d = s.doc()?;
     let mut changes: Vec<(cadaddy_doc::Handle, props::Props)> = Vec::new();
@@ -6141,97 +6375,20 @@ pub(super) fn lighting_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Stri
         result["luminaire_boxes_removed"] = json!(gone);
         result["luminaire_boxes_needed"] = json!(needed);
     }
-    // The documents against each other: the types, each type's fields.
-    let read = read_luminaires(job);
-    let mut conflicts: Vec<Conflict> = lt::type_conflicts(&lt::TypeCheck {
-        schedule: &types,
-        submitted: &submitted,
-        on_plans: &on_plans,
-        read: &read,
-        submitted_qty: &submitted_qty,
-        submittal_name: &submittal_name,
-    });
-    for (ty, (named, why, doc, hs)) in &header_says {
-        let Some(row) = types.iter().find(|t| &t.tag == ty) else { continue };
-        conflicts.push(lt::header_conflict(ty, named, why, doc, row, hs));
-    }
-    for (ty, fcs) in &field_conflicts {
-        let mut cs = lt::field_conflicts(ty, fcs, on_plans.get(ty).map_or(&[][..], Vec::as_slice));
-        if no_subs {
-            for c in cs.iter_mut().filter(|c| c.topic == "maker" || c.topic == "catalog number") {
-                c.issue.push_str("; the schedule's notes allow no substitutions unless approved");
-            }
-        }
-        conflicts.extend(cs);
-    }
-    // The controls.
-    let mut codes: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
-    for p in &sp.mep.panel_schedules {
-        for c in &p.circuits {
-            codes.insert((p.panel.to_ascii_uppercase(), c.number.clone()), c.protection.clone());
-        }
-    }
-    let emergency: BTreeMap<String, lt::Emergency> = types.iter().filter_map(|t| Some((t.tag.clone(), lt::emergency_type(t)?))).collect();
-    let plans = "the electrical plans";
-    let emergency_circuits = lt::emergency_circuits(&sp);
-    let links = lt::link_controls(
-        &lums,
-        &ctrls,
-        &others,
-        &lt::ControlDocs { codes: &codes, emergency: &emergency, emergency_circuits: &emergency_circuits, plans },
-    );
-    conflicts.extend(links.conflicts.iter().cloned());
-    // Sensors the energy code or the specification asks for, and guest rooms' master controls.
-    let rule = lt::sensor_rule();
-    let year = {
-        let d = s.doc()?;
-        let mut texts: Vec<String> =
-            pages.iter().flat_map(|(_, p)| cadaddy_mepfix::sheet_facts::texts(p).into_iter().map(|t| t.value)).take(500_000).collect();
-        let mut y = lt::energy_code_year(texts.iter().map(String::as_str));
-        if y.is_none() {
-            texts = cadaddy_mepfix::sheet_facts::texts(d).into_iter().map(|t| t.value).take(2_000_000).collect();
-            y = lt::energy_code_year(texts.iter().map(String::as_str));
-        }
-        if y.is_none() {
-            for disc in ["G", "A"] {
-                let pg = non_plan_pages(job, disc);
-                y = lt::energy_code_year(
-                    pg.iter()
-                        .flat_map(|(_, p)| cadaddy_mepfix::sheet_facts::texts(p).into_iter().map(|t| t.value))
-                        .collect::<Vec<_>>()
-                        .iter()
-                        .map(String::as_str),
-                );
-                if y.is_some() {
-                    break;
-                }
-            }
-        }
-        y
-    };
-    let units: BTreeMap<String, String> = sp
-        .unit_instances
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|i| {
-            Some((i.get("number")?.as_str()?.trim().to_ascii_uppercase(), i.get("type").and_then(Value::as_str).unwrap_or_default().to_string()))
-        })
-        .collect();
-    let rooms: Vec<lt::SensorRoom> = job_rooms(job)
-        .into_iter()
-        .filter(|(_, _, _, n)| !n.is_empty())
-        .map(|(name, level, _, number)| {
-            let unit_type = units.get(&number.to_ascii_uppercase()).cloned().filter(|t| !t.is_empty());
-            lt::SensorRoom { number: number.to_ascii_uppercase(), name, level: level_key(&level), unit_type }
-        })
-        .collect();
-    let spec_spaces = lt::spec_sensor_spaces(&rule, &control_lines);
-    conflicts.extend(lt::sensor_conflicts(&rule, year.as_deref(), &spec_spaces, &rooms, &lums, &ctrls, plans));
-    // The enlarged unit plans against the floor plans (read when the typical rooms were stamped).
-    let diffs: Vec<lt::PlanDiff> =
-        result["typical_plan_diffs"].as_array().into_iter().flatten().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
-    conflicts.extend(lt::plan_diff_conflicts(&diffs));
+    Ok((on_plans, field_conflicts, lums, ctrls, others, handles, given_row, header_says))
+}
+
+/// The controls' links onto the elements, both ways: each luminaire's controls and each control's
+/// luminaires, with the power pack the specification calls for (a step of [`lighting_step`]).
+fn lighting_links_written(
+    s: &mut Session,
+    links: &super::lighting::Links,
+    ctrls: &[super::lighting::Dev],
+    handles: &BTreeMap<String, cadaddy_doc::Handle>,
+    control_lines: &[(String, String)],
+) -> Result<()> {
+    use super::lighting as lt;
+    use cadaddy_doc::props::{self, Prop, Source, SourceKind};
     // The links onto the elements: both ways.
     let d = s.doc()?;
     let mut writes: Vec<(cadaddy_doc::Handle, props::Props)> = Vec::new();
@@ -6293,73 +6450,19 @@ pub(super) fn lighting_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Stri
     for (h, st) in &writes {
         let _ = d.modify_entity(*h, |e| e.common.xdata = props::write(&e.common.xdata, st).into());
     }
-    // What the documents answer themselves (an approved substitution, a copied page header, a
-    // code minimum exceeded, Q6653) is recorded, never asked.
-    let (records, conflicts): (Vec<Conflict>, Vec<Conflict>) = conflicts.into_iter().partition(|c| c.record);
-    let per_record = lt::by_topic(&records);
-    for (topic, n) in &per_record {
-        let mine: Vec<&Conflict> = records.iter().filter(|c| &c.topic == topic).collect();
-        let shown: Vec<String> = mine.iter().take(6).map(|c| c.issue.clone()).collect();
-        let more = if mine.len() > shown.len() { format!(" (and {} more)", mine.len() - shown.len()) } else { String::new() };
-        job.add_finding(
-            StageName::BimBuild,
-            &format!("Lighting records, {topic}: {n}: {}{more}", shown.join("; ")),
-            "the documents answer these themselves: recorded, not a question for the design team",
-            1,
-            Vec::new(),
-            None,
-            false,
-        );
-    }
-    // Every conflict a review item (an RFI of kind `conflict`): this build's replace the last
-    // build's open ones; answered ones stay.
-    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
-    sp.rfis.retain(|r| {
-        let ours = r.kind == Some(cadaddy_walk3d::RfiKind::Lighting)
-            || (r.kind == Some(cadaddy_walk3d::RfiKind::Conflict) && r.topic.starts_with("lighting:"));
-        !(ours && r.status == cadaddy_walk3d::RfiStatus::Open)
-    });
-    let per_topic = lt::by_topic(&conflicts);
-    let mut kept: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut rfis = 0usize;
-    for c in &conflicts {
-        let n = kept.entry(c.topic.as_str()).or_default();
-        *n += 1;
-        if *n > lt::MAX_PER_TOPIC || sp.rfis.len() >= cadaddy_walk3d::rfi::MAX_RFIS {
-            continue;
-        }
-        let mut r = c.to_rfi("lighting");
-        r.at = c.at.map_or([0.0, 0.0], |p| [p[0] * upf, p[1] * upf]);
-        if !sp.rfis.iter().any(|x| x.id == r.id) {
-            sp.rfis.push(r);
-            rfis += 1;
-        }
-    }
-    // One job finding per kind of conflict; a field the documents disagree on is built with the
-    // approved submittal's value, the schedule's kept beside it (corrected for the field).
-    let field_topics: BTreeSet<&str> = lt::FIELDS.iter().map(|(_, l)| *l).collect();
-    for (topic, n) in &per_topic {
-        let mine: Vec<&Conflict> = conflicts.iter().filter(|c| &c.topic == topic).collect();
-        let shown: Vec<String> = mine.iter().take(6).map(|c| c.issue.clone()).collect();
-        let more = if mine.len() > shown.len() { format!(" (and {} more)", mine.len() - shown.len()) } else { String::new() };
-        let fix = mine.first().map(|c| c.fix.clone()).unwrap_or_default();
-        let fixed = if field_topics.contains(topic.as_str()) { *n } else { 0 };
-        job.add_conflict(
-            StageName::BimBuild,
-            &format!("Lighting conflicts, {topic}: {n}: {}{more}", shown.join("; ")),
-            if fixed > 0 {
-                "the lighting documents disagree: each luminaire is built with the approved submittal's value, the schedule's kept beside it as the design value (tradepractice.json G-DOC-ORDER)"
-            } else {
-                "the lighting documents disagree"
-            },
-            1,
-            vec![fix],
-            *n,
-            fixed,
-        );
-    }
-    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
-    s.touch();
+    Ok(())
+}
+
+/// The luminaires and controls the plans' symbols give against the built ones, by level, by typical
+/// room and by unit type (a step of [`lighting_step`]).
+fn lighting_counts(
+    job: &GuidedJob,
+    result: &Value,
+    lums: &[super::lighting::Dev],
+    ctrls: &[super::lighting::Dev],
+    units: &BTreeMap<String, String>,
+) -> (BTreeMap<String, Value>, BTreeMap<String, Value>) {
+    use super::lighting::Dev;
     // The report: luminaires and switches per level and per guest-room type against the plans'
     // symbols, and the conflicts by kind.
     let is_lum_kind = |k: &str| k.contains("luminaire") || k.contains("light fixture") || k == "light";
@@ -6375,10 +6478,10 @@ pub(super) fn lighting_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Stri
         }
     }
     let mut built: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    for l in &lums {
+    for l in lums {
         built.entry(l.level.clone()).or_default().0 += 1;
     }
-    for c in &ctrls {
+    for c in ctrls {
         built.entry(c.level.clone()).or_default().1 += 1;
     }
     // Each guest-room type's enlarged views' luminaires and controls (the typical rooms' table),
@@ -6403,7 +6506,7 @@ pub(super) fn lighting_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Stri
         .map(|(_, level, _, number)| (number.to_ascii_uppercase(), level_key(&level)))
         .collect();
     let mut typical: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    for (number, t) in &units {
+    for (number, t) in units {
         if let (Some(level), Some(v)) = (room_level.get(number), views.get(t)) {
             let e = typical.entry(level.clone()).or_default();
             e.0 += v.0;
@@ -6438,18 +6541,18 @@ pub(super) fn lighting_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Stri
         .collect();
     // Per guest-room type: each room's luminaires and controls (fewest..most), the rooms.
     let mut per_room: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    for l in &lums {
+    for l in lums {
         if !l.room.is_empty() {
             per_room.entry(l.room.clone()).or_default().0 += 1;
         }
     }
-    for c in &ctrls {
+    for c in ctrls {
         if !c.room.is_empty() {
             per_room.entry(c.room.clone()).or_default().1 += 1;
         }
     }
     let mut by_type: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
-    for (number, t) in &units {
+    for (number, t) in units {
         by_type.entry(t.clone()).or_default().push(per_room.get(number).copied().unwrap_or_default());
     }
     let by_type: BTreeMap<String, Value> = by_type
@@ -6467,37 +6570,7 @@ pub(super) fn lighting_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Stri
             )
         })
         .collect();
-    let line = format!(
-        "  lighting: fixture schedule {} types ({}){}; luminaires given their row {given_row}; on the plans {:?}; controls {:?}; unswitched {}; 3-way pairs {}; energy code {}; conflicts {} ({rfis} review items): {:?}",
-        types.len(),
-        types.iter().map(|t| t.tag.as_str()).collect::<Vec<_>>().join(", "),
-        if no_subs { ", no substitutions" } else { "" },
-        on_plans.iter().map(|(k, v)| (k.clone(), v.len())).collect::<BTreeMap<_, _>>(),
-        links.tally,
-        links.unswitched.len(),
-        links.three_way_with.len() / 2,
-        year.as_deref().unwrap_or("not named"),
-        conflicts.len(),
-        per_topic
-    );
-    report_progress(s, json!({"step": "lighting"}), &line);
-    s.echo(line);
-    result["lighting"] = json!({
-        "types": types.len(),
-        "luminaires": given_row,
-        "on_plans": on_plans.iter().map(|(k, v)| (k.clone(), v.len())).collect::<BTreeMap<_, _>>(),
-        "spec_section": spec_light.section,
-        "energy_code": year,
-        "controls": links.tally,
-        "unswitched": links.unswitched.len(),
-        "three_way": links.three_way_with.len(),
-        "by_level": by_level,
-        "by_unit_type": by_type,
-        "conflicts": per_topic,
-        "records": per_record,
-        "review_items": rfis,
-    });
-    Ok(())
+    (by_level, by_type)
 }
 
 /// The luminaires the plans show of each type as the job read them, built or not.
