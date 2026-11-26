@@ -2241,8 +2241,48 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
         }
     }
     s.touch();
+    site_findings(
+        &lines,
+        &promoted,
+        &unfitted,
+        job,
+        &all,
+        &asked,
+        &stale_asked,
+        &civil_lines,
+        &civil_findings,
+        result,
+        &existing_plans,
+        &load_lines,
+        &sized,
+        rules,
+        &civil_runs,
+        &civil_feet,
+    )?;
+    Ok(())
+}
+
+/// The site work's lines, findings (unfitted sheets, the built objects', the stale outlines', the civil runs') and its result (a step of [`site_work_step`]).
+fn site_findings(
+    lines: &[String],
+    promoted: &[String],
+    unfitted: &[String],
+    job: &mut GuidedJob,
+    all: &crate::cmd::sitework::Built,
+    asked: &[String],
+    stale_asked: &[String],
+    civil_lines: &[String],
+    civil_findings: &[String],
+    result: &mut Value,
+    existing_plans: &[String],
+    load_lines: &[String],
+    sized: &[Value],
+    rules: &crate::cmd::sitework::Rules,
+    civil_runs: &[cadaddy_walk3d::MepRun],
+    civil_feet: &BTreeMap<String, f64>,
+) -> Result<()> {
     // Said: what was built, how each sheet was placed, what is asked.
-    for l in &lines {
+    for l in lines {
         progress_line(&format!("  site work: {l}"));
     }
     if !promoted.is_empty() {
@@ -2285,7 +2325,7 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
             false,
         );
     }
-    for l in &civil_lines {
+    for l in civil_lines {
         progress_line(&format!("  site services: {l}"));
     }
     if !civil_findings.is_empty() {
@@ -4048,7 +4088,14 @@ pub(super) fn equipment_step_reading(
 }
 
 /// The equipment's connection rows onto their elements: the loads, the corrections the submittals make and the rows sent back (a step of [`equipment_step_reading`]).
-fn equipment_rows_onto_elements(rows: &mut Vec<cadaddy_walk3d::EquipmentElectrical>, sent_back: &dyn Fn(&cadaddy_walk3d::EquipmentElectrical) -> bool, sp: &mut cadaddy_walk3d::BuildingSpec, job: &mut GuidedJob, s: &mut Session, conflicts_all: &[(String, crate::cmd::equipsub::Conflict)]) -> Result<()> {
+fn equipment_rows_onto_elements(
+    rows: &mut Vec<cadaddy_walk3d::EquipmentElectrical>,
+    sent_back: &dyn Fn(&cadaddy_walk3d::EquipmentElectrical) -> bool,
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    job: &mut GuidedJob,
+    s: &mut Session,
+    conflicts_all: &[(String, crate::cmd::equipsub::Conflict)],
+) -> Result<()> {
     for e in rows.iter().filter(|e| !sent_back(e)) {
         let Some(va) = equipsub::submitted_va(e) else { continue };
         let word = equipsub::stem(&e.tag).unwrap_or_else(|| e.tag.to_ascii_uppercase());
@@ -4123,7 +4170,15 @@ fn equipment_rows_onto_elements(rows: &mut Vec<cadaddy_walk3d::EquipmentElectric
 }
 
 /// Each piece of equipment whose documents disagree (schedule, submittal, one-line): asked or recorded with the rule (a step of [`equipment_step_reading`]).
-fn equipment_conflicts_asked(conflicts_all: &[(String, crate::cmd::equipsub::Conflict)], sp: &mut cadaddy_walk3d::BuildingSpec, lacks_of: &BTreeMap<String, Vec<crate::cmd::equipsub::Lack>>, rfis: &mut Vec<String>, job: &mut GuidedJob, corrected_tag: &dyn Fn(&str) -> bool, lack_built: &dyn Fn(&str) -> bool) -> Result<()> {
+fn equipment_conflicts_asked(
+    conflicts_all: &[(String, crate::cmd::equipsub::Conflict)],
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    lacks_of: &BTreeMap<String, Vec<crate::cmd::equipsub::Lack>>,
+    rfis: &mut Vec<String>,
+    job: &mut GuidedJob,
+    corrected_tag: &dyn Fn(&str) -> bool,
+    lack_built: &dyn Fn(&str) -> bool,
+) -> Result<()> {
     for (tag, c) in conflicts_all {
         let settled =
             (equipsub::CORRECTED_CHECKS.contains(&c.check) && corrected_tag(tag)) || (equipsub::LACK_CHECKS.contains(&c.check) && lack_built(tag));
