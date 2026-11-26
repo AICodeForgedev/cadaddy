@@ -3395,69 +3395,7 @@ pub(super) fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value>
     let bubbles: Vec<([f64; 2], f64, String, String)> =
         links.iter().flat_map(|l| l.callouts.iter()).map(|c| (c.at, c.radius, c.detail.clone(), c.target_sheet.clone())).collect();
     let mut census = device_census(s, job, &bubbles, &[]);
-    // Marks the loaded sheets' legends don't list may be a luminaire schedule's on a sheet the
-    // drawing doesn't hold (the set's electrical schedules sheet): read those, and count again
-    // when they list any. The marks are a symbol's tag, or lettering the electrical plans print
-    // again and again by plain linework (`LA-1` over `P1-6` by a rectangle drawn loose, Q6639).
-    let unread: Vec<&String> = census.unread_marks.iter().filter(|(_, n)| **n >= MIN_UNREAD_MARK_REPEATS).map(|(t, _)| t).collect();
-    if !census.unlisted.is_empty() || !unread.is_empty() || !census.stray.is_empty() {
-        let plan_tags: BTreeSet<String> = census
-            .by_type
-            .keys()
-            .chain(census.unlisted.keys())
-            .chain(census.stray.iter())
-            .chain(unread.iter().copied())
-            .map(|t| t.trim().to_ascii_uppercase())
-            .collect();
-        let unloaded = schedule_legends_on(&unloaded_schedule_pages(job), &plan_tags);
-        let listed: Vec<&String> = census
-            .unlisted
-            .keys()
-            .chain(census.stray.iter())
-            .chain(unread.iter().copied())
-            .filter(|t| unloaded.iter().any(|(_, l)| l.types.contains(t.trim().to_ascii_uppercase().as_str())))
-            .collect();
-        if !unloaded.is_empty() {
-            progress_line(&format!(
-                "  luminaire schedules and legends on sheets not loaded: {} on {:?}; the plans' unlisted marks they list: {:?}",
-                unloaded.len(),
-                unloaded.iter().map(|(n, _)| n.as_str()).collect::<BTreeSet<_>>(),
-                listed
-            ));
-        }
-        if !listed.is_empty() {
-            results["schedules_not_loaded"] = schedule_legends_json(&unloaded);
-            census = device_census(s, job, &bubbles, &unloaded);
-        }
-    }
-    // Inside a registered enlarged plan's boundary its sheet is the authority: its devices move
-    // onto the overall plan there, and the overall plan's own copies there are left out.
-    if let Some(links) = links {
-        let summary = super::printset::links_summary(&links);
-        results["links"] = summary.clone();
-        job.links = Some(summary);
-        let registered: Vec<String> = links
-            .enlarged
-            .iter()
-            .filter(|e| e.registered)
-            .take(MAX_UNREGISTERED_LISTED)
-            .map(|e| {
-                let scale = e.scale.map(|k| format!(" at {k}x")).unwrap_or_default();
-                format!("{} view {} \"{}\" onto {} by {}{scale}", e.sheet, e.detail, e.title.trim(), e.overall_sheet, e.method)
-            })
-            .collect();
-        if !registered.is_empty() {
-            progress_line(&format!("  enlarged views registered onto their overall plans: {}", registered.join("; ")));
-        }
-        let (moved, dropped) = enlarged_authority(job, &links, &mut census);
-        if moved + dropped > 0 {
-            results["enlarged_devices"] = json!({"moved_onto_overall_plans": moved, "overall_copies_left_out": dropped});
-        }
-        let unplaced = unregistered_enlarged(job, &links);
-        if !unplaced.is_empty() {
-            results["enlarged_unregistered"] = json!(unplaced);
-        }
-    }
+    census_questions(s, job, &mut census, links, &bubbles, &mut results)?;
     // Tags are identities: a device another sheet of its level shows at the same spot (once the
     // sheets are put onto the level's plan by the door and room numbers they share) is counted
     // once.
@@ -3572,7 +3510,107 @@ pub(super) fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value>
     } else {
         json!({"inserted": 0, "pending": job.devices.len(), "why_not": "no building model yet: the bim_build stage puts them in after drafting it"})
     };
+    devices_schedules_and_readers(s, job, &mut results, &mut total_items, &mut reader_errors, &census, sym_count)?;
+    device_class_checks(job, &mut results, &census)?;
 
+    job.audit(
+        "stage_run",
+        "pipeline",
+        None,
+        Some(StageName::Devices),
+        Some(json!({"total_items": total_items, "reader_errors": reader_errors.len()})),
+    );
+    Ok(results)
+}
+
+/// The marks no legend lists asked about (with crops), the sheets' links' bubbles read again (a step
+/// of [`run_devices`]).
+fn census_questions(
+    s: &mut Session,
+    job: &mut GuidedJob,
+    census: &mut DeviceCensus,
+    links: Option<cadaddy_mepfix::printlinks::SheetLinks>,
+    bubbles: &[([f64; 2], f64, String, String)],
+    results: &mut Value,
+) -> Result<()> {
+    // Marks the loaded sheets' legends don't list may be a luminaire schedule's on a sheet the
+    // drawing doesn't hold (the set's electrical schedules sheet): read those, and count again
+    // when they list any. The marks are a symbol's tag, or lettering the electrical plans print
+    // again and again by plain linework (`LA-1` over `P1-6` by a rectangle drawn loose, Q6639).
+    let unread: Vec<&String> = census.unread_marks.iter().filter(|(_, n)| **n >= MIN_UNREAD_MARK_REPEATS).map(|(t, _)| t).collect();
+    if !census.unlisted.is_empty() || !unread.is_empty() || !census.stray.is_empty() {
+        let plan_tags: BTreeSet<String> = census
+            .by_type
+            .keys()
+            .chain(census.unlisted.keys())
+            .chain(census.stray.iter())
+            .chain(unread.iter().copied())
+            .map(|t| t.trim().to_ascii_uppercase())
+            .collect();
+        let unloaded = schedule_legends_on(&unloaded_schedule_pages(job), &plan_tags);
+        let listed: Vec<&String> = census
+            .unlisted
+            .keys()
+            .chain(census.stray.iter())
+            .chain(unread.iter().copied())
+            .filter(|t| unloaded.iter().any(|(_, l)| l.types.contains(t.trim().to_ascii_uppercase().as_str())))
+            .collect();
+        if !unloaded.is_empty() {
+            progress_line(&format!(
+                "  luminaire schedules and legends on sheets not loaded: {} on {:?}; the plans' unlisted marks they list: {:?}",
+                unloaded.len(),
+                unloaded.iter().map(|(n, _)| n.as_str()).collect::<BTreeSet<_>>(),
+                listed
+            ));
+        }
+        if !listed.is_empty() {
+            results["schedules_not_loaded"] = schedule_legends_json(&unloaded);
+            *census = device_census(s, job, &bubbles, &unloaded);
+        }
+    }
+    // Inside a registered enlarged plan's boundary its sheet is the authority: its devices move
+    // onto the overall plan there, and the overall plan's own copies there are left out.
+    if let Some(links) = links {
+        let summary = super::printset::links_summary(&links);
+        results["links"] = summary.clone();
+        job.links = Some(summary);
+        let registered: Vec<String> = links
+            .enlarged
+            .iter()
+            .filter(|e| e.registered)
+            .take(MAX_UNREGISTERED_LISTED)
+            .map(|e| {
+                let scale = e.scale.map(|k| format!(" at {k}x")).unwrap_or_default();
+                format!("{} view {} \"{}\" onto {} by {}{scale}", e.sheet, e.detail, e.title.trim(), e.overall_sheet, e.method)
+            })
+            .collect();
+        if !registered.is_empty() {
+            progress_line(&format!("  enlarged views registered onto their overall plans: {}", registered.join("; ")));
+        }
+        let (moved, dropped) = enlarged_authority(job, &links, census);
+        if moved + dropped > 0 {
+            results["enlarged_devices"] = json!({"moved_onto_overall_plans": moved, "overall_copies_left_out": dropped});
+        }
+        let unplaced = unregistered_enlarged(job, &links);
+        if !unplaced.is_empty() {
+            results["enlarged_unregistered"] = json!(unplaced);
+        }
+    }
+    Ok(())
+}
+
+/// The schedules read for device marks, the window types off the sheets, the MEP, conduit and gear
+/// readers run, and the finding when the electrical plans gave no devices (a step of
+/// [`run_devices`]).
+fn devices_schedules_and_readers(
+    s: &mut Session,
+    job: &mut GuidedJob,
+    results: &mut Value,
+    total_items: &mut usize,
+    reader_errors: &mut Vec<String>,
+    census: &DeviceCensus,
+    sym_count: usize,
+) -> Result<()> {
     // ── Secondary: schedules.read for device marks in schedule tables ──
     // Each sheet's frame goes with it: its title block and border are never schedule rows.
     let frames: Vec<Value> = job.sheet_regions.iter().map(|r| json!({"rect": r.rect, "area": r.area, "title_block": r.title_block})).collect();
@@ -3580,7 +3618,7 @@ pub(super) fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value>
     match s.execute("schedules.read", &params) {
         Ok(v) => {
             if let Some(items) = v.get("items").and_then(Value::as_array) {
-                total_items += items.len();
+                *total_items += items.len();
             }
             results["schedules"] = v;
         }
@@ -3622,7 +3660,7 @@ pub(super) fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value>
         match s.execute(cmd, &json!({})) {
             Ok(v) => {
                 if let Some(items) = v.get("items").and_then(Value::as_array) {
-                    total_items += items.len();
+                    *total_items += items.len();
                 }
                 if results.get(key).is_none() {
                     results[key] = v;
@@ -3692,7 +3730,13 @@ pub(super) fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value>
             st.completeness.push(q);
         }
     }
+    Ok(())
+}
 
+/// The devices' completeness by class (every class the plans should show, with the questions and
+/// findings when one is missing), and samples of the devices read to verify (a step of
+/// [`run_devices`]).
+fn device_class_checks(job: &mut GuidedJob, results: &mut Value, census: &DeviceCensus) -> Result<()> {
     // MUST 9: Completeness checkpoints per device class.
     let device_classes = [
         ("duplex_receptacle", "duplex receptacles"),
@@ -3896,15 +3940,7 @@ pub(super) fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value>
             }
         }
     }
-
-    job.audit(
-        "stage_run",
-        "pipeline",
-        None,
-        Some(StageName::Devices),
-        Some(json!({"total_items": total_items, "reader_errors": reader_errors.len()})),
-    );
-    Ok(results)
+    Ok(())
 }
 
 /// What [`plan_symbols`] did (Q6484): the devices it found on the plans, the table's counts per
