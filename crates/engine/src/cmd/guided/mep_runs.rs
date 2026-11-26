@@ -465,6 +465,192 @@ pub(super) fn gear_step(
     if sp.mep.panel_schedules.is_empty() && !pages.iter().any(|(_, d)| super::onelinegear::is_diagram(&cadaddy_mepfix::sheet_facts::texts(d))) {
         return Ok(());
     }
+    let (tags, types, unsized_rows, type_tags, incoming, gear, inferred_boxes, rooms) = gear_gear_read(s, job, pages, &mut sp)?;
+    let mut rooms = rooms;
+    rooms.extend(building_outlines(s.doc()?, &sp));
+    // The schedules' breakers left to the one-line (`OL`): the one-line's breaker and feeder.
+    let mut feeds: Vec<super::equipsub::OnelineLoad> = Vec::new();
+    for (_, d) in pages {
+        for f in super::equipsub::oneline_loads(&cadaddy_mepfix::sheet_facts::texts(d), &[], &type_tags) {
+            if !feeds.iter().any(|x| x.tag.eq_ignore_ascii_case(&f.tag)) {
+                feeds.push(f);
+            }
+        }
+    }
+    let from_oneline = super::panelsched::fill_from_oneline(&mut sp, &feeds, &types);
+    // Gear the plans draw goes where they draw it (its lettering's or schedule's place replaced).
+    let drawn = drawn_gear_onto_plans(s.doc()?, job, &mut sp, place, &rooms, &gear);
+    if !drawn.placed.is_empty() || !drawn.not_placeable.is_empty() {
+        result["gear_drawn"] = json!({"placed": drawn.placed, "replaced": drawn.replaced, "not_placeable": drawn.not_placeable});
+    }
+    // Gear the plans already locate takes its box from its submittal.
+    let mut resized: BTreeSet<String> = BTreeSet::new();
+    {
+        let work = super::coderules::rules().into_iter().find(|r| r.id == "E-WORKSPACE").unwrap_or_default();
+        let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+        for e in sp.mep.equipment.iter_mut() {
+            if let Some(g) = gear.get(&e.tag)
+                && super::gearbuild::take_submitted_size(e, g, &work, upf)
+            {
+                resized.insert(e.tag.to_ascii_uppercase());
+            }
+        }
+    }
+    // A panel its lettering put in a crossing wall stands clear of it.
+    let mut slid: BTreeSet<String> = drawn.replaced.clone();
+    {
+        let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+        let (walls, wall_types) = (sp.walls.clone(), sp.wall_types.clone());
+        for e in sp.mep.equipment.iter_mut() {
+            if super::gearbuild::clear_of_crossing_walls(e, &walls, &wall_types, upf) {
+                slid.insert(e.tag.to_ascii_uppercase());
+            }
+        }
+    }
+    // Where the electrical sheets call the panels the plans don't draw (riser and one-line
+    // labels, notes), after each schedule's own location (Q6513).
+    let called = called_gear_locations(&sp, pages);
+    let planned = super::gearbuild::plan(&sp, &types, &incoming, &gear, &rooms, &called);
+    let mut new_tags: BTreeSet<String> = planned.equipment.iter().map(|e| e.tag.to_ascii_uppercase()).collect();
+    new_tags.extend(drawn.tags.iter().cloned());
+    new_tags.extend(resized.iter().cloned());
+    new_tags.extend(slid.iter().cloned());
+    let zones = planned.zones.clone();
+    let placed: Vec<String> =
+        planned.equipment.iter().map(|e| format!("{} ({})", e.tag, e.sources.get("position").cloned().unwrap_or_default())).collect();
+    // Laid out in the room the prints call (the documents' room), and proposed (no print locates it).
+    let by_status = |st: &str| -> Vec<String> {
+        planned.equipment.iter().filter(|e| e.sources.get("status").is_some_and(|x| x.eq_ignore_ascii_case(st))).map(|e| e.tag.clone()).collect()
+    };
+    let (located, proposed) = (by_status(super::gearbuild::LOCATED), by_status(super::gearbuild::PROPOSED));
+    sp.mep.equipment.extend(planned.equipment);
+    // Its gear submittal's catalog parts are each panel's product (Q6591), laid out here or
+    // drawn; a typical schedule's on each panel of its type.
+    let catalogued = super::gearbuild::take_catalog(&mut sp, &gear);
+    if catalogued > 0 {
+        result["gear_catalogued"] = json!(catalogued);
+    }
+    // A panel only lettered or proposed, with no working space where that puts it, takes a face
+    // in its room that has it.
+    let (refaced, legs_moved) = panels_onto_clear_faces(s.doc()?, &mut sp, &rooms);
+    if !refaced.is_empty() {
+        let tags: Vec<String> = refaced.iter().take(12).cloned().collect();
+        s.echo(format!("  panels moved to a wall face with their working space: {} ({})", refaced.len(), tags.join(", ")));
+    }
+    if legs_moved > 0 {
+        s.echo(format!("  inferred fixture legs moved out of the equipment boxes they stood in: {legs_moved}"));
+        result["fixture_legs_moved_off_gear"] = json!(legs_moved);
+    }
+    slid.extend(refaced.iter().cloned());
+    new_tags.extend(refaced);
+    // The one-line's feeders replace those read the same way before (a rerun).
+    sp.mep.feeders.retain(|f| !f.source.contains("one-line tag"));
+    let feeders = planned.feeders.len();
+    sp.mep.feeders.extend(planned.feeders);
+    // The one-line's own gear (Q6359): meter sockets, disconnects, gutters, transformers,
+    // controls and the grounding electrodes, beside the gear they feed, and the feeders between
+    // them by their tags. A rerun replaces what an earlier one laid out.
+    let old_oneline: BTreeSet<String> =
+        sp.mep.equipment.iter().filter(|e| super::onelinegear::is_oneline(e)).map(|e| e.tag.to_ascii_uppercase()).collect();
+    sp.mep.equipment.retain(|e| !super::onelinegear::is_oneline(e));
+    if let Some(g) = sp.mep.grounding.as_mut() {
+        g.electrodes.retain(|e| !super::onelinegear::is_oneline_electrode(e));
+    }
+    let oneline = super::onelinegear::build_into(&mut sp, pages, &types, &unsized_rows);
+    let oneline_tags: BTreeSet<String> = oneline.gear.iter().map(|t| t.to_ascii_uppercase()).collect();
+    new_tags.extend(oneline_tags.iter().cloned());
+    let feeders = feeders + oneline.feeders;
+    // The utility's transformer the one-line names, on its pad outside the building, and its
+    // service feeder to the service gear (Q6307); a rerun replaces the earlier one.
+    let old_site: BTreeSet<String> = sp.mep.equipment.iter().filter(|e| super::utilityxfmr::is_site(e)).map(|e| e.tag.to_ascii_uppercase()).collect();
+    sp.mep.equipment.retain(|e| !super::utilityxfmr::is_site(e));
+    sp.concrete.pads.retain(|p| !old_site.contains(&p.equipment.trim().to_ascii_uppercase()));
+    let service = utility_service(&mut sp, pages, &types);
+    // The utility's service conductors land on the first piece of the service the one-line
+    // draws (a CT cabinet, a meter ahead of the service gear), not past it to the gear (Q6359):
+    // from there the one-line's own pieces carry the line on.
+    if let Some(f) = service.as_ref().ok().and_then(|p| p.feeder.as_ref())
+        && let Some((piece, _)) = oneline.entries.iter().find(|(_, t)| t.eq_ignore_ascii_case(&f.tag))
+        && let Some(x) = sp.mep.feeders.iter_mut().rev().find(|x| x.tag == f.tag && x.from == f.from && x.to == f.to)
+    {
+        x.source = format!("{}; lands on {piece}, the first piece of the service the one-line draws (it carries the line on to {})", x.source, x.to);
+        x.to = piece.clone();
+        x.to_point = "line".into();
+    }
+    let site_tags: BTreeSet<String> =
+        sp.mep.equipment.iter().filter(|e| super::utilityxfmr::is_site(e)).map(|e| e.tag.to_ascii_uppercase()).collect();
+    new_tags.extend(site_tags.iter().cloned());
+    let feeders = feeders + usize::from(service.as_ref().is_ok_and(|p| p.feeder.is_some()));
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    // The new gear built, then moved as the build moved its level to stack it. What took its
+    // submittal's box is built again.
+    let (site_pads, review) = gear_built(
+        s,
+        job,
+        &mut sp,
+        &drawn,
+        feeders,
+        from_oneline,
+        &gear,
+        &incoming,
+        &inferred_boxes,
+        &located,
+        &new_tags,
+        &old_oneline,
+        &old_site,
+        &oneline,
+        &placed,
+        &planned.unplaced,
+        &proposed,
+        &resized,
+        &rooms,
+        &site_tags,
+        &slid,
+        &type_tags,
+        &types,
+    )?;
+    gear_findings(
+        s,
+        job,
+        result,
+        &mut sp,
+        &service,
+        feeders,
+        &inferred_boxes,
+        &located,
+        &oneline,
+        &placed,
+        &planned.unplaced,
+        &planned.room_issues,
+        &proposed,
+        &resized,
+        &review,
+        &rooms,
+        &site_pads,
+        &slid,
+        &zones,
+    )?;
+    equipment_step(s, job, pages, &types, &tags, result)
+}
+
+/// The gear the documents give: the feeder types and their unsized rows, the incoming feeds, the
+/// submitted gear, the gear wanted and its boxes inferred, the rooms gear goes in (a step of
+/// [`gear_step`]).
+fn gear_gear_read(
+    s: &mut Session,
+    job: &mut GuidedJob,
+    pages: &[(String, cadaddy_doc::Drawing)],
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+) -> Result<(
+    Vec<String>,
+    Vec<super::gearbuild::FeederType>,
+    Vec<String>,
+    Vec<String>,
+    BTreeMap<String, String>,
+    BTreeMap<String, super::gearbuild::SubmittedGear>,
+    Vec<String>,
+    Vec<super::gearbuild::RoomBox>,
+)> {
     let tags: Vec<String> = sp.mep.panel_schedules.iter().map(|p| p.panel.clone()).collect();
     let mut types: Vec<super::gearbuild::FeederType> = Vec::new();
     // Rows the feeder schedule prints unsized (`XX`): a feeder tagged so is a review question.
@@ -633,124 +819,36 @@ pub(super) fn gear_step(
             })
             .collect::<Vec<_>>()
     };
-    let mut rooms = rooms;
-    rooms.extend(building_outlines(s.doc()?, &sp));
-    // The schedules' breakers left to the one-line (`OL`): the one-line's breaker and feeder.
-    let mut feeds: Vec<super::equipsub::OnelineLoad> = Vec::new();
-    for (_, d) in pages {
-        for f in super::equipsub::oneline_loads(&cadaddy_mepfix::sheet_facts::texts(d), &[], &type_tags) {
-            if !feeds.iter().any(|x| x.tag.eq_ignore_ascii_case(&f.tag)) {
-                feeds.push(f);
-            }
-        }
-    }
-    let from_oneline = super::panelsched::fill_from_oneline(&mut sp, &feeds, &types);
-    // Gear the plans draw goes where they draw it (its lettering's or schedule's place replaced).
-    let drawn = drawn_gear_onto_plans(s.doc()?, job, &mut sp, place, &rooms, &gear);
-    if !drawn.placed.is_empty() || !drawn.not_placeable.is_empty() {
-        result["gear_drawn"] = json!({"placed": drawn.placed, "replaced": drawn.replaced, "not_placeable": drawn.not_placeable});
-    }
-    // Gear the plans already locate takes its box from its submittal.
-    let mut resized: BTreeSet<String> = BTreeSet::new();
-    {
-        let work = super::coderules::rules().into_iter().find(|r| r.id == "E-WORKSPACE").unwrap_or_default();
-        let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
-        for e in sp.mep.equipment.iter_mut() {
-            if let Some(g) = gear.get(&e.tag)
-                && super::gearbuild::take_submitted_size(e, g, &work, upf)
-            {
-                resized.insert(e.tag.to_ascii_uppercase());
-            }
-        }
-    }
-    // A panel its lettering put in a crossing wall stands clear of it.
-    let mut slid: BTreeSet<String> = drawn.replaced.clone();
-    {
-        let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
-        let (walls, wall_types) = (sp.walls.clone(), sp.wall_types.clone());
-        for e in sp.mep.equipment.iter_mut() {
-            if super::gearbuild::clear_of_crossing_walls(e, &walls, &wall_types, upf) {
-                slid.insert(e.tag.to_ascii_uppercase());
-            }
-        }
-    }
-    // Where the electrical sheets call the panels the plans don't draw (riser and one-line
-    // labels, notes), after each schedule's own location (Q6513).
-    let called = called_gear_locations(&sp, pages);
-    let planned = super::gearbuild::plan(&sp, &types, &incoming, &gear, &rooms, &called);
-    let mut new_tags: BTreeSet<String> = planned.equipment.iter().map(|e| e.tag.to_ascii_uppercase()).collect();
-    new_tags.extend(drawn.tags.iter().cloned());
-    new_tags.extend(resized.iter().cloned());
-    new_tags.extend(slid.iter().cloned());
-    let zones = planned.zones.clone();
-    let placed: Vec<String> =
-        planned.equipment.iter().map(|e| format!("{} ({})", e.tag, e.sources.get("position").cloned().unwrap_or_default())).collect();
-    // Laid out in the room the prints call (the documents' room), and proposed (no print locates it).
-    let by_status = |st: &str| -> Vec<String> {
-        planned.equipment.iter().filter(|e| e.sources.get("status").is_some_and(|x| x.eq_ignore_ascii_case(st))).map(|e| e.tag.clone()).collect()
-    };
-    let (located, proposed) = (by_status(super::gearbuild::LOCATED), by_status(super::gearbuild::PROPOSED));
-    sp.mep.equipment.extend(planned.equipment);
-    // Its gear submittal's catalog parts are each panel's product (Q6591), laid out here or
-    // drawn; a typical schedule's on each panel of its type.
-    let catalogued = super::gearbuild::take_catalog(&mut sp, &gear);
-    if catalogued > 0 {
-        result["gear_catalogued"] = json!(catalogued);
-    }
-    // A panel only lettered or proposed, with no working space where that puts it, takes a face
-    // in its room that has it.
-    let (refaced, legs_moved) = panels_onto_clear_faces(s.doc()?, &mut sp, &rooms);
-    if !refaced.is_empty() {
-        let tags: Vec<String> = refaced.iter().take(12).cloned().collect();
-        s.echo(format!("  panels moved to a wall face with their working space: {} ({})", refaced.len(), tags.join(", ")));
-    }
-    if legs_moved > 0 {
-        s.echo(format!("  inferred fixture legs moved out of the equipment boxes they stood in: {legs_moved}"));
-        result["fixture_legs_moved_off_gear"] = json!(legs_moved);
-    }
-    slid.extend(refaced.iter().cloned());
-    new_tags.extend(refaced);
-    // The one-line's feeders replace those read the same way before (a rerun).
-    sp.mep.feeders.retain(|f| !f.source.contains("one-line tag"));
-    let feeders = planned.feeders.len();
-    sp.mep.feeders.extend(planned.feeders);
-    // The one-line's own gear (Q6359): meter sockets, disconnects, gutters, transformers,
-    // controls and the grounding electrodes, beside the gear they feed, and the feeders between
-    // them by their tags. A rerun replaces what an earlier one laid out.
-    let old_oneline: BTreeSet<String> =
-        sp.mep.equipment.iter().filter(|e| super::onelinegear::is_oneline(e)).map(|e| e.tag.to_ascii_uppercase()).collect();
-    sp.mep.equipment.retain(|e| !super::onelinegear::is_oneline(e));
-    if let Some(g) = sp.mep.grounding.as_mut() {
-        g.electrodes.retain(|e| !super::onelinegear::is_oneline_electrode(e));
-    }
-    let oneline = super::onelinegear::build_into(&mut sp, pages, &types, &unsized_rows);
-    let oneline_tags: BTreeSet<String> = oneline.gear.iter().map(|t| t.to_ascii_uppercase()).collect();
-    new_tags.extend(oneline_tags.iter().cloned());
-    let feeders = feeders + oneline.feeders;
-    // The utility's transformer the one-line names, on its pad outside the building, and its
-    // service feeder to the service gear (Q6307); a rerun replaces the earlier one.
-    let old_site: BTreeSet<String> = sp.mep.equipment.iter().filter(|e| super::utilityxfmr::is_site(e)).map(|e| e.tag.to_ascii_uppercase()).collect();
-    sp.mep.equipment.retain(|e| !super::utilityxfmr::is_site(e));
-    sp.concrete.pads.retain(|p| !old_site.contains(&p.equipment.trim().to_ascii_uppercase()));
-    let service = utility_service(&mut sp, pages, &types);
-    // The utility's service conductors land on the first piece of the service the one-line
-    // draws (a CT cabinet, a meter ahead of the service gear), not past it to the gear (Q6359):
-    // from there the one-line's own pieces carry the line on.
-    if let Some(f) = service.as_ref().ok().and_then(|p| p.feeder.as_ref())
-        && let Some((piece, _)) = oneline.entries.iter().find(|(_, t)| t.eq_ignore_ascii_case(&f.tag))
-        && let Some(x) = sp.mep.feeders.iter_mut().rev().find(|x| x.tag == f.tag && x.from == f.from && x.to == f.to)
-    {
-        x.source = format!("{}; lands on {piece}, the first piece of the service the one-line draws (it carries the line on to {})", x.source, x.to);
-        x.to = piece.clone();
-        x.to_point = "line".into();
-    }
-    let site_tags: BTreeSet<String> =
-        sp.mep.equipment.iter().filter(|e| super::utilityxfmr::is_site(e)).map(|e| e.tag.to_ascii_uppercase()).collect();
-    new_tags.extend(site_tags.iter().cloned());
-    let feeders = feeders + usize::from(service.as_ref().is_ok_and(|p| p.feeder.is_some()));
-    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
-    // The new gear built, then moved as the build moved its level to stack it. What took its
-    // submittal's box is built again.
+    Ok((tags, types, unsized_rows, type_tags, incoming, gear, inferred_boxes, rooms))
+}
+
+/// The gear built into the model: what the step made before taken out, the gear, pads and
+/// feeders laid, the progress line and the one-line's findings (a step of [`gear_step`]).
+fn gear_built(
+    s: &mut Session,
+    job: &mut GuidedJob,
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    drawn: &DrawnGearPlaced,
+    feeders: usize,
+    from_oneline: usize,
+    gear: &BTreeMap<String, super::gearbuild::SubmittedGear>,
+    incoming: &BTreeMap<String, String>,
+    inferred_boxes: &[String],
+    located: &[String],
+    new_tags: &BTreeSet<String>,
+    old_oneline: &BTreeSet<String>,
+    old_site: &BTreeSet<String>,
+    oneline: &super::onelinegear::Outcome,
+    placed: &[String],
+    planned_unplaced: &[(String, String)],
+    proposed: &[String],
+    resized: &BTreeSet<String>,
+    rooms: &[super::gearbuild::RoomBox],
+    site_tags: &BTreeSet<String>,
+    slid: &BTreeSet<String>,
+    type_tags: &[String],
+    types: &[super::gearbuild::FeederType],
+) -> Result<(Value, Value)> {
     let d = s.doc_mut()?;
     let stale: Vec<cadaddy_doc::Handle> = d
         .model
@@ -770,7 +868,7 @@ pub(super) fn gear_step(
     super::tradeatoms::drop_hosted(d, &stale);
     // The site gear's pads: the earlier ones go, the new ones are built (the build made the
     // others with the model).
-    let pad_ids: BTreeSet<String> = old_site.iter().chain(&site_tags).map(|t| format!("PAD-{t}")).collect();
+    let pad_ids: BTreeSet<String> = old_site.iter().chain(site_tags).map(|t| format!("PAD-{t}")).collect();
     let old_pads: Vec<cadaddy_doc::Handle> = d
         .model
         .iter()
@@ -804,7 +902,7 @@ pub(super) fn gear_step(
     s.touch();
     // Pipe and duct through the dedicated space of the gear laid out or moved here: offset past
     // it as the build does for the rest, those runs built again.
-    gear_space_after_layout(s, job, &mut sp, &new_tags)?;
+    gear_space_after_layout(s, job, sp, &new_tags)?;
     // The gear checked against what lands on it; each failure an RFI.
     let review = s.execute("gear.review", &json!({})).unwrap_or_else(|e| json!({"error": e.to_string()}));
     let findings: Vec<&Value> = review.get("findings").and_then(Value::as_array).into_iter().flatten().collect();
@@ -820,7 +918,7 @@ pub(super) fn gear_step(
         located.len(),
         proposed.len(),
         placed.join("; "),
-        planned.unplaced,
+        planned_unplaced,
         findings.len()
     );
     report_progress(s, json!({"step": "electrical gear"}), &line);
@@ -880,6 +978,35 @@ pub(super) fn gear_step(
             false,
         );
     }
+    Ok((site_pads, review))
+}
+
+/// The utility service and the gear's findings: resized and slid gear, the review's entry and
+/// working-space checks, the zones, the electrodes, and the step's result (a step of
+/// [`gear_step`]).
+fn gear_findings(
+    s: &mut Session,
+    job: &mut GuidedJob,
+    result: &mut Value,
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    service: &std::result::Result<super::utilityxfmr::Proposed, Option<String>>,
+    feeders: usize,
+    inferred_boxes: &[String],
+    located: &[String],
+    oneline: &super::onelinegear::Outcome,
+    placed: &[String],
+    planned_unplaced: &[(String, String)],
+    planned_room_issues: &[String],
+    proposed: &[String],
+    resized: &BTreeSet<String>,
+    review: &Value,
+    rooms: &[super::gearbuild::RoomBox],
+    site_pads: &Value,
+    slid: &BTreeSet<String>,
+    zones: &[super::gearbuild::Zone],
+) -> Result<()> {
+    // The review's findings (read again from the review the build made).
+    let findings: Vec<&Value> = review.get("findings").and_then(Value::as_array).into_iter().flatten().collect();
     match &service {
         Ok(p) => {
             let e = &p.equipment;
@@ -952,11 +1079,11 @@ pub(super) fn gear_step(
     if !slid.is_empty() {
         s.echo(format!("  panels slid clear of a crossing wall: {} ({})", slid.len(), slid.iter().take(12).cloned().collect::<Vec<_>>().join(", ")));
     }
-    if !planned.room_issues.is_empty() {
+    if !planned_room_issues.is_empty() {
         job.add_finding(
             StageName::BimBuild,
             "Electrical rooms the proposed gear layout can't satisfy",
-            &planned.room_issues.join("; "),
+            &planned_room_issues.join("; "),
             2,
             vec!["Change the room or the gear: the layout is proposed".into()],
             None,
@@ -1026,7 +1153,7 @@ pub(super) fn gear_step(
     if !zones.is_empty() {
         super::mep::ensure_layer(d, ZONE_LAYER, 4);
     }
-    for z in &zones {
+    for z in zones {
         let Some(level) = sp.level(&z.level) else { continue };
         let off = offset_of(&z.level);
         let (z0, z1) = (level.elevation_ft * upf, (level.elevation_ft + z.height_ft) * upf);
@@ -1048,7 +1175,7 @@ pub(super) fn gear_step(
         }
     }
     result["gear"] = json!({
-        "placed": placed, "located": located, "proposed": proposed, "feeders": feeders, "unplaced": planned.unplaced, "review": review,
+        "placed": placed, "located": located, "proposed": proposed, "feeders": feeders, "unplaced": planned_unplaced, "review": review,
         "inferred_boxes": inferred_boxes,
         "oneline": {
             "sheets": oneline.sheets, "gear": oneline.gear, "electrodes": oneline.electrodes, "by_kind": oneline.by_kind,
@@ -1058,7 +1185,7 @@ pub(super) fn gear_step(
             "review": oneline.review, "skipped": oneline.skipped,
         },
     });
-    equipment_step(s, job, pages, &types, &tags, result)
+    Ok(())
 }
 
 /// The load calculation (Q6194, [`super::loadcalc`]): the model's loads per circuit, panel,
