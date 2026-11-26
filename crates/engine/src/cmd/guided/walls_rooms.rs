@@ -382,6 +382,100 @@ pub(super) fn run_rooms(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     }
 
     // MUST 1: No empty success — 0 rooms is a finding.
+    rooms_none_read(room_count, job)?;
+
+    rooms_questions(&rooms, job)?;
+
+    // The keys the documents state (a cover sheet's or code analysis's "96 KEY HOTEL") against
+    // the guest rooms read: a gate.
+    rooms_against_stated(&mut rooms_result, job, s)?;
+
+    job.audit("stage_run", "pipeline", None, Some(StageName::Rooms), Some(json!({"rooms_found": room_count})));
+    Ok(rooms_result)
+}
+
+/// The rooms read against the counts the documents state (the code sheet, the schedules), the keys gate and the rooms out of reach (a step of [`run_rooms`]).
+fn rooms_against_stated(rooms_result: &mut Value, job: &mut GuidedJob, s: &mut Session) -> Result<()> {
+    let read: Vec<Value> = rooms_result.get("rooms").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut stated: Vec<(u32, String, String)> = {
+        let refs = job_sheet_refs(job);
+        cadaddy_mepfix::sheet_facts::texts(s.doc()?)
+            .into_iter()
+            .filter_map(|t| {
+                let n = stated_keys(&t.value)?;
+                let sheet = refs
+                    .iter()
+                    .find(|r| t.at.x >= r.rect[0] && t.at.x <= r.rect[2] && t.at.y >= r.rect[1] && t.at.y <= r.rect[3])
+                    .map_or_else(String::new, |r| r.number.clone());
+                Some((n, sheet, t.value.chars().take(120).collect()))
+            })
+            .take(MAX_KEY_STATEMENTS)
+            .collect()
+    };
+    // The cover sheet and code analysis the job didn't import: the general sheets read off their files.
+    if stated.is_empty() {
+        for (number, page) in non_plan_pages(job, "G") {
+            for t in cadaddy_mepfix::sheet_facts::texts(&page) {
+                if let Some(n) = stated_keys(&t.value)
+                    && stated.len() < MAX_KEY_STATEMENTS
+                {
+                    stated.push((n, number.clone(), t.value.chars().take(120).collect()));
+                }
+            }
+        }
+    }
+    if let Some(gate) = keys_gate(&stated, &read) {
+        if gate["gate"] == "fail" {
+            job.add_finding(
+                StageName::Rooms,
+                "Guest rooms read differ from the keys the documents state",
+                &format!(
+                    "The documents state {} keys ({} {:?}); the plans gave {} guest rooms ({} numbered). Missing or merged guest rooms lose their devices, panels and circuits.",
+                    gate["stated"], gate["source"]["sheet"].as_str().unwrap_or(""), gate["source"]["text"].as_str().unwrap_or(""), gate["guest_rooms"], gate["numbered"]
+                ),
+                3,
+                vec!["Check the guest-room labels on the architectural plans (a label on furniture, a merged outline)".into()],
+                None,
+                false,
+            );
+        }
+        progress_line(&format!(
+            "  keys: stated {} ({}), guest rooms read {} ({} numbered): {}",
+            gate["stated"],
+            gate["source"]["sheet"].as_str().unwrap_or(""),
+            gate["guest_rooms"],
+            gate["numbered"],
+            gate["gate"].as_str().unwrap_or("")
+        ));
+        if let Some(o) = rooms_result.as_object_mut() {
+            o.insert("keys".into(), gate);
+        }
+    }
+
+    // A name whose trace stopped at its reach was not searched farther: its room may be bigger.
+    if let Some(n) = rooms_result.get("beyondReachCount").and_then(Value::as_u64).filter(|n| *n > 0) {
+        let names: Vec<&str> =
+            rooms_result.get("beyondReach").and_then(Value::as_array).into_iter().flatten().filter_map(|r| r["name"].as_str()).take(5).collect();
+        job.add_finding(
+            StageName::Rooms,
+            &format!("{n} room names closed no room within the plan they are on"),
+            &format!(
+                "The room trace looked across the whole plan each name is on and found no closed outline round {} ({}{}); it searched no farther. Their rooms are not built.",
+                if n == 1 { "it" } else { "them" },
+                names.join(", "),
+                if n as usize > names.len() { ", ..." } else { "" }
+            ),
+            2,
+            vec!["Check the plan's walls round these names (a gap, a wall on another layer), or the sheet's plan area".into()],
+            None,
+            false,
+        );
+    }
+    Ok(())
+}
+
+/// No rooms read: why (no tags, no outlines, the plans not loaded) and the question asked (a step of [`run_rooms`]).
+fn rooms_none_read(room_count: usize, job: &mut GuidedJob) -> Result<()> {
     if room_count == 0 {
         // Raise a question rather than silently proceeding. With architectural plans in the set
         // there should be rooms: that is always asked when someone is there to answer. Its
@@ -430,7 +524,11 @@ pub(super) fn run_rooms(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             st.completeness.push(q);
         }
     }
+    Ok(())
+}
 
+/// A question for each room read whose name or number is unsure, with its crop (a step of [`run_rooms`]).
+fn rooms_questions(rooms: &Option<&Vec<Value>>, job: &mut GuidedJob) -> Result<()> {
     if let Some(rooms) = rooms {
         // Check for equipment labels.
         let equipment_patterns = cadaddy_mepfix::wordrules::words("rooms.equipment_label_words");
@@ -508,87 +606,7 @@ pub(super) fn run_rooms(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             }
         }
     }
-
-    // The keys the documents state (a cover sheet's or code analysis's "96 KEY HOTEL") against
-    // the guest rooms read: a gate.
-    let read: Vec<Value> = rooms_result.get("rooms").and_then(Value::as_array).cloned().unwrap_or_default();
-    let mut stated: Vec<(u32, String, String)> = {
-        let refs = job_sheet_refs(job);
-        cadaddy_mepfix::sheet_facts::texts(s.doc()?)
-            .into_iter()
-            .filter_map(|t| {
-                let n = stated_keys(&t.value)?;
-                let sheet = refs
-                    .iter()
-                    .find(|r| t.at.x >= r.rect[0] && t.at.x <= r.rect[2] && t.at.y >= r.rect[1] && t.at.y <= r.rect[3])
-                    .map_or_else(String::new, |r| r.number.clone());
-                Some((n, sheet, t.value.chars().take(120).collect()))
-            })
-            .take(MAX_KEY_STATEMENTS)
-            .collect()
-    };
-    // The cover sheet and code analysis the job didn't import: the general sheets read off their files.
-    if stated.is_empty() {
-        for (number, page) in non_plan_pages(job, "G") {
-            for t in cadaddy_mepfix::sheet_facts::texts(&page) {
-                if let Some(n) = stated_keys(&t.value)
-                    && stated.len() < MAX_KEY_STATEMENTS
-                {
-                    stated.push((n, number.clone(), t.value.chars().take(120).collect()));
-                }
-            }
-        }
-    }
-    if let Some(gate) = keys_gate(&stated, &read) {
-        if gate["gate"] == "fail" {
-            job.add_finding(
-                StageName::Rooms,
-                "Guest rooms read differ from the keys the documents state",
-                &format!(
-                    "The documents state {} keys ({} {:?}); the plans gave {} guest rooms ({} numbered). Missing or merged guest rooms lose their devices, panels and circuits.",
-                    gate["stated"], gate["source"]["sheet"].as_str().unwrap_or(""), gate["source"]["text"].as_str().unwrap_or(""), gate["guest_rooms"], gate["numbered"]
-                ),
-                3,
-                vec!["Check the guest-room labels on the architectural plans (a label on furniture, a merged outline)".into()],
-                None,
-                false,
-            );
-        }
-        progress_line(&format!(
-            "  keys: stated {} ({}), guest rooms read {} ({} numbered): {}",
-            gate["stated"],
-            gate["source"]["sheet"].as_str().unwrap_or(""),
-            gate["guest_rooms"],
-            gate["numbered"],
-            gate["gate"].as_str().unwrap_or("")
-        ));
-        if let Some(o) = rooms_result.as_object_mut() {
-            o.insert("keys".into(), gate);
-        }
-    }
-
-    // A name whose trace stopped at its reach was not searched farther: its room may be bigger.
-    if let Some(n) = rooms_result.get("beyondReachCount").and_then(Value::as_u64).filter(|n| *n > 0) {
-        let names: Vec<&str> =
-            rooms_result.get("beyondReach").and_then(Value::as_array).into_iter().flatten().filter_map(|r| r["name"].as_str()).take(5).collect();
-        job.add_finding(
-            StageName::Rooms,
-            &format!("{n} room names closed no room within the plan they are on"),
-            &format!(
-                "The room trace looked across the whole plan each name is on and found no closed outline round {} ({}{}); it searched no farther. Their rooms are not built.",
-                if n == 1 { "it" } else { "them" },
-                names.join(", "),
-                if n as usize > names.len() { ", ..." } else { "" }
-            ),
-            2,
-            vec!["Check the plan's walls round these names (a gap, a wall on another layer), or the sheet's plan area".into()],
-            None,
-            false,
-        );
-    }
-
-    job.audit("stage_run", "pipeline", None, Some(StageName::Rooms), Some(json!({"rooms_found": room_count})));
-    Ok(rooms_result)
+    Ok(())
 }
 
 /// Most other plans read for the names of a level whose floor plans name no room.
