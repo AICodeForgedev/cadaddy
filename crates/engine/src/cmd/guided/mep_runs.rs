@@ -3922,76 +3922,7 @@ pub(super) fn equipment_step_reading(
         let st = e.status.to_ascii_lowercase();
         st.contains("resubmit") || st.contains("rejected")
     };
-    for e in rows.iter().filter(|e| !sent_back(e)) {
-        let Some(va) = equipsub::submitted_va(e) else { continue };
-        let word = equipsub::stem(&e.tag).unwrap_or_else(|| e.tag.to_ascii_uppercase());
-        let row = sp.mep.panel_schedules.iter_mut().find(|p| p.panel.eq_ignore_ascii_case(&e.source_panel)).and_then(|p| {
-            p.circuits.iter_mut().find(|c| {
-                let d = c.description.to_ascii_uppercase();
-                d.contains(&e.tag.to_ascii_uppercase()) || d.contains(&word)
-            })
-        });
-        if let Some(was) = row.and_then(|c| equipsub::take_submitted_load(c, va)) {
-            job.add_finding(
-                StageName::BimBuild,
-                &format!("Equipment {} load from its submittal: {va:.0} VA, the schedule prints {was:.0} VA", e.tag),
-                &format!("{} ({})", e.tag, e.source),
-                2,
-                vec!["The printed load stays beside it on the schedule row".into()],
-                None,
-                false,
-            );
-        }
-    }
-    // What is corrected goes on its schedule row (the print beside it), priced.
-    for e in rows.iter_mut().filter(|e| !e.correction_reason.is_empty()) {
-        // (A protection corrected: the conductors alone change no row's breaker.)
-        let new = e.max_ocpd_a.filter(|_| !e.corrected_ocpd.is_empty());
-        let (Some((amps, poles)), Some(new)) = (equipsub::ocpd_of(&e.drawing_ocpd), new) else { continue };
-        let word = equipsub::stem(&e.tag).unwrap_or_else(|| e.tag.to_ascii_uppercase());
-        let row = sp.mep.panel_schedules.iter_mut().find(|p| p.panel.eq_ignore_ascii_case(&e.source_panel)).and_then(|p| {
-            p.circuits.iter_mut().find(|c| {
-                let d = c.description.to_ascii_uppercase();
-                d.contains(&e.tag.to_ascii_uppercase()) || d.contains(&word)
-            })
-        });
-        if let Some(c) = row {
-            c.design_breaker = c.breaker.clone();
-            c.breaker = format!("{new:.0}");
-        }
-        let change = s.execute(
-            "estimate.change",
-            &json!({"lines": [
-                {"item": "Circuit breaker", "size": format!("{new:.0}A {poles}P"), "qty": 1},
-                {"item": "Circuit breaker", "size": format!("{amps:.0}A {poles}P"), "qty": -1},
-            ], "why": e.correction_reason}),
-        );
-        if let Some(c) = change.ok().filter(|c| c.get("unpriced").and_then(Value::as_u64) == Some(0)) {
-            e.change_material = c.pointer("/totals/material").and_then(Value::as_f64);
-            e.change_labor_hours = c.pointer("/totals/labor_hours").and_then(Value::as_f64);
-        }
-    }
-    for e in rows.iter().filter(|e| !e.correction_reason.is_empty()) {
-        let parts: Vec<&str> = [e.corrected_ocpd.as_str(), e.corrected_conductors.as_str(), e.corrected_conduit.as_str()]
-            .into_iter()
-            .filter(|p| !p.is_empty())
-            .collect();
-        let cost = e
-            .change_material
-            .map_or_else(|| " (change unpriced)".to_string(), |m| format!(" (change ${m:.2}, {:.2} h)", e.change_labor_hours.unwrap_or(0.0)));
-        // Each of its conflicts the correction settles (all but a fault current study), counted
-        // corrected (Q6216).
-        let n = conflicts_all.iter().filter(|(t, c)| *t == e.tag && equipsub::CORRECTED_CHECKS.contains(&c.check)).count().max(1);
-        job.add_conflict(
-            StageName::BimBuild,
-            &format!("Equipment {} built to its submittal: {}{cost}", e.tag, parts.join(", ")),
-            &format!("{} [{}]", e.correction_reason, e.correction_rule),
-            2,
-            vec!["The drawings' values stay beside it on the schedule row and the record".into()],
-            n,
-            n,
-        );
-    }
+    equipment_rows_onto_elements(&mut rows, &sent_back, &mut sp, job, s, &conflicts_all)?;
     // The connections missing around a unit, built beside it: each of its lacks counted corrected.
     let lack_built = |tag: &str| lacks_of.contains_key(tag) && rows.iter().any(|e| e.tag == tag && !sent_back(e));
     for (tag, lacks) in &lacks_of {
@@ -4094,7 +4025,106 @@ pub(super) fn equipment_step_reading(
     // assumption. What no correction settles (a fault current study) is a finding as well.
     let mut rfis = Vec::new();
     let corrected_tag = |tag: &str| rows.iter().any(|e| e.tag == tag && !e.correction_reason.is_empty());
-    for (tag, c) in &conflicts_all {
+    equipment_conflicts_asked(&conflicts_all, &mut sp, &lacks_of, &mut rfis, job, &corrected_tag, &lack_built)?;
+    let line = format!(
+        "  equipment connections: {} on the one-line and the panel schedules ({}); submittal data for {}; asked {asked}; conflicts {}: {}",
+        rows.len(),
+        rows.iter().map(|r| format!("{} {} {}", r.tag, r.drawing_ocpd, r.feeder)).collect::<Vec<_>>().join(", "),
+        rows.iter().filter(|r| super::equipsub::has_data(r)).count(),
+        conflicts_all.len(),
+        conflicts_all.iter().map(|(t, c)| format!("{t} {}", c.check)).collect::<Vec<_>>().join(", ")
+    );
+    sp.mep.equipment_electrical = rows;
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    if !built_extra.is_empty() || !built_silent.is_empty() || !built_lacks.is_empty() {
+        super::propfill::rebuild_devices(s, "bim_build")?;
+    }
+    report_progress(s, json!({"step": "equipment connections"}), &line);
+    s.echo(line);
+    let corrected = sp.mep.equipment_electrical.iter().filter(|e| !e.correction_reason.is_empty()).count();
+    result["equipment_electrical"] =
+        json!({"conflicts": conflicts_all.len(), "corrected": corrected, "rfis": rfis, "asked": asked, "built_beside": built_lacks});
+    Ok(())
+}
+
+/// The equipment's connection rows onto their elements: the loads, the corrections the submittals make and the rows sent back (a step of [`equipment_step_reading`]).
+fn equipment_rows_onto_elements(rows: &mut Vec<cadaddy_walk3d::EquipmentElectrical>, sent_back: &dyn Fn(&cadaddy_walk3d::EquipmentElectrical) -> bool, sp: &mut cadaddy_walk3d::BuildingSpec, job: &mut GuidedJob, s: &mut Session, conflicts_all: &[(String, crate::cmd::equipsub::Conflict)]) -> Result<()> {
+    for e in rows.iter().filter(|e| !sent_back(e)) {
+        let Some(va) = equipsub::submitted_va(e) else { continue };
+        let word = equipsub::stem(&e.tag).unwrap_or_else(|| e.tag.to_ascii_uppercase());
+        let row = sp.mep.panel_schedules.iter_mut().find(|p| p.panel.eq_ignore_ascii_case(&e.source_panel)).and_then(|p| {
+            p.circuits.iter_mut().find(|c| {
+                let d = c.description.to_ascii_uppercase();
+                d.contains(&e.tag.to_ascii_uppercase()) || d.contains(&word)
+            })
+        });
+        if let Some(was) = row.and_then(|c| equipsub::take_submitted_load(c, va)) {
+            job.add_finding(
+                StageName::BimBuild,
+                &format!("Equipment {} load from its submittal: {va:.0} VA, the schedule prints {was:.0} VA", e.tag),
+                &format!("{} ({})", e.tag, e.source),
+                2,
+                vec!["The printed load stays beside it on the schedule row".into()],
+                None,
+                false,
+            );
+        }
+    }
+    // What is corrected goes on its schedule row (the print beside it), priced.
+    for e in rows.iter_mut().filter(|e| !e.correction_reason.is_empty()) {
+        // (A protection corrected: the conductors alone change no row's breaker.)
+        let new = e.max_ocpd_a.filter(|_| !e.corrected_ocpd.is_empty());
+        let (Some((amps, poles)), Some(new)) = (equipsub::ocpd_of(&e.drawing_ocpd), new) else { continue };
+        let word = equipsub::stem(&e.tag).unwrap_or_else(|| e.tag.to_ascii_uppercase());
+        let row = sp.mep.panel_schedules.iter_mut().find(|p| p.panel.eq_ignore_ascii_case(&e.source_panel)).and_then(|p| {
+            p.circuits.iter_mut().find(|c| {
+                let d = c.description.to_ascii_uppercase();
+                d.contains(&e.tag.to_ascii_uppercase()) || d.contains(&word)
+            })
+        });
+        if let Some(c) = row {
+            c.design_breaker = c.breaker.clone();
+            c.breaker = format!("{new:.0}");
+        }
+        let change = s.execute(
+            "estimate.change",
+            &json!({"lines": [
+                {"item": "Circuit breaker", "size": format!("{new:.0}A {poles}P"), "qty": 1},
+                {"item": "Circuit breaker", "size": format!("{amps:.0}A {poles}P"), "qty": -1},
+            ], "why": e.correction_reason}),
+        );
+        if let Some(c) = change.ok().filter(|c| c.get("unpriced").and_then(Value::as_u64) == Some(0)) {
+            e.change_material = c.pointer("/totals/material").and_then(Value::as_f64);
+            e.change_labor_hours = c.pointer("/totals/labor_hours").and_then(Value::as_f64);
+        }
+    }
+    for e in rows.iter().filter(|e| !e.correction_reason.is_empty()) {
+        let parts: Vec<&str> = [e.corrected_ocpd.as_str(), e.corrected_conductors.as_str(), e.corrected_conduit.as_str()]
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .collect();
+        let cost = e
+            .change_material
+            .map_or_else(|| " (change unpriced)".to_string(), |m| format!(" (change ${m:.2}, {:.2} h)", e.change_labor_hours.unwrap_or(0.0)));
+        // Each of its conflicts the correction settles (all but a fault current study), counted
+        // corrected (Q6216).
+        let n = conflicts_all.iter().filter(|(t, c)| *t == e.tag && equipsub::CORRECTED_CHECKS.contains(&c.check)).count().max(1);
+        job.add_conflict(
+            StageName::BimBuild,
+            &format!("Equipment {} built to its submittal: {}{cost}", e.tag, parts.join(", ")),
+            &format!("{} [{}]", e.correction_reason, e.correction_rule),
+            2,
+            vec!["The drawings' values stay beside it on the schedule row and the record".into()],
+            n,
+            n,
+        );
+    }
+    Ok(())
+}
+
+/// Each piece of equipment whose documents disagree (schedule, submittal, one-line): asked or recorded with the rule (a step of [`equipment_step_reading`]).
+fn equipment_conflicts_asked(conflicts_all: &[(String, crate::cmd::equipsub::Conflict)], sp: &mut cadaddy_walk3d::BuildingSpec, lacks_of: &BTreeMap<String, Vec<crate::cmd::equipsub::Lack>>, rfis: &mut Vec<String>, job: &mut GuidedJob, corrected_tag: &dyn Fn(&str) -> bool, lack_built: &dyn Fn(&str) -> bool) -> Result<()> {
+    for (tag, c) in conflicts_all {
         let settled =
             (equipsub::CORRECTED_CHECKS.contains(&c.check) && corrected_tag(tag)) || (equipsub::LACK_CHECKS.contains(&c.check) && lack_built(tag));
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -4143,24 +4173,6 @@ pub(super) fn equipment_step_reading(
             0,
         );
     }
-    let line = format!(
-        "  equipment connections: {} on the one-line and the panel schedules ({}); submittal data for {}; asked {asked}; conflicts {}: {}",
-        rows.len(),
-        rows.iter().map(|r| format!("{} {} {}", r.tag, r.drawing_ocpd, r.feeder)).collect::<Vec<_>>().join(", "),
-        rows.iter().filter(|r| super::equipsub::has_data(r)).count(),
-        conflicts_all.len(),
-        conflicts_all.iter().map(|(t, c)| format!("{t} {}", c.check)).collect::<Vec<_>>().join(", ")
-    );
-    sp.mep.equipment_electrical = rows;
-    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
-    if !built_extra.is_empty() || !built_silent.is_empty() || !built_lacks.is_empty() {
-        super::propfill::rebuild_devices(s, "bim_build")?;
-    }
-    report_progress(s, json!({"step": "equipment connections"}), &line);
-    s.echo(line);
-    let corrected = sp.mep.equipment_electrical.iter().filter(|e| !e.correction_reason.is_empty()).count();
-    result["equipment_electrical"] =
-        json!({"conflicts": conflicts_all.len(), "corrected": corrected, "rfis": rfis, "asked": asked, "built_beside": built_lacks});
     Ok(())
 }
 
