@@ -775,7 +775,7 @@ pub(super) fn site_sheets_read(
     pole_sources: &BTreeSet<String>,
     reads: &mut Vec<(String, super::sitework::SiteRead, super::sitework::Fit)>,
     refs: &[super::printmep::SheetRef],
-    rules: &'static super::sitework::Rules,
+    rules: &super::sitework::Rules,
     site_refs: &[super::sitereg::SiteRef],
     slab: &str,
 ) -> Result<()> {

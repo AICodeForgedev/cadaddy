@@ -301,12 +301,17 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "drafting convention: view, reference and table types (ELEVATION, SECTION, DETAIL, SEE SHEET, SCHEDULE), how any set is organised",
     ),
     (
-        "crates/engine/src/cmd/guided/devices_marks.rs",
+        "crates/engine/src/cmd/guided/typical_heights.rs",
+        "[ WALL ELEVATION]",
+        "drafting convention: view, reference and table types (ELEVATION, SECTION, DETAIL, SEE SHEET, SCHEDULE), how any set is organised",
+    ),
+    (
+        "crates/engine/src/cmd/guided/lighting_steps.rs",
         "switch | 3way_switch",
         "model kinds and property values: our own names (Q6211 kindenum owns them), not words read off a document",
     ),
     (
-        "crates/engine/src/cmd/guided/model_documents.rs",
+        "crates/engine/src/cmd/guided/documented_objects.rs",
         "[type fixture_description]",
         "document format: the field and column labels of schedules, cut sheets, panel schedules and title blocks",
     ),
@@ -316,12 +321,12 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "model kinds and property values: the property keys a model element's own xdata carries (type, device_type, type_mark…), read to name a host, not words read off a document",
     ),
     (
-        "crates/engine/src/cmd/guided/mep_runs.rs",
+        "crates/engine/src/cmd/guided/site_work.rs",
         "const UNDERGROUND_SHEETS",
         "our own output and command vocabulary (generated sheet names, file types, command ids, CAD entity types, layer names we write)",
     ),
     (
-        "crates/engine/src/cmd/guided/walls_rooms.rs",
+        "crates/engine/src/cmd/guided/rooms_stage.rs",
         "[WALL ELEVATION]",
         "drafting convention: view, reference and table types (ELEVATION, SECTION, DETAIL, SEE SHEET, SCHEDULE), how any set is organised",
     ),
@@ -332,7 +337,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     ("crates/engine/src/cmd/guided/walls_rooms.rs", "[ST ND]", "grammar: ordinal, number, joining and markup words of the language"),
     (
-        "crates/engine/src/cmd/guided/registration.rs",
+        "crates/engine/src/cmd/guided/arch_placer.rs",
         "[ELEVATION SECTION]",
         "drafting convention: view, reference and table types (ELEVATION, SECTION, DETAIL, SEE SHEET, SCHEDULE), how any set is organised",
     ),
