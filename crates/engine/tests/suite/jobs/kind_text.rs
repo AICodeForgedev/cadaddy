@@ -45,10 +45,14 @@ fn built() -> Session {
 /// The three kinds: one the code names, one a legend row defines, one nothing names.
 const KINDS: [&str; 3] = ["smoke_detector", "legend:night glow marker 24v", "Zz Unlisted Widget"];
 
+/// A device holding `kind` as it is written (`element.add` tidies the kind it is given; a
+/// property set keeps the text).
 fn add(s: &mut Session, kind: &str, x: f64) -> String {
-    let p = json!({"family": "device", "level": "L1", "at": [x * 12.0, 6.0 * 12.0], "kind": kind, "tag": "Q9"});
+    let p = json!({"family": "device", "level": "L1", "at": [x * 12.0, 6.0 * 12.0], "kind": "device", "tag": "Q9"});
     let r = s.execute("element.add", &p).unwrap_or_else(|e| panic!("element.add {p}: {e}"));
-    r["element"]["handle"].as_str().expect("a handle").to_string()
+    let h = r["element"]["handle"].as_str().expect("a handle").to_string();
+    s.execute("bim.props.set", &json!({"handle": h, "key": "kind", "value": kind})).unwrap_or_else(|e| panic!("kind {kind}: {e}"));
+    h
 }
 
 fn kinds_of(s: &mut Session, hs: &[String]) -> Vec<String> {
