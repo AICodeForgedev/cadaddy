@@ -1382,117 +1382,10 @@ pub(super) fn arch_placer(
         })
     };
     // Architecture is the rule: a placed point must land on its level's plan (5% margin).
-    let regions = level_plan_regions(sp);
-    // Views that aren't plans (an elevation, a section, a riser diagram): what they draw is no plan
-    // geometry, and their grid bubbles would place it on the plan all the same.
-    // A view's region can take in its neighbour's linework: a point in any plan view's region stays
-    // a plan's.
-    let views = cadaddy_mepfix::sheet_facts::view_titles(d, &cadaddy_mepfix::sheet_facts::texts(d));
-    let plan_word = |t: &str| t.to_ascii_uppercase().contains("PLAN");
-    let not_plan_word =
-        |t: &str| ["ELEVATION", "SECTION", "DETAIL", "RISER", "DIAGRAM", "SCHEDULE", "ISOMETRIC"].iter().any(|w| t.to_ascii_uppercase().contains(w));
-    // A view not titled as something else is a plan ("MECHANICAL - 1ST FLOOR CORE AREA").
-    let plan_views: Vec<[f64; 4]> = views.iter().filter(|v| plan_word(&v.title) || !not_plan_word(&v.title)).filter_map(|v| v.region).collect();
-    let not_plan: Vec<[f64; 4]> = views.iter().filter(|v| !plan_word(&v.title) && not_plan_word(&v.title)).filter_map(|v| v.region).collect();
-    lap(&format!("views read ({} plans, {} not plans)", plan_views.len(), not_plan.len()));
-    // Each view's own grids (a sheet of enlarged views shows the same grids in each), its views
-    // read off its sheet alone: over the whole job's drawing a cell of the view finder's grid is a
-    // good part of a sheet, and a sheet's views run together.
-    // And the views the job gave a level (a sheet's view of one floor), which the titles may miss.
-    let view_rects: Vec<(String, [f64; 4])> =
-        sp.sheets.iter().filter_map(|l| Some((level_key(l.level.as_deref()?), l.view.as_ref()?.rect))).collect();
-    // Every sheet whose views the placer reads (the other sheets, each level's plan sheet), read
-    // in one walk of the model, and none read again that the build's placers read before (Q6442).
-    let mut wanted = others.clone();
-    wanted.extend(plans.iter().filter_map(|(_, r)| sheets.iter().find(|b| inside(&b.rect, mid(r))).map(|b| b.rect)));
-    drop(sheet_views.of(d, &wanted));
-    lap("sheets' views read");
-    let mut grid_views = sheet_plan_views(sheet_views, d, &others);
-    grid_views.extend(view_rects.iter().map(|(_, r)| *r));
-    let grid = std::sync::Arc::new(super::grids::GridPlacer::new(d, upf, &plans, &others, &grid_views));
-    // A view's own grid lines place its points on a sheet placed view by view too (Q6887).
-    let grid_v = grid.clone();
-    lap("grid intersections read");
-    progress_line(&format!("  grid intersections: {}", grid.summary()));
-    // Each sheet's linework, its border and title block left out, and each level's plan's: to
-    // check a placement by the frame and to fit a sheet nothing else places (Q6284).
-    let k_in0 = super::perceive::units_per_inch(d);
-    let lines = std::sync::Arc::new(super::sheetreg::SheetLines::new(d, &sheets.iter().map(|b| b.rect).collect::<Vec<_>>(), k_in0));
-    // A level's plan linework leaves out what its sheet's other views draw (an elevation or a
-    // detail beside the plan, Q6396: a trade's roof plan fitted onto the roof sheet's elevation
-    // of a screen wall), each sheet's views read off it alone. A point in a plan view stays.
-    // Each level's plan sheet's own views, read once (its plan views and its other views).
-    let plan_sheet_views: Vec<(String, usize, [f64; 4], Vec<([f64; 4], String)>, Vec<[f64; 4]>)> = plans
-        .iter()
-        .filter_map(|(k, r)| {
-            let i = sheets.iter().position(|b| inside(&b.rect, mid(r)))?;
-            let (plan_v, other_v) = sheets.get(i).map(|b| own_views_titled(sheet_views, d, &b.rect)).unwrap_or_default();
-            Some((k.clone(), i, *r, plan_v, other_v))
-        })
-        .collect();
-    // The other plan views of the same floor on a level's plan sheet (Q6641: a reflected ceiling
-    // plan printed under the floor plan): each one's middle off the level's plan, and the plan's
-    // middle outside it; never a view of another level (one the job gave another level, or one
-    // titled as the roof, the foundation or the site: rule data
-    // `sheets.other_level_view_title_words`), whose outline lies on the plan all the same. Each is
-    // fitted onto the plan beside it by its linework (`beside_fit`).
-    let other_level = cadaddy_mepfix::wordrules::words("sheets.other_level_view_title_words");
-    // Each trade sheet's titled views (its plan views with their titles, its other views), for
-    // fitting a sheet of several plan views view by view (Q6640), and the views the job gave a
-    // level.
-    let trade_views: Vec<TitledViews> =
-        sheets.iter().map(|b| if others.contains(&b.rect) { own_views_titled(sheet_views, d, &b.rect) } else { Default::default() }).collect();
-    let view_rects_v = view_rects.clone();
-    // Each view's linework and the plan's, sampled off the drawing itself (every 3"): the sheet's
-    // linework for fits leaves out what its frame shares with the other sheets of its size, and a
-    // set whose trade sheets print the floor's background in the same spot loses part of the
-    // plan's walls with it, while its ceiling plan, drawn on no other sheet, keeps all of its own.
-    let beside_views: std::sync::Arc<Vec<BesideViews>> = std::sync::Arc::new(
-        plan_sheet_views
-            .iter()
-            .filter_map(|(k, i, r, plan_v, other_v)| {
-                let views: Vec<[f64; 4]> = plan_v
-                    .iter()
-                    .filter(|(v, title)| {
-                        !inside(r, mid(v))
-                            && !inside(v, mid(r))
-                            && !cadaddy_mepfix::sheet_reader::title_names(title, other_level)
-                            && !view_rects.iter().any(|(vk, vr)| vk != k && inside(vr, mid(v)))
-                    })
-                    .take(MAX_BESIDE_VIEWS)
-                    .map(|(v, _)| *v)
-                    .collect();
-                if views.is_empty() {
-                    return None;
-                }
-                let mut rects = vec![*r];
-                rects.extend(views.iter().copied());
-                let mut samples = region_samples(d, &rects, 3.0 * k_in0).into_iter();
-                let plan: Vec<cadaddy_geom::Vec2> =
-                    samples.next().unwrap_or_default().into_iter().filter(|p| !other_v.iter().any(|v| inside(v, [p.x, p.y]))).collect();
-                Some(BesideViews { level: k.clone(), sheet: *i, views: views.into_iter().zip(samples).collect(), plan })
-            })
-            .collect(),
-    );
-    let targets: std::sync::Arc<Vec<(String, usize, Vec<cadaddy_geom::Vec2>)>> = std::sync::Arc::new(
-        plan_sheet_views
-            .iter()
-            .map(|(k, i, r, plan_v, other_v)| {
-                let (i, r) = (*i, r);
-                let pts = lines
-                    .points(i, Some(r))
-                    .into_iter()
-                    .filter(|p| {
-                        let at = [p.x, p.y];
-                        plan_v.iter().any(|(v, _)| inside(v, at)) || !other_v.iter().any(|v| inside(v, at))
-                    })
-                    .collect();
-                (k.clone(), i, pts)
-            })
-            .collect(),
-    );
-    drop(plan_sheet_views);
-    lap("sheets' linework sampled");
+    let (regions, plan_views, not_plan, view_rects, grid, grid_v) =
+        placer_views_and_grid(inside, mid, lap, level_key, d, sp, &sheets, &plans, &others, sheet_views, upf);
+    let (k_in0, lines, other_level, trade_views, view_rects_v, beside_views, targets) =
+        placer_sheet_linework(inside, mid, lap, d, &others, &plans, sheet_views, &sheets, &view_rects);
     // Each sheet's plans in drawing units per foot (Q6396), as its import read them (`None`: a
     // sheet of one scale, read at it: the job's units per foot). A sheet whose plans came in at
     // another scale than its level's plan is fitted onto it at the ratio of the two, never one to
@@ -1542,53 +1435,8 @@ pub(super) fn arch_placer(
     let (log_g, grid_said) = (log.clone(), std::sync::Mutex::new(BTreeSet::<(usize, String)>::new()));
     let place = place_by_registration(frame_holds, inside, is_ref, level_key, grid_said, grid, log_g, not_plan, plan_views, reg, sheets, view_rects);
     // A view with neither grids nor tags: its screened background laid over the floor plan.
-    let backgrounds = super::grids::Backgrounds::new(d, &others);
-    lap("backgrounds grouped");
-    // Each level's floor plan linework (points every foot), for laying a view's background on it.
-    let k_in = super::perceive::units_per_inch(d);
-    let plan_lines: Vec<(String, Vec<cadaddy_geom::Vec2>)> = plans
-        .iter()
-        .map(|(key, r)| {
-            let mine: Vec<&std::sync::Arc<cadaddy_doc::Entity>> = super::bspec::plan_objects(d)
-                .into_iter()
-                .filter(|e| {
-                    super::bspec::centre(d, e)
-                        .is_some_and(|c| c.x >= r[0].min(r[2]) && c.x <= r[0].max(r[2]) && c.y >= r[1].min(r[3]) && c.y <= r[1].max(r[3]))
-                })
-                .collect();
-            (key.clone(), super::grids::line_samples(&mine, 12.0 * k_in))
-        })
-        .collect();
-    lap("floor plan linework sampled");
-    // The level views of sheets that print several levels' plans (each its own level's part of
-    // the sheet): their linework, for laying a view onto its level's plan when nothing else does.
-    let level_views: Vec<(String, [f64; 4], Vec<cadaddy_geom::Vec2>)> = {
-        let views: Vec<(String, [f64; 4])> = sp.sheets.iter().filter_map(|l| Some((level_key(l.level.as_deref()?), l.view.as_ref()?.rect))).collect();
-        let mut mine: Vec<Vec<&std::sync::Arc<cadaddy_doc::Entity>>> = vec![Vec::new(); views.len()];
-        if !views.is_empty() {
-            for e in super::bspec::plan_objects(d) {
-                if let Some(c) = super::bspec::centre(d, e)
-                    && let Some(i) = views.iter().position(|(_, r)| inside(r, [c.x, c.y]))
-                {
-                    mine[i].push(e);
-                }
-            }
-        }
-        // Its plan: the biggest block of its lines (a legend, notes and the title stand apart).
-        views
-            .into_iter()
-            .zip(mine)
-            .map(|((k, r), es)| (k, r, super::grids::largest_block(&super::grids::line_samples(&es, 12.0 * k_in), 48.0 * k_in)))
-            .collect()
-    };
-    lap("level views sampled");
-    let view_fits: std::sync::Mutex<std::collections::HashMap<usize, Option<cadaddy_mepfix::tagid::Sim>>> = Default::default();
-    // Each level's base point (where the building's origin is on its plan), once the build has
-    // registered the storeys (shell corners alone are feet off: a fit moved by them lost devices).
-    let bases: Vec<(String, [f64; 2])> =
-        sp.levels.iter().filter_map(|l| Some((level_key(&l.name), l.base.filter(|b| b.iter().all(|v| v.is_finite()))?))).collect();
-    let plan_lines_v = plan_lines.clone();
-    let level_views = std::sync::Arc::new(level_views);
+    let (backgrounds, k_in, plan_lines, view_fits, bases, plan_lines_v, level_views) =
+        placer_plan_linework(inside, lap, level_key, d, sp, &others, &plans);
     // A level's view (one of `level_views`) laid on its level's plan by its whole linework; once
     // per view.
     let level_view_fit = level_view_fit_of(&level_views, view_fits, plan_lines_v, k_in);
@@ -1765,6 +1613,251 @@ pub(super) fn arch_placer(
         m
     };
     (place, log)
+}
+
+/// The levels' plan regions, the sheets' plan and other views, the views' rects and the grid
+/// intersections the placer reads (a step of [`arch_placer`]).
+fn placer_views_and_grid<I, M, L, K>(
+    inside: I,
+    mid: M,
+    lap: L,
+    level_key: K,
+    d: &cadaddy_doc::Drawing,
+    sp: &cadaddy_walk3d::BuildingSpec,
+    sheets: &[super::identity::SheetBox],
+    plans: &[(String, [f64; 4])],
+    others: &[[f64; 4]],
+    sheet_views: &SheetViews,
+    upf: f64,
+) -> (
+    Vec<(String, [f64; 4])>,
+    Vec<[f64; 4]>,
+    Vec<[f64; 4]>,
+    Vec<(String, [f64; 4])>,
+    std::sync::Arc<super::grids::GridPlacer>,
+    std::sync::Arc<super::grids::GridPlacer>,
+)
+where
+    I: Fn(&[f64; 4], [f64; 2]) -> bool,
+    M: Fn(&[f64; 4]) -> [f64; 2],
+    L: Fn(&str),
+    K: Fn(&str) -> String,
+{
+    let regions = level_plan_regions(sp);
+    // Views that aren't plans (an elevation, a section, a riser diagram): what they draw is no plan
+    // geometry, and their grid bubbles would place it on the plan all the same.
+    // A view's region can take in its neighbour's linework: a point in any plan view's region stays
+    // a plan's.
+    let views = cadaddy_mepfix::sheet_facts::view_titles(d, &cadaddy_mepfix::sheet_facts::texts(d));
+    let plan_word = |t: &str| t.to_ascii_uppercase().contains("PLAN");
+    let not_plan_word =
+        |t: &str| ["ELEVATION", "SECTION", "DETAIL", "RISER", "DIAGRAM", "SCHEDULE", "ISOMETRIC"].iter().any(|w| t.to_ascii_uppercase().contains(w));
+    // A view not titled as something else is a plan ("MECHANICAL - 1ST FLOOR CORE AREA").
+    let plan_views: Vec<[f64; 4]> = views.iter().filter(|v| plan_word(&v.title) || !not_plan_word(&v.title)).filter_map(|v| v.region).collect();
+    let not_plan: Vec<[f64; 4]> = views.iter().filter(|v| !plan_word(&v.title) && not_plan_word(&v.title)).filter_map(|v| v.region).collect();
+    lap(&format!("views read ({} plans, {} not plans)", plan_views.len(), not_plan.len()));
+    // Each view's own grids (a sheet of enlarged views shows the same grids in each), its views
+    // read off its sheet alone: over the whole job's drawing a cell of the view finder's grid is a
+    // good part of a sheet, and a sheet's views run together.
+    // And the views the job gave a level (a sheet's view of one floor), which the titles may miss.
+    let view_rects: Vec<(String, [f64; 4])> =
+        sp.sheets.iter().filter_map(|l| Some((level_key(l.level.as_deref()?), l.view.as_ref()?.rect))).collect();
+    // Every sheet whose views the placer reads (the other sheets, each level's plan sheet), read
+    // in one walk of the model, and none read again that the build's placers read before (Q6442).
+    let mut wanted = others.to_vec();
+    wanted.extend(plans.iter().filter_map(|(_, r)| sheets.iter().find(|b| inside(&b.rect, mid(r))).map(|b| b.rect)));
+    drop(sheet_views.of(d, &wanted));
+    lap("sheets' views read");
+    let mut grid_views = sheet_plan_views(sheet_views, d, &others);
+    grid_views.extend(view_rects.iter().map(|(_, r)| *r));
+    let grid = std::sync::Arc::new(super::grids::GridPlacer::new(d, upf, &plans, &others, &grid_views));
+    // A view's own grid lines place its points on a sheet placed view by view too (Q6887).
+    let grid_v = grid.clone();
+    lap("grid intersections read");
+    progress_line(&format!("  grid intersections: {}", grid.summary()));
+    (regions, plan_views, not_plan, view_rects, grid, grid_v)
+}
+
+/// The plans' own linework, each level's views sampled, the backgrounds and the bases (a step of
+/// [`arch_placer`]).
+fn placer_plan_linework<I, L, K>(
+    inside: I,
+    lap: L,
+    level_key: K,
+    d: &cadaddy_doc::Drawing,
+    sp: &cadaddy_walk3d::BuildingSpec,
+    others: &[[f64; 4]],
+    plans: &[(String, [f64; 4])],
+) -> (
+    super::grids::Backgrounds,
+    f64,
+    Vec<(String, Vec<cadaddy_geom::Vec2>)>,
+    std::sync::Mutex<std::collections::HashMap<usize, Option<cadaddy_mepfix::tagid::Sim>>>,
+    Vec<(String, [f64; 2])>,
+    Vec<(String, Vec<cadaddy_geom::Vec2>)>,
+    std::sync::Arc<Vec<(String, [f64; 4], Vec<cadaddy_geom::Vec2>)>>,
+)
+where
+    I: Fn(&[f64; 4], [f64; 2]) -> bool,
+    L: Fn(&str),
+    K: Fn(&str) -> String,
+{
+    let backgrounds = super::grids::Backgrounds::new(d, &others);
+    lap("backgrounds grouped");
+    // Each level's floor plan linework (points every foot), for laying a view's background on it.
+    let k_in = super::perceive::units_per_inch(d);
+    let plan_lines: Vec<(String, Vec<cadaddy_geom::Vec2>)> = plans
+        .iter()
+        .map(|(key, r)| {
+            let mine: Vec<&std::sync::Arc<cadaddy_doc::Entity>> = super::bspec::plan_objects(d)
+                .into_iter()
+                .filter(|e| {
+                    super::bspec::centre(d, e)
+                        .is_some_and(|c| c.x >= r[0].min(r[2]) && c.x <= r[0].max(r[2]) && c.y >= r[1].min(r[3]) && c.y <= r[1].max(r[3]))
+                })
+                .collect();
+            (key.clone(), super::grids::line_samples(&mine, 12.0 * k_in))
+        })
+        .collect();
+    lap("floor plan linework sampled");
+    // The level views of sheets that print several levels' plans (each its own level's part of
+    // the sheet): their linework, for laying a view onto its level's plan when nothing else does.
+    let level_views: Vec<(String, [f64; 4], Vec<cadaddy_geom::Vec2>)> = {
+        let views: Vec<(String, [f64; 4])> = sp.sheets.iter().filter_map(|l| Some((level_key(l.level.as_deref()?), l.view.as_ref()?.rect))).collect();
+        let mut mine: Vec<Vec<&std::sync::Arc<cadaddy_doc::Entity>>> = vec![Vec::new(); views.len()];
+        if !views.is_empty() {
+            for e in super::bspec::plan_objects(d) {
+                if let Some(c) = super::bspec::centre(d, e)
+                    && let Some(i) = views.iter().position(|(_, r)| inside(r, [c.x, c.y]))
+                {
+                    mine[i].push(e);
+                }
+            }
+        }
+        // Its plan: the biggest block of its lines (a legend, notes and the title stand apart).
+        views
+            .into_iter()
+            .zip(mine)
+            .map(|((k, r), es)| (k, r, super::grids::largest_block(&super::grids::line_samples(&es, 12.0 * k_in), 48.0 * k_in)))
+            .collect()
+    };
+    lap("level views sampled");
+    let view_fits: std::sync::Mutex<std::collections::HashMap<usize, Option<cadaddy_mepfix::tagid::Sim>>> = Default::default();
+    // Each level's base point (where the building's origin is on its plan), once the build has
+    // registered the storeys (shell corners alone are feet off: a fit moved by them lost devices).
+    let bases: Vec<(String, [f64; 2])> =
+        sp.levels.iter().filter_map(|l| Some((level_key(&l.name), l.base.filter(|b| b.iter().all(|v| v.is_finite()))?))).collect();
+    let plan_lines_v = plan_lines.clone();
+    let level_views = std::sync::Arc::new(level_views);
+    (backgrounds, k_in, plan_lines, view_fits, bases, plan_lines_v, level_views)
+}
+
+/// Each sheet's linework and its views: the sheets' lines, the trade and beside views, each
+/// level's plan's targets (a step of [`arch_placer`]).
+fn placer_sheet_linework<I, M, L>(
+    inside: I,
+    mid: M,
+    lap: L,
+    d: &cadaddy_doc::Drawing,
+    others: &[[f64; 4]],
+    plans: &[(String, [f64; 4])],
+    sheet_views: &SheetViews,
+    sheets: &[super::identity::SheetBox],
+    view_rects: &[(String, [f64; 4])],
+) -> (
+    f64,
+    std::sync::Arc<super::sheetreg::SheetLines>,
+    &'static [&'static str],
+    Vec<TitledViews>,
+    Vec<(String, [f64; 4])>,
+    std::sync::Arc<Vec<BesideViews>>,
+    std::sync::Arc<Vec<(String, usize, Vec<cadaddy_geom::Vec2>)>>,
+)
+where
+    I: Fn(&[f64; 4], [f64; 2]) -> bool,
+    M: Fn(&[f64; 4]) -> [f64; 2],
+    L: Fn(&str),
+{
+    // Each sheet's linework, its border and title block left out, and each level's plan's: to
+    // check a placement by the frame and to fit a sheet nothing else places (Q6284).
+    let k_in0 = super::perceive::units_per_inch(d);
+    let lines = std::sync::Arc::new(super::sheetreg::SheetLines::new(d, &sheets.iter().map(|b| b.rect).collect::<Vec<_>>(), k_in0));
+    // A level's plan linework leaves out what its sheet's other views draw (an elevation or a
+    // detail beside the plan, Q6396: a trade's roof plan fitted onto the roof sheet's elevation
+    // of a screen wall), each sheet's views read off it alone. A point in a plan view stays.
+    // Each level's plan sheet's own views, read once (its plan views and its other views).
+    let plan_sheet_views: Vec<(String, usize, [f64; 4], Vec<([f64; 4], String)>, Vec<[f64; 4]>)> = plans
+        .iter()
+        .filter_map(|(k, r)| {
+            let i = sheets.iter().position(|b| inside(&b.rect, mid(r)))?;
+            let (plan_v, other_v) = sheets.get(i).map(|b| own_views_titled(sheet_views, d, &b.rect)).unwrap_or_default();
+            Some((k.clone(), i, *r, plan_v, other_v))
+        })
+        .collect();
+    // The other plan views of the same floor on a level's plan sheet (Q6641: a reflected ceiling
+    // plan printed under the floor plan): each one's middle off the level's plan, and the plan's
+    // middle outside it; never a view of another level (one the job gave another level, or one
+    // titled as the roof, the foundation or the site: rule data
+    // `sheets.other_level_view_title_words`), whose outline lies on the plan all the same. Each is
+    // fitted onto the plan beside it by its linework (`beside_fit`).
+    let other_level = cadaddy_mepfix::wordrules::words("sheets.other_level_view_title_words");
+    // Each trade sheet's titled views (its plan views with their titles, its other views), for
+    // fitting a sheet of several plan views view by view (Q6640), and the views the job gave a
+    // level.
+    let trade_views: Vec<TitledViews> =
+        sheets.iter().map(|b| if others.contains(&b.rect) { own_views_titled(sheet_views, d, &b.rect) } else { Default::default() }).collect();
+    let view_rects_v = view_rects.to_vec();
+    // Each view's linework and the plan's, sampled off the drawing itself (every 3"): the sheet's
+    // linework for fits leaves out what its frame shares with the other sheets of its size, and a
+    // set whose trade sheets print the floor's background in the same spot loses part of the
+    // plan's walls with it, while its ceiling plan, drawn on no other sheet, keeps all of its own.
+    let beside_views: std::sync::Arc<Vec<BesideViews>> = std::sync::Arc::new(
+        plan_sheet_views
+            .iter()
+            .filter_map(|(k, i, r, plan_v, other_v)| {
+                let views: Vec<[f64; 4]> = plan_v
+                    .iter()
+                    .filter(|(v, title)| {
+                        !inside(r, mid(v))
+                            && !inside(v, mid(r))
+                            && !cadaddy_mepfix::sheet_reader::title_names(title, other_level)
+                            && !view_rects.iter().any(|(vk, vr)| vk != k && inside(vr, mid(v)))
+                    })
+                    .take(MAX_BESIDE_VIEWS)
+                    .map(|(v, _)| *v)
+                    .collect();
+                if views.is_empty() {
+                    return None;
+                }
+                let mut rects = vec![*r];
+                rects.extend(views.iter().copied());
+                let mut samples = region_samples(d, &rects, 3.0 * k_in0).into_iter();
+                let plan: Vec<cadaddy_geom::Vec2> =
+                    samples.next().unwrap_or_default().into_iter().filter(|p| !other_v.iter().any(|v| inside(v, [p.x, p.y]))).collect();
+                Some(BesideViews { level: k.clone(), sheet: *i, views: views.into_iter().zip(samples).collect(), plan })
+            })
+            .collect(),
+    );
+    let targets: std::sync::Arc<Vec<(String, usize, Vec<cadaddy_geom::Vec2>)>> = std::sync::Arc::new(
+        plan_sheet_views
+            .iter()
+            .map(|(k, i, r, plan_v, other_v)| {
+                let (i, r) = (*i, r);
+                let pts = lines
+                    .points(i, Some(r))
+                    .into_iter()
+                    .filter(|p| {
+                        let at = [p.x, p.y];
+                        plan_v.iter().any(|(v, _)| inside(v, at)) || !other_v.iter().any(|v| inside(v, at))
+                    })
+                    .collect();
+                (k.clone(), i, pts)
+            })
+            .collect(),
+    );
+    drop(plan_sheet_views);
+    lap("sheets' linework sampled");
+    (k_in0, lines, other_level, trade_views, view_rects_v, beside_views, targets)
 }
 
 fn frame_holds_of<T>(
