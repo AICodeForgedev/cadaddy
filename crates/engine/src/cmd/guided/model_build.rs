@@ -987,6 +987,10 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                     }
                     None => false,
                 });
+                // The units the roof plans read, before their sheets are placed: a tag the floors
+                // print once that the roof reads is the roof's unit though its sheet won't line up
+                // (Q6897).
+                let roof_read = crate::cmd::roofunits::roof_marks(&sp.mep.equipment);
                 sp.mep.equipment.retain_mut(|e| match sim(e.min, &e.level) {
                     Some(m) => {
                         let (a, b) = (m.apply(e.min), m.apply(e.max));
@@ -1519,6 +1523,27 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                         merged.len(),
                         merged.iter().take(10).cloned().collect::<Vec<_>>().join(", ")
                     ));
+                }
+                // A rooftop unit a floor plan tags (at its duct drop, by its sensor) is on the roof,
+                // never on the floor below: the roof's unit kept, else moved over the tag, its drops
+                // built from the floor's drawn ducts (Q6897).
+                let roof_units = crate::cmd::roofunits::to_roof(&mut sp, &found.rows, &roof_read);
+                if !roof_units.is_empty() {
+                    progress_line(&format!("  rooftop units the floor plans tag: {}", roof_units.to_json()));
+                    if !roof_units.moved.is_empty() {
+                        job.add_finding(
+                            StageName::BimBuild,
+                            &format!("{} rooftop unit(s) only a floor plan tags, set on the roof over the tag", roof_units.moved.len()),
+                            &format!(
+                                "a rooftop unit stands on the roof over the drops its floor plan tags (M-ROOF-UNIT); no roof plan places these, so each is on the roof over its floor tag (inferred): {}",
+                                roof_units.moved.iter().take(20).cloned().collect::<Vec<_>>().join("; ")
+                            ),
+                            1,
+                            vec!["Check each unit's place on the roof plan".into()],
+                            None,
+                            false,
+                        );
+                    }
                 }
                 // The equipment built some other way (a typical room's stamped fan) that a
                 // schedule row lists or whose kind's row serves its room: that row's type and

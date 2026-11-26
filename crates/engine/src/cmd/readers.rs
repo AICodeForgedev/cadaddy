@@ -803,7 +803,62 @@ pub(crate) fn duct_mep(net: &DuctNetwork, level: &str, sheet: &str, sp: &cadaddy
             ..MepEquipment::default()
         });
     }
+    // The controls the units' tags label (a space sensor with `RTU-1` printed by it): each built
+    // where its mark is, serving its unit, never the unit itself (Q6897).
+    for c in net.controls.iter().filter(|c| c.at.x.is_finite() && c.at.y.is_finite()) {
+        mep.equipment.push(control_equipment(c, level, sheet, ceiling_ft, sp.units_per_foot));
+    }
     mep
+}
+
+/// A control a unit's tag labels on a plan, as the piece of equipment the model holds: of its
+/// mark's kind, at its mark (the kind's usual size), at its kind's mounting height
+/// (`M-EQUIP-MOUNT`), `SERVES` its unit; drawn (Q6897).
+pub(crate) fn control_equipment(c: &duct_reader::DetectedControl, level: &str, sheet: &str, ceiling_ft: f64, upf: f64) -> MepEquipment {
+    let upf = if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
+    let size = cadaddy_mepfix::equip_reader::rule_size(&c.kind);
+    let (hx, hy) = (size[0] * upf / 2.0, size[1] * upf / 2.0);
+    let mut sources = BTreeMap::new();
+    if !sheet.is_empty() {
+        sources.insert("sheet".to_string(), sheet.to_string());
+    }
+    let place = if sheet.is_empty() { String::new() } else { format!(" on {sheet}") };
+    sources.insert("position".to_string(), format!("drawn: its mark {}{place}, by the tag {} of the unit it serves", c.mark, c.serves));
+    let words = format!("{} {}", c.kind.replace('_', " "), c.mark);
+    let (bottom_ft, height_ft) = match super::schedequip::mounting(&c.kind, &words, ceiling_ft, None) {
+        Some(m) => {
+            sources.insert("elevation".to_string(), m.basis.clone());
+            (m.bottom_ft, m.height_ft.unwrap_or(size[2]))
+        }
+        None => {
+            sources.insert("elevation".to_string(), "on the floor".to_string());
+            (0.0, size[2])
+        }
+    };
+    sources.insert("height".to_string(), "rule: the usual size of its kind".to_string());
+    let mut properties = BTreeMap::new();
+    properties.insert("SERVES".to_string(), c.serves.clone());
+    properties.insert("STATUS".to_string(), "drawn".to_string());
+    properties.insert(
+        "BASIS".to_string(),
+        format!(
+            "drafting practice: a unit's tag printed by a control's mark ({} by {}) names the unit that control serves; the control is built there, not the unit",
+            c.serves, c.mark
+        ),
+    );
+    MepEquipment {
+        tag: c.mark.clone(),
+        kind: c.kind.clone(),
+        level: level.to_string(),
+        min: [c.at.x - hx, c.at.y - hy],
+        max: [c.at.x + hx, c.at.y + hy],
+        bottom_ft,
+        height_ft,
+        confidence: 0.6,
+        sources,
+        properties,
+        ..MepEquipment::default()
+    }
 }
 
 // ─── pipes.read ──────────────────────────────────────────────────────────────

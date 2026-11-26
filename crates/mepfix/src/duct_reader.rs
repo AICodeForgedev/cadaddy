@@ -235,11 +235,29 @@ pub struct DuctNetwork {
     pub fittings: Vec<DetectedFitting>,
     pub terminals: Vec<DetectedTerminal>,
     pub equipment: Vec<DetectedEquipment>,
+    /// The controls a unit's tag labels (a space sensor `S` with `RTU-1` printed by it): each
+    /// at its control mark, of the kind its mark names (`equipment.control_kinds`), its `tag`
+    /// the mark and `serves` the unit's tag. Never a unit (Q6897).
+    pub controls: Vec<DetectedControl>,
     pub tags: Vec<DetectedTag>,
     pub legend: Vec<DetectedLegend>,
     pub abbreviations: BTreeMap<String, String>,
     /// The air device tags that name no drawn object (no device built for them).
     pub unbuilt_tags: Vec<UnbuiltAirTag>,
+}
+
+/// A control (a thermostat, a space sensor) a unit's tag labels on a plan: the unit it serves
+/// is named, it is not built.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetectedControl {
+    /// `thermostat`, `space_sensor`, `humidistat`, `co2_sensor` (`equipment.control_kinds`).
+    pub kind: String,
+    /// The control's own mark as printed (`S`, `T`).
+    pub mark: String,
+    /// The tag of the unit it serves (`RTU-1`).
+    pub serves: String,
+    /// Where its mark is printed.
+    pub at: Vec2,
 }
 
 impl DuctNetwork {
@@ -2229,8 +2247,25 @@ pub(crate) fn is_terminal_tag(t: &str) -> bool {
 // ---- Equipment detection ---------------------------------------------------
 
 /// Detect equipment boxes (AHU, VAV, RTU, PTAC, EF) from EQUIP layer or any layer.
+#[cfg(test)]
 fn detect_equipment(d: &Drawing, all_layers: bool, pdf_filter: bool) -> Vec<DetectedEquipment> {
+    detect_units_and_controls(d, all_layers, pdf_filter).0
+}
+
+/// What [`detect_units_and_controls`] reads besides the units: the controls their tags label,
+/// and the boxes those tags are by (a duct drop's, a sensor's frame), which are no unit but
+/// still no duct's sides and still the place ducts end at.
+type ControlsRead = (Vec<DetectedControl>, Vec<DetectedEquipment>);
+
+/// The units [`detect_equipment`] finds, and the controls their tags label instead (a tag
+/// printed by a sensor's or a thermostat's mark names the unit that control serves: the control
+/// is read, serving it, and no unit is built there, Q6897), with the boxes by those tags.
+fn detect_units_and_controls(d: &Drawing, all_layers: bool, pdf_filter: bool) -> (Vec<DetectedEquipment>, ControlsRead) {
     let mut equipment = Vec::new();
+    let mut controls: Vec<DetectedControl> = Vec::new();
+    let mut by_controls: Vec<DetectedEquipment> = Vec::new();
+    // Each of those boxes: its control's tag (index in `texts`), the gap to it, its area.
+    let mut by_named: Vec<(usize, f64, f64)> = Vec::new();
     // The screened background's words are the architecture's (room names): no unit's tag. Its
     // boxes may be units the trade tags (an exhaust fan the architecture draws).
     let bg = all_layers && screened_background(d);
@@ -2312,6 +2347,17 @@ fn detect_equipment(d: &Drawing, all_layers: bool, pdf_filter: bool) -> Vec<Dete
                 } else {
                     "unknown"
                 };
+                // The tag of a control (`RTU-1` by a sensor's `S`) labels that control, not the
+                // box by it (a duct drop, the sensor's own frame).
+                if all_layers && let Some(c) = control_of(&texts, j) {
+                    push_control(&mut controls, c);
+                    if by_controls.len() < MAX_CONTROLS {
+                        let tag_at = texts.get(j).map_or(center, |x| x.1);
+                        by_named.push((j, box_gap(tag_at, *min, *max), w * h));
+                        by_controls.push(DetectedEquipment { kind: k.to_string(), tag: t.clone(), min: *min, max: *max, confidence: 0.7 });
+                    }
+                    continue;
+                }
                 // Its letters with its number printed under them (`AHU` over `1`) are the
                 // whole tag, as the text-only reading below takes them: one tag, not two.
                 let t = match stacked_number(&texts, j) {
@@ -2330,18 +2376,17 @@ fn detect_equipment(d: &Drawing, all_layers: bool, pdf_filter: bool) -> Vec<Dete
     // On a sheet of any layer one tag names one unit: the box it is in, else the nearest (the
     // smallest of those). The rooms and the outlines around a unit are no units of its tag.
     if all_layers {
-        let keep: Vec<bool> = named
-            .iter()
-            .enumerate()
-            .map(|(i, (j, gap, area))| {
-                !named
-                    .iter()
-                    .enumerate()
-                    .any(|(k, (j2, gap2, area2))| k != i && j2 == j && (gap2 < gap || (gap2 == gap && (area2 < area || (area2 == area && k < i)))))
-            })
-            .collect();
+        let keep = one_box_per_tag(&named);
         let mut i = 0;
         equipment.retain(|_| {
+            let k = keep.get(i).copied().unwrap_or(true);
+            i += 1;
+            k
+        });
+        // So for a control's tag: the one box it labels (the drop it is printed by).
+        let keep = one_box_per_tag(&by_named);
+        let mut i = 0;
+        by_controls.retain(|_| {
             let k = keep.get(i).copied().unwrap_or(true);
             i += 1;
             k
@@ -2374,7 +2419,11 @@ fn detect_equipment(d: &Drawing, all_layers: bool, pdf_filter: bool) -> Vec<Dete
             if let Some((kind, tag)) = equip_re(text) {
                 // A unit's tag with a control's mark on its line (`FCU-7 T`: the thermostat of
                 // FCU-7) labels that control, not the unit.
-                if labels_a_control(&texts, i) || names_a_room(&texts, i) || text.split_whitespace().any(|w| w.eq_ignore_ascii_case("ROOM")) {
+                if let Some(c) = control_of(&texts, i) {
+                    push_control(&mut controls, c);
+                    continue;
+                }
+                if names_a_room(&texts, i) || text.split_whitespace().any(|w| w.eq_ignore_ascii_case("ROOM")) {
                     continue;
                 }
                 // A tag stacked in two lines (`FCU` over `7`) is the whole tag.
@@ -2399,8 +2448,60 @@ fn detect_equipment(d: &Drawing, all_layers: bool, pdf_filter: bool) -> Vec<Dete
         }
     }
 
-    equipment
+    (equipment, (controls, by_controls))
 }
+
+/// Which of the boxes `named` (each: its tag's index, the gap to its tag, its area) its tag names:
+/// the box it is in, else the nearest (the smallest of those); one box per tag.
+fn one_box_per_tag(named: &[(usize, f64, f64)]) -> Vec<bool> {
+    named
+        .iter()
+        .enumerate()
+        .map(|(i, (j, gap, area))| {
+            !named
+                .iter()
+                .enumerate()
+                .any(|(k, (j2, gap2, area2))| k != i && j2 == j && (gap2 < gap || (gap2 == gap && (area2 < area || (area2 == area && k < i)))))
+        })
+        .collect()
+}
+
+/// Most controls read off one sheet (hostile drawings).
+const MAX_CONTROLS: usize = 2_000;
+
+/// `c` into `controls`, once: the same control's mark read again (by another box, by a second
+/// unit's tag printed at it) is the same control, serving each unit named (`FCU-1, FCU-2`).
+fn push_control(controls: &mut Vec<DetectedControl>, c: DetectedControl) {
+    if let Some(o) = controls.iter_mut().find(|o| o.at.dist(c.at) < 1e-6 && o.mark.eq_ignore_ascii_case(&c.mark)) {
+        if !o.serves.split(", ").any(|s| s.eq_ignore_ascii_case(&c.serves)) && o.serves.len() < 200 {
+            o.serves = format!("{}, {}", o.serves, c.serves);
+        }
+        return;
+    }
+    if controls.len() < MAX_CONTROLS {
+        controls.push(c);
+    }
+}
+
+/// The control the text `i` (a unit's tag) labels ([`labels_a_control`]): its kind by its mark
+/// (`equipment.control_kinds`), the mark, the unit it serves (the tag's first word) and where
+/// the mark is printed.
+fn control_of(texts: &[(String, Vec2, String, f64)], i: usize) -> Option<DetectedControl> {
+    let (t, _, _, _) = texts.get(i)?;
+    let (mark, mark_at) = control_mark(texts, i)?;
+    // The unit: the tag's first word that names one (never a control's own mark, `T`).
+    let serves = t.split_whitespace().next()?.trim().to_string();
+    if !names_a_unit(&serves) && crate::wordrules::first_rule("equipment.tag_prefix_kind", |w| serves.to_ascii_uppercase().starts_with(w)).is_none() {
+        return None;
+    }
+    let up = mark.to_ascii_uppercase();
+    let kind = crate::wordrules::first_rule("equipment.control_kinds", |w| w.eq_ignore_ascii_case(&up)).map_or("control", |r| r.value);
+    Some(DetectedControl { kind: kind.to_string(), mark, serves, at: mark_at })
+}
+
+/// A unit's box this many times its kind's usual size (either way) is something else's outline
+/// its tag was read by (a hood's, a room's).
+const OVERSIZE_BOX: f64 = 2.0;
 
 /// The tallest a unit's tag is, in the sheet's usual lettering heights.
 const TAG_HEIGHT_MAX: f64 = 4.0;
@@ -2408,27 +2509,33 @@ const TAG_HEIGHT_MAX: f64 = 4.0;
 /// a fan); a longer box is a duct's outline.
 const UNIT_ASPECT_MAX: f64 = 6.0;
 
-/// Whether the text `i` (a unit's tag) names the unit a control is for: a control's mark after
-/// the tag in the same text (`FCU-7 T`), or a text that is only a control's mark on its line,
-/// just before or after it, or right over or under it.
-fn labels_a_control(texts: &[(String, Vec2, String, f64)], i: usize) -> bool {
-    let Some((t, at, _, h)) = texts.get(i) else { return false };
+/// The control mark the text `i` (a unit's tag) labels, and where it is printed, when the tag
+/// names the unit a control is for: a control's mark after the tag in the same text (`FCU-7 T`),
+/// or a text that is only a control's mark on its line, just before or after it, or right over
+/// or under it (the nearest such).
+fn control_mark(texts: &[(String, Vec2, String, f64)], i: usize) -> Option<(String, Vec2)> {
+    let (t, at, _, h) = texts.get(i)?;
     let h = h.max(1e-6);
     // (the controls' marks: rules data, `equipment.control_marks`)
     let control = |w: &str| crate::wordrules::words("equipment.control_marks").iter().any(|m| m.eq_ignore_ascii_case(w.trim()));
-    if t.split_whitespace().skip(1).any(control) {
-        return true;
+    if let Some(w) = t.split_whitespace().skip(1).find(|w| control(w)) {
+        return Some((w.trim().to_ascii_uppercase(), *at));
     }
     let width = 0.7 * h * t.trim().chars().count() as f64;
-    texts.iter().enumerate().any(|(j, (o, p, _, oh))| {
-        if j == i || !control(o) || (*oh - h).abs() > 0.5 * h {
-            return false;
-        }
-        let (dx, dy) = (p.x - at.x, p.y - at.y);
-        let beside = dy.abs() < 0.6 * h && dx > -3.0 * h && dx < width + 3.0 * h;
-        let stacked = dx.abs() < width.max(h) && dy.abs() < 3.0 * h;
-        beside || stacked
-    })
+    texts
+        .iter()
+        .enumerate()
+        .filter(|(j, (o, p, _, oh))| {
+            if *j == i || !control(o) || (*oh - h).abs() > 0.5 * h {
+                return false;
+            }
+            let (dx, dy) = (p.x - at.x, p.y - at.y);
+            let beside = dy.abs() < 0.6 * h && dx > -3.0 * h && dx < width + 3.0 * h;
+            let stacked = dx.abs() < width.max(h) && dy.abs() < 3.0 * h;
+            beside || stacked
+        })
+        .min_by(|a, b| a.1.1.dist(*at).total_cmp(&b.1.1.dist(*at)))
+        .map(|(_, (o, p, _, _))| (o.trim().to_ascii_uppercase(), *p))
 }
 
 /// A tag printed as its code over its number (`FCU` with `3` under it): the number, and the
@@ -2847,10 +2954,14 @@ fn infer_depths_and_snap(runs: &mut [DuctRun]) {
 /// `inches` (measured at building scale): a system is also carried across the joints a branch
 /// or a transition makes ([`end_meets`]: a tap into a duct's side, an elbow, a duct in line past
 /// a transition), so a trunk takes the system of its branches and of the duct it carries on to.
-fn infer_systems_from_equipment(runs: &mut [DuctRun], equip: &[DetectedEquipment], terms: &[DetectedTerminal], inches: bool) {
+fn infer_systems_from_equipment(runs: &mut [DuctRun], equip: &[DetectedEquipment], terms: &[DetectedTerminal], inches: bool, scale: f64) {
     let reach = 40.0; // model inches
 
-    // Assign SA to runs near AHU/VAV equipment.
+    // Assign SA to runs near AHU/VAV equipment, EA near an exhaust fan. A box far bigger than its
+    // kind's unit (a kitchen hood's outline its fan's tag was read by) gives its system only to
+    // the runs ending at it, never to the ducts passing by (the make-up air's supply beside the
+    // hood, Q6897).
+    let per_inch = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     for eq in equip {
         let center = (eq.min + eq.max) * 0.5;
         let sys = match eq.kind.as_str() {
@@ -2858,11 +2969,22 @@ fn infer_systems_from_equipment(runs: &mut [DuctRun], equip: &[DetectedEquipment
             "exhaust_fan" => "EA",
             _ => continue,
         };
+        let usual = crate::equip_reader::rule_size(&eq.kind);
+        let (w, h) = ((eq.max.x - eq.min.x).abs(), (eq.max.y - eq.min.y).abs());
+        let (big, small) = (usual[0].max(usual[1]) * 12.0 * per_inch, usual[0].min(usual[1]) * 12.0 * per_inch);
+        // (a drawn outline only: a box made round a tag read alone is no size of anything)
+        let oversize = eq.confidence >= 0.7 && (w.max(h) > OVERSIZE_BOX * big || w.min(h) > OVERSIZE_BOX * small);
+        let (lo, hi) = (eq.min - Vec2::new(reach, reach), eq.max + Vec2::new(reach, reach));
+        let at_box = |p: &Vec2| p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y;
         for run in runs.iter_mut() {
             if run.system.is_some() {
                 continue;
             }
-            let near = run.points.iter().any(|p| p.dist(center) < reach + (eq.max - eq.min).len());
+            let near = if oversize {
+                run.points.first().is_some_and(at_box) || run.points.last().is_some_and(at_box)
+            } else {
+                run.points.iter().any(|p| p.dist(center) < reach + (eq.max - eq.min).len())
+            };
             if near {
                 run.system = Some(sys.to_string());
             }
@@ -3555,9 +3677,11 @@ pub fn read_ducts_with(d: &Drawing, _sh: &Sheet, o: &DuctOptions) -> DuctNetwork
 
     // 0. The units (on a sheet of any layer, before the ducts: a unit's outline is no duct's
     // side, though its sides pair up like one, and with a duct's side beside it).
-    let equipment = detect_equipment(d, al, pf);
-    let outlines: Vec<(Vec2, Vec2)> =
-        if al { equipment.iter().filter(|e| e.confidence >= 0.7).map(|e| (e.min, e.max)).collect() } else { Vec::new() };
+    let (equipment, (controls, by_controls)) = detect_units_and_controls(d, al, pf);
+    // The boxes by the controls' tags are no unit, but no duct's side either, and the place the
+    // ducts there end at (a drop): read the ducts round them as round a unit.
+    let evidence: Vec<DetectedEquipment> = equipment.iter().chain(by_controls.iter()).cloned().collect();
+    let outlines: Vec<(Vec2, Vec2)> = if al { evidence.iter().filter(|e| e.confidence >= 0.7).map(|e| (e.min, e.max)).collect() } else { Vec::new() };
 
     // 1. Find parallel line pairs (DUCT layer, or all layers).
     let segs = line_segments(d);
@@ -3605,13 +3729,13 @@ pub fn read_ducts_with(d: &Drawing, _sh: &Sheet, o: &DuctOptions) -> DuctNetwork
         } else {
             Vec::new()
         };
-        filter_runs_by_context(&mut runs, &equipment, &terminals, scale, inches.then_some((pen.as_slice(), lettering.as_slice())));
+        filter_runs_by_context(&mut runs, &evidence, &terminals, scale, inches.then_some((pen.as_slice(), lettering.as_slice())));
     }
 
     let fittings = detect_fittings(d, &runs, al, pf);
 
     // 8. Infer systems from equipment proximity and terminal tags.
-    infer_systems_from_equipment(&mut runs, &equipment, &terminals, inches);
+    infer_systems_from_equipment(&mut runs, &evidence, &terminals, inches, scale);
 
     // 8b. An air device tag that took no drawn box names the open end of a duct it stands by
     // or its leader points at: the device on the duct's end, of the duct's air system, sized
@@ -3623,7 +3747,7 @@ pub fn read_ducts_with(d: &Drawing, _sh: &Sheet, o: &DuctOptions) -> DuctNetwork
 
     let abbreviations = abbr_map;
 
-    DuctNetwork { runs, fittings, terminals, equipment, tags, legend, abbreviations, unbuilt_tags }
+    DuctNetwork { runs, fittings, terminals, equipment, controls, tags, legend, abbreviations, unbuilt_tags }
 }
 
 /// How many times its reach a device of a tag's own mark may stand from it and still be its
@@ -4357,6 +4481,71 @@ mod tests {
             .map(|e| (e.kind.clone(), e.tag.clone(), [((e.min.x + e.max.x) / 2.0).round(), ((e.min.y + e.max.y) / 2.0).round()]))
             .collect();
         assert_eq!(got, [("fan_coil_unit".to_string(), "FCU-7".to_string(), [402.0, 397.0])]);
+    }
+
+    #[test]
+    fn a_units_tag_by_a_sensor_builds_the_sensor_serving_it_and_a_stamp_names_no_unit() {
+        // A floor plan's space sensor (`S`, the tag `RTU-1` printed beside it) by a duct drop's
+        // box, and a sensor with its unit's tag `RTU-2` stacked over it (Q6897); an approval
+        // stamp's box with `DEVELOPMENT SERVICES` in it (`ERV` inside a word is no mark); the
+        // roof's kitchen exhaust fan and outdoor air unit by their own boxes.
+        let mut p = Print::new().with_both_pens();
+        let boxed = |p: &mut Print, lo: [f64; 2], hi: [f64; 2]| {
+            let corners = [[lo[0], lo[1]], [hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]]];
+            let vertices = corners.iter().map(|q| cadaddy_geom::PolyVertex::new(Vec2::new(q[0], q[1]))).collect();
+            let outline =
+                EntityKind::LwPolyline(cadaddy_doc::LwPolyline { vertices, closed: true, const_width: 0.0, elevation: 0.0, plinegen: false });
+            p.d.add(&cadaddy_doc::Space::Model, Print::common(false, "PDF-GEOMETRY"), outline).expect("box");
+        };
+        boxed(&mut p, [470.0, 490.0], [492.0, 538.0]);
+        p.text(false, "TEXT", "RTU-1", [489.0, 521.0], 4.6);
+        p.text(false, "TEXT", "S", [511.0, 522.0], 3.9);
+        p.text(false, "TEXT", "RTU-2", [1012.0, 454.0], 4.6);
+        p.text(false, "TEXT", "S", [1018.0, 462.0], 3.9);
+        boxed(&mut p, [1500.0, 1000.0], [1600.0, 1050.0]);
+        p.text(false, "TEXT", "DEVELOPMENT SERVICES", [1505.0, 1020.0], 4.6);
+        boxed(&mut p, [2000.0, 300.0], [2030.0, 330.0]);
+        p.text(false, "TEXT", "KEF-3", [2008.0, 314.0], 4.6);
+        boxed(&mut p, [2400.0, 300.0], [2460.0, 340.0]);
+        p.text(false, "TEXT", "OAU-1", [2420.0, 318.0], 4.6);
+        // A thermostat symbol's own frame with its `T` (and the `T` again as its attribute): no
+        // unit's tag, so no control of a unit `T` (the electrical device is read elsewhere).
+        boxed(&mut p, [3000.0, 300.0], [3008.0, 308.0]);
+        p.text(false, "TEXT", "T", [3002.0, 302.0], 4.6);
+        p.text(false, "TEXT", "T", [3002.0, 302.0], 4.6);
+        // One thermostat two units' tags name: one control serving both.
+        p.text(false, "TEXT", "FCU-1", [3500.0, 300.0], 4.6);
+        p.text(false, "TEXT", "T", [3522.0, 301.0], 4.6);
+        p.text(false, "TEXT", "FCU-2", [3524.0, 293.0], 4.6);
+        // A kitchen exhaust fan's tag alone (a floor plan's label at its duct), an electric duct
+        // heater's in its duct.
+        p.text(false, "TEXT", "KEF-6", [4000.0, 300.0], 4.6);
+        p.text(false, "TEXT", "EDH-1", [4400.0, 300.0], 4.6);
+        let (units, (controls, by_controls)) = detect_units_and_controls(&p.d, true, false);
+        // The drop's box by the sensor's tag is kept as the place its ducts end, never a unit.
+        assert_eq!(by_controls.len(), 1, "{by_controls:?}");
+        let mut got: Vec<(String, String)> = units.iter().map(|e| (e.kind.clone(), e.tag.clone())).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                ("duct_heater".to_string(), "EDH-1".to_string()),
+                ("exhaust_fan".to_string(), "KEF-3".to_string()),
+                ("exhaust_fan".to_string(), "KEF-6".to_string()),
+                ("outdoor_air_unit".to_string(), "OAU-1".to_string())
+            ]
+        );
+        let mut c: Vec<(String, String, String, [f64; 2])> =
+            controls.iter().map(|c| (c.kind.clone(), c.mark.clone(), c.serves.clone(), [c.at.x.round(), c.at.y.round()])).collect();
+        c.sort_by(|a, b| a.2.cmp(&b.2));
+        assert_eq!(
+            c,
+            [
+                ("thermostat".to_string(), "T".to_string(), "FCU-1, FCU-2".to_string(), [3522.0, 301.0]),
+                ("space_sensor".to_string(), "S".to_string(), "RTU-1".to_string(), [511.0, 522.0]),
+                ("space_sensor".to_string(), "S".to_string(), "RTU-2".to_string(), [1018.0, 462.0]),
+            ]
+        );
     }
 
     #[test]

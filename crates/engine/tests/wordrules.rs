@@ -826,6 +826,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/mepfix/src/equip_reader.rs",
+        "thermostat | space_sensor",
+        "model kinds and property values: our own names (the control kinds of equipment.control_kinds, Q6897), not words read off a document",
+    ),
+    (
+        "crates/mepfix/src/equip_reader.rs",
         "const SYSTEM_WORDS",
         "rows with numbers or extra fields (sizes, defaults, flags, exclusion words): a table, not a word list; a later item can give it a table shape",
     ),

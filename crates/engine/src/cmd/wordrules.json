@@ -1549,6 +1549,44 @@
     "air_conditioning"
    ]
   },
+  "equipment.control_kinds": {
+   "source": "drafting practice: the control a mark beside a unit's tag is (`T` a thermostat, `S` a space sensor); the first row with the mark (the whole mark) decides; it is built where its mark is, serving the unit the tag names (Q6897)",
+   "rules": [
+    {
+     "value": "thermostat",
+     "any": [
+      "T",
+      "TS",
+      "TSTAT",
+      "T-STAT",
+      "THERMOSTAT",
+      "TH"
+     ]
+    },
+    {
+     "value": "humidistat",
+     "any": [
+      "H",
+      "HS",
+      "HUMIDISTAT"
+     ]
+    },
+    {
+     "value": "co2_sensor",
+     "any": [
+      "CO2"
+     ]
+    },
+    {
+     "value": "space_sensor",
+     "any": [
+      "S",
+      "SS",
+      "SENSOR"
+     ]
+    }
+   ]
+  },
   "equipment.control_marks": {
    "source": "drafting practice: the marks of the controls and sensors a unit's tag labels when printed beside them (a thermostat, a humidistat, a sensor, a switch: `FCU-1 T` is the thermostat of FCU-1, not the unit) (fix-symbol-misread)",
    "words": [
@@ -2239,38 +2277,77 @@
     "SPLIT SYSTEM"
    ]
   },
+  "equipment.rooftop_marks": {
+   "source": "trade practice: the marks of equipment that stands on the roof (a rooftop unit, a make-up or outdoor air unit, a kitchen exhaust fan): a floor plan printing one names the unit above it (at its duct drop, by its sensor), never a unit on that floor; a schedule row whose location or mounting names a place inside the building overrides it. A condensing unit (CU) is not here: it stands on the roof or on a pad at grade, so only its schedule row's location (`equipment.rooftop_words`) puts it on the roof (Q6897)",
+   "words": [
+    "RTU",
+    "MAU",
+    "MUA",
+    "HMUA",
+    "OAU",
+    "DOAS",
+    "KEF"
+   ]
+  },
+  "equipment.rooftop_words": {
+   "source": "trade practice: the words a schedule row says a unit stands on the roof by (its location, mounting or type: ROOF, ROOFTOP, CURB, UPBLAST); `equipment.indoor_words` say it is inside the building (Q6897)",
+   "words": [
+    "ROOF",
+    "ROOFTOP",
+    "ROOF CURB",
+    "CURB",
+    "UPBLAST"
+   ]
+  },
+  "equipment.indoor_words": {
+   "source": "trade practice: the words of a schedule row's location or mounting that put a unit inside the building (a room, a ceiling, a closet), so a roof mark doesn't send it to the roof (Q6897)",
+   "words": [
+    "MECH ROOM",
+    "MECHANICAL ROOM",
+    "MECH. ROOM",
+    "CLOSET",
+    "CEILING",
+    "ABOVE CEILING",
+    "INDOOR",
+    "INTERIOR",
+    "ATTIC",
+    "MEZZANINE",
+    "FLOOR MOUNTED",
+    "BASEMENT"
+   ]
+  },
   "equipment.tag_kind": {
-   "source": "trade practice: the kind of equipment a tag beside a duct-plan box names; the first row whose word the tag has decides (`word:EF` a whole word, else a part of the tag) (moved from duct_reader.rs)",
+   "source": "trade practice: the kind of equipment a tag beside a duct-plan box names; the first row whose word the tag has decides (`word:EF` a whole word, digits after it allowed, else a part of the tag); a unit's mark is a whole word, never letters inside another word (`SERVICES` in a stamp holds no ERV, Q6897) (moved from duct_reader.rs)",
    "rules": [
     {
      "value": "ahu",
      "any": [
-      "AHU"
+      "word:AHU"
      ]
     },
     {
      "value": "rtu",
      "any": [
-      "RTU"
+      "word:RTU"
      ]
     },
     {
      "value": "ptac",
      "any": [
-      "PTAC"
+      "word:PTAC"
      ]
     },
     {
      "value": "vav",
      "any": [
-      "VAV",
-      "VB"
+      "word:VAV",
+      "word:VB"
      ]
     },
     {
      "value": "fan_coil_unit",
      "any": [
-      "FCU",
+      "word:FCU",
       "FAN COIL"
      ]
     },
@@ -2278,6 +2355,7 @@
      "value": "exhaust_fan",
      "any": [
       "word:EF",
+      "word:KEF",
       "EXHAUST FAN"
      ]
     },
@@ -2289,11 +2367,24 @@
      ]
     },
     {
+     "value": "duct_heater",
+     "any": [
+      "word:EDH"
+     ]
+    },
+    {
+     "value": "outdoor_air_unit",
+     "any": [
+      "word:OAU",
+      "word:DOAS"
+     ]
+    },
+    {
      "value": "ventilation_unit",
      "any": [
-      "ERV",
-      "HRV",
-      "MAU"
+      "word:ERV",
+      "word:HRV",
+      "word:MAU"
      ]
     }
    ]
@@ -2338,7 +2429,16 @@
      "value": "exhaust_fan",
      "any": [
       "EF-",
-      "EF "
+      "EF ",
+      "KEF-",
+      "KEF "
+     ]
+    },
+    {
+     "value": "duct_heater",
+     "any": [
+      "EDH-",
+      "EDH "
      ]
     },
     {

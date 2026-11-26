@@ -507,6 +507,28 @@ pub(crate) fn diagram_regions(sub: &Drawing) -> Vec<[f64; 4]> {
         .collect()
 }
 
+/// Where the schedules a sheet prints are (`[x0, y0, x1, y1]`): each table whose key column is a
+/// tag's (`TAG`, `MARK`) or a number's (`FAN NO.`, `UNIT #`).
+pub(crate) fn schedule_tables(sub: &Drawing, sheet: &str) -> Vec<[f64; 4]> {
+    cadaddy_mepfix::equip_reader::read_tables_placed_keyed(sub, sheet, schedule_key)
+        .into_iter()
+        .map(|(_, b)| b)
+        .filter(|b| b.iter().all(|v| v.is_finite()) && b[2] > b[0] && b[3] > b[1])
+        .take(MAX_DIAGRAM_REGIONS)
+        .collect()
+}
+
+/// A schedule's key column: a tag column ([`cadaddy_mepfix::equip_reader::is_tag_column`]) or a
+/// word and its number sign (`FAN NO.`, `UNIT #`, `PUMP NUMBER`).
+fn schedule_key(n: &str) -> bool {
+    if cadaddy_mepfix::equip_reader::is_tag_column(n) {
+        return true;
+    }
+    let up = n.trim().to_ascii_uppercase();
+    let words: Vec<&str> = up.split(|c: char| !c.is_ascii_alphanumeric() && c != '#').filter(|w| !w.is_empty()).collect();
+    matches!(words.as_slice(), [w, "NO" | "NUMBER" | "#"] if w.chars().all(|c| c.is_ascii_alphabetic()) && w.len() >= 2)
+}
+
 /// Most diagram regions weighed on one sheet (a guard on hostile files).
 const MAX_DIAGRAM_REGIONS: usize = 40;
 
@@ -628,6 +650,20 @@ fn read_sheet_with(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64, legend:
             // for them, so each is reported.
             read.unbuilt_air_tags = net.unbuilt_tags.iter().take(MAX_UNBUILT_LISTED).map(unbuilt_air_tag).collect();
             let mut m = super::readers::duct_mep(&net, &level, &sh.number, &spec);
+            // A tag in a schedule the plan sheet prints (its tag or number column) is that row,
+            // never a unit on the plan (Q6897: a fan schedule's `EF-1` cell beside the plan).
+            let tables = schedule_tables(&sub, &sh.number);
+            if !tables.is_empty() {
+                let before = m.equipment.len();
+                m.equipment.retain(|e| {
+                    let c = [(e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0];
+                    !tables.iter().any(|b| c[0] >= b[0] && c[0] <= b[2] && c[1] >= b[1] && c[1] <= b[3])
+                });
+                let dropped = before - m.equipment.len();
+                if dropped > 0 {
+                    read.warnings.push(format!("{}: {dropped} equipment tag(s) in the sheet's own schedules: rows, not units", sh.number));
+                }
+            }
             // A fuel-burning appliance's vent and combustion-air intake the mechanical plan
             // draws (Q6813): read by the pipe reader, kept as the appliance venting systems (its
             // other piping is left to its own readers).
@@ -1374,6 +1410,60 @@ mod tests {
         assert!((left - 120.0 / 12.0).abs() < 1e-9, "{left}");
         let (none, zero) = runs_off_diagrams(vec![run("P1", "1", vec![[10.0, 10.0], [20.0, 10.0]])], &[], 12.0);
         assert_eq!((none.len(), zero), (1, 0.0));
+    }
+
+    /// Q6897: a fan schedule printed on the plan sheet (ruled cells, its key column `FAN NO.`) is
+    /// a schedule area: its `EF-1` cell is that row, never a unit on the plan.
+    #[test]
+    fn a_plan_sheets_own_schedule_with_a_number_column_is_a_schedule_area() {
+        use cadaddy_geom::Vec3;
+        let mut d = Drawing::default();
+        let add = |d: &mut Drawing, kind: cadaddy_doc::EntityKind| {
+            let _ = d.add(&Space::Model, cadaddy_doc::Common { layer: "0".into(), ..Default::default() }, kind);
+        };
+        let line = |d: &mut Drawing, a: [f64; 2], b: [f64; 2]| {
+            add(d, cadaddy_doc::EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a[0], a[1], 0.0), b: Vec3::new(b[0], b[1], 0.0) }));
+        };
+        let text = |d: &mut Drawing, s: &str, x: f64, y: f64| {
+            add(
+                d,
+                cadaddy_doc::EntityKind::Text(cadaddy_doc::Text {
+                    insert: Vec3::new(x, y, 0.0),
+                    align_pt: None,
+                    height: 4.0,
+                    value: s.into(),
+                    rotation: 0.0,
+                    width_factor: 1.0,
+                    oblique: 0.0,
+                    style: "Standard".into(),
+                    halign: cadaddy_doc::HAlign::Left,
+                    valign: cadaddy_doc::VAlign::Baseline,
+                }),
+            );
+        };
+        // Three columns, a header row and two rows, 60 x 12 cells.
+        for k in 0..=3 {
+            line(&mut d, [1000.0, 500.0 - 12.0 * k as f64], [1180.0, 500.0 - 12.0 * k as f64]);
+        }
+        for k in 0..=3 {
+            line(&mut d, [1000.0 + 60.0 * k as f64, 500.0], [1000.0 + 60.0 * k as f64, 464.0]);
+        }
+        text(&mut d, "FAN SCHEDULE", 1050.0, 505.0);
+        for (col, words) in [["FAN NO.", "EF-1", "EF-2"], ["SERVICE", "TOILET EXHAUST", "JANITOR"], ["CFM", "150", "75"]].iter().enumerate() {
+            for (row, w) in words.iter().enumerate() {
+                text(&mut d, w, 1002.0 + 60.0 * col as f64, 491.0 - 12.0 * row as f64);
+            }
+        }
+        let got = schedule_tables(&d, "M-1");
+        assert_eq!(got.len(), 1, "{got:?}");
+        let b = got[0];
+        assert!(b[0] <= 1002.0 && b[2] >= 1062.0 && b[1] <= 467.0 && b[3] >= 491.0, "{b:?}");
+        for key in ["FAN NO.", "UNIT #", "PUMP NUMBER", "TAG", "MARK"] {
+            assert!(schedule_key(key), "{key}");
+        }
+        for not in ["SERVICE", "CFM", "NO.", "1 NO", "ROOM"] {
+            assert!(!schedule_key(not), "{not}");
+        }
     }
 
     /// Q6896: a riser diagram titled over a NOT TO SCALE line is a diagram region of the sheet
