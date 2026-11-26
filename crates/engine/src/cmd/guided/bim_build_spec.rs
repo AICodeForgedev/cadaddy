@@ -107,7 +107,7 @@ pub(super) fn spec_rooms_and_regions(s: &mut Session, job: &mut GuidedJob) -> Re
     for r in &read {
         let level = r.get("level").and_then(Value::as_str).unwrap_or("").to_string();
         let name = r.get("name").and_then(Value::as_str).unwrap_or("").trim().to_ascii_uppercase();
-        if !super::walls_rooms::untraced_tag(r) {
+        if !super::rooms_stage::untraced_tag(r) {
             *named_traced.entry((level.clone(), name.clone())).or_default() += 1;
         }
         *named.entry((level, name)).or_default() += 1;
@@ -131,7 +131,7 @@ pub(super) fn spec_rooms_and_regions(s: &mut Session, job: &mut GuidedJob) -> Re
             let at = r
                 .get("at")
                 .and_then(|a| Some([a.get(0)?.as_f64()?, a.get(1)?.as_f64()?]))
-                .filter(|a| a.iter().all(|v| v.is_finite()) && (super::walls_rooms::untraced_tag(r) || shared_with_untraced));
+                .filter(|a| a.iter().all(|v| v.is_finite()) && (super::rooms_stage::untraced_tag(r) || shared_with_untraced));
             let name = if number.is_some() && type_name && at.is_none() { String::new() } else { name };
             (!name.is_empty() || number.is_some()).then(|| cadaddy_walk3d::SpecRoom { name, number, at, ..Default::default() })
         })
