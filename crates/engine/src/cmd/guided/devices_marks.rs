@@ -4372,6 +4372,10 @@ pub(super) fn answered_symbols(job: &GuidedJob) -> Vec<super::symtable::Entry> {
         .collect()
 }
 
+/// A symbol copy no entry explains: its signature, where, its size, its handles, its strokes, its
+/// sheet's units and its span (for asking about it).
+type SymbolCopy = (String, cadaddy_geom::Vec2, f64, Vec<u64>, Vec<super::symtable::Stroke>, super::symtable::SheetUnits, Option<(u64, u64)>);
+
 /// The set's symbol table on every plan (Q6484). The table — the shared library `lib`, then the
 /// set's legend rows (`pages`) and its answers — is made and kept in the drawing; an answer's
 /// drawing not in the library yet goes into it (`promote_to`, the settings folder's). Then every
@@ -4473,7 +4477,7 @@ pub(super) fn plan_symbols(
     let mut onto_drawing: BTreeMap<usize, ([f64; 2], String, String)> = BTreeMap::new();
     // Each drawing nothing explained: its copies (sheet, middle, size, handles, its pieces and
     // its sheet's units).
-    type Copy = (String, cadaddy_geom::Vec2, f64, Vec<u64>, Vec<super::symtable::Stroke>, super::symtable::SheetUnits, Option<(u64, u64)>);
+    type Copy = SymbolCopy;
     let mut unexplained: BTreeMap<String, Vec<Copy>> = BTreeMap::new();
     let mut hits_by_entry: BTreeMap<usize, usize> = BTreeMap::new();
     let mut done: BTreeSet<String> = BTreeSet::new();
@@ -4499,371 +4503,28 @@ pub(super) fn plan_symbols(
             out.timed_out = true;
             break;
         }
-        out.sheets += 1;
-        let low_voltage_plan = super::doc_objects::trade_of_discipline(&discipline) == "low voltage";
-        let here = cadaddy_mepfix::printlinks::norm_sheet(&number);
-        let sub = super::printmep::sheet_drawing(d, sh);
-        let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
-        let region = job.sheet_regions.iter().find(|r| sheet_key(&r.number) == key);
-        let area = region.map_or(sh.rect, |r| r.area.unwrap_or(r.rect));
-        let mut exclude: Vec<[f64; 4]> = symbol_table_rects(&texts);
-        exclude.extend(symbol_list_rects(&texts));
-        exclude.extend(region.and_then(|r| r.title_block));
-        exclude.extend(typical.views.get(&key).into_iter().flatten().copied());
-        // Its views that draw no devices in the building (a detail, a schedule, a riser), when
-        // they are a part of the sheet.
-        let sheet_area = ((sh.rect[2] - sh.rect[0]) * (sh.rect[3] - sh.rect[1])).abs();
-        let mut not_plan: Vec<[f64; 4]> = Vec::new();
-        for v in cadaddy_mepfix::sheet_facts::view_titles(&sub, &texts) {
-            if let Some(r) = v.region
-                && super::symtable::not_a_plan_view(&v.title)
-                && ((r[2] - r[0]) * (r[3] - r[1])).abs() < NOT_PLAN_VIEW_SHARE * sheet_area
-            {
-                not_plan.push(r);
-            }
-        }
-        // The registered enlarged views of this sheet outside the part of it read (Q6873: a plan
-        // sheet read in its overall plan's view only, beside it a detail of a part of the floor at
-        // a larger scale that the overall plan calls out): searched too, their copies placed by the
-        // view's fit.
-        let within = |r: &[f64; 4], a: &[f64; 4]| {
-            let w = (r[2].min(a[2]) - r[0].max(a[0])).max(0.0) * (r[3].min(a[3]) - r[1].max(a[1])).max(0.0);
-            w >= 0.5 * ((r[2] - r[0]) * (r[3] - r[1])).abs()
-        };
-        // (Its title may call it a detail: it is a plan of that part all the same.)
-        let reaches: Vec<[f64; 4]> =
-            authority.iter().filter(|v| v.sheet == here && v.fit.is_some()).filter_map(|v| v.reach).take(MAX_EXTRA_VIEWS).collect();
-        let overlaps = |r: &[f64; 4], a: &[f64; 4]| r[0] < a[2] && a[0] < r[2] && r[1] < a[3] && a[1] < r[3];
-        not_plan.retain(|r| !reaches.iter().any(|x| overlaps(r, x)));
-        let extra: Vec<[f64; 4]> = reaches.iter().copied().filter(|r| !within(r, &area)).collect();
-        let extra_exclude: Vec<[f64; 4]> = exclude.iter().chain(&not_plan).copied().collect();
-        exclude.extend(not_plan);
-        let mut pieces: Vec<(super::unitmarks::Piece, u64)> = Vec::new();
-        // Its rings (a circle, or a round outline of short sides), for the library's forms (Q6707).
-        let mut rings: Vec<(cadaddy_geom::Vec2, f64, u64)> = Vec::new();
-        for e in sub.model.iter() {
-            if pieces.len() >= MAX_SYMBOL_PIECES {
-                break;
-            }
-            let mut mine = Vec::new();
-            match &e.kind {
-                cadaddy_doc::EntityKind::Insert(_) => {
-                    if read_handles.contains(&e.handle.hex().to_ascii_uppercase()) {
-                        continue;
-                    }
-                    // Every part of a symbol block (the import groups a symbol with the linework round
-                    // it: a receptacle may be its 80th part, Q6707); the sheet's pieces stay capped.
-                    for part in super::modify::explode_kind(&sub, e).unwrap_or_default().iter().take(MAX_SYMBOL_INSERT_PARTS) {
-                        super::unitmarks::pieces(&part.kind, &mut mine);
-                        if let Some((c, r)) = super::symtable::ring_of(&part.kind)
-                            && rings.len() < MAX_SYMBOL_PIECES
-                        {
-                            rings.push((c, r, e.handle.0));
-                        }
-                    }
-                }
-                k => {
-                    super::unitmarks::pieces(k, &mut mine);
-                    if let Some((c, r)) = super::symtable::ring_of(k)
-                        && rings.len() < MAX_SYMBOL_PIECES
-                    {
-                        rings.push((c, r, e.handle.0));
-                    }
-                }
-            }
-            pieces.extend(mine.into_iter().map(|p| (p, e.handle.0)));
-        }
-        let mut heights: Vec<f64> =
-            texts.iter().filter(|t| t.value.trim().chars().count() <= 6).map(|t| t.height).filter(|h| h.is_finite() && *h > 0.0).collect();
-        heights.sort_by(f64::total_cmp);
-        let units = super::symtable::SheetUnits {
-            upi: sheet_paper_unit(d, job, &number),
-            lettering_h: heights.get(heights.len() / 2).copied(),
-            width: sh.rect[2] - sh.rect[0],
-        };
-        let mut scene = super::symtable::SheetScene {
-            pieces,
-            rings,
-            texts,
-            area,
-            exclude,
-            units,
-            sheet_numbers: sheet_numbers.clone(),
-            low_voltage_plan,
-            tags: symbol_lettering(sub.model.iter().map(|e| &**e)),
-        };
-        let lettering_h = scene.units.lettering_h.unwrap_or(DEFAULT_MARK_HEIGHT);
-        let mut found = super::symtable::search(&table, &scene);
-        if !extra.is_empty() {
-            let (main_area, main_exclude) = (scene.area, std::mem::replace(&mut scene.exclude, extra_exclude));
-            let inside = |r: &[f64; 4], p: cadaddy_geom::Vec2| p.x >= r[0] && p.x <= r[2] && p.y >= r[1] && p.y <= r[3];
-            for r in &extra {
-                scene.area = *r;
-                let more = super::symtable::search(&table, &scene);
-                out.uncued += more.uncued;
-                found.hits.extend(more.hits.into_iter().filter(|h| !inside(&main_area, h.at)));
-            }
-            scene.area = main_area;
-            scene.exclude = main_exclude;
-        }
-        out.uncued += found.uncued;
-        let counts = out.report.by_sheet.entry(number.clone()).or_default();
-        counts[0] += found.hits.len();
-        // The luminaire schedule's marks printed with the shared library's copies (a low-voltage
-        // plan draws low-voltage devices: a letter by its outlet is the outlet's).
-        let marked =
-            if low_voltage_plan { BTreeMap::new() } else { library_copy_marks(d, &found.hits, &table.entries, &scene.texts, &sub, &scheduled) };
-        // The sheet's circuit labels (Q6884): a text that is one, a panel's name over its number
-        // (checked by the set's panel schedules); each one a leader from it ends on a copy (or on a
-        // device read already) is that one's, whatever is nearer; the others each the nearest
-        // device's within its reach, one label to one device.
-        let circuit_of = |v: &str| circuit_text(v, &sheet_numbers);
-        let mut labels = super::circuit_labels::sheet_labels(&scene.texts, circuit_of, &sheet_numbers, &super::circuit_labels::PanelRows::default());
-        if labels.iter().any(|l| l.stacked) {
-            let rows = panel_rows
-                .get_or_insert_with(|| super::circuit_labels::PanelRows::of(&with_answered_panels(job, panel_schedules(&panel_pages(d, job)))));
-            if !rows.is_empty() {
-                labels = super::circuit_labels::sheet_labels(&scene.texts, circuit_of, &sheet_numbers, rows);
-            }
-        }
-        let read_on_sheet: Vec<&ReadMark> = read_marks.get(&key).into_iter().flatten().collect();
-        let (by_leader, bound, by_distance) = if labels.is_empty() || found.hits.is_empty() {
-            (BTreeMap::new(), BTreeSet::new(), BTreeMap::new())
-        } else {
-            let leaders = super::circuit_labels::sheet_leaders(&sub, &scene.texts, lettering_h);
-            // The copies (by their index), then the devices read already. A copy that is no
-            // powered device (a known non-device, a low-voltage outlet not typed a luminaire by a
-            // schedule's mark, any copy on a low-voltage plan: its own devices carry no circuit,
-            // another trade's drawings on it are background) names no circuit: left out (no spot).
-            let powered = |i: usize, h: &super::symtable::Hit| {
-                !low_voltage_plan && table.entries.get(h.entry).is_some_and(|e| e.kind != "not_device" && (!e.low_voltage || marked.contains_key(&i)))
-            };
-            let nowhere = cadaddy_geom::Vec2::new(f64::NAN, f64::NAN);
-            let spots: Vec<super::circuit_labels::Spot> = found
-                .hits
-                .iter()
-                .enumerate()
-                .map(|(i, h)| super::circuit_labels::Spot { at: if powered(i, h) { h.at } else { nowhere }, reach: h.size, circuit: None })
-                .chain(read_on_sheet.iter().map(|m| super::circuit_labels::Spot {
-                    at: cadaddy_geom::Vec2::new(m.at[0], m.at[1]),
-                    reach: 0.0,
-                    circuit: (!m.circuit.is_empty()).then(|| m.circuit.clone()),
-                }))
-                .collect();
-            let (to, bound) = super::circuit_labels::by_leader(&labels, &scene.texts, &leaders, &spots);
-            let near = super::circuit_labels::by_distance(&labels, &spots, &to, &bound);
-            (to, bound, near)
-        };
-        let named: BTreeSet<usize> = by_leader.values().chain(by_distance.values()).copied().collect();
-        let read_circuits: BTreeSet<String> = read_on_sheet.iter().map(|m| m.circuit.clone()).filter(|c| !c.is_empty()).collect();
-        // The copies taken on this sheet so far: where, and the objects drawing them.
-        let mut taken_here: Vec<([f64; 2], Vec<u64>)> = Vec::new();
-        for (hit_i, hit) in found.hits.iter().enumerate() {
-            let Some(e) = table.entries.get(hit.entry) else { continue };
-            *hits_by_entry.entry(hit.entry).or_default() += 1;
-            *out.report.by_row.entry(e.id.clone()).or_default().entry(number.clone()).or_default() += 1;
-            if e.kind == "not_device" {
-                out.known_not_devices += 1;
-                continue;
-            }
-            // A low-voltage plan draws the low-voltage devices; a power or fire alarm drawing on it
-            // is its background (those plans count it).
-            if low_voltage_plan && !low_voltage_entry(e) {
-                out.other_trade += 1;
-                continue;
-            }
-            let at = [hit.at.x, hit.at.y];
-            let reach = hit.size.max(1e-9);
-            let near = |p: &[f64; 2]| (p[0] - at[0]).hypot(p[1] - at[1]) <= reach;
-            // Inside a registered enlarged view (Q6873) a device read there is this copy only when
-            // it is of its kind (the view prints equipment tags and notes by its receptacles), and a
-            // copy taken already is this one only when it is about here and drawn by the same
-            // objects (the view draws two receptacles side by side, nearly touching; the import may
-            // keep a few symbols in one block).
-            let in_view = reaches.iter().any(|x| at[0] >= x[0] && at[0] <= x[2] && at[1] >= x[1] && at[1] <= x[3]);
-            let read_here = if in_view {
-                taken_here.iter().any(|(p, hs)| near(p) && hit.handles.iter().any(|h| hs.contains(h)))
-                    || read_marks.get(&key).is_some_and(|v| v.iter().any(|m| same_symbol_kind(&m.kind, &e.kind) && near(&m.at)))
-            } else {
-                read.get(&key).is_some_and(|v| v.iter().any(near))
-            };
-            if read_here {
-                out.read_already += 1;
-                continue;
-            }
-            // A device read by its mark printed by this copy (a switch's `S`: the devices stage
-            // puts it at its symbol, a tag's reach off its lettering): that device, once.
-            if let Some(m) = read_marks.get_mut(&key).and_then(|v| read_mark_for(v, e, at, reach)) {
-                m.taken = true;
-                out.read_already += 1;
-                continue;
-            }
-            // A copy whose mark is a symbol block's tag the devices stage read as a device (Q6887: a
-            // track head drawn beside its tagged symbol, the tag the head's mark): that device, once.
-            if let Some((_, _, Some(block))) = marked.get(&hit_i)
-                && let Some(m) = read_marks.get_mut(&key).and_then(|v| v.iter_mut().find(|m| !m.taken && m.handle == *block))
-            {
-                m.taken = true;
-                out.read_already += 1;
-                continue;
-            }
-            // A shared-library drawing with a luminaire schedule's mark printed by it (Q6701): a
-            // luminaire of that type. The library only says what the drawing looks like; the
-            // printed mark and its schedule row say what it is (a track head drawn like the
-            // library's data outlet is the schedule's track head).
-            let typed = marked.get(&hit_i).map(|(mark, m, _)| (mark.clone(), *m));
-            // A luminaire put at the mark that types this copy: this copy is its drawing.
-            if let Some((mark, _)) = &typed
-                && let Some(&(i, _, _)) = at_mark.get(&key).into_iter().flatten().find(|(i, tag, p)| {
-                    tag == mark && !onto_drawing.contains_key(i) && (p[0] - at[0]).hypot(p[1] - at[1]) <= AT_MARK_DRAWING_H * reach.max(lettering_h)
-                })
-            {
-                onto_drawing.insert(i, (at, e.name.clone(), mark.clone()));
-                out.read_already += 1;
-                continue;
-            }
-            let low_voltage = e.low_voltage && typed.is_none();
-            // Its circuit (Q6884): the label a leader from it ends on this copy by; else the label
-            // nearest it within its reach no leader ties elsewhere, one label to one device
-            // (`A-22`, `P1-22`; a panel's name printed over its circuit's number, `A` over `22`).
-            let leader = if low_voltage { None } else { by_leader.get(&hit_i).and_then(|li| labels.get(*li)) };
-            let near = if low_voltage || leader.is_some() { None } else { by_distance.get(&hit_i).and_then(|li| labels.get(*li)) };
-            // A receptacle the devices stage read from the copy's circuit label (put by the label,
-            // farther off than the symbol's reach); with no label by the copy, one read from a label
-            // printed farther off: this copy, once (Q6707).
-            let label: Option<(String, f64)> = leader.or(near).map(|l| (l.circuit.clone(), l.h));
-            if !low_voltage
-                && let Some(m) = read_marks.get_mut(&key).and_then(|v| {
-                    read_by_label(v, e, at, label.as_ref().map(|l| l.0.as_str()), LABEL_READ_REACH * reach.max(label.as_ref().map_or(0.0, |l| l.1)))
-                })
-            {
-                m.taken = true;
-                out.read_already += 1;
-                continue;
-            }
-            read.entry(key.clone()).or_default().push(at);
-            taken_here.push((at, hit.handles.clone()));
-            if typed.is_some() {
-                out.by_schedule_mark += 1;
-            }
-            let circuit = match (leader, near) {
-                (Some(l), _) => {
-                    out.circuits_by_leader += 1;
-                    Some(l.circuit.clone())
-                }
-                (None, Some(l)) => {
-                    out.circuits_by_distance += 1;
-                    Some(l.circuit.clone())
-                }
-                (None, None) => None,
-            };
-            let level = job.level_at(at).map_or_else(|| sh.level.clone(), |r| r.level.clone());
-            let mut drawn_as = if e.origin == "legend" { e.name.clone() } else { format!("{} ({})", e.name, e.source) };
-            let derived = (e.status() == "derived" && typed.is_none()).then(|| {
-                format!("derived: the shared symbol library's {} drawing found on {number} ({}); no document of this set lists it", e.name, hit.cue)
-            });
-            // The key of its legend printed by it (`C`, `W/B`): its keyed line's type.
-            // (A keyed row of its kind's, when its own row keys none.)
-            let key = hit.key.as_ref().and_then(|m| {
-                e.keys
-                    .iter()
-                    .chain(table.entries.iter().filter(|o| o.kind.eq_ignore_ascii_case(&e.kind)).flat_map(|o| o.keys.iter()))
-                    .find(|k| k.mark == *m)
-            });
-            if let Some(k) = key {
-                drawn_as = format!("{drawn_as}, its type by the key {} printed by it", k.mark);
-            }
-            // What it is: the printed mark's type, else the table entry's kind.
-            let (tag, kind, kind_source, ifc, status, shown_as, cue) = match &typed {
-                Some((mark, m)) => {
-                    drawn_as = format!("{drawn_as}, its type by the mark {mark} printed by it");
-                    (
-                        mark.clone(),
-                        m.kind.to_string(),
-                        m.source.clone(),
-                        "IfcLightFixture".to_string(),
-                        "documented",
-                        String::new(),
-                        "a fixture schedule's mark by it",
-                    )
-                }
-                None => match key {
-                    Some(k) => (
-                        k.mark.clone(),
-                        e.kind.clone(),
-                        format!("{} {}: {} {}", k.sheet, k.table, k.mark, k.line).trim().to_string(),
-                        e.ifc.clone(),
-                        "documented",
-                        e.shown_as.clone(),
-                        hit.cue,
-                    ),
-                    None => (e.kind.to_ascii_uppercase(), e.kind.clone(), e.source.clone(), e.ifc.clone(), e.status(), e.shown_as.clone(), hit.cue),
-                },
-            };
-            let handle = hit.handles.first().map(|h| cadaddy_doc::Handle(*h).hex()).unwrap_or_default();
-            // Its first stroke is the object; the others are strokes of that one symbol.
-            for (i, h) in hit.handles.iter().enumerate() {
-                let f = if i == 0 {
-                    MarkFate::object(&kind, &format!("a copy of the symbol table's {} ({})", e.name, e.source))
-                } else {
-                    MarkFate::duplicate(&kind, &handle, &format!("a stroke of the symbol {handle} draws (the symbol table's {})", e.name))
-                };
-                fate(job, &cadaddy_doc::Handle(*h).hex(), f);
-            }
-            out.added.push(super::readers::ReadDevice {
-                tag,
-                at,
-                sheet: number.clone(),
-                level,
-                circuit: circuit.unwrap_or_default(),
-                handle,
-                kind,
-                kind_source,
-                ifc_class: ifc,
-                derived: derived.unwrap_or_default(),
-                symbol: Some(super::readers::SymbolFacts {
-                    entry: e.id.clone(),
-                    status: status.into(),
-                    as_drawn: super::symtable::signature(&hit.drawn),
-                    drawn_as,
-                    shown_as,
-                    drawn_at: at,
-                    turn: hit.turn,
-                    cue: cue.into(),
-                }),
-                ..super::readers::ReadDevice::default()
-            });
-            // Its keyed line's mounting (`CEILING MOUNTED DOME`, `WALL MOUNTED 8' TO 10' AFF`).
-            if let (Some(k), Some(dv)) = (key, out.added.last_mut()) {
-                let row = cadaddy_mepfix::device_types::LegendRow { table: k.table.clone(), description: k.line.clone() };
-                legend_mounting(dv, &k.sheet, &row);
-                out.keyed += 1;
-            }
-            if let Some(c) = out.report.by_sheet.get_mut(&number) {
-                c[1] += 1;
-            }
-        }
-        // The plan's circuit labels that named no device (Q6884): in the part of it searched, none
-        // of its copies took one, no leader of it ends on a device and no device read already
-        // carries its circuit.
-        let inside = |p: cadaddy_geom::Vec2, r: &[f64; 4]| p.x >= r[0] && p.x <= r[2] && p.y >= r[1] && p.y <= r[3];
-        out.circuit_labels_unread += labels
-            .iter()
-            .enumerate()
-            .filter(|(li, l)| {
-                inside(l.at, &scene.area)
-                    && !scene.exclude.iter().any(|r| inside(l.at, r))
-                    && !bound.contains(li)
-                    && !named.contains(li)
-                    && !read_circuits.contains(&l.circuit.to_ascii_uppercase())
-            })
-            .count();
-        for c in found.clusters {
-            let list = unexplained.entry(c.signature.clone()).or_default();
-            if list.len() < 200 {
-                list.push((number.clone(), c.at, c.size, c.handles, c.strokes, units, sh.span));
-            }
-        }
+        plan_symbols_sheet(
+            job,
+            sh,
+            key,
+            number,
+            discipline,
+            &mut out,
+            d,
+            &table,
+            &scheduled,
+            &sheet_numbers,
+            &read_handles,
+            &mut read,
+            &mut read_marks,
+            &at_mark,
+            &mut onto_drawing,
+            &mut unexplained,
+            &mut hits_by_entry,
+            &authority,
+            &mut panel_rows,
+            typical,
+        )?;
     }
     for (i, (at, name, mark)) in onto_drawing {
         if let Some(dv) = job.devices.get_mut(i) {
@@ -4954,6 +4615,446 @@ pub(super) fn plan_symbols(
         }
     }
     Ok(out)
+}
+
+/// One plan sheet searched for the symbol table's symbols: its plan area (views not plans, the
+/// tables and title block left out), its pieces and rings, the hits with their labels and leaders
+/// made devices, the copies no entry explains kept for asking (a step of [`plan_symbols`]).
+fn plan_symbols_sheet(
+    job: &mut GuidedJob,
+    sh: &super::printmep::SheetRef,
+    key: String,
+    number: String,
+    discipline: String,
+    out: &mut PlanSymbols,
+    d: &cadaddy_doc::Drawing,
+    table: &super::symtable::Table,
+    scheduled: &BTreeMap<String, ScheduledMark>,
+    sheet_numbers: &BTreeSet<String>,
+    read_handles: &BTreeSet<String>,
+    read: &mut BTreeMap<String, Vec<[f64; 2]>>,
+    read_marks: &mut BTreeMap<String, Vec<ReadMark>>,
+    at_mark: &BTreeMap<String, Vec<(usize, String, [f64; 2])>>,
+    onto_drawing: &mut BTreeMap<usize, ([f64; 2], String, String)>,
+    unexplained: &mut BTreeMap<String, Vec<SymbolCopy>>,
+    hits_by_entry: &mut BTreeMap<usize, usize>,
+    authority: &[super::registration::EnlargedCopyView],
+    panel_rows: &mut Option<super::circuit_labels::PanelRows>,
+    typical: &TypicalMarks,
+) -> Result<()> {
+    out.sheets += 1;
+    let low_voltage_plan = super::doc_objects::trade_of_discipline(&discipline) == "low voltage";
+    let here = cadaddy_mepfix::printlinks::norm_sheet(&number);
+    let sub = super::printmep::sheet_drawing(d, sh);
+    let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
+    let region = job.sheet_regions.iter().find(|r| sheet_key(&r.number) == key);
+    let area = region.map_or(sh.rect, |r| r.area.unwrap_or(r.rect));
+    let mut exclude: Vec<[f64; 4]> = symbol_table_rects(&texts);
+    exclude.extend(symbol_list_rects(&texts));
+    exclude.extend(region.and_then(|r| r.title_block));
+    exclude.extend(typical.views.get(&key).into_iter().flatten().copied());
+    // Its views that draw no devices in the building (a detail, a schedule, a riser), when
+    // they are a part of the sheet.
+    let sheet_area = ((sh.rect[2] - sh.rect[0]) * (sh.rect[3] - sh.rect[1])).abs();
+    let mut not_plan: Vec<[f64; 4]> = Vec::new();
+    for v in cadaddy_mepfix::sheet_facts::view_titles(&sub, &texts) {
+        if let Some(r) = v.region
+            && super::symtable::not_a_plan_view(&v.title)
+            && ((r[2] - r[0]) * (r[3] - r[1])).abs() < NOT_PLAN_VIEW_SHARE * sheet_area
+        {
+            not_plan.push(r);
+        }
+    }
+    // The registered enlarged views of this sheet outside the part of it read (Q6873: a plan
+    // sheet read in its overall plan's view only, beside it a detail of a part of the floor at
+    // a larger scale that the overall plan calls out): searched too, their copies placed by the
+    // view's fit.
+    let within = |r: &[f64; 4], a: &[f64; 4]| {
+        let w = (r[2].min(a[2]) - r[0].max(a[0])).max(0.0) * (r[3].min(a[3]) - r[1].max(a[1])).max(0.0);
+        w >= 0.5 * ((r[2] - r[0]) * (r[3] - r[1])).abs()
+    };
+    // (Its title may call it a detail: it is a plan of that part all the same.)
+    let reaches: Vec<[f64; 4]> =
+        authority.iter().filter(|v| v.sheet == here && v.fit.is_some()).filter_map(|v| v.reach).take(MAX_EXTRA_VIEWS).collect();
+    let overlaps = |r: &[f64; 4], a: &[f64; 4]| r[0] < a[2] && a[0] < r[2] && r[1] < a[3] && a[1] < r[3];
+    not_plan.retain(|r| !reaches.iter().any(|x| overlaps(r, x)));
+    let extra: Vec<[f64; 4]> = reaches.iter().copied().filter(|r| !within(r, &area)).collect();
+    let extra_exclude: Vec<[f64; 4]> = exclude.iter().chain(&not_plan).copied().collect();
+    exclude.extend(not_plan);
+    let mut pieces: Vec<(super::unitmarks::Piece, u64)> = Vec::new();
+    // Its rings (a circle, or a round outline of short sides), for the library's forms (Q6707).
+    let mut rings: Vec<(cadaddy_geom::Vec2, f64, u64)> = Vec::new();
+    for e in sub.model.iter() {
+        if pieces.len() >= MAX_SYMBOL_PIECES {
+            break;
+        }
+        let mut mine = Vec::new();
+        match &e.kind {
+            cadaddy_doc::EntityKind::Insert(_) => {
+                if read_handles.contains(&e.handle.hex().to_ascii_uppercase()) {
+                    continue;
+                }
+                // Every part of a symbol block (the import groups a symbol with the linework round
+                // it: a receptacle may be its 80th part, Q6707); the sheet's pieces stay capped.
+                for part in super::modify::explode_kind(&sub, e).unwrap_or_default().iter().take(MAX_SYMBOL_INSERT_PARTS) {
+                    super::unitmarks::pieces(&part.kind, &mut mine);
+                    if let Some((c, r)) = super::symtable::ring_of(&part.kind)
+                        && rings.len() < MAX_SYMBOL_PIECES
+                    {
+                        rings.push((c, r, e.handle.0));
+                    }
+                }
+            }
+            k => {
+                super::unitmarks::pieces(k, &mut mine);
+                if let Some((c, r)) = super::symtable::ring_of(k)
+                    && rings.len() < MAX_SYMBOL_PIECES
+                {
+                    rings.push((c, r, e.handle.0));
+                }
+            }
+        }
+        pieces.extend(mine.into_iter().map(|p| (p, e.handle.0)));
+    }
+    let mut heights: Vec<f64> =
+        texts.iter().filter(|t| t.value.trim().chars().count() <= 6).map(|t| t.height).filter(|h| h.is_finite() && *h > 0.0).collect();
+    heights.sort_by(f64::total_cmp);
+    let units = super::symtable::SheetUnits {
+        upi: sheet_paper_unit(d, job, &number),
+        lettering_h: heights.get(heights.len() / 2).copied(),
+        width: sh.rect[2] - sh.rect[0],
+    };
+    let mut scene = super::symtable::SheetScene {
+        pieces,
+        rings,
+        texts,
+        area,
+        exclude,
+        units,
+        sheet_numbers: sheet_numbers.clone(),
+        low_voltage_plan,
+        tags: symbol_lettering(sub.model.iter().map(|e| &**e)),
+    };
+    let lettering_h = scene.units.lettering_h.unwrap_or(DEFAULT_MARK_HEIGHT);
+    let mut found = super::symtable::search(&table, &scene);
+    if !extra.is_empty() {
+        let (main_area, main_exclude) = (scene.area, std::mem::replace(&mut scene.exclude, extra_exclude));
+        let inside = |r: &[f64; 4], p: cadaddy_geom::Vec2| p.x >= r[0] && p.x <= r[2] && p.y >= r[1] && p.y <= r[3];
+        for r in &extra {
+            scene.area = *r;
+            let more = super::symtable::search(&table, &scene);
+            out.uncued += more.uncued;
+            found.hits.extend(more.hits.into_iter().filter(|h| !inside(&main_area, h.at)));
+        }
+        scene.area = main_area;
+        scene.exclude = main_exclude;
+    }
+    out.uncued += found.uncued;
+    let counts = out.report.by_sheet.entry(number.clone()).or_default();
+    counts[0] += found.hits.len();
+    // The luminaire schedule's marks printed with the shared library's copies (a low-voltage
+    // plan draws low-voltage devices: a letter by its outlet is the outlet's).
+    let marked = if low_voltage_plan { BTreeMap::new() } else { library_copy_marks(d, &found.hits, &table.entries, &scene.texts, &sub, &scheduled) };
+    // The sheet's circuit labels (Q6884): a text that is one, a panel's name over its number
+    // (checked by the set's panel schedules); each one a leader from it ends on a copy (or on a
+    // device read already) is that one's, whatever is nearer; the others each the nearest
+    // device's within its reach, one label to one device.
+    let circuit_of = |v: &str| circuit_text(v, &sheet_numbers);
+    let mut labels = super::circuit_labels::sheet_labels(&scene.texts, circuit_of, &sheet_numbers, &super::circuit_labels::PanelRows::default());
+    if labels.iter().any(|l| l.stacked) {
+        let rows =
+            panel_rows.get_or_insert_with(|| super::circuit_labels::PanelRows::of(&with_answered_panels(job, panel_schedules(&panel_pages(d, job)))));
+        if !rows.is_empty() {
+            labels = super::circuit_labels::sheet_labels(&scene.texts, circuit_of, &sheet_numbers, rows);
+        }
+    }
+    let read_on_sheet: Vec<&ReadMark> = read_marks.get(&key).into_iter().flatten().collect();
+    let (by_leader, bound, by_distance) = if labels.is_empty() || found.hits.is_empty() {
+        (BTreeMap::new(), BTreeSet::new(), BTreeMap::new())
+    } else {
+        let leaders = super::circuit_labels::sheet_leaders(&sub, &scene.texts, lettering_h);
+        // The copies (by their index), then the devices read already. A copy that is no
+        // powered device (a known non-device, a low-voltage outlet not typed a luminaire by a
+        // schedule's mark, any copy on a low-voltage plan: its own devices carry no circuit,
+        // another trade's drawings on it are background) names no circuit: left out (no spot).
+        let powered = |i: usize, h: &super::symtable::Hit| {
+            !low_voltage_plan && table.entries.get(h.entry).is_some_and(|e| e.kind != "not_device" && (!e.low_voltage || marked.contains_key(&i)))
+        };
+        let nowhere = cadaddy_geom::Vec2::new(f64::NAN, f64::NAN);
+        let spots: Vec<super::circuit_labels::Spot> = found
+            .hits
+            .iter()
+            .enumerate()
+            .map(|(i, h)| super::circuit_labels::Spot { at: if powered(i, h) { h.at } else { nowhere }, reach: h.size, circuit: None })
+            .chain(read_on_sheet.iter().map(|m| super::circuit_labels::Spot {
+                at: cadaddy_geom::Vec2::new(m.at[0], m.at[1]),
+                reach: 0.0,
+                circuit: (!m.circuit.is_empty()).then(|| m.circuit.clone()),
+            }))
+            .collect();
+        let (to, bound) = super::circuit_labels::by_leader(&labels, &scene.texts, &leaders, &spots);
+        let near = super::circuit_labels::by_distance(&labels, &spots, &to, &bound);
+        (to, bound, near)
+    };
+    let named: BTreeSet<usize> = by_leader.values().chain(by_distance.values()).copied().collect();
+    let read_circuits: BTreeSet<String> = read_on_sheet.iter().map(|m| m.circuit.clone()).filter(|c| !c.is_empty()).collect();
+    // The copies taken on this sheet so far: where, and the objects drawing them.
+    let mut taken_here: Vec<([f64; 2], Vec<u64>)> = Vec::new();
+    for (hit_i, hit) in found.hits.iter().enumerate() {
+        plan_symbols_hit(
+            job,
+            sh,
+            &key,
+            &number,
+            hit_i,
+            hit,
+            out,
+            table,
+            read,
+            read_marks,
+            at_mark,
+            onto_drawing,
+            hits_by_entry,
+            &labels,
+            &by_leader,
+            &by_distance,
+            &mut taken_here,
+            &marked,
+            lettering_h,
+            low_voltage_plan,
+            &reaches,
+        );
+    }
+    // The plan's circuit labels that named no device (Q6884): in the part of it searched, none
+    // of its copies took one, no leader of it ends on a device and no device read already
+    // carries its circuit.
+    let inside = |p: cadaddy_geom::Vec2, r: &[f64; 4]| p.x >= r[0] && p.x <= r[2] && p.y >= r[1] && p.y <= r[3];
+    out.circuit_labels_unread += labels
+        .iter()
+        .enumerate()
+        .filter(|(li, l)| {
+            inside(l.at, &scene.area)
+                && !scene.exclude.iter().any(|r| inside(l.at, r))
+                && !bound.contains(li)
+                && !named.contains(li)
+                && !read_circuits.contains(&l.circuit.to_ascii_uppercase())
+        })
+        .count();
+    for c in found.clusters {
+        let list = unexplained.entry(c.signature.clone()).or_default();
+        if list.len() < 200 {
+            list.push((number.clone(), c.at, c.size, c.handles, c.strokes, units, sh.span));
+        }
+    }
+    Ok(())
+}
+
+/// One hit of the symbol table on a plan sheet: a device of its entry's kind with its label and
+/// leader, unless it is no device, another trade's, read already or a library copy's (a step of
+/// [`plan_symbols_sheet`]).
+fn plan_symbols_hit<'a>(
+    job: &mut GuidedJob,
+    sh: &super::printmep::SheetRef,
+    key: &str,
+    number: &str,
+    hit_i: usize,
+    hit: &super::symtable::Hit,
+    out: &mut PlanSymbols,
+    table: &super::symtable::Table,
+    read: &mut BTreeMap<String, Vec<[f64; 2]>>,
+    read_marks: &mut BTreeMap<String, Vec<ReadMark>>,
+    at_mark: &BTreeMap<String, Vec<(usize, String, [f64; 2])>>,
+    onto_drawing: &mut BTreeMap<usize, ([f64; 2], String, String)>,
+    hits_by_entry: &mut BTreeMap<usize, usize>,
+    labels: &[super::circuit_labels::Label],
+    by_leader: &BTreeMap<usize, usize>,
+    by_distance: &BTreeMap<usize, usize>,
+    taken_here: &mut Vec<([f64; 2], Vec<u64>)>,
+    marked: &BTreeMap<usize, CopyMark<'a>>,
+    lettering_h: f64,
+    low_voltage_plan: bool,
+    reaches: &[[f64; 4]],
+) {
+    let Some(e) = table.entries.get(hit.entry) else { return };
+    *hits_by_entry.entry(hit.entry).or_default() += 1;
+    *out.report.by_row.entry(e.id.clone()).or_default().entry(number.to_string()).or_default() += 1;
+    if e.kind == "not_device" {
+        out.known_not_devices += 1;
+        return;
+    }
+    // A low-voltage plan draws the low-voltage devices; a power or fire alarm drawing on it
+    // is its background (those plans count it).
+    if low_voltage_plan && !low_voltage_entry(e) {
+        out.other_trade += 1;
+        return;
+    }
+    let at = [hit.at.x, hit.at.y];
+    let reach = hit.size.max(1e-9);
+    let near = |p: &[f64; 2]| (p[0] - at[0]).hypot(p[1] - at[1]) <= reach;
+    // Inside a registered enlarged view (Q6873) a device read there is this copy only when
+    // it is of its kind (the view prints equipment tags and notes by its receptacles), and a
+    // copy taken already is this one only when it is about here and drawn by the same
+    // objects (the view draws two receptacles side by side, nearly touching; the import may
+    // keep a few symbols in one block).
+    let in_view = reaches.iter().any(|x| at[0] >= x[0] && at[0] <= x[2] && at[1] >= x[1] && at[1] <= x[3]);
+    let read_here = if in_view {
+        taken_here.iter().any(|(p, hs)| near(p) && hit.handles.iter().any(|h| hs.contains(h)))
+            || read_marks.get(key).is_some_and(|v| v.iter().any(|m| same_symbol_kind(&m.kind, &e.kind) && near(&m.at)))
+    } else {
+        read.get(key).is_some_and(|v| v.iter().any(near))
+    };
+    if read_here {
+        out.read_already += 1;
+        return;
+    }
+    // A device read by its mark printed by this copy (a switch's `S`: the devices stage
+    // puts it at its symbol, a tag's reach off its lettering): that device, once.
+    if let Some(m) = read_marks.get_mut(key).and_then(|v| read_mark_for(v, e, at, reach)) {
+        m.taken = true;
+        out.read_already += 1;
+        return;
+    }
+    // A copy whose mark is a symbol block's tag the devices stage read as a device (Q6887: a
+    // track head drawn beside its tagged symbol, the tag the head's mark): that device, once.
+    if let Some((_, _, Some(block))) = marked.get(&hit_i)
+        && let Some(m) = read_marks.get_mut(key).and_then(|v| v.iter_mut().find(|m| !m.taken && m.handle == *block))
+    {
+        m.taken = true;
+        out.read_already += 1;
+        return;
+    }
+    // A shared-library drawing with a luminaire schedule's mark printed by it (Q6701): a
+    // luminaire of that type. The library only says what the drawing looks like; the
+    // printed mark and its schedule row say what it is (a track head drawn like the
+    // library's data outlet is the schedule's track head).
+    let typed = marked.get(&hit_i).map(|(mark, m, _)| (mark.clone(), *m));
+    // A luminaire put at the mark that types this copy: this copy is its drawing.
+    if let Some((mark, _)) = &typed
+        && let Some(&(i, _, _)) = at_mark.get(key).into_iter().flatten().find(|(i, tag, p)| {
+            tag == mark && !onto_drawing.contains_key(i) && (p[0] - at[0]).hypot(p[1] - at[1]) <= AT_MARK_DRAWING_H * reach.max(lettering_h)
+        })
+    {
+        onto_drawing.insert(i, (at, e.name.clone(), mark.clone()));
+        out.read_already += 1;
+        return;
+    }
+    let low_voltage = e.low_voltage && typed.is_none();
+    // Its circuit (Q6884): the label a leader from it ends on this copy by; else the label
+    // nearest it within its reach no leader ties elsewhere, one label to one device
+    // (`A-22`, `P1-22`; a panel's name printed over its circuit's number, `A` over `22`).
+    let leader = if low_voltage { None } else { by_leader.get(&hit_i).and_then(|li| labels.get(*li)) };
+    let near = if low_voltage || leader.is_some() { None } else { by_distance.get(&hit_i).and_then(|li| labels.get(*li)) };
+    // A receptacle the devices stage read from the copy's circuit label (put by the label,
+    // farther off than the symbol's reach); with no label by the copy, one read from a label
+    // printed farther off: this copy, once (Q6707).
+    let label: Option<(String, f64)> = leader.or(near).map(|l| (l.circuit.clone(), l.h));
+    if !low_voltage
+        && let Some(m) = read_marks.get_mut(key).and_then(|v| {
+            read_by_label(v, e, at, label.as_ref().map(|l| l.0.as_str()), LABEL_READ_REACH * reach.max(label.as_ref().map_or(0.0, |l| l.1)))
+        })
+    {
+        m.taken = true;
+        out.read_already += 1;
+        return;
+    }
+    read.entry(key.to_string()).or_default().push(at);
+    taken_here.push((at, hit.handles.clone()));
+    if typed.is_some() {
+        out.by_schedule_mark += 1;
+    }
+    let circuit = match (leader, near) {
+        (Some(l), _) => {
+            out.circuits_by_leader += 1;
+            Some(l.circuit.clone())
+        }
+        (None, Some(l)) => {
+            out.circuits_by_distance += 1;
+            Some(l.circuit.clone())
+        }
+        (None, None) => None,
+    };
+    let level = job.level_at(at).map_or_else(|| sh.level.clone(), |r| r.level.clone());
+    let mut drawn_as = if e.origin == "legend" { e.name.clone() } else { format!("{} ({})", e.name, e.source) };
+    let derived = (e.status() == "derived" && typed.is_none()).then(|| {
+        format!("derived: the shared symbol library's {} drawing found on {number} ({}); no document of this set lists it", e.name, hit.cue)
+    });
+    // The key of its legend printed by it (`C`, `W/B`): its keyed line's type.
+    // (A keyed row of its kind's, when its own row keys none.)
+    let key = hit.key.as_ref().and_then(|m| {
+        e.keys.iter().chain(table.entries.iter().filter(|o| o.kind.eq_ignore_ascii_case(&e.kind)).flat_map(|o| o.keys.iter())).find(|k| k.mark == *m)
+    });
+    if let Some(k) = key {
+        drawn_as = format!("{drawn_as}, its type by the key {} printed by it", k.mark);
+    }
+    // What it is: the printed mark's type, else the table entry's kind.
+    let (tag, kind, kind_source, ifc, status, shown_as, cue) = match &typed {
+        Some((mark, m)) => {
+            drawn_as = format!("{drawn_as}, its type by the mark {mark} printed by it");
+            (
+                mark.clone(),
+                m.kind.to_string(),
+                m.source.clone(),
+                "IfcLightFixture".to_string(),
+                "documented",
+                String::new(),
+                "a fixture schedule's mark by it",
+            )
+        }
+        None => match key {
+            Some(k) => (
+                k.mark.clone(),
+                e.kind.clone(),
+                format!("{} {}: {} {}", k.sheet, k.table, k.mark, k.line).trim().to_string(),
+                e.ifc.clone(),
+                "documented",
+                e.shown_as.clone(),
+                hit.cue,
+            ),
+            None => (e.kind.to_ascii_uppercase(), e.kind.clone(), e.source.clone(), e.ifc.clone(), e.status(), e.shown_as.clone(), hit.cue),
+        },
+    };
+    let handle = hit.handles.first().map(|h| cadaddy_doc::Handle(*h).hex()).unwrap_or_default();
+    // Its first stroke is the object; the others are strokes of that one symbol.
+    for (i, h) in hit.handles.iter().enumerate() {
+        let f = if i == 0 {
+            MarkFate::object(&kind, &format!("a copy of the symbol table's {} ({})", e.name, e.source))
+        } else {
+            MarkFate::duplicate(&kind, &handle, &format!("a stroke of the symbol {handle} draws (the symbol table's {})", e.name))
+        };
+        fate(job, &cadaddy_doc::Handle(*h).hex(), f);
+    }
+    out.added.push(super::readers::ReadDevice {
+        tag,
+        at,
+        sheet: number.to_string(),
+        level,
+        circuit: circuit.unwrap_or_default(),
+        handle,
+        kind,
+        kind_source,
+        ifc_class: ifc,
+        derived: derived.unwrap_or_default(),
+        symbol: Some(super::readers::SymbolFacts {
+            entry: e.id.clone(),
+            status: status.into(),
+            as_drawn: super::symtable::signature(&hit.drawn),
+            drawn_as,
+            shown_as,
+            drawn_at: at,
+            turn: hit.turn,
+            cue: cue.into(),
+        }),
+        ..super::readers::ReadDevice::default()
+    });
+    // Its keyed line's mounting (`CEILING MOUNTED DOME`, `WALL MOUNTED 8' TO 10' AFF`).
+    if let (Some(k), Some(dv)) = (key, out.added.last_mut()) {
+        let row = cadaddy_mepfix::device_types::LegendRow { table: k.table.clone(), description: k.line.clone() };
+        legend_mounting(dv, &k.sheet, &row);
+        out.keyed += 1;
+    }
+    if let Some(c) = out.report.by_sheet.get_mut(number) {
+        c[1] += 1;
+    }
 }
 
 /// The legends' description lines that carry on a note from the line over them (a note no
