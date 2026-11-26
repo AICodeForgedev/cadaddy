@@ -3002,42 +3002,17 @@ pub(super) fn underground_step(
     let mut scale_from_reference = scale.is_some();
     let mut scale_sheet: Option<String> = if scale.is_some() { reference.clone() } else { None };
     let plumbing = s.doc().map(|d| discipline_pages(d, job, "P")).unwrap_or_default();
-    for (number, sub) in pages.iter().chain(&plumbing) {
-        let texts = cadaddy_mepfix::sheet_facts::texts(sub);
-        // A view title: short, taller than the sheet's usual text, naming buried work and a plan.
-        let mut hs: Vec<f64> = texts.iter().map(|t| t.height).filter(|h| h.is_finite() && *h > 0.0).collect();
-        hs.sort_by(f64::total_cmp);
-        let usual = hs.get(hs.len() / 2).copied().unwrap_or(0.0);
-        for t in &texts {
-            let up = t.value.to_ascii_uppercase();
-            if t.height > usual * 1.2
-                && up.len() <= 60
-                && super::keynotes::buried(&up)
-                && up.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "PLAN")
-            {
-                let trades: Vec<&str> = ugplan::plan_title_trade(number, &up).map_or_else(|| vec!["E", "P"], |t| vec![t]);
-                for tr in trades {
-                    issued.entry(tr).or_insert_with(|| number.clone());
-                }
-            }
-        }
-        for c in ugplan::callouts(number, &texts) {
-            if callouts.len() < 400 && !callouts.iter().any(|o| o.text == c.text) {
-                callouts.push(c);
-            }
-        }
-        // The level's plan's scale: a sheet registered to the slab level (its reference first).
-        let norm = cadaddy_mepfix::printlinks::norm_sheet(number);
-        let on_slab = slab_sheets.iter().any(|l| cadaddy_mepfix::printlinks::norm_sheet(&l.number) == norm);
-        let is_reference = reference.as_deref().is_some_and(|r| cadaddy_mepfix::printlinks::norm_sheet(r) == norm);
-        if ((scale.is_none() && on_slab) || (is_reference && !scale_from_reference))
-            && let Some(sc) = plan_scale(&texts)
-        {
-            scale = Some(sc);
-            scale_from_reference = is_reference;
-            scale_sheet = Some(number.clone());
-        }
-    }
+    underground_pages_read(
+        pages,
+        &plumbing,
+        &mut issued,
+        &mut callouts,
+        &slab_sheets,
+        &reference,
+        &mut scale,
+        &mut scale_from_reference,
+        &mut scale_sheet,
+    )?;
     // The documents route the slab level's branch homeruns below the slab (Q6348): kept with the
     // wiring methods, so every routing carries them under the floor.
     let homeruns_below = callouts
@@ -3114,44 +3089,7 @@ pub(super) fn underground_step(
     let proposals = ugplan::weigh(&sp, framing.as_ref(), method.as_deref());
     let proposed_runs: Vec<cadaddy_walk3d::MepRun> = proposals.iter().flat_map(|p| ugplan::proposal_runs(&sp, p)).collect();
     let mut rfis = Vec::new();
-    for p in proposals.iter().filter(|p| p.decision == "under_slab") {
-        let issue = format!("Confirm underground routing for {}: {}.", p.subject, p.reasons.join("; "));
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in p.subject.bytes() {
-            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        }
-        let id = format!("RFI-UG{:08x}", h as u32);
-        if rfis.len() >= MAX_UG_RFIS || sp.rfis.len() >= cadaddy_walk3d::rfi::MAX_RFIS {
-            break;
-        }
-        let at = sp
-            .mep
-            .equipment
-            .iter()
-            .find(|e| e.tag.eq_ignore_ascii_case(&p.from))
-            .map_or([0.0, 0.0], |e| [(e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0]);
-        let kind = cadaddy_walk3d::RfiKind::PourHold;
-        let rfi = cadaddy_walk3d::Rfi {
-            id: id.clone(),
-            kind: Some(kind),
-            severity: kind.severity(),
-            level: slab.clone(),
-            at,
-            about: format!("underground routing: {}", p.subject),
-            issue,
-            assumed: format!("Shown dashed (proposed) on the generated underground sheet until answered; alternative: {}.", p.alternative),
-            proposed: Some(format!("Route it under the slab ({} ft) as shown, stubbed up at each end", p.under_ft.round())),
-            ..cadaddy_walk3d::Rfi::default()
-        };
-        match sp.rfis.iter_mut().find(|r| r.id == id) {
-            Some(old) => {
-                old.issue = rfi.issue;
-                old.assumed = rfi.assumed;
-            }
-            None => sp.rfis.push(rfi),
-        }
-        rfis.push(id);
-    }
+    underground_proposals_built(&proposals, &mut rfis, &mut sp, &slab)?;
     // (c) Called work the model has nowhere to put (the room its note names isn't in the model):
     // asked, never guessed.
     let room_left = cadaddy_walk3d::rfi::MAX_RFIS.saturating_sub(sp.rfis.len());
@@ -3210,81 +3148,7 @@ pub(super) fn underground_step(
     let mut trades = serde_json::Map::new();
     let mut lines: Vec<String> = Vec::new();
     let mut built_sheets: Vec<String> = Vec::new();
-    for (trade, number, title) in UNDERGROUND_SHEETS {
-        let mine: Vec<&Callout> = callouts.iter().filter(|c| c.trade == trade).collect();
-        let take = &check["takeoff"][trade];
-        let work = take["ft_called"].as_f64().unwrap_or(0.0) + take["ft_proposed"].as_f64().unwrap_or(0.0) + take["stub_ups"].as_f64().unwrap_or(0.0);
-        if mine.is_empty() && work <= 0.0 {
-            continue;
-        }
-        let plan = issued.get(trade).cloned();
-        let placed: Vec<&ugplan::Fate> = fates.iter().filter(|f| callouts.get(f.callout).is_some_and(|c| c.trade == trade)).collect();
-        let sources: Vec<Value> = mine
-            .iter()
-            .filter(|c| c.from != "legend")
-            .map(|c| {
-                let fate = fates.iter().zip(0..).find(|(f, _)| callouts.get(f.callout).is_some_and(|x| std::ptr::eq(x, *c))).map(|(f, _)| f);
-                let status = fate.map_or_else(|| "listed".to_string(), |f| format!("{} - {}", f.status.replace('_', " "), f.how));
-                json!({"sheet": c.cite(), "text": format!("{} [{}]", c.text, status.to_ascii_uppercase())})
-            })
-            .collect();
-        let line_types: Vec<Value> = mine
-            .iter()
-            .filter(|c| c.from == "legend")
-            .map(|c| json!({"sheet": c.sheet, "text": format!("{} {}", c.mark.clone().unwrap_or_default(), c.text)}))
-            .collect();
-        let alternatives: Vec<Value> = if trade == "E" {
-            proposals
-                .iter()
-                .filter(|p| p.decision == "under_slab" && p.routed_over && !p.routed_under && p.path.len() >= 2)
-                .map(|p| json!({"subject": p.subject, "points": p.path, "size_in": p.size_in, "conduits": p.conduits}))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut sheet = Value::Null;
-        if plan.is_none() {
-            let mut params = json!({"trade": trade, "number": number, "title": title, "level": slab, "sources": sources, "line_types": line_types, "alternatives": alternatives});
-            if let Some(sc) = &scale {
-                params["scale"] = json!(sc);
-            }
-            let built = s.execute("ugsheets.build", &params);
-            let _ = s.execute("layout.set", &json!({"name": "Model"}));
-            match built {
-                Ok(b) => {
-                    sheet = b["sheets"][0].clone();
-                    built_sheets.push(number.to_string());
-                }
-                Err(e) => sheet = json!({"error": e.to_string()}),
-            }
-        }
-        let n_placed = placed.iter().filter(|f| f.status != "not_placed").count();
-        let line = format!(
-            "{trade}: {} underground callouts, {}; {n_placed} placed, {} not placed; {} ft called, {} ft proposed, {} stub-ups, trench {} ft, {} sleeves",
-            mine.len(),
-            match &plan {
-                Some(p) => format!("underground plan issued ({p})"),
-                None => format!("no underground plan (generated {number})"),
-            },
-            placed.iter().filter(|f| f.status == "not_placed").count(),
-            take["ft_called"].as_f64().unwrap_or(0.0).round(),
-            take["ft_proposed"].as_f64().unwrap_or(0.0).round(),
-            take["stub_ups"],
-            take["trench_ft"].as_f64().unwrap_or(0.0).round(),
-            take["sleeves"],
-        );
-        lines.push(line);
-        trades.insert(
-            trade.into(),
-            json!({
-                "callouts": mine.iter().map(|c| c.json()).collect::<Vec<_>>(),
-                "plan_issued": plan,
-                "sheet": sheet,
-                "placed": placed.iter().map(|f| json!({"callout": callouts.get(f.callout).map(Callout::cite), "status": f.status, "runs": f.runs, "how": f.how})).collect::<Vec<_>>(),
-                "takeoff": take,
-            }),
-        );
-    }
+    underground_sheets_read(&callouts, &check, &issued, &fates, &proposals, &slab, &scale, s, &mut built_sheets, &mut lines, &mut trades)?;
     if lines.is_empty() {
         return Ok(());
     }
@@ -3367,6 +3231,198 @@ pub(super) fn underground_step(
     // Kept with the drawing for `ugsheets.plan` (and Validate).
     if let Ok(b) = serde_json::to_vec(&result["underground"]) {
         s.doc_mut()?.embedded.insert(super::ugsheets::PLAN_FILE.into(), std::sync::Arc::new(b));
+    }
+    Ok(())
+}
+
+/// Each plumbing and underground page read for its under-slab runs, inverts and callouts (a step of [`underground_step`]).
+fn underground_pages_read(
+    pages: &[(String, cadaddy_doc::Drawing)],
+    plumbing: &[(String, cadaddy_doc::Drawing)],
+    issued: &mut BTreeMap<&str, String>,
+    callouts: &mut Vec<crate::cmd::ugplan::Callout>,
+    slab_sheets: &[&cadaddy_walk3d::levels::SheetLink],
+    reference: &Option<String>,
+    scale: &mut Option<String>,
+    scale_from_reference: &mut bool,
+    scale_sheet: &mut Option<String>,
+) -> Result<()> {
+    for (number, sub) in pages.iter().chain(plumbing) {
+        let texts = cadaddy_mepfix::sheet_facts::texts(sub);
+        // A view title: short, taller than the sheet's usual text, naming buried work and a plan.
+        let mut hs: Vec<f64> = texts.iter().map(|t| t.height).filter(|h| h.is_finite() && *h > 0.0).collect();
+        hs.sort_by(f64::total_cmp);
+        let usual = hs.get(hs.len() / 2).copied().unwrap_or(0.0);
+        for t in &texts {
+            let up = t.value.to_ascii_uppercase();
+            if t.height > usual * 1.2
+                && up.len() <= 60
+                && super::keynotes::buried(&up)
+                && up.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "PLAN")
+            {
+                let trades: Vec<&str> = ugplan::plan_title_trade(number, &up).map_or_else(|| vec!["E", "P"], |t| vec![t]);
+                for tr in trades {
+                    issued.entry(tr).or_insert_with(|| number.clone());
+                }
+            }
+        }
+        for c in ugplan::callouts(number, &texts) {
+            if callouts.len() < 400 && !callouts.iter().any(|o| o.text == c.text) {
+                callouts.push(c);
+            }
+        }
+        // The level's plan's scale: a sheet registered to the slab level (its reference first).
+        let norm = cadaddy_mepfix::printlinks::norm_sheet(number);
+        let on_slab = slab_sheets.iter().any(|l| cadaddy_mepfix::printlinks::norm_sheet(&l.number) == norm);
+        let is_reference = reference.as_deref().is_some_and(|r| cadaddy_mepfix::printlinks::norm_sheet(r) == norm);
+        if ((scale.is_none() && on_slab) || (is_reference && !*scale_from_reference))
+            && let Some(sc) = plan_scale(&texts)
+        {
+            *scale = Some(sc);
+            *scale_from_reference = is_reference;
+            *scale_sheet = Some(number.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Each under-slab proposal built as a run of its system with its fittings (a step of [`underground_step`]).
+fn underground_proposals_built(
+    proposals: &[crate::cmd::ugplan::Proposal],
+    rfis: &mut Vec<String>,
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    slab: &str,
+) -> Result<()> {
+    for p in proposals.iter().filter(|p| p.decision == "under_slab") {
+        let issue = format!("Confirm underground routing for {}: {}.", p.subject, p.reasons.join("; "));
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in p.subject.bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        let id = format!("RFI-UG{:08x}", h as u32);
+        if rfis.len() >= MAX_UG_RFIS || sp.rfis.len() >= cadaddy_walk3d::rfi::MAX_RFIS {
+            break;
+        }
+        let at = sp
+            .mep
+            .equipment
+            .iter()
+            .find(|e| e.tag.eq_ignore_ascii_case(&p.from))
+            .map_or([0.0, 0.0], |e| [(e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0]);
+        let kind = cadaddy_walk3d::RfiKind::PourHold;
+        let rfi = cadaddy_walk3d::Rfi {
+            id: id.clone(),
+            kind: Some(kind),
+            severity: kind.severity(),
+            level: slab.to_string(),
+            at,
+            about: format!("underground routing: {}", p.subject),
+            issue,
+            assumed: format!("Shown dashed (proposed) on the generated underground sheet until answered; alternative: {}.", p.alternative),
+            proposed: Some(format!("Route it under the slab ({} ft) as shown, stubbed up at each end", p.under_ft.round())),
+            ..cadaddy_walk3d::Rfi::default()
+        };
+        match sp.rfis.iter_mut().find(|r| r.id == id) {
+            Some(old) => {
+                old.issue = rfi.issue;
+                old.assumed = rfi.assumed;
+            }
+            None => sp.rfis.push(rfi),
+        }
+        rfis.push(id);
+    }
+    Ok(())
+}
+
+/// Each underground sheet the set holds read for its runs, structures and notes (a step of [`underground_step`]).
+fn underground_sheets_read(
+    callouts: &[crate::cmd::ugplan::Callout],
+    check: &Value,
+    issued: &BTreeMap<&str, String>,
+    fates: &[crate::cmd::ugplan::Fate],
+    proposals: &[crate::cmd::ugplan::Proposal],
+    slab: &str,
+    scale: &Option<String>,
+    s: &mut Session,
+    built_sheets: &mut Vec<String>,
+    lines: &mut Vec<String>,
+    trades: &mut serde_json::Map<String, Value>,
+) -> Result<()> {
+    use super::ugplan::{self, Callout};
+    for (trade, number, title) in UNDERGROUND_SHEETS {
+        let mine: Vec<&Callout> = callouts.iter().filter(|c| c.trade == trade).collect();
+        let take = &check["takeoff"][trade];
+        let work = take["ft_called"].as_f64().unwrap_or(0.0) + take["ft_proposed"].as_f64().unwrap_or(0.0) + take["stub_ups"].as_f64().unwrap_or(0.0);
+        if mine.is_empty() && work <= 0.0 {
+            continue;
+        }
+        let plan = issued.get(trade).cloned();
+        let placed: Vec<&ugplan::Fate> = fates.iter().filter(|f| callouts.get(f.callout).is_some_and(|c| c.trade == trade)).collect();
+        let sources: Vec<Value> = mine
+            .iter()
+            .filter(|c| c.from != "legend")
+            .map(|c| {
+                let fate = fates.iter().zip(0..).find(|(f, _)| callouts.get(f.callout).is_some_and(|x| std::ptr::eq(x, *c))).map(|(f, _)| f);
+                let status = fate.map_or_else(|| "listed".to_string(), |f| format!("{} - {}", f.status.replace('_', " "), f.how));
+                json!({"sheet": c.cite(), "text": format!("{} [{}]", c.text, status.to_ascii_uppercase())})
+            })
+            .collect();
+        let line_types: Vec<Value> = mine
+            .iter()
+            .filter(|c| c.from == "legend")
+            .map(|c| json!({"sheet": c.sheet, "text": format!("{} {}", c.mark.clone().unwrap_or_default(), c.text)}))
+            .collect();
+        let alternatives: Vec<Value> = if trade == "E" {
+            proposals
+                .iter()
+                .filter(|p| p.decision == "under_slab" && p.routed_over && !p.routed_under && p.path.len() >= 2)
+                .map(|p| json!({"subject": p.subject, "points": p.path, "size_in": p.size_in, "conduits": p.conduits}))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut sheet = Value::Null;
+        if plan.is_none() {
+            let mut params = json!({"trade": trade, "number": number, "title": title, "level": slab, "sources": sources, "line_types": line_types, "alternatives": alternatives});
+            if let Some(sc) = &scale {
+                params["scale"] = json!(sc);
+            }
+            let built = s.execute("ugsheets.build", &params);
+            let _ = s.execute("layout.set", &json!({"name": "Model"}));
+            match built {
+                Ok(b) => {
+                    sheet = b["sheets"][0].clone();
+                    built_sheets.push(number.to_string());
+                }
+                Err(e) => sheet = json!({"error": e.to_string()}),
+            }
+        }
+        let n_placed = placed.iter().filter(|f| f.status != "not_placed").count();
+        let line = format!(
+            "{trade}: {} underground callouts, {}; {n_placed} placed, {} not placed; {} ft called, {} ft proposed, {} stub-ups, trench {} ft, {} sleeves",
+            mine.len(),
+            match &plan {
+                Some(p) => format!("underground plan issued ({p})"),
+                None => format!("no underground plan (generated {number})"),
+            },
+            placed.iter().filter(|f| f.status == "not_placed").count(),
+            take["ft_called"].as_f64().unwrap_or(0.0).round(),
+            take["ft_proposed"].as_f64().unwrap_or(0.0).round(),
+            take["stub_ups"],
+            take["trench_ft"].as_f64().unwrap_or(0.0).round(),
+            take["sleeves"],
+        );
+        lines.push(line);
+        trades.insert(
+            trade.into(),
+            json!({
+                "callouts": mine.iter().map(|c| c.json()).collect::<Vec<_>>(),
+                "plan_issued": plan,
+                "sheet": sheet,
+                "placed": placed.iter().map(|f| json!({"callout": callouts.get(f.callout).map(Callout::cite), "status": f.status, "runs": f.runs, "how": f.how})).collect::<Vec<_>>(),
+                "takeoff": take,
+            }),
+        );
     }
     Ok(())
 }
@@ -3841,7 +3897,26 @@ pub(super) fn equipment_step_reading(
     // Each load's lacks (where on the plans) and what was built for them.
     let mut lacks_of: BTreeMap<String, Vec<equipsub::Lack>> = BTreeMap::new();
     let mut built_lacks: Vec<String> = Vec::new();
-    equipment_loads_read(&loads, &mut sp, &branch_row, &cands, &mut texts, read, &rule, &on_oneline, job, s, &mut asked, types, &branch_wire, &mut conflicts_all, &disc, &mut built_lacks, &mut lacks_of, &mut rows)?;
+    equipment_loads_read(
+        &loads,
+        &mut sp,
+        &branch_row,
+        &cands,
+        &mut texts,
+        read,
+        &rule,
+        &on_oneline,
+        job,
+        s,
+        &mut asked,
+        types,
+        &branch_wire,
+        &mut conflicts_all,
+        &disc,
+        &mut built_lacks,
+        &mut lacks_of,
+        &mut rows,
+    )?;
     // Its load goes on its schedule row too, for the panel's and the feeder's totals after.
     let sent_back = |e: &cadaddy_walk3d::EquipmentElectrical| {
         let st = e.status.to_ascii_lowercase();
@@ -4090,7 +4165,26 @@ pub(super) fn equipment_step_reading(
 }
 
 /// Each equipment load the schedules list, onto its element: its row, panel and circuit, the loads it lacks (a step of [`equipment_step_reading`]).
-fn equipment_loads_read(loads: &[crate::cmd::equipsub::OnelineLoad], sp: &mut cadaddy_walk3d::BuildingSpec, branch_row: &BTreeMap<String, (String, String)>, cands: &BTreeMap<String, Vec<(String, bool)>>, texts: &mut BTreeMap<String, Option<String>>, read: &dyn Fn(&str) -> Option<String>, rule: &crate::cmd::coderules::CodeRule, on_oneline: &BTreeSet<String>, job: &mut GuidedJob, s: &mut Session, asked: &mut usize, types: &[crate::cmd::gearbuild::FeederType], branch_wire: &BTreeMap<String, String>, conflicts_all: &mut Vec<(String, crate::cmd::equipsub::Conflict)>, disc: &crate::cmd::equipdisc::Rule, built_lacks: &mut Vec<String>, lacks_of: &mut BTreeMap<String, Vec<crate::cmd::equipsub::Lack>>, rows: &mut Vec<cadaddy_walk3d::EquipmentElectrical>) -> Result<()> {
+fn equipment_loads_read(
+    loads: &[crate::cmd::equipsub::OnelineLoad],
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    branch_row: &BTreeMap<String, (String, String)>,
+    cands: &BTreeMap<String, Vec<(String, bool)>>,
+    texts: &mut BTreeMap<String, Option<String>>,
+    read: &dyn Fn(&str) -> Option<String>,
+    rule: &crate::cmd::coderules::CodeRule,
+    on_oneline: &BTreeSet<String>,
+    job: &mut GuidedJob,
+    s: &mut Session,
+    asked: &mut usize,
+    types: &[crate::cmd::gearbuild::FeederType],
+    branch_wire: &BTreeMap<String, String>,
+    conflicts_all: &mut Vec<(String, crate::cmd::equipsub::Conflict)>,
+    disc: &crate::cmd::equipdisc::Rule,
+    built_lacks: &mut Vec<String>,
+    lacks_of: &mut BTreeMap<String, Vec<crate::cmd::equipsub::Lack>>,
+    rows: &mut Vec<cadaddy_walk3d::EquipmentElectrical>,
+) -> Result<()> {
     for l in loads.iter().take(MAX_EQUIPMENT_LOADS) {
         let (description, source_panel) = equipsub::schedule_row(&sp, &l.tag).unwrap_or_default();
         let source_panel = if source_panel.is_empty() { branch_row.get(&l.tag).map(|r| r.0.clone()).unwrap_or_default() } else { source_panel };
