@@ -3591,6 +3591,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     // drawn route kept on the run beside the corrected one.
     gear_space_finding(job, &result["gearSpace"], "");
     window_tag_findings(job, &result["window_tags"]);
+    window_types_short_finding(job, &result["window_types_short"]);
     bim_step(s, job, "model built", t);
     // Door hardware, furniture and casework: read and built, or why none (Q6835).
     let furnishings = furnishings_summary(&result);
@@ -6501,6 +6502,31 @@ pub(super) fn window_tag_findings(job: &mut GuidedJob, rows: &Value) {
             false,
         );
     }
+}
+
+/// The window types the schedule gives that the build made fewer windows of (`window_types_short`,
+/// Q6911): listed on the job's log and as one finding (each type looked for on the plans by its
+/// tag, its glazing or unit and its width found too few).
+pub(super) fn window_types_short_finding(job: &mut GuidedJob, rows: &Value) {
+    let Some(rows) = rows.as_array().filter(|r| !r.is_empty()) else { return };
+    let listed: Vec<String> = rows
+        .iter()
+        .take(20)
+        .map(|r| format!("{}: {} of {}", r["mark"].as_str().unwrap_or("?"), r["built"].as_u64().unwrap_or(0), r["scheduled"].as_u64().unwrap_or(0)))
+        .collect();
+    let line = format!("window types short of the schedule: {} {{{}}}", rows.len(), listed.join(", "));
+    progress_line(&format!("  {line}"));
+    job.add_finding(
+        StageName::BimBuild,
+        &format!("{} window types have fewer windows built than the schedule gives", rows.len()),
+        &format!(
+            "Each scheduled window type is a window at least once; the plans' tags, glazing and window units and the types' widths placed fewer: {line}. A type drawn only on the elevations (above the plan's cut, a clerestory) is not built from the plans"
+        ),
+        2,
+        vec!["Check the exterior elevations and the window schedule for where these types go".into()],
+        None,
+        false,
+    );
 }
 
 /// Most levels' window rows turned into findings.

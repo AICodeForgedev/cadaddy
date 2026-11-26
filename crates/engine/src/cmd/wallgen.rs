@@ -1030,9 +1030,15 @@ pub(crate) fn build_with_progress(
             Some(json!({"level": level.name, "walls": pl.walls.len(), "doors": pl.leaves.len() - windows, "windows": windows}))
         })
         .collect();
+    // The window types the schedule gives against the windows built (Q6911).
+    let short: Vec<Value> = window_types_short(g.spec.as_ref(), &planned)
+        .into_iter()
+        .map(|(mark, built, scheduled)| json!({"mark": mark, "built": built, "scheduled": scheduled}))
+        .collect();
     let mut r = json!({
         "walls": c("wall"), "doors": c("door"), "windows": c("window"), "floors": c("floor"), "ceilings": c("ceiling"),
         "levels": scene.levels.len(), "removed": removed, "notes": notes, "window_tags": window_tags, "openings_by_level": by_level,
+        "window_types_short": short,
     });
     // Each level's doors built at door schedule tags with no opening drawn (Q6609).
     let schedule_doors: Vec<Value> = planned
@@ -2332,7 +2338,7 @@ impl WindowBasis {
                 "a window tag printed at an open end of the plan (a corridor's or a space's two walls ending at the outside, no wall drawn across them): the end wall built across where the first of them ends, the tag's window centred in it at its type's width (the opening's when that is narrower)"
             }
             Self::GlazingType => {
-                "glazing drawn across the opening with no window tag: the window type the set schedules at the opening's width (the schedule's or its elevations'), its sill and head that type's"
+                "glazing drawn across the opening with no window tag: the window type the set schedules at the opening's width (the schedule's or its elevations'), its sill and head that type's; of several types scheduled at that width, the first no window of the level has yet (each scheduled type built once before any repeats: which opening is which type the plan doesn't say)"
             }
             Self::GlazingTypeHeights => {
                 "glazing drawn across the opening with no window tag, no type scheduled at its width: its sill and head those most of the set's window types share (the schedule's or its elevations'), not the building's default"
@@ -4104,6 +4110,18 @@ fn plan_level_with(
         frame_pairs += frames.iter().filter(|x| **x).count();
         found.extend(fills);
     }
+    // A window drawn as its unit, standing proud of its wall (Q6911): its outline is no wall.
+    let unit_widths: Vec<f64> = window_types(g.spec.as_ref(), k).into_iter().map(|(_, w)| w).collect();
+    let (unit_pairs, units) = window_units(&found, &all_segs, &unit_widths, k);
+    let mut it = unit_pairs.iter();
+    found.retain(|_| !it.next().copied().unwrap_or(false));
+    if !units.is_empty() {
+        notes.push(format!(
+            "{}: {} window units drawn in plan (a scheduled window type's width, standing proud of the wall in line with them, sashes or glazing drawn in them) taken for windows, not walls.",
+            level.name,
+            units.len()
+        ));
+    }
     if frame_pairs > 0 {
         notes.push(format!(
             "{}: {frame_pairs} line pairs of window frames and glazing drawn across wall gaps not taken for walls (the gaps are the windows' openings).",
@@ -5052,6 +5070,22 @@ fn plan_level_with(
     // types its windows).
     let types = window_types(g.spec.as_ref(), k);
     let usual_heights = usual_type_heights(g.spec.as_ref(), &types, upf);
+    // The window unit drawn in a stretch `a`–`b` of a wall `t` deep (Q6911): where along it (from
+    // `a`) the unit starts and stops.
+    let unit_in = |a: Vec2, b: Vec2, t: f64| -> Option<(f64, f64)> {
+        let len = a.dist(b);
+        if !(len.is_finite() && len > 1e-9) {
+            return None;
+        }
+        let u = (b - a) * (1.0 / len);
+        units.iter().find_map(|(p, q, ut)| {
+            let ul = p.dist(*q);
+            let (s0, s1) = (u.dot(*p - a).min(u.dot(*q - a)), u.dot(*p - a).max(u.dot(*q - a)));
+            let m = (s0 + s1) / 2.0;
+            let in_line = ul > 1e-9 && u.cross((*q - *p) * (1.0 / ul)).abs() <= 0.02 && u.perp().dot(p.mid(*q) - a).abs() <= (t + ut) / 2.0;
+            (in_line && m > 0.0 && m < len).then(|| (s0.max(0.0), s1.min(len)))
+        })
+    };
     // (Each gap is found from both its pieces: counted once.)
     let mut bare_outside_gaps: Vec<(Vec2, Vec2)> = Vec::new();
     // Gaps with no door or window built as a cased opening (a header at the door head), listed
@@ -5158,7 +5192,7 @@ fn plan_level_with(
             spans
                 .iter()
                 .map(|&(s0, s1)| {
-                    if gap_tagged(g0, g1) || glazed(&glaze_segs, g0 + u * s0, g0 + u * s1, t, k) {
+                    if gap_tagged(g0, g1) || glazed(&glaze_segs, g0 + u * s0, g0 + u * s1, t, k) || unit_in(g0 + u * s0, g0 + u * s1, t).is_some() {
                         Some(WindowBy::Drawn)
                     } else if s1 - s0 >= MIN_WINDOW_IN * k && tagged_widths.iter().any(|w| (w - (s1 - s0)).abs() <= TYPICAL_WIDTH_IN * k) {
                         Some(WindowBy::Typical)
@@ -5262,17 +5296,26 @@ fn plan_level_with(
                 };
                 // Its type: the tag's mark and width, else the typical window's of the opening's
                 // width, else the scheduled type of its width (Q6711); glazing alone gives none.
+                // A window unit drawn in the span (Q6911) is the window: its own width, where it
+                // stands in the opening.
+                let unit = if matches!(by, WindowBy::Drawn) && gap_fit(g0, g1).is_none() { unit_in(a, b, t) } else { None };
+                // Of the types scheduled at one width, one no window of the level has yet before
+                // any repeats (Q6911): each scheduled type is a window at least once.
+                let built = |m: &str| pl.leaves.iter().filter(|l| l.window && l.mark.as_deref() == Some(m)).count();
                 let (mark, width, basis) = match by {
-                    WindowBy::Drawn => match gap_fit(g0, g1) {
-                        Some((m, w)) => (Some(m), w, WindowBasis::Tag),
-                        None => match type_of_width(&types, s1 - s0, k) {
-                            Some(m) => (Some(m), s1 - s0, WindowBasis::GlazingType),
-                            None => (None, s1 - s0, WindowBasis::Glazing),
-                        },
+                    WindowBy::Drawn => match (gap_fit(g0, g1), unit) {
+                        (Some((m, w)), _) => (Some(m), w, WindowBasis::Tag),
+                        (None, unit) => {
+                            let w = unit.map_or(s1 - s0, |(u0, u1)| u1 - u0);
+                            match type_of_width_spread(&types, w, k, &built) {
+                                Some(m) => (Some(m), w, WindowBasis::GlazingType),
+                                None => (None, w, WindowBasis::Glazing),
+                            }
+                        }
                     },
                     WindowBy::Typical => {
                         let ty = typical_of(s1 - s0);
-                        let mark = ty.and_then(|t| t.1.clone()).or_else(|| type_of_width(&types, s1 - s0, k));
+                        let mark = ty.and_then(|t| t.1.clone()).or_else(|| type_of_width_spread(&types, s1 - s0, k, &built));
                         (mark, ty.map_or(s1 - s0, |t| t.2), WindowBasis::Typical)
                     }
                 };
@@ -5281,8 +5324,18 @@ fn plan_level_with(
                     WindowBy::Typical => count_once(&mut typical_windows, (a, b)),
                 }
                 // A window narrower than the opening it is in (its type's width, the plan's
-                // opening wider: Q6311) stands in its middle, wall either side.
-                let (a, b) = if single && width >= MIN_WINDOW_IN * k && width < (s1 - s0) - TYPICAL_WIDTH_IN * k {
+                // opening wider: Q6311) stands in its middle, wall either side; a unit drawn in
+                // it stands where it is drawn (Q6911).
+                let (a, b) = if let Some((u0, u1)) = unit {
+                    let (a2, b2) = (a + u * u0, a + u * u1);
+                    if u0 > 0.0 {
+                        extra.push((a, a2, z0, top));
+                    }
+                    if u1 < s1 - s0 {
+                        extra.push((b2, b, z0, top));
+                    }
+                    (a2, b2)
+                } else if single && width >= MIN_WINDOW_IN * k && width < (s1 - s0) - TYPICAL_WIDTH_IN * k {
                     let mid = (s0 + s1) / 2.0;
                     let (a2, b2) = (g0 + u * (mid - width / 2.0), g0 + u * (mid + width / 2.0));
                     extra.push((a, a2, z0, top));
@@ -5336,6 +5389,79 @@ fn plan_level_with(
         if let Some(w) = pl.walls.get_mut(wi) {
             w.extra.extend(extra.into_iter().filter(|(_, _, lo, hi)| hi > lo));
         }
+    }
+    // A window unit no gap took (Q6911: the short wall beyond it not read, a face of it drawn on
+    // another layer): its wall built in line with the wall it stands proud of, from that wall's
+    // end on to the wall crossing its other end (within a jamb's length), the unit's window cut
+    // in it where the unit is drawn.
+    let mut unit_walls = 0usize;
+    for (p, q, _) in units.iter().take(MAX_UNITS) {
+        if pl.leaves.iter().any(|l| l.window && seg_dist(p.mid(*q), l.a, l.b) <= l.thickness.max(k)) || pl.walls.len() >= MAX_OBJECTS {
+            continue;
+        }
+        let Some((like, from, to)) = unit_wall(&pl.walls, *p, *q, k) else { continue };
+        let Some(lw) = pl.walls.get(like) else { continue };
+        let len = from.dist(to);
+        if !(len.is_finite() && len > 1e-9) {
+            continue;
+        }
+        let u = (to - from) * (1.0 / len);
+        let (s0, s1) = (u.dot(*p - from).min(u.dot(*q - from)).max(0.0), u.dot(*p - from).max(u.dot(*q - from)).min(len));
+        if s1 - s0 < MIN_WINDOW_IN * k {
+            continue;
+        }
+        let built = |m: &str| pl.leaves.iter().filter(|l| l.window && l.mark.as_deref() == Some(m)).count();
+        let mark = type_of_width_spread(&types, s1 - s0, k, &built);
+        let basis = if mark.is_some() { WindowBasis::GlazingType } else { WindowBasis::GlazingTypeHeights };
+        let (head, sill) = match mark.as_deref() {
+            Some(m) => mark_heights(m),
+            None => usual_heights.unwrap_or((None, None)),
+        };
+        let (a, b) = (from + u * s0, from + u * s1);
+        let wall = PlanWall {
+            a: from,
+            b: to,
+            thickness: lw.thickness,
+            top: lw.top,
+            source: lw.source,
+            cuts: vec![Cut { s0, s1, window: true, head, sill, lift: 0.0 }],
+            extra: Vec::new(),
+            wall_type: lw.wall_type.clone(),
+            fixed_top: lw.fixed_top,
+            head: lw.head.clone(),
+            basis: Some(UNIT_WALL_WHY),
+            edit: None,
+            faces: [0, 0],
+            fit: None,
+        };
+        let (thickness, source) = (wall.thickness, wall.source);
+        pl.walls.push(wall);
+        pl.leaves.push(Leaf {
+            a,
+            b,
+            window: true,
+            thickness,
+            source,
+            head,
+            sill,
+            along: None,
+            pair: None,
+            frame: Some((a, b)),
+            mark,
+            basis: Some(basis),
+            at_tag: None,
+            lift: 0.0,
+            storefront: None,
+        });
+        count_once(&mut drawn_windows, (a, b));
+        windows += 1;
+        unit_walls += 1;
+    }
+    if unit_walls > 0 {
+        notes.push(format!(
+            "{}: {unit_walls} window units with no gap read round them (the wall beyond them not read): their wall built in line with the wall they stand proud of, the unit's window cut in it where drawn.",
+            level.name
+        ));
     }
     if !cased.is_empty() {
         let listed: Vec<String> = cased
@@ -6257,6 +6383,63 @@ fn host_wall(
         .map(|(_, h)| h)
 }
 
+/// The basis of the wall built round a window unit no gap took ([`unit_wall`], Q6911).
+const UNIT_WALL_WHY: &str = "a window unit drawn in plan in line with an outside wall, the wall beyond it not read: the wall built from that wall's end through the unit to the wall crossing its other end, the unit's window cut in it where drawn";
+
+/// Longest stretch (inches) from a window unit's free end to the wall crossing there that its
+/// wall is carried to ([`unit_wall`]): a jamb's.
+const UNIT_JAMB_MAX_IN: f64 = 24.0;
+
+/// The wall a window unit `p`–`q` no gap took stands in (Q6911): the wall of `walls` in line with
+/// it (its centreline within the unit's half-depth of the unit's line, an end at one of the
+/// unit's ends), and the stretch of that wall's line from that end through the unit to the wall
+/// crossing its line within [`UNIT_JAMB_MAX_IN`] past the unit's other end (its centreline), else
+/// the unit's end: (the wall in line, from, to). `k`: units per inch.
+fn unit_wall(walls: &[PlanWall], p: Vec2, q: Vec2, k: f64) -> Option<(usize, Vec2, Vec2)> {
+    let len = p.dist(q);
+    if !(len.is_finite() && len > 1e-9) {
+        return None;
+    }
+    let reach = FRAME_REACH_IN * k + k;
+    for (start, end) in [(p, q), (q, p)] {
+        let u = (end - start) * (1.0 / len);
+        let found = walls.iter().enumerate().take(MAX_OBJECTS).find_map(|(i, w)| {
+            let wl = w.a.dist(w.b);
+            if !(wl.is_finite() && wl > 1e-9) || u.cross((w.b - w.a) * (1.0 / wl)).abs() > 0.02 {
+                return None;
+            }
+            let near_end = [w.a, w.b].into_iter().find(|e| e.dist(start) <= reach + w.thickness / 2.0)?;
+            let far = if near_end == w.a { w.b } else { w.a };
+            (u.dot(far - start) < -reach && u.perp().dot(near_end - start).abs() <= w.thickness / 2.0 + reach).then_some((i, near_end))
+        });
+        let Some((i, from)) = found else { continue };
+        let line_end = from + u * (u.dot(end - from));
+        // The wall crossing the line past the unit's other end, within a jamb's length.
+        let to = walls
+            .iter()
+            .take(MAX_OBJECTS)
+            .filter_map(|c| {
+                let cl = c.a.dist(c.b);
+                if !(cl.is_finite() && cl > 1e-9) || u.cross((c.b - c.a) * (1.0 / cl)).abs() < 0.9 {
+                    return None;
+                }
+                // Where its centreline crosses the unit's line, if within its length.
+                let n = u.perp();
+                let (da, db) = (n.dot(c.a - from), n.dot(c.b - from));
+                if da * db > 0.0 && da.abs().min(db.abs()) > c.thickness {
+                    return None;
+                }
+                let x = if (da - db).abs() > 1e-12 { c.a + (c.b - c.a) * (da / (da - db)) } else { c.a };
+                let s = u.dot(x - line_end);
+                (s >= -reach && s <= UNIT_JAMB_MAX_IN * k).then_some(s)
+            })
+            .min_by(f64::total_cmp)
+            .map_or(line_end, |s| line_end + u * s.max(0.0));
+        return Some((i, from, to));
+    }
+    None
+}
+
 /// The basis of an end wall built at an open end of the plan ([`open_end`]).
 const OPEN_END_WALL_WHY: &str = "an open end of the plan with a window tag at it (two walls ending at the outside, no wall drawn across them): the end wall built across where the first of them ends, in line with the outside wall there, to hold the tag's window";
 
@@ -6712,6 +6895,31 @@ fn window_row<'a>(sp: &'a cadaddy_walk3d::BuildingSpec, mark: &str) -> Option<&'
     sp.schedule.rows.iter().find(|r| r.kind == cadaddy_walk3d::FamilyKind::Window && r.mark.trim().eq_ignore_ascii_case(mark.trim()))
 }
 
+/// The window types the set schedules with fewer windows built than it gives (Q6911): each
+/// schedule row a window at least once (a row's quantity isn't read; two rows of one mark, two
+/// windows); (mark, built, scheduled), in the schedule's order.
+fn window_types_short(spec: Option<&cadaddy_walk3d::BuildingSpec>, planned: &[(usize, PlanLevel)]) -> Vec<(String, usize, usize)> {
+    let mut scheduled: Vec<(String, usize)> = Vec::new();
+    for r in spec.iter().flat_map(|sp| sp.schedule.rows.iter()).filter(|r| r.kind == cadaddy_walk3d::FamilyKind::Window).take(MAX_WINDOW_TAGS) {
+        let mark = r.mark.trim().to_ascii_uppercase();
+        match scheduled.iter_mut().find(|(m, _)| *m == mark) {
+            Some(x) => x.1 += 1,
+            None => scheduled.push((mark, 1)),
+        }
+    }
+    scheduled
+        .into_iter()
+        .filter_map(|(mark, n)| {
+            let built = planned
+                .iter()
+                .flat_map(|(_, pl)| pl.leaves.iter())
+                .filter(|l| l.window && l.mark.as_deref().is_some_and(|m| m.trim().eq_ignore_ascii_case(&mark)))
+                .count();
+            (built < n).then_some((mark, built, n))
+        })
+        .collect()
+}
+
 /// The set's window types (Q6711): each scheduled window's mark and width (drawing units, `k`
 /// per inch), widest first.
 fn window_types(spec: Option<&cadaddy_walk3d::BuildingSpec>, k: f64) -> Vec<(String, f64)> {
@@ -6735,6 +6943,17 @@ fn type_of_width(types: &[(String, f64)], w: f64, k: f64) -> Option<String> {
         .filter(|(_, tw)| (tw - w).abs() <= storefront::rules().type_width_tol_in * k)
         .min_by(|a, b| (a.1 - w).abs().total_cmp(&(b.1 - w).abs()))
         .map(|(m, _)| m.clone())
+}
+
+/// [`type_of_width`], spreading windows over the types the set schedules at one width (Q6911:
+/// two service windows and a fixed one, all 4' wide): of the types as wide as the nearest
+/// (within [`TYPICAL_WIDTH_IN`]), the first listed no window has yet (`built`: how many windows
+/// of a mark there are), so each scheduled type is built once before any repeats; when all have
+/// one, the nearest.
+fn type_of_width_spread(types: &[(String, f64)], w: f64, k: f64, built: &dyn Fn(&str) -> usize) -> Option<String> {
+    let nearest = type_of_width(types, w, k)?;
+    let nw = types.iter().find(|(m, _)| *m == nearest).map(|(_, tw)| *tw)?;
+    types.iter().filter(|(_, tw)| (tw - nw).abs() <= TYPICAL_WIDTH_IN * k).find(|(m, _)| built(m) == 0).map(|(m, _)| m.clone()).or(Some(nearest))
 }
 
 /// The head and sill (drawing units) most of the set's window types share (Q6711): what an
@@ -7415,6 +7634,186 @@ const MAX_FRAME_CANDIDATES: usize = 200_000;
 /// Most rounds a frame broken at its mullions is followed along (Q6904).
 const MAX_FRAME_RUN: usize = 64;
 
+/// How far (inches) a window unit's length may be from its scheduled type's width (the unit's
+/// frame against the opening the schedule gives) and still be a window of that width (Q6911).
+const UNIT_WIDTH_TOL_IN: f64 = 2.0;
+/// How much deeper (inches) than the wall in line with it a window unit drawn in plan is at
+/// least: its frame, sill or shelf standing proud of a face (Q6911).
+const UNIT_PROUD_IN: f64 = 1.0;
+/// Most window units looked at on a level (hostile drawings).
+const MAX_UNITS: usize = 2_000;
+
+/// The window units a level's plan draws (Q6911), and its face pairs that are theirs: a window
+/// drawn in plan as its unit (a service window's frame with its sashes, its sill and shelf) is a
+/// pair of `cands` a scheduled window type's width long (`widths`, drawing units, within
+/// [`UNIT_WIDTH_TOL_IN`]), holding glazing or sash lines along it between its faces ([`glazing`]
+/// over `lines`), in line with a wall: another pair of `cands`, its centreline in the unit's
+/// depth, ending where the unit starts or stops and running on away from it, at least
+/// [`UNIT_PROUD_IN`] thinner (the unit stands proud of the wall's face). Its faces are the
+/// unit's, not a wall's: the wall is open there, the window's opening. A piece as deep as the
+/// wall it continues stays a wall whatever is drawn in it. Returns which pairs are a unit's (the
+/// unit's own and every reading lying inside one), and each unit (its centreline's ends and its
+/// depth). `k`: drawing units per inch.
+fn window_units(
+    cands: &[super::perceive::geometry::Pair],
+    lines: &[super::perceive::geometry::Seg],
+    widths: &[f64],
+    k: f64,
+) -> (Vec<bool>, Vec<(Vec2, Vec2, f64)>) {
+    let mut out = vec![false; cands.len()];
+    let mut units: Vec<(Vec2, Vec2, f64)> = Vec::new();
+    let widest = widths.iter().copied().filter(|w| w.is_finite()).fold(0.0f64, f64::max);
+    if !(k.is_finite() && k > 0.0) || widest <= 0.0 || cands.len() < 2 {
+        return (out, units);
+    }
+    let (tol, proud, reach) = (UNIT_WIDTH_TOL_IN * k, UNIT_PROUD_IN * k, FRAME_REACH_IN * k);
+    let fits = |len: f64| widths.iter().any(|w| (len - w).abs() <= tol);
+    let looked: Vec<usize> = cands.iter().enumerate().filter(|(_, c)| fits(c.c0.dist(c.c1))).map(|(i, _)| i).take(MAX_UNITS).collect();
+    if looked.is_empty() {
+        return (out, units);
+    }
+    // The pairs by the cells of their ends, the lines by their middles' (2' cells).
+    let cell = 24.0 * k;
+    let at = |p: Vec2| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
+    let mut ends: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (i, c) in cands.iter().enumerate().take(MAX_OBJECTS) {
+        for p in [c.c0, c.c1] {
+            if p.is_finite() {
+                ends.entry(at(p)).or_default().push(i);
+            }
+        }
+    }
+    let mut line_cells: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (i, sg) in lines.iter().enumerate().take(MAX_OBJECTS) {
+        let m = sg.a.mid(sg.b);
+        if m.is_finite() && sg.a.dist(sg.b) <= widest + tol + cell {
+            line_cells.entry(at(m)).or_default().push(i);
+        }
+    }
+    let near = |cells: &HashMap<(i64, i64), Vec<usize>>, lo: Vec2, hi: Vec2| -> Vec<usize> {
+        let ((x0, y0), (x1, y1)) = (at(lo), at(hi));
+        let mut v: Vec<usize> = Vec::new();
+        if x1.saturating_sub(x0).saturating_add(y1.saturating_sub(y0)) > 64 {
+            return v;
+        }
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                v.extend(cells.get(&(x, y)).into_iter().flatten().copied());
+            }
+        }
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    for &ci in &looked {
+        let Some(c) = cands.get(ci) else { continue };
+        let len = c.c0.dist(c.c1);
+        if !(len.is_finite() && len > 1e-9 && c.thickness.is_finite()) {
+            continue;
+        }
+        let (u, t) = ((c.c1 - c.c0) * (1.0 / len), c.thickness);
+        let n = u.perp();
+        let pad = Vec2::new(reach + t, reach + t);
+        // The walls in line ending where it starts or stops (their centrelines in its depth),
+        // running on away from it: one at least, and it stands proud of every one of them (a box
+        // flush with a wall's face is that wall's opening drawn shut, not a unit).
+        let mut in_line = 0usize;
+        let mut proud_of_all = true;
+        for p in [c.c0, c.c1] {
+            for hi in near(&ends, p - pad, p + pad) {
+                let Some(h) = cands.get(hi).filter(|_| hi != ci) else { continue };
+                let hl = h.c0.dist(h.c1);
+                if !(hl.is_finite() && hl > 1e-9) || u.cross((h.c1 - h.c0) * (1.0 / hl)).abs() > 0.02 {
+                    continue;
+                }
+                let off = n.dot(h.c0.mid(h.c1) - c.c0.mid(c.c1));
+                if off.abs() > t / 2.0 {
+                    continue;
+                }
+                let (s0, s1) = (u.dot(h.c0 - c.c0).min(u.dot(h.c1 - c.c0)), u.dot(h.c0 - c.c0).max(u.dot(h.c1 - c.c0)));
+                let at_end = (s1.abs() <= reach && s0 < -reach) || ((s0 - len).abs() <= reach && s1 > len + reach);
+                if !at_end {
+                    continue;
+                }
+                in_line += 1;
+                // Both its faces inside the unit's, a quarter inch at least.
+                if off.abs() + h.thickness / 2.0 > t / 2.0 - 0.25 * k || h.thickness + proud > t || n.dot(h.c0 - h.c1).abs() > 0.25 * k {
+                    proud_of_all = false;
+                }
+            }
+        }
+        let wall_in_line = in_line > 0 && proud_of_all;
+        if !wall_in_line {
+            continue;
+        }
+        let (lo, hi) = (Vec2::new(c.c0.x.min(c.c1.x), c.c0.y.min(c.c1.y)) - pad, Vec2::new(c.c0.x.max(c.c1.x), c.c0.y.max(c.c1.y)) + pad);
+        let here: Vec<super::perceive::geometry::Seg> = near(&line_cells, lo, hi).into_iter().filter_map(|i| lines.get(i).cloned()).collect();
+        // Shut at both ends by a line across it (a unit's outline), with no hatching in it (a
+        // wall's poché: diagonal lines), and glazing or sashes along it.
+        let along = |sg: &super::perceive::geometry::Seg| (u.dot(sg.a - c.c0), u.dot(sg.b - c.c0), n.dot(sg.a - c.c0), n.dot(sg.b - c.c0));
+        let shut = |at: f64| {
+            here.iter().any(|sg| {
+                let (p0, p1, o0, o1) = along(sg);
+                (p0 - at).abs() <= reach && (p1 - at).abs() <= reach && (o0 - o1).abs() >= 0.75 * t
+            })
+        };
+        let hatched = here
+            .iter()
+            .filter(|sg| {
+                let (p0, p1, o0, o1) = along(sg);
+                let (dp, dn) = ((p1 - p0).abs(), (o1 - o0).abs());
+                let (pm, om) = ((p0 + p1) / 2.0, (o0 + o1) / 2.0);
+                let inside = pm > 0.0 && pm < len && om.abs() < t / 2.0;
+                inside && dp > 0.25 * dn && dn > 0.25 * dp && dp.hypot(dn) >= 0.25 * t
+            })
+            .count()
+            > 1;
+        if !shut(0.0) || !shut(len) || hatched || glazing(&here, c.c0, c.c1, t, k).is_none() {
+            continue;
+        }
+        // One unit read twice (its outline and a frame line inside it): the deeper reading.
+        let mid = c.c0.mid(c.c1);
+        match units.iter().position(|(a, b, _)| a.mid(*b).dist(mid) <= t && (a.dist(*b) - len).abs() <= tol) {
+            Some(i) => {
+                if let Some(x) = units.get_mut(i).filter(|x| x.2 < t) {
+                    *x = (c.c0, c.c1, t);
+                }
+            }
+            None if units.len() < MAX_UNITS => units.push((c.c0, c.c1, t)),
+            None => {}
+        }
+    }
+    // The unit's readings: every pair in line lying within a unit's outline.
+    for (i, c) in cands.iter().enumerate() {
+        let Some(x) = out.get_mut(i) else { continue };
+        *x = units.iter().any(|(a, b, t)| {
+            let len = a.dist(*b);
+            if !(len.is_finite() && len > 1e-9) {
+                return false;
+            }
+            let u = (*b - *a) * (1.0 / len);
+            let cl = c.c0.dist(c.c1);
+            cl.is_finite()
+                && cl > 1e-9
+                && u.cross((c.c1 - c.c0) * (1.0 / cl)).abs() <= 0.02
+                && [c.c0, c.c1].iter().all(|p| {
+                    let s = u.dot(*p - *a);
+                    s >= -reach && s <= len + reach && u.perp().dot(*p - *a).abs() <= t / 2.0 + 0.5 * k
+                })
+        });
+    }
+    (out, units)
+}
+
+/// The depth two walls in line share (Q6911): each given by its centreline's offset from a line
+/// and its thickness; the shared depth's thickness and its middle's offset. `None` when they
+/// share less than a quarter inch's depth (`k`-free: drawing units).
+fn common_depth((off0, t0): (f64, f64), (off1, t1): (f64, f64)) -> Option<(f64, f64)> {
+    let lo = (off0 - t0 / 2.0).max(off1 - t1 / 2.0);
+    let hi = (off0 + t0 / 2.0).min(off1 + t1 / 2.0);
+    (hi.is_finite() && lo.is_finite() && hi > lo).then(|| (hi - lo, (lo + hi) / 2.0))
+}
+
 /// Which of the pairs `cands` (faces in `faces`) are a window drawn across a gap in a wall, not a
 /// wall bridging it (Q6424). A window's gap: a pair of `cands` lies between the ends of two of the
 /// walls `hosts` in line (an opening's width apart: `range`, sheet units), its faces wholly
@@ -7631,7 +8030,12 @@ fn frames_in_gaps(
         let pad = Vec2::new(t + reach, t + reach);
         let (lo, hi) = (Vec2::new(a.x.min(b.x), a.y.min(b.y)) - pad, Vec2::new(a.x.max(b.x), a.y.max(b.y)) + pad);
         let here: Vec<super::perceive::geometry::Seg> = near(&line_cells, lo, hi).into_iter().filter_map(|i| lines.get(i).cloned()).collect();
-        if glazing(&here, a, b, t, k).is_some_and(|mullions| gap <= max_gap || mullions > 0) {
+        // Between the faces of both walls (Q6911): two walls either side not on one centreline
+        // (a lining or a thicker reading on one side) share only part of their depth, and a face
+        // of either inside the other's depth is a wall's face, no glazing.
+        let Some((gt, goff)) = common_depth((off0, t0), (off1, t1)) else { continue };
+        let (ga, gb) = (c.c0 + u * g0 + n * goff, c.c0 + u * g1 + n * goff);
+        if glazing(&here, ga, gb, gt, k).is_some_and(|mullions| gap <= max_gap || mullions > 0) {
             if let Some(x) = pieces.get_mut(ci) {
                 *x = true;
             }
@@ -9800,6 +10204,127 @@ mod tests {
         let glass = vec![("A-GLAZ", line_ft((8.0, 9.75), (9.5, 9.75)))];
         let (pl, notes) = plan_room_with(&[], &[(8.0, 9.5)], glass, &|_| {}, None);
         assert_eq!(windows_of(&pl), [(18.0, Some("glazing"))], "{notes:?}");
+    }
+
+    /// Q6911: a window drawn in plan as its unit (a service window's frame with its sashes, a 4'
+    /// box deeper than the wall, standing proud of both its faces) is the window, not a 4' wall:
+    /// before, the box was read as a wall piece and the scheduled window was never built.
+    fn unit_box(x0: f64, x1: f64) -> Vec<(&'static str, EntityKind)> {
+        vec![
+            ("A-WALL", line_ft((x0, -0.1), (x1, -0.1))),
+            ("A-WALL", line_ft((x1, -0.1), (x1, 0.6))),
+            ("A-WALL", line_ft((x1, 0.6), (x0, 0.6))),
+            ("A-WALL", line_ft((x0, 0.6), (x0, -0.1))),
+            ("A-GLAZ", line_ft((x0 + 0.1, 0.2), (x1 - 0.1, 0.2))),
+            ("A-GLAZ", line_ft((x0 + 0.1, 0.3), (x1 - 0.1, 0.3))),
+        ]
+    }
+
+    fn unit_spec() -> cadaddy_walk3d::BuildingSpec {
+        let mut sp = cadaddy_walk3d::BuildingSpec::default();
+        let row = |mark: &str, w: f64| cadaddy_walk3d::ScheduleRow {
+            kind: cadaddy_walk3d::FamilyKind::Window,
+            mark: mark.into(),
+            width_in: Some(w),
+            height_in: Some(44.0),
+            sill_ft: Some(2.75),
+            head_ft: None,
+            kind_type: None,
+            frame: None,
+            fire_rating: None,
+            hardware: None,
+        };
+        sp.schedule.rows = vec![row("SW-1", 48.0), row("SW-2", 48.0), row("FX-9", 96.0)];
+        sp
+    }
+
+    #[test]
+    fn a_window_unit_drawn_proud_of_its_wall_is_the_window() {
+        // The wall on one side stops 6" short of the unit (a post between): no frame across a gap.
+        let (pl, notes) = plan_room_with(&[(4.5, 9.0)], &[], unit_box(5.0, 9.0), &|_| {}, Some(unit_spec()));
+        assert_eq!(windows_of(&pl), [(48.0, Some("glazing_type"))], "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("1 window units drawn in plan")), "{notes:?}");
+        // No wall where the unit is drawn.
+        assert!(!pl.walls.iter().any(|w| w.a.y.max(w.b.y) < 6.0 && (61.0..107.0).contains(&w.a.mid(w.b).x)), "{:?}", wall_lines(&pl));
+        // The schedule's types short of it: the 4' types share the one window, the 8' one has none.
+        let short = window_types_short(Some(&unit_spec()), &[(0, pl)]);
+        assert_eq!(short, [("SW-2".to_string(), 0, 1), ("FX-9".to_string(), 0, 1)]);
+        // With no scheduled type of its width, or hatched (a wall's poché, not sashes), the box is
+        // a wall as before.
+        let mut sp = unit_spec();
+        sp.schedule.rows.retain(|r| r.mark == "FX-9");
+        let (pl, notes) = plan_room_with(&[(4.5, 9.0)], &[], unit_box(5.0, 9.0), &|_| {}, Some(sp));
+        assert!(windows_of(&pl).is_empty(), "{notes:?}");
+        let mut hatched = unit_box(5.0, 9.0);
+        hatched.extend((0..6).map(|i| ("A-WALL", line_ft((5.2 + 0.6 * f64::from(i), -0.05), (5.6 + 0.6 * f64::from(i), 0.55)))));
+        let (pl, notes) = plan_room_with(&[(4.5, 9.0)], &[], hatched, &|_| {}, Some(unit_spec()));
+        assert!(windows_of(&pl).is_empty(), "{notes:?}");
+        // A box flush with the wall's outside face is the wall's opening drawn shut, not a unit
+        // standing proud of it (a guest room's window opening outline): no unit read.
+        let mut flush = unit_box(5.0, 9.0);
+        flush.retain(|(_, e)| !matches!(e, EntityKind::Line(l) if (l.a.y + 1.2).abs() < 1e-6 || (l.b.y + 1.2).abs() < 1e-6));
+        flush.extend([
+            ("A-WALL", line_ft((5.0, 0.0), (9.0, 0.0))),
+            ("A-WALL", line_ft((5.0, 0.0), (5.0, 0.6))),
+            ("A-WALL", line_ft((9.0, 0.0), (9.0, 0.6))),
+            // A liner line inside the wall: a thinner reading of it the box does stand proud of.
+            ("A-WALL", line_ft((0.5, 0.1), (4.5, 0.1))),
+            ("A-WALL", line_ft((9.0, 0.1), (19.5, 0.1))),
+        ]);
+        let (_, notes) = plan_room_with(&[(4.5, 9.0)], &[], flush, &|_| {}, Some(unit_spec()));
+        assert!(!notes.iter().any(|n| n.contains("window units drawn in plan")), "{notes:?}");
+    }
+
+    /// Q6911: a window unit at a corner with the short wall beyond it not read (no gap round it):
+    /// its wall is built in line with the wall it stands proud of, on to the crossing wall, and
+    /// the unit's window cut in it where drawn.
+    #[test]
+    fn a_window_unit_with_no_gap_round_it_gets_its_wall_and_window() {
+        let (pl, notes) = plan_room_with(&[(15.5, 19.5)], &[], unit_box(15.5, 19.5), &|_| {}, Some(unit_spec()));
+        assert_eq!(windows_of(&pl), [(48.0, Some("glazing_type"))], "{notes:?}");
+        let w = pl.leaves.iter().find(|l| l.window).map(|l| (l.a.x.min(l.b.x).round(), l.a.x.max(l.b.x).round()));
+        assert_eq!(w, Some((186.0, 234.0)), "{notes:?}");
+        assert!(
+            pl.walls.iter().any(|w| w.basis == Some(UNIT_WALL_WHY) && w.a.x.max(w.b.x) >= 234.0 && w.cuts.len() == 1),
+            "{:?} {notes:?}",
+            wall_lines(&pl)
+        );
+    }
+
+    /// Q6911: a wall stretch between two walls in line that don't share one centreline (a
+    /// thicker reading on one side) is wall: the faces of the stretch inside the thicker wall's
+    /// depth are no glazing. Before, the faces were measured against the two walls' averaged
+    /// centreline, a face read as glazing and the stretch built as an 8' window.
+    #[test]
+    fn a_wall_between_offset_walls_is_no_window() {
+        let lines = vec![
+            ("A-WALL", line_ft((4.0, 0.0), (12.0, 0.0))),
+            ("A-WALL", line_ft((4.0, 0.5), (12.0, 0.5))),
+            ("A-WALL", line_ft((12.0, -0.25), (16.0, -0.25))),
+            ("A-WALL", line_ft((12.0, 0.5), (16.0, 0.5))),
+            ("A-WALL", line_ft((12.0, -0.25), (12.0, 0.0))),
+            ("A-WALL", line_ft((16.0, -0.25), (16.0, 0.5))),
+        ];
+        let (pl, notes) = plan_room_with(&[(4.0, 16.0)], &[], lines, &|_| {}, Some(unit_spec()));
+        assert!(windows_of(&pl).is_empty(), "{notes:?} {:?}", wall_lines(&pl));
+        assert_eq!(common_depth((0.0, 6.0), (-1.5, 9.0)), Some((6.0, 0.0)));
+        assert_eq!(common_depth((0.0, 6.0), (10.0, 6.0)), None);
+    }
+
+    /// Q6911: windows typed by their width alone spread over the types scheduled at that width,
+    /// each built once before any repeats (two service windows and a fixed one, all 4' wide).
+    #[test]
+    fn windows_typed_by_width_spread_over_the_types_of_that_width() {
+        let types = vec![("FX-9".to_string(), 96.0), ("1".to_string(), 48.0), ("2".to_string(), 48.0), ("5".to_string(), 48.5)];
+        let mut built: Vec<String> = Vec::new();
+        for _ in 0..4 {
+            let n = |m: &str| built.iter().filter(|b| *b == m).count();
+            let m = type_of_width_spread(&types, 48.0, 1.0, &n);
+            built.extend(m);
+        }
+        assert_eq!(built, ["1", "2", "5", "1"]);
+        assert_eq!(type_of_width_spread(&types, 95.0, 1.0, &|_| 0).as_deref(), Some("FX-9"));
+        assert_eq!(type_of_width_spread(&types, 70.0, 1.0, &|_| 0), None);
     }
 
     /// Q6711: a storefront type with no sill stands on the floor and is its height tall (its head
