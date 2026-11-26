@@ -2039,7 +2039,7 @@ fn census_lone_marks<'b>(
 ) {
     use cadaddy_mepfix::sheet_facts::TextItem;
     let SheetCensus { sheet, kind, legend, .. } = *sx;
-    let Census { job, d, texts, objects, sheet_numbers, k_in, bubbles, luminaire_mark, luminaire_of, electrical, off_views, .. } = *cx;
+    let Census { texts, objects, sheet_numbers, luminaire_mark, electrical, off_views, .. } = *cx;
     // A luminaire the import made no symbol of: its type mark (one the lighting submittals
     // list) printed alone with a circuit label just under it (`H` over `G-1,a`), no device
     // read beside it: a luminaire there on that circuit. The mark as the schedule prints it:
@@ -2091,174 +2091,7 @@ fn census_lone_marks<'b>(
             })
         };
         for t in sheet_texts.iter().filter(|t| luminaire(&t.value) && !legend.covers(t.at) && !off_views(&sheet, t.at)) {
-            let reach = LONE_MARK_REACH_H * t.height;
-            // A read symbol's own tag: its device is made already, on the symbol, wherever the
-            // tag's leader took it (Q6718).
-            if taken_labels.iter().any(|p| p.dist(t.at) <= TAKEN_BARE_EPS_H * t.height) {
-                continue;
-            }
-            if job.level_at([t.at.x, t.at.y]).is_some_and(|r| !super::printmep::building_level(&r.level)) {
-                continue;
-            }
-            // Its circuit: a label under it, within reach, lettered as it is (a mark of another
-            // size is no fixture's: a glyph misread from linework, a title), and no read
-            // symbol's own tag.
-            let label = sheet_texts
-                .iter()
-                .filter(|o| {
-                    circuit_text(&o.value, &sheet_numbers)
-                        && o.at.y < t.at.y
-                        && o.at.dist(t.at) <= reach
-                        && t.height <= LONE_MARK_SIZE * o.height
-                        && o.height <= LONE_MARK_SIZE * t.height
-                        && !taken_labels.iter().any(|p| p.dist(o.at) <= TAKEN_LABEL_EPS * o.height)
-                })
-                .min_by(|a, b| a.at.dist(t.at).total_cmp(&b.at.dist(t.at)));
-            let Some(label) = label else {
-                // No circuit label under it (Q6639): the scheduled type mark alone, printed by
-                // the fixture's outline (inside it or just beside it) or on a leader to it,
-                // the circuit shown by the home run instead. Not a read symbol's own tag, not
-                // a grid or callout bubble's letter, and with no outline or leader it is
-                // lettering (the schedule's copy, a note): left out.
-                let h = t.height;
-                if !(h.is_finite() && h > 0.0) || taken_labels.iter().any(|p| p.dist(t.at) <= TAKEN_BARE_EPS_H * h) {
-                    continue;
-                }
-                if bubbles.iter().any(|(mid, r, _, _)| cadaddy_geom::Vec2::new(mid[0], mid[1]).dist(t.at) <= 1.3 * r) {
-                    continue;
-                }
-                let grid = bubbles_here
-                    .get_or_insert_with(|| super::grids::grid_bubbles(d, objects.get(g).map_or(&[][..], Vec::as_slice), k_in, true))
-                    .iter()
-                    .any(|(o, r, l)| l.eq_ignore_ascii_case(t.value.trim()) && o.dist(t.at) <= 1.3 * r);
-                if grid {
-                    continue;
-                }
-                // Its outline: a closed one, else a strip drawn as loose lines closed at its ends.
-                let closed = bare_mark_outline(t, sheet_texts, outlines());
-                let strip = if closed.is_none() { bare_mark_shape(t, sheet_texts, &strip_outlines(t, pieces())) } else { None };
-                let outline = closed.or_else(|| strip.map(|o| o.lo.mid(o.hi)));
-                // With no outline and no leader the mark still tags a scheduled fixture: kept
-                // aside, placed at the mark (unsure) only if its type ends up on no plan
-                // otherwise (Q6906).
-                let (at, how, sure) = match super::labelspot::locate(t, &[], Some(leaders_of(h)), &outline.into_iter().collect::<Vec<_>>(), f64::MAX)
-                {
-                    (p, super::labelspot::Spot::Leader) => (p, "at the end of the leader from it", true),
-                    (p, super::labelspot::Spot::Symbol) => (p, "at the fixture outline it is printed by", true),
-                    _ => (t.at, AT_MARK_SPOT, false),
-                };
-                // (A fixture read anywhere along a strip is that strip: its middle is far from
-                // where the other reading put it.)
-                let read = |dv: &super::readers::ReadDevice| {
-                    let fixture = dv.kind.is_empty() || dv.kind.contains("luminaire");
-                    let p = cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]);
-                    let on_strip = strip.is_some_and(|o| {
-                        let m = STRIP_TAKEN_H * h;
-                        p.x >= o.lo.x - m && p.x <= o.hi.x + m && p.y >= o.lo.y - m && p.y <= o.hi.y + m
-                    });
-                    fixture && (p.dist(at) <= LONE_SYMBOL_H * h || on_strip)
-                };
-                if c.placed.iter().filter(|dv| dv.sheet == *sheet).any(read)
-                    || lone.iter().any(read)
-                    || unlocated.iter().filter(|dv| dv.sheet == *sheet).any(read)
-                {
-                    continue;
-                }
-                let tag = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
-                let (lum, source) = luminaire_of(&tag);
-                // A switch leg lettered under the mark (`(a)` under `(DX-2)`): its leg.
-                let leg = sheet_texts
-                    .iter()
-                    .filter(|o| o.at.y < t.at.y && o.at.dist(t.at) <= MARK_OVER_LABEL_H * h && o.height <= LONE_MARK_SIZE * h)
-                    .filter_map(|o| leg_letter(&o.value))
-                    .next()
-                    .unwrap_or_default();
-                let dv = super::readers::ReadDevice {
-                    tag: tag.clone(),
-                    at: [at.x, at.y],
-                    sheet: sheet.clone(),
-                    level: job.level_at([t.at.x, t.at.y]).map_or_else(String::new, |r| r.level.clone()),
-                    kind: lum,
-                    kind_source: source,
-                    leg,
-                    label_at: Some([t.at.x, t.at.y]),
-                    spot: format!("{how}: its type mark {} on {sheet} (no circuit label under it)", t.value.trim()),
-                    notes: if sure { Vec::new() } else { vec![("confidence".to_string(), "unsure".to_string())] },
-                    ..super::readers::ReadDevice::default()
-                };
-                if sure {
-                    lone.push(dv);
-                    c.bare_marks += 1;
-                } else if unlocated.len() < MAX_LONE_MARKS {
-                    unlocated.push(dv);
-                }
-                continue;
-            };
-            // Read already: a luminaire of this sheet by the mark (its symbol, beside or under
-            // it), or a device of no other kind where the symbol would be drawn (between the
-            // mark and its circuit label). A receptacle beside the mark, or one whose symbol
-            // the import put there, is another device.
-            let spot = cadaddy_geom::Vec2::new((t.at.x + label.at.x) / 2.0, (t.at.y + label.at.y) / 2.0);
-            let read = |dv: &super::readers::ReadDevice| {
-                let p = cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]);
-                let fixture = dv.kind.is_empty() || dv.kind.contains("luminaire");
-                (dv.kind.contains("luminaire") && p.dist(t.at) <= reach) || (fixture && p.dist(spot) <= LONE_SYMBOL_H * t.height)
-            };
-            if c.placed.iter().filter(|dv| dv.sheet == *sheet).any(read) || lone.iter().any(read) {
-                continue;
-            }
-            let tag = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
-            // The whole label: its circuit numbers and the switch leg printed after them.
-            let circuit = label_circuit(&label.value);
-            let (lum, source) = luminaire_of(&tag);
-            // A junction box lettered by the mark and its label (`J` in its circle, no symbol
-            // made of it): the luminaire's connection there, the luminaire built into
-            // casework or millwork (Q6354).
-            let jbox = sheet_texts
-                .iter()
-                .filter(|x| junction_lettering(&x.value) && x.at.dist(spot) <= reach && !legend.covers(x.at))
-                .min_by(|a, b| a.at.dist(spot).total_cmp(&b.at.dist(spot)));
-            let connection = jbox.map(|x| junction_connection(&sheet, x.value.trim(), &tag, &circuit)).unwrap_or_default();
-            // Where the symbol is drawn: the box, when lettered; else where a leader from the
-            // mark or its label ends (Q6337); else between them, where a symbol so lettered is
-            // drawn.
-            let (at, spot) = match jbox {
-                Some(x) => (
-                    x.at,
-                    format!(
-                        "at the junction box {} lettered by its mark {} and its circuit label {} on {sheet}",
-                        x.value.trim(),
-                        t.value.trim(),
-                        label.value.trim()
-                    ),
-                ),
-                None => match super::labelspot::locate(label, &[t], Some(leaders_of(label.height)), &[], 0.0) {
-                    (p, super::labelspot::Spot::Leader) => {
-                        (p, super::labelspot::Spot::Leader.basis(&format!("{} {}", t.value.trim(), label.value.trim()), &sheet))
-                    }
-                    _ => (
-                        spot,
-                        format!(
-                            "between its mark {} and its circuit label {} on {sheet}, where a symbol so lettered is drawn (no leader from them)",
-                            t.value.trim(),
-                            label.value.trim()
-                        ),
-                    ),
-                },
-            };
-            lone.push(super::readers::ReadDevice {
-                tag: tag.clone(),
-                at: [at.x, at.y],
-                sheet: sheet.clone(),
-                level: job.level_at([t.at.x, t.at.y]).map_or_else(String::new, |r| r.level.clone()),
-                circuit,
-                kind: lum,
-                kind_source: source,
-                connection,
-                label_at: Some([label.at.x, label.at.y]),
-                spot,
-                ..super::readers::ReadDevice::default()
-            });
+            census_lone_luminaire(cx, sx, c, g, t, sheet_texts, &taken_labels, &mut lone, bubbles_here, unlocated, leaders_of, &outlines, &pieces);
         }
         for dv in lone.into_iter().take(MAX_LONE_MARKS) {
             *c.by_type.entry(dv.tag.clone()).or_default() += 1;
@@ -2266,6 +2099,194 @@ fn census_lone_marks<'b>(
             c.placed.push(dv);
         }
     }
+}
+
+/// One luminaire type mark printed alone: the luminaire there with its circuit, unless a read
+/// symbol, a gridline, a note or a device already has it (a step of [`census_lone_marks`]).
+fn census_lone_luminaire<'b, 'l>(
+    cx: &Census<'_>,
+    sx: &SheetCensus<'_>,
+    c: &mut DeviceCensus,
+    g: usize,
+    t: &cadaddy_mepfix::sheet_facts::TextItem,
+    sheet_texts: &[cadaddy_mepfix::sheet_facts::TextItem],
+    taken_labels: &[cadaddy_geom::Vec2],
+    lone: &mut Vec<super::readers::ReadDevice>,
+    bubbles_here: &mut Option<Vec<(cadaddy_geom::Vec2, f64, String)>>,
+    unlocated: &mut Vec<super::readers::ReadDevice>,
+    leaders_of: &dyn Fn(f64) -> &'b super::labelspot::Leaders,
+    outlines: &dyn Fn() -> &'l Vec<FixtureOutline>,
+    pieces: &dyn Fn() -> &'l Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2)>,
+) {
+    let SheetCensus { sheet, legend, .. } = *sx;
+    let Census { job, d, objects, sheet_numbers, k_in, bubbles, luminaire_of, .. } = *cx;
+    let reach = LONE_MARK_REACH_H * t.height;
+    // A read symbol's own tag: its device is made already, on the symbol, wherever the
+    // tag's leader took it (Q6718).
+    if taken_labels.iter().any(|p| p.dist(t.at) <= TAKEN_BARE_EPS_H * t.height) {
+        return;
+    }
+    if job.level_at([t.at.x, t.at.y]).is_some_and(|r| !super::printmep::building_level(&r.level)) {
+        return;
+    }
+    // Its circuit: a label under it, within reach, lettered as it is (a mark of another
+    // size is no fixture's: a glyph misread from linework, a title), and no read
+    // symbol's own tag.
+    let label = sheet_texts
+        .iter()
+        .filter(|o| {
+            circuit_text(&o.value, &sheet_numbers)
+                && o.at.y < t.at.y
+                && o.at.dist(t.at) <= reach
+                && t.height <= LONE_MARK_SIZE * o.height
+                && o.height <= LONE_MARK_SIZE * t.height
+                && !taken_labels.iter().any(|p| p.dist(o.at) <= TAKEN_LABEL_EPS * o.height)
+        })
+        .min_by(|a, b| a.at.dist(t.at).total_cmp(&b.at.dist(t.at)));
+    let Some(label) = label else {
+        // No circuit label under it (Q6639): the scheduled type mark alone, printed by
+        // the fixture's outline (inside it or just beside it) or on a leader to it,
+        // the circuit shown by the home run instead. Not a read symbol's own tag, not
+        // a grid or callout bubble's letter, and with no outline or leader it is
+        // lettering (the schedule's copy, a note): left out.
+        let h = t.height;
+        if !(h.is_finite() && h > 0.0) || taken_labels.iter().any(|p| p.dist(t.at) <= TAKEN_BARE_EPS_H * h) {
+            return;
+        }
+        if bubbles.iter().any(|(mid, r, _, _)| cadaddy_geom::Vec2::new(mid[0], mid[1]).dist(t.at) <= 1.3 * r) {
+            return;
+        }
+        let grid = bubbles_here
+            .get_or_insert_with(|| super::grids::grid_bubbles(d, objects.get(g).map_or(&[][..], Vec::as_slice), k_in, true))
+            .iter()
+            .any(|(o, r, l)| l.eq_ignore_ascii_case(t.value.trim()) && o.dist(t.at) <= 1.3 * r);
+        if grid {
+            return;
+        }
+        // Its outline: a closed one, else a strip drawn as loose lines closed at its ends.
+        let closed = bare_mark_outline(t, sheet_texts, outlines());
+        let strip = if closed.is_none() { bare_mark_shape(t, sheet_texts, &strip_outlines(t, pieces())) } else { None };
+        let outline = closed.or_else(|| strip.map(|o| o.lo.mid(o.hi)));
+        // With no outline and no leader the mark still tags a scheduled fixture: kept
+        // aside, placed at the mark (unsure) only if its type ends up on no plan
+        // otherwise (Q6906).
+        let (at, how, sure) = match super::labelspot::locate(t, &[], Some(leaders_of(h)), &outline.into_iter().collect::<Vec<_>>(), f64::MAX) {
+            (p, super::labelspot::Spot::Leader) => (p, "at the end of the leader from it", true),
+            (p, super::labelspot::Spot::Symbol) => (p, "at the fixture outline it is printed by", true),
+            _ => (t.at, AT_MARK_SPOT, false),
+        };
+        // (A fixture read anywhere along a strip is that strip: its middle is far from
+        // where the other reading put it.)
+        let read = |dv: &super::readers::ReadDevice| {
+            let fixture = dv.kind.is_empty() || dv.kind.contains("luminaire");
+            let p = cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]);
+            let on_strip = strip.is_some_and(|o| {
+                let m = STRIP_TAKEN_H * h;
+                p.x >= o.lo.x - m && p.x <= o.hi.x + m && p.y >= o.lo.y - m && p.y <= o.hi.y + m
+            });
+            fixture && (p.dist(at) <= LONE_SYMBOL_H * h || on_strip)
+        };
+        if c.placed.iter().filter(|dv| dv.sheet == *sheet).any(read)
+            || lone.iter().any(read)
+            || unlocated.iter().filter(|dv| dv.sheet == *sheet).any(read)
+        {
+            return;
+        }
+        let tag = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
+        let (lum, source) = luminaire_of(&tag);
+        // A switch leg lettered under the mark (`(a)` under `(DX-2)`): its leg.
+        let leg = sheet_texts
+            .iter()
+            .filter(|o| o.at.y < t.at.y && o.at.dist(t.at) <= MARK_OVER_LABEL_H * h && o.height <= LONE_MARK_SIZE * h)
+            .filter_map(|o| leg_letter(&o.value))
+            .next()
+            .unwrap_or_default();
+        let dv = super::readers::ReadDevice {
+            tag: tag.clone(),
+            at: [at.x, at.y],
+            sheet: sheet.clone(),
+            level: job.level_at([t.at.x, t.at.y]).map_or_else(String::new, |r| r.level.clone()),
+            kind: lum,
+            kind_source: source,
+            leg,
+            label_at: Some([t.at.x, t.at.y]),
+            spot: format!("{how}: its type mark {} on {sheet} (no circuit label under it)", t.value.trim()),
+            notes: if sure { Vec::new() } else { vec![("confidence".to_string(), "unsure".to_string())] },
+            ..super::readers::ReadDevice::default()
+        };
+        if sure {
+            lone.push(dv);
+            c.bare_marks += 1;
+        } else if unlocated.len() < MAX_LONE_MARKS {
+            unlocated.push(dv);
+        }
+        return;
+    };
+    // Read already: a luminaire of this sheet by the mark (its symbol, beside or under
+    // it), or a device of no other kind where the symbol would be drawn (between the
+    // mark and its circuit label). A receptacle beside the mark, or one whose symbol
+    // the import put there, is another device.
+    let spot = cadaddy_geom::Vec2::new((t.at.x + label.at.x) / 2.0, (t.at.y + label.at.y) / 2.0);
+    let read = |dv: &super::readers::ReadDevice| {
+        let p = cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]);
+        let fixture = dv.kind.is_empty() || dv.kind.contains("luminaire");
+        (dv.kind.contains("luminaire") && p.dist(t.at) <= reach) || (fixture && p.dist(spot) <= LONE_SYMBOL_H * t.height)
+    };
+    if c.placed.iter().filter(|dv| dv.sheet == *sheet).any(read) || lone.iter().any(read) {
+        return;
+    }
+    let tag = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
+    // The whole label: its circuit numbers and the switch leg printed after them.
+    let circuit = label_circuit(&label.value);
+    let (lum, source) = luminaire_of(&tag);
+    // A junction box lettered by the mark and its label (`J` in its circle, no symbol
+    // made of it): the luminaire's connection there, the luminaire built into
+    // casework or millwork (Q6354).
+    let jbox = sheet_texts
+        .iter()
+        .filter(|x| junction_lettering(&x.value) && x.at.dist(spot) <= reach && !legend.covers(x.at))
+        .min_by(|a, b| a.at.dist(spot).total_cmp(&b.at.dist(spot)));
+    let connection = jbox.map(|x| junction_connection(&sheet, x.value.trim(), &tag, &circuit)).unwrap_or_default();
+    // Where the symbol is drawn: the box, when lettered; else where a leader from the
+    // mark or its label ends (Q6337); else between them, where a symbol so lettered is
+    // drawn.
+    let (at, spot) = match jbox {
+        Some(x) => (
+            x.at,
+            format!(
+                "at the junction box {} lettered by its mark {} and its circuit label {} on {sheet}",
+                x.value.trim(),
+                t.value.trim(),
+                label.value.trim()
+            ),
+        ),
+        None => match super::labelspot::locate(label, &[t], Some(leaders_of(label.height)), &[], 0.0) {
+            (p, super::labelspot::Spot::Leader) => {
+                (p, super::labelspot::Spot::Leader.basis(&format!("{} {}", t.value.trim(), label.value.trim()), &sheet))
+            }
+            _ => (
+                spot,
+                format!(
+                    "between its mark {} and its circuit label {} on {sheet}, where a symbol so lettered is drawn (no leader from them)",
+                    t.value.trim(),
+                    label.value.trim()
+                ),
+            ),
+        },
+    };
+    lone.push(super::readers::ReadDevice {
+        tag: tag.clone(),
+        at: [at.x, at.y],
+        sheet: sheet.clone(),
+        level: job.level_at([t.at.x, t.at.y]).map_or_else(String::new, |r| r.level.clone()),
+        circuit,
+        kind: lum,
+        kind_source: source,
+        connection,
+        label_at: Some([label.at.x, label.at.y]),
+        spot,
+        ..super::readers::ReadDevice::default()
+    });
 }
 
 /// A symbol's own lettering inside its drawing with a luminaire schedule's mark by it: the
