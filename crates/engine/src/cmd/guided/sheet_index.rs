@@ -735,6 +735,141 @@ pub(super) fn run_levels(s: &mut Session, job: &mut GuidedJob) -> Result<Value> 
     }
 
     // Process each detected level.
+    levels_questions(&effective_levels, job)?;
+
+    // Level conflicts.
+    levels_conflicts_and_heights(&levels_result, job, &effective_levels, effective_count)?;
+
+    job.audit(
+        "stage_run",
+        "pipeline",
+        None,
+        Some(StageName::Levels),
+        Some(json!({"levels_detected": level_count, "levels_from_titles": title_level_count, "effective": effective_count})),
+    );
+    let mut out = levels_result;
+    if (level_count == 0 || from_index)
+        && effective_count > 0
+        && let Some(o) = out.as_object_mut()
+    {
+        // The levels the job goes on with: the sheet index's (the plan titles').
+        o.insert("levels_read".into(), json!(level_count));
+        o.insert("levels".into(), json!(effective_levels));
+    }
+    Ok(out)
+}
+
+/// The levels' conflicts between sheets, the levels' elevations read off the sections and the floor-to-floor heights asked (a step of [`run_levels`]).
+fn levels_conflicts_and_heights(levels_result: &Value, job: &mut GuidedJob, effective_levels: &[Value], effective_count: usize) -> Result<()> {
+    if let Some(conflicts) = levels_result.get("conflicts").and_then(Value::as_array)
+        && conflicts.len() > 1
+    {
+        let qid = job.next_qid(StageName::Levels);
+        let q = Question {
+            id: qid,
+            stage: StageName::Levels,
+            question: format!("{} level conflicts found — review them?", conflicts.len()),
+            why: "Multiple levels have conflicting elevations across sheets".into(),
+            choices: vec!["Review each".into(), "Accept detected values".into()],
+            evidence: Some(QuestionEvidence {
+                crop_png_path: None,
+                sheet: None,
+                at: None,
+                values: Some(json!({"conflicts": conflicts})),
+                handles: Vec::new(),
+                tiled_crops: None,
+                leftovers: Vec::new(),
+            }),
+            default: Some("Accept detected values".into()),
+            answer_schema: None,
+            answer: None,
+            answered_by: None,
+            answered_at: None,
+            kind: QuestionKind::Doubt,
+        };
+        if let Some(st) = job.stage_mut(StageName::Levels) {
+            st.questions.push(q);
+        }
+    }
+
+    // MUST 3: Multiple plans on one sheet → split into levels and ask to confirm.
+    {
+        let mut by_sheet: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for level in effective_levels {
+            if let Some(sheet) = level.get("sheet").and_then(Value::as_str) {
+                let name = level.get("name").and_then(Value::as_str).unwrap_or("?");
+                by_sheet.entry(sheet.to_string()).or_default().push(name.to_string());
+            }
+        }
+        for (sheet, names) in &by_sheet {
+            if names.len() > 1 {
+                let qid = job.next_qid(StageName::Levels);
+                let q = Question {
+                    id: qid,
+                    stage: StageName::Levels,
+                    question: format!("Sheet {sheet} contains {} plans ({}) — confirm these are separate levels?", names.len(), names.join(", "),),
+                    why: "Multiple plan areas detected on one sheet; each needs its own level".into(),
+                    choices: vec!["Yes, assign as shown".into(), "No, different assignment".into()],
+                    evidence: Some(QuestionEvidence {
+                        crop_png_path: None,
+                        sheet: Some(sheet.clone()),
+                        at: None,
+                        values: Some(json!({"plans": names})),
+                        handles: Vec::new(),
+                        tiled_crops: None,
+                        leftovers: Vec::new(),
+                    }),
+                    default: Some("Yes, assign as shown".into()),
+                    answer_schema: None,
+                    answer: None,
+                    answered_by: None,
+                    answered_at: None,
+                    kind: QuestionKind::Doubt,
+                };
+                if let Some(st) = job.stage_mut(StageName::Levels) {
+                    st.questions.push(q);
+                }
+            }
+        }
+    }
+
+    // MUST 3: Ask floor-to-floor height if no level notes provide elevations.
+    let has_elevations = effective_levels.iter().any(|l| l.get("elevation_ft").and_then(Value::as_f64).is_some());
+    if effective_count > 0 && !has_elevations {
+        let qid = job.next_qid(StageName::Levels);
+        let level_names: Vec<&str> = effective_levels.iter().filter_map(|l| l.get("name").and_then(Value::as_str)).collect();
+        let q = Question {
+            id: qid,
+            stage: StageName::Levels,
+            question: format!("No level notes with elevations found. What is the floor-to-floor height for levels {}?", level_names.join(", "),),
+            why: "Elevations are needed for 3D model placement; no level notes found on sheets".into(),
+            choices: vec!["10'-0\" (typical commercial)".into(), "12'-0\"".into(), "9'-0\" (typical residential)".into()],
+            evidence: Some(QuestionEvidence {
+                crop_png_path: None,
+                sheet: None,
+                at: None,
+                values: Some(json!({"levels": level_names, "has_elevations": false})),
+                handles: Vec::new(),
+                tiled_crops: None,
+                leftovers: Vec::new(),
+            }),
+            default: Some("10'-0\" (typical commercial)".into()),
+            answer_schema: Some(json!({"type": "string"})),
+            answer: None,
+            answered_by: None,
+            answered_at: None,
+            kind: QuestionKind::Doubt,
+        };
+        job.add_question_to_worklist(&q);
+        if let Some(st) = job.stage_mut(StageName::Levels) {
+            st.questions.push(q);
+        }
+    }
+    Ok(())
+}
+
+/// A question for each level read whose elevation or name is unsure (by the sheets that print it), with its crop (a step of [`run_levels`]).
+fn levels_questions(effective_levels: &[Value], job: &mut GuidedJob) -> Result<()> {
     for (i, level) in effective_levels.iter().take(MAX_QUESTIONS_PER_STAGE).enumerate() {
         let name = level.get("name").and_then(Value::as_str).unwrap_or("?");
         let elevation = level.get("elevation_ft").and_then(Value::as_f64);
@@ -842,130 +977,7 @@ pub(super) fn run_levels(s: &mut Session, job: &mut GuidedJob) -> Result<Value> 
             }
         }
     }
-
-    // Level conflicts.
-    if let Some(conflicts) = levels_result.get("conflicts").and_then(Value::as_array)
-        && conflicts.len() > 1
-    {
-        let qid = job.next_qid(StageName::Levels);
-        let q = Question {
-            id: qid,
-            stage: StageName::Levels,
-            question: format!("{} level conflicts found — review them?", conflicts.len()),
-            why: "Multiple levels have conflicting elevations across sheets".into(),
-            choices: vec!["Review each".into(), "Accept detected values".into()],
-            evidence: Some(QuestionEvidence {
-                crop_png_path: None,
-                sheet: None,
-                at: None,
-                values: Some(json!({"conflicts": conflicts})),
-                handles: Vec::new(),
-                tiled_crops: None,
-                leftovers: Vec::new(),
-            }),
-            default: Some("Accept detected values".into()),
-            answer_schema: None,
-            answer: None,
-            answered_by: None,
-            answered_at: None,
-            kind: QuestionKind::Doubt,
-        };
-        if let Some(st) = job.stage_mut(StageName::Levels) {
-            st.questions.push(q);
-        }
-    }
-
-    // MUST 3: Multiple plans on one sheet → split into levels and ask to confirm.
-    {
-        let mut by_sheet: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for level in &effective_levels {
-            if let Some(sheet) = level.get("sheet").and_then(Value::as_str) {
-                let name = level.get("name").and_then(Value::as_str).unwrap_or("?");
-                by_sheet.entry(sheet.to_string()).or_default().push(name.to_string());
-            }
-        }
-        for (sheet, names) in &by_sheet {
-            if names.len() > 1 {
-                let qid = job.next_qid(StageName::Levels);
-                let q = Question {
-                    id: qid,
-                    stage: StageName::Levels,
-                    question: format!("Sheet {sheet} contains {} plans ({}) — confirm these are separate levels?", names.len(), names.join(", "),),
-                    why: "Multiple plan areas detected on one sheet; each needs its own level".into(),
-                    choices: vec!["Yes, assign as shown".into(), "No, different assignment".into()],
-                    evidence: Some(QuestionEvidence {
-                        crop_png_path: None,
-                        sheet: Some(sheet.clone()),
-                        at: None,
-                        values: Some(json!({"plans": names})),
-                        handles: Vec::new(),
-                        tiled_crops: None,
-                        leftovers: Vec::new(),
-                    }),
-                    default: Some("Yes, assign as shown".into()),
-                    answer_schema: None,
-                    answer: None,
-                    answered_by: None,
-                    answered_at: None,
-                    kind: QuestionKind::Doubt,
-                };
-                if let Some(st) = job.stage_mut(StageName::Levels) {
-                    st.questions.push(q);
-                }
-            }
-        }
-    }
-
-    // MUST 3: Ask floor-to-floor height if no level notes provide elevations.
-    let has_elevations = effective_levels.iter().any(|l| l.get("elevation_ft").and_then(Value::as_f64).is_some());
-    if effective_count > 0 && !has_elevations {
-        let qid = job.next_qid(StageName::Levels);
-        let level_names: Vec<&str> = effective_levels.iter().filter_map(|l| l.get("name").and_then(Value::as_str)).collect();
-        let q = Question {
-            id: qid,
-            stage: StageName::Levels,
-            question: format!("No level notes with elevations found. What is the floor-to-floor height for levels {}?", level_names.join(", "),),
-            why: "Elevations are needed for 3D model placement; no level notes found on sheets".into(),
-            choices: vec!["10'-0\" (typical commercial)".into(), "12'-0\"".into(), "9'-0\" (typical residential)".into()],
-            evidence: Some(QuestionEvidence {
-                crop_png_path: None,
-                sheet: None,
-                at: None,
-                values: Some(json!({"levels": level_names, "has_elevations": false})),
-                handles: Vec::new(),
-                tiled_crops: None,
-                leftovers: Vec::new(),
-            }),
-            default: Some("10'-0\" (typical commercial)".into()),
-            answer_schema: Some(json!({"type": "string"})),
-            answer: None,
-            answered_by: None,
-            answered_at: None,
-            kind: QuestionKind::Doubt,
-        };
-        job.add_question_to_worklist(&q);
-        if let Some(st) = job.stage_mut(StageName::Levels) {
-            st.questions.push(q);
-        }
-    }
-
-    job.audit(
-        "stage_run",
-        "pipeline",
-        None,
-        Some(StageName::Levels),
-        Some(json!({"levels_detected": level_count, "levels_from_titles": title_level_count, "effective": effective_count})),
-    );
-    let mut out = levels_result;
-    if (level_count == 0 || from_index)
-        && effective_count > 0
-        && let Some(o) = out.as_object_mut()
-    {
-        // The levels the job goes on with: the sheet index's (the plan titles').
-        o.insert("levels_read".into(), json!(level_count));
-        o.insert("levels".into(), json!(effective_levels));
-    }
-    Ok(out)
+    Ok(())
 }
 
 /// The levels an answer names (`1, 2, 3, R`, `Level 1; Level 2; Roof`), bottom up: a number is
