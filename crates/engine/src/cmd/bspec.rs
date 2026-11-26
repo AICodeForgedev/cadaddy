@@ -1255,6 +1255,27 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
     // Where the plans label a room outside the building (`PATIO`): its label's other lines
     // (`COVERED` over it, its number) are the same room's.
     let exterior_at: Vec<Vec2> = texts.iter().filter(|(_, t, _, _)| exterior_label(t)).map(|(_, _, at, _)| *at).take(MAX_ROOMS * 10).collect();
+    // The lines of those labels (their lettering and where, numbers first): what finds the same
+    // label on another plan of its level (Q6855).
+    let mut exterior_lines: Vec<(String, Vec2, bool)> = texts
+        .iter()
+        .filter(|(_, _, at, _)| exterior_at.iter().any(|p| p.dist(*at) <= LABEL_LINES_FT * upf_here))
+        .map(|(_, t, at, _)| (label_key(t), *at, super::perceive::geometry::room_number(t)))
+        .take(MAX_ROOMS * 10)
+        .collect();
+    exterior_lines.sort_by_key(|(_, _, number)| !*number);
+    // Where the plan letters a spec room's number or name (not a note naming one): the labels a
+    // room outside the building takes no floor of another's from (Q6855).
+    let spec_marks: std::collections::HashSet<String> =
+        sp.rooms.iter().flat_map(|r| [r.number.as_deref(), Some(r.name.as_str())]).flatten().map(label_key).filter(|n| !n.is_empty()).collect();
+    let room_marks: Vec<Vec2> =
+        texts.iter().filter(|(_, t, _, _)| spec_marks.contains(&label_key(t))).map(|(_, _, at, _)| *at).take(MAX_ROOMS * 10).collect();
+    // Each storey's other architectural plans, read the first time a room outside its building
+    // finds nothing closing it on the storey's own plan; and what their edges traced.
+    let mut partial_plans: std::collections::HashMap<String, PartialPlans> = std::collections::HashMap::new();
+    let mut partial_traced: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    // Each label outside the building's room (by storey and the label's place, to a foot), traced once.
+    let mut exterior_traced: std::collections::HashMap<(String, i64, i64), Option<Vec<Vec2>>> = std::collections::HashMap::new();
     for (h, text, at, text_h) in texts {
         if out.len() >= MAX_ROOMS {
             break;
@@ -1383,21 +1404,54 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
                 Ok((n, rects)) => Some((n, rects_outline(rects))),
                 Err(why) => {
                     if f.outside_near(at) && exterior_at.iter().any(|p| p.dist(at) <= LABEL_LINES_FT * upf_here) {
-                        let edges = exterior_edges.entry(level_key.clone()).or_insert_with(|| match f.shell_extents() {
-                            Some((lo, hi)) => {
-                                let reach = wallgen::EXTERIOR_REACH_FT * upf_here;
-                                let pad = Vec2::new(reach, reach);
-                                wallgen::exterior_edges(d, sp, &level.name, lo - pad, hi + pad, (lo, hi))
-                            }
-                            None => wallgen::ExteriorEdges::default(),
-                        });
-                        match f.exterior_room_at(at, edges) {
-                            Ok(rects) => outside = Some(Some(rects_outline(&rects))),
-                            Err(w) => {
+                        // Each label traced once, from its number where it has one (its lines
+                        // traced from each would part its floor differently): every line of it
+                        // takes the same room.
+                        let anchor = exterior_lines.iter().find(|(_, p, _)| p.dist(at) <= LABEL_LINES_FT * upf_here).map_or(at, |(_, p, _)| *p);
+                        let key = (level_key.clone(), (anchor.x / upf_here).round() as i64, (anchor.y / upf_here).round() as i64);
+                        if !exterior_traced.contains_key(&key) {
+                            // The other rooms' labels round it (not its own lines).
+                            let others: Vec<Vec2> = room_marks.iter().copied().filter(|p| p.dist(anchor) > LABEL_LINES_FT * upf_here).collect();
+                            let edges = exterior_edges.entry(level_key.clone()).or_insert_with(|| match f.shell_extents() {
+                                Some((lo, hi)) => {
+                                    let reach = wallgen::EXTERIOR_REACH_FT * upf_here;
+                                    let pad = Vec2::new(reach, reach);
+                                    wallgen::exterior_edges(d, sp, &level.name, lo - pad, hi + pad, (lo, hi))
+                                }
+                                None => wallgen::ExteriorEdges::default(),
+                            });
+                            let traced = f.exterior_room_at(anchor, edges, &others).or_else(|w| {
+                                // Nothing closes it on the storey's own plan: another plan of the
+                                // storey may draw its edges (a partial site or patio plan on a sheet
+                                // of its own), put onto the plan by its own grids where it letters
+                                // the same label.
+                                let lines: Vec<(String, Vec2)> = exterior_lines
+                                    .iter()
+                                    .filter(|(_, p, _)| p.dist(anchor) <= LABEL_LINES_FT * upf_here)
+                                    .map(|(t, p, _)| (t.clone(), *p))
+                                    .collect();
+                                let Some(shell) = f.shell_extents().filter(|_| !lines.is_empty()) else { return Err(w) };
+                                let plans = partial_plans.entry(level_key.clone()).or_insert_with(|| PartialPlans::of(d, sp, level));
+                                for (sheet, drawn, (lo, hi)) in plans.edges_for(d, upf_here, &lines, shell) {
+                                    let mut more = edges.clone();
+                                    more.drawn.extend(drawn);
+                                    more.region = Some(match more.region {
+                                        Some((a, b)) => (Vec2::new(a.x.min(lo.x), a.y.min(lo.y)), Vec2::new(b.x.max(hi.x), b.y.max(hi.y))),
+                                        None => (lo, hi),
+                                    });
+                                    if let Ok(rects) = f.exterior_room_at(anchor, &more, &others) {
+                                        *partial_traced.entry(sheet).or_default() += 1;
+                                        return Ok(rects);
+                                    }
+                                }
+                                Err(w)
+                            });
+                            if let Err(w) = &traced {
                                 *floor_misses.entry(format!("outside the building: {w}")).or_default() += 1;
-                                outside = Some(None);
                             }
+                            exterior_traced.insert(key.clone(), traced.ok().map(|r| rects_outline(&r)));
                         }
+                        outside = Some(exterior_traced.get(&key).cloned().flatten());
                     } else {
                         // Beyond the shell's extents (a keynote's or a legend's words beside the
                         // plan): no room of the building, and traced on the plan's linework it
@@ -1612,7 +1666,7 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
     if floors.values().any(Option::is_some) {
         let on = out.iter().filter(|t| t.on_floor && !t.circulation).count();
         super::guided::progress_line(&format!(
-            "  rooms traced on the storeys' floors: {on}; outside the building: {}; by the drawing: {}; labels the floors refused: {floor_misses:?}",
+            "  rooms traced on the storeys' floors: {on}; outside the building: {} (labels traced to edges another plan of their storey draws, by sheet: {partial_traced:?}); by the drawing: {}; labels the floors refused: {floor_misses:?}",
             out.iter().filter(|t| t.exterior).count(),
             out.iter().filter(|t| !t.on_floor && !t.exterior).count()
         ));
@@ -1759,6 +1813,121 @@ const LABEL_LINES_FT: f64 = 3.0;
 fn exterior_label(text: &str) -> bool {
     let list = cadaddy_mepfix::wordrules::words("rooms.exterior_words");
     text.to_ascii_uppercase().split(|c: char| !c.is_ascii_alphanumeric()).any(|w| !w.is_empty() && list.iter().any(|x| x.eq_ignore_ascii_case(w)))
+}
+
+/// Most other plans of a level looked at for the edges of a room outside the building (Q6855).
+const MAX_PARTIAL_PLANS: usize = 8;
+/// Most places on another plan of a level where a label's lettering is looked for.
+const MAX_PARTIAL_LETTERING: usize = 16;
+/// How far a room label's lettering on another plan of its level, put onto the level's plan by
+/// the grid lines both draw, may land from the label on the level's plan, feet.
+const PARTIAL_LABEL_MISS_FT: f64 = 3.0;
+
+/// A level's other architectural plans (Q6855): the sheets of the level besides the one its plan is
+/// on (a partial site or patio plan, an enlarged plan), each with its lettering, and the grid lines
+/// of the level's plan that put them onto it.
+struct PartialPlans {
+    plan: super::grids::DrawnGrids,
+    /// (sheet number, sheet rectangle, its lettering: text upper-cased, where).
+    sheets: Vec<(String, [f64; 4], Vec<(String, Vec2)>)>,
+    /// Each sheet's grid lines, read the first time a label is looked for on it.
+    grids: std::collections::HashMap<usize, super::grids::DrawnGrids>,
+    /// The edges read round a label (by sheet, the lettering's place there and the label's on
+    /// the level's plan, to [`PARTIAL_CACHE_FT`]): each line of a label finds the same ones.
+    read: std::collections::HashMap<(usize, [i64; 4]), Option<PartialEdges>>,
+}
+
+/// A partial plan's edges put onto its level's plan, and the rectangle they were read in there.
+type PartialEdges = (Vec<(Vec2, Vec2)>, (Vec2, Vec2));
+
+/// The edges read round a label on another plan are read once within this, feet.
+const PARTIAL_CACHE_FT: f64 = 10.0;
+
+/// A room label's lettering compared across sheets: upper case, single spaces.
+fn label_key(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase()
+}
+
+impl PartialPlans {
+    fn of(d: &Drawing, sp: &BuildingSpec, level: &Level) -> Self {
+        let inside = |r: &[f64; 4], c: Vec2| c.x >= r[0].min(r[2]) && c.x <= r[0].max(r[2]) && c.y >= r[1].min(r[3]) && c.y <= r[1].max(r[3]);
+        let own = level.region.map(|[x0, y0, x1, y1]| Vec2::new(0.5 * (x0 + x1), 0.5 * (y0 + y1)));
+        let mut rects: Vec<(String, [f64; 4])> = Vec::new();
+        for x in &sp.sheets {
+            let of_level = x.level.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(&level.name))
+                || x.levels.iter().any(|l| l.eq_ignore_ascii_case(&level.name));
+            let architectural = x.discipline.as_deref().is_some_and(|d| d.trim().eq_ignore_ascii_case("A"));
+            let Some(r) = x.rect.filter(|r| r.iter().all(|v| v.is_finite()) && r[0] != r[2] && r[1] != r[3]) else { continue };
+            if !of_level
+                || !architectural
+                || own.is_some_and(|c| inside(&r, c))
+                || rects.iter().any(|(_, q)| *q == r)
+                || rects.len() >= MAX_PARTIAL_PLANS
+            {
+                continue;
+            }
+            rects.push((x.number.clone(), r));
+        }
+        // The grid lines drawn in the level's own region (the level's other sheets show the same).
+        let plan = match level.region.filter(|_| !rects.is_empty()) {
+            Some(r) => super::grids::DrawnGrids::inside(d, &r),
+            None => super::grids::DrawnGrids::default(),
+        };
+        let ents = plan_objects(d);
+        let sheets = rects
+            .into_iter()
+            .map(|(n, r)| {
+                let on: Vec<&Arc<Entity>> = ents.iter().copied().filter(|e| centre(d, e).is_some_and(|c| inside(&r, c))).collect();
+                let texts = super::perceive::texts(&on)
+                    .into_iter()
+                    .filter(|(_, t, at, _)| !t.trim().is_empty() && at.is_finite())
+                    .map(|(_, t, at, _)| (label_key(&t), at))
+                    .collect();
+                (n, r, texts)
+            })
+            .collect();
+        PartialPlans { plan, sheets, grids: std::collections::HashMap::new(), read: std::collections::HashMap::new() }
+    }
+
+    /// The edges round a room outside the building that another plan of its level draws: on each of
+    /// those plans that letters one of the label's lines (`lines`: its lettering and where, on the
+    /// level's plan; its number first), shifted onto the level's plan by the grid lines both draw
+    /// (the shift nearest the lettering's own where the sheet repeats its grids in another view),
+    /// where that puts the lettering on the label; its edges read within
+    /// [`wallgen::EXTERIOR_REACH_FT`] of it. With the sheet's number and the rectangle the edges
+    /// were read in (on the level's plan).
+    fn edges_for(&mut self, d: &Drawing, upf: f64, lines: &[(String, Vec2)], shell: (Vec2, Vec2)) -> Vec<(String, Vec<(Vec2, Vec2)>, (Vec2, Vec2))> {
+        let reach = wallgen::EXTERIOR_REACH_FT * upf;
+        let cell = PARTIAL_CACHE_FT * upf;
+        let mut out = Vec::new();
+        for (i, (number, rect, texts)) in self.sheets.iter().enumerate() {
+            // Each place the sheet letters one of the label's lines (a name repeated on the sheet:
+            // the grids say which is this label).
+            let found = lines
+                .iter()
+                .flat_map(|(text, at)| texts.iter().filter(move |(t, _)| t == text).map(move |(_, p)| (*p, at)))
+                .take(MAX_PARTIAL_LETTERING);
+            for (p, at) in found {
+                let key = (i, [p.x, p.y, at.x, at.y].map(|v| (v / cell).round() as i64));
+                let plan = &self.plan;
+                // The grid lines the sheet draws (its bubbles stand round its views' edges).
+                let mine = self.grids.entry(i).or_insert_with(|| super::grids::DrawnGrids::inside(d, rect));
+                let read = self.read.entry(key).or_insert_with(|| {
+                    // Within reach of the lettering, on its own sheet.
+                    let lo = Vec2::new((p.x - reach).max(rect[0].min(rect[2])), (p.y - reach).max(rect[1].min(rect[3])));
+                    let hi = Vec2::new((p.x + reach).min(rect[0].max(rect[2])), (p.y + reach).min(rect[1].max(rect[3])));
+                    let t = super::grids::partial_plan_shift(d, mine, plan, *at - p)?;
+                    ((p + t).dist(*at) <= PARTIAL_LABEL_MISS_FT * upf).then_some(())?;
+                    Some((wallgen::exterior_view_edges(d, upf, (lo, hi), t, &mine.lines(), shell), (lo + t, hi + t)))
+                });
+                if let Some((drawn, within)) = read {
+                    out.push((number.clone(), drawn.clone(), *within));
+                    break;
+                }
+            }
+        }
+        out
+    }
 }
 
 /// The most a carved room may take of the room it is carved from.

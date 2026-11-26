@@ -1674,6 +1674,43 @@ const EXTERIOR_PIECE_MIN_IN: f64 = 1.0;
 pub(crate) fn exterior_edges(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec, level: &str, lo: Vec2, hi: Vec2, shell: (Vec2, Vec2)) -> ExteriorEdges {
     let Some(lv) = sp.level(level) else { return ExteriorEdges::default() };
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let grid: Vec<(Vec2, Vec2)> = super::grids::level_grid_lines(d, sp, level).into_iter().map(|(_, a, b)| (a, b)).collect();
+    let drawn = exterior_runs(d, upf, (lo, hi), lv.region, &grid, shell);
+    let region = lv.region.map(|[x0, y0, x1, y1]| (Vec2::new(x0.min(x1), y0.min(y1)), Vec2::new(x0.max(x1), y0.max(y1))));
+    ExteriorEdges { drawn, region }
+}
+
+/// The edges another plan of a level draws round a room outside the building (Q6855: a partial
+/// site or patio plan on a sheet of its own, where the level's plan draws none), read as
+/// [`exterior_edges`] reads the level's plan, inside `lo`–`hi` of the sheet without its grid lines
+/// `grid`, and shifted onto the level's plan by `t` (the sheets are drawn in building units). `upf`
+/// and `shell` (the building's extents) are the level's plan's.
+pub(crate) fn exterior_view_edges(
+    d: &Drawing,
+    upf: f64,
+    (lo, hi): (Vec2, Vec2),
+    t: Vec2,
+    grid: &[(Vec2, Vec2)],
+    shell: (Vec2, Vec2),
+) -> Vec<(Vec2, Vec2)> {
+    if !(upf.is_finite() && upf > 0.0 && t.x.is_finite() && t.y.is_finite()) {
+        return Vec::new();
+    }
+    let shell_here = (shell.0 - t, shell.1 - t);
+    exterior_runs(d, upf, (lo, hi), None, grid, shell_here).into_iter().map(|(a, b)| (a + t, b + t)).collect()
+}
+
+/// [`exterior_edges`]'s runs: the lines inside `lo`–`hi` (and `region`, by their middles) at `upf`
+/// drawing units a foot, without the grid lines `grid`, the runs past `shell` at both ends, and the
+/// dimension strings with their extension lines.
+fn exterior_runs(
+    d: &Drawing,
+    upf: f64,
+    (lo, hi): (Vec2, Vec2),
+    region: Option<[f64; 4]>,
+    grid: &[(Vec2, Vec2)],
+    shell: (Vec2, Vec2),
+) -> Vec<(Vec2, Vec2)> {
     let k = upf / 12.0;
     let in_box = |b: &cadaddy_geom::Bounds2| !b.is_empty() && b.max.x >= lo.x && b.min.x <= hi.x && b.max.y >= lo.y && b.min.y <= hi.y;
     let ents: Vec<&Arc<Entity>> = d
@@ -1683,7 +1720,7 @@ pub(crate) fn exterior_edges(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec, lev
         .filter(|e| {
             let b = cadaddy_doc::entity_bounds(d, e, 0);
             let c = b.center();
-            in_box(&b) && lv.region.is_none_or(|[x0, y0, x1, y1]| c.x >= x0.min(x1) && c.x <= x0.max(x1) && c.y >= y0.min(y1) && c.y <= y0.max(y1))
+            in_box(&b) && region.is_none_or(|[x0, y0, x1, y1]| c.x >= x0.min(x1) && c.x <= x0.max(x1) && c.y >= y0.min(y1) && c.y <= y0.max(y1))
         })
         .take(MAX_OBJECTS)
         .collect();
@@ -1711,7 +1748,6 @@ pub(crate) fn exterior_edges(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec, lev
         .collect();
     // Dimension strings piece by piece (their extension lines cross one near its end).
     let (dims, rest) = split_dimension_pieces(pieces, &figures, upf);
-    let grid: Vec<(Vec2, Vec2)> = super::grids::level_grid_lines(d, sp, level).into_iter().map(|(_, a, b)| (a, b)).collect();
     let on_grid = |(a, b): &(Vec2, Vec2)| {
         let u = (*b - *a) * (1.0 / a.dist(*b));
         grid.iter().any(|(c, e)| {
@@ -1735,9 +1771,7 @@ pub(crate) fn exterior_edges(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec, lev
         .into_iter()
         .filter(|l| l.0.dist(l.1) >= EXTERIOR_EDGE_MIN_FT * upf && !on_grid(l) && !across(l))
         .collect();
-    let drawn = split_extension_lines(drawn, &dims, upf).0;
-    let region = lv.region.map(|[x0, y0, x1, y1]| (Vec2::new(x0.min(x1), y0.min(y1)), Vec2::new(x0.max(x1), y0.max(y1))));
-    ExteriorEdges { drawn, region }
+    split_extension_lines(drawn, &dims, upf).0
 }
 
 /// How far past the building's extents a reference line runs at both ends to be one, feet.

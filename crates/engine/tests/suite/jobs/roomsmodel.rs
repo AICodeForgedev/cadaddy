@@ -796,6 +796,107 @@ fn a_patio_is_traced_to_its_drawn_outline_and_the_building_face() {
     assert!((dining["areaSqFt"].as_f64().unwrap() - inside).abs() <= 0.03 * inside, "{list}");
 }
 
+/// Grid lines A (x 0), B (720), C (1200) bubbled below and 1 (y 0), 2 (360) bubbled at the left,
+/// drawn at `o` (inches): the plan's and the partial plan's.
+fn patio_grids(s: &mut Session, o: [f64; 2]) {
+    let p = |x: f64, y: f64| [o[0] + x, o[1] + y];
+    for (x, label) in [(0.0, "A"), (720.0, "B"), (1200.0, "C")] {
+        line(s, p(x, -150.0 + 18.0), p(x, 450.0));
+        s.execute("circle", &json!({"center": p(x, -150.0), "radius": 18.0})).unwrap();
+        text(s, p(x - 3.0, -153.0), label);
+    }
+    for (y, label) in [(0.0, "1"), (360.0, "2")] {
+        line(s, p(-150.0 + 18.0, y), p(1300.0, y));
+        s.execute("circle", &json!({"center": p(-150.0, y), "radius": 18.0})).unwrap();
+        text(s, p(-153.0, y - 3.0), label);
+    }
+}
+
+/// A 60' × 30' building (inches) with DINING 110 inside, and east of it a patio's label, PATIO
+/// 130, off the shell: the floor plan (sheet A-101) draws nothing round the patio. With `partial`,
+/// a partial plan of the same level on a sheet of its own (A-102, 3000" east of the plan) draws the
+/// building's face, the same grids and label, and the patio's slab edge 25' × 20' (dashed, 9"
+/// dashes) from 2'-6" to 22'-6" up the building's east face.
+fn patio_on_partial_plan(s: &mut Session, partial: bool) {
+    s.execute("layer.new", &json!({"name": "A-WALL", "current": true})).unwrap();
+    s.execute("layer.new", &json!({"name": "A-AREA-IDEN"})).unwrap();
+    s.execute("layer.new", &json!({"name": "A-ANNO"})).unwrap();
+    s.execute("layer.new", &json!({"name": "S-GRID"})).unwrap();
+    rect(s, 0.0, 0.0, 720.0, 360.0);
+    rect(s, 6.0, 6.0, 714.0, 354.0);
+    let partial_at = [3000.0, 0.0];
+    if partial {
+        line(s, [partial_at[0] + 720.0, -6.0], [partial_at[0] + 720.0, 366.0]);
+        line(s, [partial_at[0] + 714.0, -6.0], [partial_at[0] + 714.0, 366.0]);
+        s.execute("layer.current", &json!({"name": "A-ANNO"})).unwrap();
+        let dashed = |s: &mut Session, a: [f64; 2], b: [f64; 2]| {
+            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let u = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+            let mut t = 0.0;
+            while t < len {
+                let e = (t + 9.0).min(len);
+                line(s, [a[0] + u[0] * t, a[1] + u[1] * t], [a[0] + u[0] * e, a[1] + u[1] * e]);
+                t += 13.5;
+            }
+        };
+        let q = |x: f64, y: f64| [partial_at[0] + x, partial_at[1] + y];
+        dashed(s, q(720.0, 30.0), q(1020.0, 30.0));
+        dashed(s, q(1020.0, 30.0), q(1020.0, 270.0));
+        dashed(s, q(720.0, 270.0), q(1020.0, 270.0));
+    }
+    s.execute("layer.current", &json!({"name": "S-GRID"})).unwrap();
+    patio_grids(s, [0.0, 0.0]);
+    if partial {
+        patio_grids(s, partial_at);
+    }
+    s.execute("layer.current", &json!({"name": "A-AREA-IDEN"})).unwrap();
+    text(s, [300.0, 200.0], "DINING");
+    text(s, [300.0, 170.0], "110");
+    text(s, [860.0, 160.0], "PATIO");
+    text(s, [860.0, 140.0], "130");
+    if partial {
+        text(s, [partial_at[0] + 860.0, 160.0], "PATIO");
+        text(s, [partial_at[0] + 860.0, 140.0], "130");
+    }
+    let levels = json!([{"name": "Level 1", "elevation_ft": 0.0, "height_ft": 10.0, "ceiling_ft": 9.0, "region": L1}]);
+    s.execute("bspec.draft", &json!({"store": true, "levels": levels})).unwrap();
+    let mut spec = s.execute("bspec.get", &json!({})).unwrap()["spec"].clone();
+    spec["rooms"] = json!([{"name": "DINING", "number": "110"}, {"name": "PATIO", "number": "130"}]);
+    spec["shells"] = json!({"Level 1": [[0.0, 0.0, 720.0, 360.0]]});
+    spec["sheets"] = json!([
+        {"number": "A-101", "discipline": "A", "level": "Level 1", "rect": L1},
+        {"number": "A-102", "discipline": "A", "level": "Level 1", "rect": [2800.0, -200.0, 5400.0, 1200.0]}
+    ]);
+    s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap();
+}
+
+/// Q6855: a patio's label stands off the building on the floor plan, which draws no slab edge,
+/// railing or fence round it; a partial plan of the same level on another sheet (a patio plan)
+/// draws its slab edge. That plan, put onto the floor plan by the grid lines both show where it
+/// letters the same label, bounds the patio: 25' × 20' = 500 sf beside the building's face.
+/// Without it the patio is no room (never the floor plan's border).
+#[test]
+fn a_patio_the_plan_draws_no_edge_round_is_traced_on_its_partial_plan() {
+    let mut s = Session::new();
+    patio_on_partial_plan(&mut s, true);
+    let r = s.execute("model.build", &json!({})).unwrap();
+    let list = s.execute("rooms.list", &json!({"outline": false})).unwrap();
+    let rooms = list["rooms"].as_array().unwrap();
+    let patio = rooms.iter().find(|x| x["number"] == json!("130")).unwrap_or_else(|| panic!("no patio: {list} {r}"));
+    let area = patio["areaSqFt"].as_f64().unwrap();
+    assert!((area - 500.0).abs() <= 0.05 * 500.0, "the patio is 25' x 20' = 500 sf, traced {area} sf: {list}");
+    assert!(room_tags(&s, "130").iter().any(|t| t == "space:exterior"), "{:?}", room_tags(&s, "130"));
+    let dining = rooms.iter().find(|x| x["number"] == json!("110")).unwrap_or_else(|| panic!("{list}"));
+    let inside = 708.0 * 348.0 / 144.0;
+    assert!((dining["areaSqFt"].as_f64().unwrap() - inside).abs() <= 0.03 * inside, "{list}");
+
+    let mut s = Session::new();
+    patio_on_partial_plan(&mut s, false);
+    s.execute("model.build", &json!({})).unwrap();
+    let list = s.execute("rooms.list", &json!({"outline": false})).unwrap();
+    assert!(!list["rooms"].as_array().unwrap().iter().any(|x| x["number"] == json!("130")), "{list}");
+}
+
 /// Q6856: two numbered rooms in one open hall (no wall, stub or opening between them), each
 /// printing its area under its tag (520 and 1,190 sq ft of the 1,711 the hall has). Nothing
 /// narrows between them, so the floor is parted by a straight line where each room comes to its
