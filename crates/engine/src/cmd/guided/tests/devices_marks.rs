@@ -3903,6 +3903,219 @@ fn one_equipment_connection_per_mark_and_spot_across_sheets() {
     );
 }
 
+/// Q6886 (fix-luminaire-type-from-inner-label): a luminaire's type is the schedule mark that tags
+/// it. An emergency unit's drawing lettered `EB` inside (smaller than the plan's type marks) with
+/// the schedule's `E` or `E2` printed by it is that type, the `EB` an attribute; a symbol the
+/// import made round the `E` over the same drawing is that fixture again, not a second one. An
+/// `EB` unit with no mark by it keeps what its lettering says, and an `E` fixture drawn apart (its
+/// own symbol, not over the unit's) stays its own fixture, its tag no other's. Run with the
+/// `EB` row a legend on a sheet not loaded lists, and with no legend listing it. Before the fix
+/// the units were `EB` luminaires and the import's symbol round an `E` one more `E`.
+#[test]
+fn a_luminaires_type_is_the_schedule_mark_by_it_not_the_lettering_inside_it() {
+    use cadaddy_doc::Line;
+    use cadaddy_mepfix::device_types::{Legend, LegendRow};
+    // Each unit at (x, 100): the mark beside it, and whether the import made a symbol of the mark.
+    let units: [(f64, Option<(&str, bool)>); 5] =
+        [(100.0, Some(("E", true))), (200.0, Some(("E", false))), (300.0, Some(("E2", false))), (400.0, None), (630.0, None)];
+    for listed in [true, false] {
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        job.sheets = Some(json!({"sheets": [{"number": "E-1", "discipline": "E", "sheet_type": "plan", "level": "1"}]}));
+        job.sheets_loaded = true;
+        let lo = s.doc().map_or(0, |d| d.handseed);
+        let mut copy_handle = String::new();
+        let own_e: String;
+        {
+            let Ok(d) = s.doc_mut() else { panic!("no drawing") };
+            let seg = |a: [f64; 2], b: [f64; 2]| EntityKind::Line(Line { a: Vec3::new(a[0], a[1], 0.0), b: Vec3::new(b[0], b[1], 0.0) });
+            let round = |c: [f64; 2], r: f64| EntityKind::Circle(Circle { center: Vec3::new(c[0], c[1], 0.0), radius: r });
+            let blocks: [(&str, Vec<EntityKind>); 3] = [
+                // An emergency unit: its box and two heads.
+                (
+                    "PDF-SYM-40",
+                    vec![
+                        seg([-8.0, -5.0], [8.0, -5.0]),
+                        seg([8.0, -5.0], [8.0, 5.0]),
+                        seg([8.0, 5.0], [-8.0, 5.0]),
+                        seg([-8.0, 5.0], [-8.0, -5.0]),
+                        round([-5.0, 3.0], 1.5),
+                        round([5.0, 3.0], 1.5),
+                    ],
+                ),
+                // The import's symbol round a mark: pieces of the unit's box under it.
+                ("PDF-SYM-41", vec![seg([-4.0, -4.0], [4.0, -4.0]), seg([-4.0, -4.0], [-4.0, 2.0]), seg([4.0, -4.0], [4.0, 2.0])]),
+                // A downlight.
+                ("PDF-SYM-42", vec![round([0.0, 0.0], 5.0), round([0.0, 0.0], 3.0)]),
+            ];
+            for (name, parts) in blocks {
+                let mut b = Block::new(name);
+                for kind in parts {
+                    b.entities.push(cadaddy_doc::Entity { handle: d.new_handle(), common: Common::default(), kind });
+                }
+                d.blocks.insert(name.into(), std::sync::Arc::new(b));
+            }
+            let common = || Common { layer: "PDF".into(), ..Common::default() };
+            let insert = |d: &mut cadaddy_doc::Drawing, block: &str, x: f64, y: f64, tag: &str, tag_at: [f64; 2], h: f64| {
+                let attribs = vec![Attrib {
+                    tag: "TAG".into(),
+                    text: text(tag, tag_at[0], tag_at[1], h),
+                    invisible: false,
+                    constant: false,
+                    prompt: String::new(),
+                    props: AttribProps::default(),
+                    multiline: None,
+                    modes: AttribModes::default(),
+                }];
+                let ins = Insert {
+                    block: block.into(),
+                    insert: Vec3::new(x, y, 0.0),
+                    scale: Vec3::new(1.0, 1.0, 1.0),
+                    rotation: 0.0,
+                    attribs,
+                    cols: 1,
+                    rows: 1,
+                    col_spacing: 0.0,
+                    row_spacing: 0.0,
+                    clip: None,
+                };
+                d.add(&Space::Model, common(), EntityKind::Insert(ins)).map(|h| h.hex()).unwrap_or_default()
+            };
+            let mut texts: Vec<(String, f64, f64, f64)> = vec![("LIGHTING PLAN".into(), 300.0, 400.0, 8.0)];
+            // The sheet's luminaire schedule: E, E2 and A1, no EB.
+            for (v, x, y, h) in [
+                ("LIGHTING FIXTURE SCHEDULE", 800.0, 800.0, 8.0),
+                ("TYPE", 800.0, 785.0, 5.0),
+                ("DESCRIPTION", 830.0, 785.0, 5.0),
+                ("A1", 800.0, 772.0, 5.0),
+                ("LED DOWNLIGHT", 830.0, 772.0, 5.0),
+                ("E", 800.0, 760.0, 5.0),
+                ("EMERGENCY LIGHT, BATTERY UNIT", 830.0, 760.0, 5.0),
+                ("E2", 800.0, 748.0, 5.0),
+                ("EMERGENCY LIGHT, REMOTE HEADS", 830.0, 748.0, 5.0),
+            ] {
+                texts.push((v.into(), x, y, h));
+            }
+            for (x, mark) in units {
+                insert(d, "PDF-SYM-40", x, 100.0, "EB", [x - 3.0, 98.5], 3.0);
+                // The device layer's copy of the lettering.
+                texts.push(("EB".into(), x - 3.0, 98.5, 3.0));
+                match mark {
+                    Some((m, true)) => {
+                        copy_handle = insert(d, "PDF-SYM-41", x + 6.0, 109.0, m, [x + 4.0, 107.0], 4.5);
+                        texts.push((m.into(), x + 4.0, 107.0, 4.5));
+                    }
+                    Some((m, false)) => texts.push((m.into(), x + 9.0, 106.0, 4.5)),
+                    None => {}
+                }
+            }
+            // A downlight typed A1, and an E fixture of its own 22 units from the last unit.
+            insert(d, "PDF-SYM-42", 500.0, 100.0, "A1", [506.0, 106.0], 4.5);
+            own_e = insert(d, "PDF-SYM-42", 600.0, 100.0, "E", [605.0, 103.0], 4.5);
+            texts.push(("A1".into(), 506.0, 106.0, 4.5));
+            texts.push(("E".into(), 605.0, 103.0, 4.5));
+            for (v, x, y, h) in texts {
+                d.add(&Space::Model, common(), EntityKind::Text(text(&v, x, y, h))).ok();
+            }
+        }
+        let hi = s.doc().map_or(0, |d| d.handseed);
+        job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
+        job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 1000.0, 1000.0], ..region("E-1", "1", "E", "plan", 0.0) });
+        let unloaded = if listed {
+            let row = LegendRow { table: "FIXTURE SCHEDULE".into(), description: "WALL MOUNTED EMERGENCY LIGHT FIXTURE".into() };
+            vec![(
+                "E-6".to_string(),
+                Legend {
+                    types: ["EB".to_string()].into(),
+                    rows: [("EB".to_string(), row)].into(),
+                    regions: Vec::new(),
+                    marks: std::collections::BTreeSet::new(),
+                },
+            )]
+        } else {
+            Vec::new()
+        };
+        let census = device_census(&s, &job, &[], &unloaded);
+        let at = |x: f64| census.placed.iter().find(|dv| (dv.at[0] - x).abs() < 9.0 && (dv.at[1] - 100.0).abs() < 9.0);
+        let tag_at = |x: f64| at(x).map(|dv| dv.tag.as_str());
+        assert_eq!((tag_at(100.0), tag_at(200.0), tag_at(300.0)), (Some("E"), Some("E"), Some("E2")), "listed {listed}: {:#?}", census.placed);
+        for x in [100.0, 200.0, 300.0] {
+            let Some(dv) = at(x) else { panic!("no fixture at {x}") };
+            assert!(dv.kind.contains("luminaire") && dv.ifc_class == "IfcLightFixture", "{dv:#?}");
+            assert!(dv.notes.contains(&("symbol_label".to_string(), "EB".to_string())), "the lettering kept as an attribute: {dv:#?}");
+            let basis = dv.notes.iter().find(|(k, _)| k == "symbol_label_basis").map_or("", |(_, v)| v.as_str());
+            assert!(basis.contains("an attribute, not its type") && basis.contains(&format!("mark {}", dv.tag)), "{basis}");
+            assert_eq!(dv.level, "1", "{dv:#?}");
+        }
+        if listed {
+            assert!(at(100.0).is_some_and(|dv| dv.notes.iter().any(|(_, v)| v.contains("WALL MOUNTED EMERGENCY LIGHT FIXTURE"))), "{:#?}", at(100.0));
+        }
+        // One symbol, one fixture: the import's symbol round the first unit's E is that unit.
+        assert!(!copy_handle.is_empty() && census.placed.iter().all(|dv| dv.handle != copy_handle), "{:#?}", census.placed);
+        let copy_fate = census.fates.iter().rev().find(|(h, _)| cadaddy_doc::Handle(*h).hex() == copy_handle).map(|(_, f)| f);
+        assert!(copy_fate.is_some_and(|f| f.status == crate::cmd::inventory::DUPLICATE), "{copy_fate:?}");
+        assert_eq!(census.inner_label_copies, 1);
+        assert_eq!(census.inner_labels.get("EB"), Some(&3), "{:?}", census.inner_labels);
+        // The E fixture drawn apart stays its own, and the unit by it keeps its lettering.
+        let own = census.placed.iter().filter(|dv| dv.handle == own_e).collect::<Vec<_>>();
+        assert_eq!(own.iter().map(|dv| dv.tag.as_str()).collect::<Vec<_>>(), ["E"], "{:#?}", census.placed);
+        assert_eq!(census.placed.iter().filter(|dv| dv.tag == "A1").count(), 1, "{:#?}", census.placed);
+        let count = |t: &str| census.by_type.get(t).copied().unwrap_or(0);
+        assert_eq!((count("E"), count("E2"), count("A1")), (3, 1, 1), "{:?}", census.by_type);
+        if listed {
+            // The units with no mark by them: what their lettering's row says they are.
+            assert_eq!(count("EB"), 2, "{:?} {:#?}", census.by_type, census.placed);
+            assert!(tag_at(400.0) == Some("EB") && tag_at(630.0) == Some("EB"), "{:#?}", census.placed);
+        } else {
+            // Nothing lists EB: the units with no mark by them are no fixture of a known type.
+            assert_eq!(count("EB"), 0, "{:?}", census.by_type);
+            assert!(census.unlisted.get("EB").is_none_or(|u| u.count == 2), "{:?}", census.unlisted.keys());
+        }
+    }
+}
+
+/// Q6886: the matcher alone. Lettering as tall as the plan's marks is a tag, not lettering inside
+/// a drawing; a mark of the same list as the lettering (two rows of one schedule) types nothing;
+/// a mark nearer an untagged symbol is that symbol's; a symbol's own tag over another drawing is
+/// that fixture's; one mark types one symbol, the nearer.
+#[test]
+fn inner_label_marks_pick_the_mark_by_the_drawing() {
+    use cadaddy_geom::Vec2;
+    let h = cadaddy_doc::Handle;
+    let cand = |i: u64, x: f64, lh: f64| InnerLabelSymbol {
+        handle: h(i),
+        label: "EB".into(),
+        label_at: Vec2::new(x - 3.0, 98.5),
+        label_h: lh,
+        extent: [x - 8.0, 95.0, x + 8.0, 105.0],
+    };
+    let mark = |v: &str, x: f64, y: f64, block: Option<(u64, [f64; 4])>| PrintedMark {
+        value: v.into(),
+        at: Vec2::new(x, y),
+        height: 4.5,
+        block: block.map(|(i, e)| (h(i), e)),
+    };
+    let never = |_: &str, _: &str| false;
+    // A mark beside the drawing types it; tall lettering is no inner lettering.
+    assert_eq!(inner_label_marks(&[cand(1, 100.0, 3.0)], &[mark("E", 109.0, 106.0, None)], &[], 4.5, &never), [(0, 0)]);
+    assert!(inner_label_marks(&[cand(1, 100.0, 4.5)], &[mark("E", 109.0, 106.0, None)], &[], 4.5, &never).is_empty());
+    // Too far, or the same list.
+    assert!(inner_label_marks(&[cand(1, 100.0, 3.0)], &[mark("E", 130.0, 106.0, None)], &[], 4.5, &never).is_empty());
+    assert!(inner_label_marks(&[cand(1, 100.0, 3.0)], &[mark("E", 109.0, 106.0, None)], &[], 4.5, &|_, _| true).is_empty());
+    // Nearer an untagged symbol: that one's.
+    let untagged = (h(9), [109.0, 104.0, 118.0, 113.0]);
+    assert!(inner_label_marks(&[cand(1, 100.0, 3.0)], &[mark("E", 109.0, 106.0, None)], &[untagged], 4.5, &never).is_empty());
+    // A symbol's own tag: over the drawing it is the import's copy (taken), apart it is its own.
+    let over = mark("E", 104.0, 107.0, Some((5, [102.0, 105.0, 110.0, 111.0])));
+    let apart = mark("E", 109.0, 106.0, Some((6, [109.5, 101.0, 120.0, 112.0])));
+    assert_eq!(inner_label_marks(&[cand(1, 100.0, 3.0)], &[over], &[], 4.5, &never), [(0, 0)]);
+    assert!(inner_label_marks(&[cand(1, 100.0, 3.0)], &[apart], &[], 4.5, &never).is_empty());
+    // Two units by one mark: the nearer takes it.
+    let found = inner_label_marks(&[cand(1, 100.0, 3.0), cand(2, 125.0, 3.0)], &[mark("E", 115.0, 106.0, None)], &[], 4.5, &never);
+    assert_eq!(found, [(1, 0)]);
+    assert_eq!(rect_gap(&[0.0, 0.0, 1.0, 1.0], &[4.0, 5.0, 6.0, 6.0]), 5.0);
+}
+
 /// Q6894: a plumbing plan's pipe line labels (`FW` in a filtered water line's breaks, `GW` along a
 /// grease waste line) are no fixtures, though the plumbing legend lists them (`FW  FILTERED WATER
 /// PIPING`, `GW  GREASE WASTE`) and that legend's rows otherwise type plumbing fixtures. A mark the
