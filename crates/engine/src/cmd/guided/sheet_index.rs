@@ -1363,74 +1363,24 @@ pub(super) fn ensure_sheets_loaded(s: &mut Session, job: &mut GuidedJob) -> Resu
     let mut regions = Vec::new();
     let mut typical = Vec::new();
     let mut scales = Vec::new();
-    for ((r, name), sh) in results.iter().zip(&names).zip(&all) {
-        match r {
-            super::exchange::PageImport::Done(rep) => {
-                imported += 1;
-                scales.push(SheetScale {
-                    sheet: name.clone(),
-                    kind: kind(sh),
-                    scale: rep.get("scale").and_then(Value::as_f64).unwrap_or(1.0),
-                    source: rep.get("scaleSource").and_then(Value::as_str).unwrap_or("").chars().take(240).collect(),
-                    plan_scale: rep.get("planPrintScale").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0),
-                    paper: rep.get("sheet").and_then(Value::as_array).and_then(|a| match a.as_slice() {
-                        [w, h] => Some([w.as_f64()?, h.as_f64()?]),
-                        _ => None,
-                    }),
-                });
-                let rect = rep.get("rect").and_then(Value::as_array).and_then(|r| {
-                    let v: Vec<f64> = r.iter().filter_map(Value::as_f64).collect();
-                    <[f64; 4]>::try_from(v).ok()
-                });
-                if let Some(rect) = rect {
-                    let number = sh.get("number").and_then(Value::as_str).unwrap_or("");
-                    let discipline = sh
-                        .get("discipline")
-                        .and_then(Value::as_str)
-                        .filter(|d| !d.is_empty())
-                        .map_or_else(|| number.chars().take_while(char::is_ascii_alphabetic).take(2).collect(), str::to_string);
-                    let base = number.split('/').next().unwrap_or(number);
-                    let level = level_of(sh);
-                    let field =
-                        |k: &str| index_entry(base).and_then(|x| x.get(k)).or_else(|| sh.get(k)).and_then(Value::as_str).unwrap_or("").to_string();
-                    let levels: Vec<String> = sh
-                        .get("levels")
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                        .unwrap_or_default();
-                    let (level, levels, not_built) = region_levels(base, &discipline, &field("title"), level, levels, &field("level_source"));
-                    typical.push(cadaddy_mepfix::sheet_reader::says_typical(&field("title")));
-                    regions.push(SheetRegion {
-                        number: base.to_string(),
-                        level,
-                        discipline: discipline.to_ascii_uppercase(),
-                        // A ceiling plan (by its kind or its title) is read for its ceiling heights only.
-                        kind: if rcp_title(sh) {
-                            "rcp".to_string()
-                        } else if legend_title(sh) {
-                            "legend".to_string()
-                        } else {
-                            kind(sh)
-                        },
-                        rect,
-                        area: None,
-                        title_block: None,
-                        levels,
-                        not_built: not_built.to_string(),
-                        view: None,
-                    });
-                }
-                if placed.len() < MAX_QUESTIONS_PER_STAGE {
-                    placed.push(json!({"sheet": name, "rect": rep.get("rect")}));
-                }
-            }
-            super::exchange::PageImport::Same(_) => same += 1,
-            super::exchange::PageImport::Failed(e) => {
-                s.echo(format!("guided: could not import sheet {name}: {e}"));
-                failed.push(format!("{name}: {}", e.chars().take(200).collect::<String>()));
-            }
-        }
-    }
+    sheets_imported_registered(
+        &results,
+        &names,
+        &all,
+        &mut imported,
+        &mut scales,
+        &kind,
+        &level_of,
+        &mut typical,
+        &mut regions,
+        &mut placed,
+        &mut same,
+        s,
+        &mut failed,
+        &index_entry,
+        &rcp_title,
+        &legend_title,
+    )?;
     // A sheet that can't be read is said in the job's reply, never left to an empty model
     // reported as done (Q6382): none read stops the job here; some read go on without the rest,
     // asked (auto mode takes the default) and a warning in the reply.
@@ -1503,184 +1453,8 @@ pub(super) fn ensure_sheets_loaded(s: &mut Session, job: &mut GuidedJob) -> Resu
     }
     // A fit too large to weigh pair by pair (a sheet tried at a site scale) weighed a sample:
     // said, never silent.
-    if fits.thinned > 0 {
-        let what = format!(
-            "{} of the plan-scale checks' trial scales weighed an even sample of their linework: every pair was more than {} (a sheet tried at a site scale)",
-            fits.thinned,
-            super::grids::MAX_FIT_VOTES
-        );
-        progress_line(&format!("  sheets: {what}"));
-        job.add_finding(
-            stage,
-            &format!("Plan-scale check capped: {what}"),
-            "The check stays within its time and memory; a sampled trial scale reads its fit a little less surely, so a plan it gave no scale to is asked for one as usual",
-            1,
-            vec!["Nothing to do: the plans' scales are read and asked as usual".into()],
-            None,
-            false,
-        );
-    }
-    for r in &rescaled {
-        progress_line(&format!(
-            "  sheet {}: scale {} ({:.2}x, was {}) from {}, the plan of its floor that prints its scale: their outlines agree at one ratio, {:.0}% of their lines on each other{}",
-            r.sheet,
-            r.note.as_deref().unwrap_or("measured"),
-            r.scale,
-            if r.was == "none" { "paper size".to_string() } else { format!("{:.2}x from its {}", r.from_scale, r.was) },
-            r.onto,
-            r.score * 100.0,
-            r.view.as_deref().filter(|v| !v.is_empty()).map_or_else(String::new, |v| format!(" (weighed view by view: its view \"{v}\")"))
-        ));
-    }
-    if !rescaled.is_empty() {
-        let list: Vec<String> = rescaled
-            .iter()
-            .take(MAX_QUESTIONS_PER_STAGE)
-            .map(|r| format!("{} at {} from {}", r.sheet, r.note.clone().unwrap_or_else(|| format!("{:.2}x", r.scale)), r.onto))
-            .collect();
-        job.add_finding(
-            stage,
-            &format!(
-                "{} plan sheet(s) scaled from a plan of the same floor that prints its scale (derived, not printed): {}",
-                rescaled.len(),
-                list.join("; ")
-            ),
-            "No scale note read on them (or only their dimension strings): their outline matched the other plan's at one ratio, so they take its printed scale; check the scale if the two plans are drawn at different scales on purpose",
-            2,
-            vec!["Keep the derived scale".into(), "Give the sheet's scale (its scale note as printed)".into()],
-            None,
-            false,
-        );
-        let said: Vec<Value> = rescaled
-            .iter()
-            .map(|r| json!({"sheet": r.sheet, "from": r.onto, "scale": r.scale, "note": r.note, "was": r.was, "was_scale": r.from_scale, "score": r.score, "view": r.view}))
-            .collect();
-        job.audit("plan_scale_same_floor", "pipeline", None, Some(stage), Some(json!(said)));
-    }
-    let k_in = super::perceive::units_per_inch(s.doc()?);
-    // A note, or dimension strings, its floor's plan overruled: asked, the candidates listed
-    // (Q6518); the default keeps the scale the fit gave.
-    for r in rescaled.iter().filter(|r| r.was != "none").take(MAX_QUESTIONS_PER_STAGE) {
-        let (took, read) = (super::planscale::scale_name(r.scale, k_in), super::planscale::scale_name(r.from_scale, k_in));
-        super::planscale::ask(
-            job,
-            stage,
-            super::planscale::doubted_scale_question(
-                &r.sheet,
-                &format!("its {} read {read}, its linework fits {}'s plan of its floor at {took} (taken)", r.was, r.onto),
-            ),
-            "A plan at the wrong scale is built the wrong size; the scale its linework fits on its floor's plan is taken over the one read".into(),
-            &r.sheet,
-            super::planscale::scale_candidates(&[took.clone(), read.clone()], &job.sheet_scales),
-            json!({"scale": r.scale, "was": r.from_scale, "was_how": r.was, "from": r.onto, "candidates": {"fit": took, "read": read}}),
-            Some(super::planscale::KEEP_SCALE.into()),
-        );
-    }
-    // A plan none of those scaled takes the scale the plans of its trade on paper of its size
-    // print (Q6518): derived, said, and asked about with the alternatives.
-    let by_peers = super::planscale::scale_from_peers(s.doc_mut()?, &mut regions, &mut job.sheet_scales, &job.sheet_spans);
-    clock.done(&format!("plan scales from their peers ({} sheet(s))", by_peers.len()));
-    for p in by_peers.iter().take(MAX_QUESTIONS_PER_STAGE) {
-        let took = super::planscale::scale_name(p.scale, k_in);
-        progress_line(&format!(
-            "  sheet {}: scale {took} ({:.2}x, was paper size) from its peers, the plans of its trade and paper size that print it: {}",
-            p.sheet,
-            p.scale,
-            p.peers.join(", ")
-        ));
-        let mut first = vec![took.clone()];
-        first.extend(p.others.iter().map(|(k, _)| super::planscale::scale_name(*k, k_in)));
-        super::planscale::ask(
-            job,
-            stage,
-            super::planscale::doubted_scale_question(
-                &p.sheet,
-                &format!(
-                    "no note, dimension strings or plan of its floor gave it a scale; {} plan(s) of its trade and paper size print {took} (taken)",
-                    p.peers.len()
-                ),
-            ),
-            "A set draws a trade's plans at one scale, so the plan takes theirs; give its scale as printed if it is drawn at another".into(),
-            &p.sheet,
-            super::planscale::scale_candidates(&first, &job.sheet_scales),
-            json!({"scale": p.scale, "was": "paper size", "peers": p.peers, "others": p.others}),
-            Some(super::planscale::KEEP_SCALE.into()),
-        );
-    }
-    if !by_peers.is_empty() {
-        let list: Vec<String> = by_peers
-            .iter()
-            .take(MAX_QUESTIONS_PER_STAGE)
-            .map(|p| format!("{} at {} from {}", p.sheet, super::planscale::scale_name(p.scale, k_in), p.peers.join(", ")))
-            .collect();
-        job.add_finding(
-            stage,
-            &format!("{} plan sheet(s) scaled from the plans of their trade and paper size (derived, not printed): {}", by_peers.len(), list.join("; ")),
-            "No scale note, dimension strings or plan of their floor gave them a scale; the plans of their trade on paper of their size agree on one, so they take it",
-            2,
-            vec![super::planscale::KEEP_SCALE.into(), "Give the sheet's scale (its scale note as printed)".into()],
-            None,
-            false,
-        );
-        let said: Vec<Value> =
-            by_peers.iter().map(|p| json!({"sheet": p.sheet, "scale": p.scale, "note": p.note, "peers": p.peers, "others": p.others})).collect();
-        job.audit("plan_scale_peers", "pipeline", None, Some(stage), Some(json!(said)));
-    }
-    // A plan left at paper size (no scale note, none in its lettering, no dimension strings that
-    // agree, no plan of its floor to take it from) can't be measured: a finding, never silent.
-    let paper: Vec<String> = job.sheet_scales.iter().filter(|sc| sc.plan_at_paper_size()).map(|sc| sc.sheet.clone()).collect();
-    // A plan read at another scale than the set's other plans of its paper size comes in a
-    // different size from them (Q6395): a finding, never silent.
-    let off = plans_off_set_scale(&job.sheet_scales);
-    if !off.is_empty() {
-        let list = off_set_scale_list(&off);
-        s.echo(format!("guided: {} plan sheet(s) read at another scale than the set's other plans: {list}", off.len()));
-        job.add_finding(
-            stage,
-            &format!("{} plan sheet(s) read at another scale than the set's other plans of their paper size ({list})", off.len()),
-            "A plan at the wrong scale is built the wrong size: its rooms, walls, openings and devices come out that much too small or too large, and its level loses what falls outside",
-            4,
-            vec![
-                "Check the sheet's scale note as printed and give the sheet's scale".into(),
-                "Keep the scale read when the sheet really is drawn at another scale".into(),
-            ],
-            None,
-            false,
-        );
-        // Each one asked, its candidates listed (Q6518): never only a line in the log.
-        for o in off.iter().take(MAX_QUESTIONS_PER_STAGE) {
-            let (read, set) = (super::planscale::scale_name(o.scale, k_in), super::planscale::scale_name(o.set_scale, k_in));
-            super::planscale::ask(
-                job,
-                stage,
-                super::planscale::doubted_scale_question(
-                    &o.sheet,
-                    &format!("read at {read} ({}), {} other plan(s) of its paper size print {set}", o.how, o.set_sheets),
-                ),
-                "A plan at the wrong scale is built the wrong size; no plan of its floor confirmed either scale. Give its scale as printed, or keep the one read if the sheet really is drawn at another".into(),
-                &o.sheet,
-                super::planscale::scale_candidates(&[set.clone(), read.clone()], &job.sheet_scales),
-                json!({"scale": o.scale, "how": o.how, "set_scale": o.set_scale, "set_sheets": o.set_sheets, "candidates": {"set": set, "read": read}}),
-                Some(super::planscale::KEEP_SCALE.into()),
-            );
-        }
-    }
-    if !paper.is_empty() {
-        let list = paper.iter().take(MAX_QUESTIONS_PER_STAGE).cloned().collect::<Vec<_>>().join(", ");
-        s.echo(format!("guided: {} plan sheet(s) left at paper size (no scale read): {list}", paper.len()));
-        job.add_finding(
-            stage,
-            &format!(
-                "{} plan sheet(s) imported at paper size: no scale note, no dimension strings that agree and no plan of the same floor to take it from ({list})",
-                paper.len()
-            ),
-            "A plan at paper size can't be measured: its rooms, openings and runs come out a fraction of their size",
-            4,
-            vec!["Give the sheet's scale (its scale note as printed)".into(), "Check that the sheet is a plan".into()],
-            None,
-            false,
-        );
-    }
+    let k_in = sheets_rescaled_said(&fits, job, stage, &rescaled, s, &mut regions, &mut clock)?;
+    let paper = sheets_scale_findings(job, s, stage, k_in)?;
     // A sheet printing two levels' plans: each level takes only its own view.
     let typical_sheets: BTreeSet<String> = regions.iter().zip(&typical).filter(|(_, t)| **t).map(|(r, _)| r.number.clone()).collect();
     clock.done("plan scale findings");
@@ -1751,6 +1525,292 @@ pub(super) fn ensure_sheets_loaded(s: &mut Session, job: &mut GuidedJob) -> Resu
         })),
     );
     Ok(())
+}
+
+/// Each sheet's import result: its objects, span and scale registered on the job, failures kept (a step of [`ensure_sheets_loaded`]).
+fn sheets_imported_registered<'v>(
+    results: &[crate::cmd::exchange::PageImport],
+    names: &[String],
+    all: &[&Value],
+    imported: &mut usize,
+    scales: &mut Vec<SheetScale>,
+    kind: &dyn Fn(&Value) -> String,
+    level_of: &dyn Fn(&Value) -> String,
+    typical: &mut Vec<bool>,
+    regions: &mut Vec<SheetRegion>,
+    placed: &mut Vec<Value>,
+    same: &mut usize,
+    s: &mut Session,
+    failed: &mut Vec<String>,
+    index_entry: &dyn Fn(&str) -> Option<&'v Value>,
+    rcp_title: &dyn Fn(&Value) -> bool,
+    legend_title: &dyn Fn(&Value) -> bool,
+) -> Result<()> {
+    for ((r, name), sh) in results.iter().zip(names).zip(all) {
+        match r {
+            super::exchange::PageImport::Done(rep) => {
+                *imported += 1;
+                scales.push(SheetScale {
+                    sheet: name.clone(),
+                    kind: kind(sh),
+                    scale: rep.get("scale").and_then(Value::as_f64).unwrap_or(1.0),
+                    source: rep.get("scaleSource").and_then(Value::as_str).unwrap_or("").chars().take(240).collect(),
+                    plan_scale: rep.get("planPrintScale").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0),
+                    paper: rep.get("sheet").and_then(Value::as_array).and_then(|a| match a.as_slice() {
+                        [w, h] => Some([w.as_f64()?, h.as_f64()?]),
+                        _ => None,
+                    }),
+                });
+                let rect = rep.get("rect").and_then(Value::as_array).and_then(|r| {
+                    let v: Vec<f64> = r.iter().filter_map(Value::as_f64).collect();
+                    <[f64; 4]>::try_from(v).ok()
+                });
+                if let Some(rect) = rect {
+                    let number = sh.get("number").and_then(Value::as_str).unwrap_or("");
+                    let discipline = sh
+                        .get("discipline")
+                        .and_then(Value::as_str)
+                        .filter(|d| !d.is_empty())
+                        .map_or_else(|| number.chars().take_while(char::is_ascii_alphabetic).take(2).collect(), str::to_string);
+                    let base = number.split('/').next().unwrap_or(number);
+                    let level = level_of(sh);
+                    let field =
+                        |k: &str| index_entry(base).and_then(|x| x.get(k)).or_else(|| sh.get(k)).and_then(Value::as_str).unwrap_or("").to_string();
+                    let levels: Vec<String> = sh
+                        .get("levels")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    let (level, levels, not_built) = region_levels(base, &discipline, &field("title"), level, levels, &field("level_source"));
+                    typical.push(cadaddy_mepfix::sheet_reader::says_typical(&field("title")));
+                    regions.push(SheetRegion {
+                        number: base.to_string(),
+                        level,
+                        discipline: discipline.to_ascii_uppercase(),
+                        // A ceiling plan (by its kind or its title) is read for its ceiling heights only.
+                        kind: if rcp_title(sh) {
+                            "rcp".to_string()
+                        } else if legend_title(sh) {
+                            "legend".to_string()
+                        } else {
+                            kind(sh)
+                        },
+                        rect,
+                        area: None,
+                        title_block: None,
+                        levels,
+                        not_built: not_built.to_string(),
+                        view: None,
+                    });
+                }
+                if placed.len() < MAX_QUESTIONS_PER_STAGE {
+                    placed.push(json!({"sheet": name, "rect": rep.get("rect")}));
+                }
+            }
+            super::exchange::PageImport::Same(_) => *same += 1,
+            super::exchange::PageImport::Failed(e) => {
+                s.echo(format!("guided: could not import sheet {name}: {e}"));
+                failed.push(format!("{name}: {}", e.chars().take(200).collect::<String>()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The plans rescaled by their peers or their fits said and asked, with the fits thinned (a step of [`ensure_sheets_loaded`]).
+fn sheets_rescaled_said(
+    fits: &crate::cmd::grids::FitStats,
+    job: &mut GuidedJob,
+    stage: StageName,
+    rescaled: &[crate::cmd::planscale::Rescaled],
+    s: &mut Session,
+    regions: &mut Vec<SheetRegion>,
+    clock: &mut crate::cmd::guided::StepClock,
+) -> Result<f64> {
+    if fits.thinned > 0 {
+        let what = format!(
+            "{} of the plan-scale checks' trial scales weighed an even sample of their linework: every pair was more than {} (a sheet tried at a site scale)",
+            fits.thinned,
+            super::grids::MAX_FIT_VOTES
+        );
+        progress_line(&format!("  sheets: {what}"));
+        job.add_finding(
+            stage,
+            &format!("Plan-scale check capped: {what}"),
+            "The check stays within its time and memory; a sampled trial scale reads its fit a little less surely, so a plan it gave no scale to is asked for one as usual",
+            1,
+            vec!["Nothing to do: the plans' scales are read and asked as usual".into()],
+            None,
+            false,
+        );
+    }
+    for r in rescaled {
+        progress_line(&format!(
+            "  sheet {}: scale {} ({:.2}x, was {}) from {}, the plan of its floor that prints its scale: their outlines agree at one ratio, {:.0}% of their lines on each other{}",
+            r.sheet,
+            r.note.as_deref().unwrap_or("measured"),
+            r.scale,
+            if r.was == "none" { "paper size".to_string() } else { format!("{:.2}x from its {}", r.from_scale, r.was) },
+            r.onto,
+            r.score * 100.0,
+            r.view.as_deref().filter(|v| !v.is_empty()).map_or_else(String::new, |v| format!(" (weighed view by view: its view \"{v}\")"))
+        ));
+    }
+    if !rescaled.is_empty() {
+        let list: Vec<String> = rescaled
+            .iter()
+            .take(MAX_QUESTIONS_PER_STAGE)
+            .map(|r| format!("{} at {} from {}", r.sheet, r.note.clone().unwrap_or_else(|| format!("{:.2}x", r.scale)), r.onto))
+            .collect();
+        job.add_finding(
+            stage,
+            &format!(
+                "{} plan sheet(s) scaled from a plan of the same floor that prints its scale (derived, not printed): {}",
+                rescaled.len(),
+                list.join("; ")
+            ),
+            "No scale note read on them (or only their dimension strings): their outline matched the other plan's at one ratio, so they take its printed scale; check the scale if the two plans are drawn at different scales on purpose",
+            2,
+            vec!["Keep the derived scale".into(), "Give the sheet's scale (its scale note as printed)".into()],
+            None,
+            false,
+        );
+        let said: Vec<Value> = rescaled
+            .iter()
+            .map(|r| json!({"sheet": r.sheet, "from": r.onto, "scale": r.scale, "note": r.note, "was": r.was, "was_scale": r.from_scale, "score": r.score, "view": r.view}))
+            .collect();
+        job.audit("plan_scale_same_floor", "pipeline", None, Some(stage), Some(json!(said)));
+    }
+    let k_in = super::perceive::units_per_inch(s.doc()?);
+    // A note, or dimension strings, its floor's plan overruled: asked, the candidates listed
+    // (Q6518); the default keeps the scale the fit gave.
+    for r in rescaled.iter().filter(|r| r.was != "none").take(MAX_QUESTIONS_PER_STAGE) {
+        let (took, read) = (super::planscale::scale_name(r.scale, k_in), super::planscale::scale_name(r.from_scale, k_in));
+        super::planscale::ask(
+            job,
+            stage,
+            super::planscale::doubted_scale_question(
+                &r.sheet,
+                &format!("its {} read {read}, its linework fits {}'s plan of its floor at {took} (taken)", r.was, r.onto),
+            ),
+            "A plan at the wrong scale is built the wrong size; the scale its linework fits on its floor's plan is taken over the one read".into(),
+            &r.sheet,
+            super::planscale::scale_candidates(&[took.clone(), read.clone()], &job.sheet_scales),
+            json!({"scale": r.scale, "was": r.from_scale, "was_how": r.was, "from": r.onto, "candidates": {"fit": took, "read": read}}),
+            Some(super::planscale::KEEP_SCALE.into()),
+        );
+    }
+    // A plan none of those scaled takes the scale the plans of its trade on paper of its size
+    // print (Q6518): derived, said, and asked about with the alternatives.
+    let by_peers = super::planscale::scale_from_peers(s.doc_mut()?, regions, &mut job.sheet_scales, &job.sheet_spans);
+    clock.done(&format!("plan scales from their peers ({} sheet(s))", by_peers.len()));
+    for p in by_peers.iter().take(MAX_QUESTIONS_PER_STAGE) {
+        let took = super::planscale::scale_name(p.scale, k_in);
+        progress_line(&format!(
+            "  sheet {}: scale {took} ({:.2}x, was paper size) from its peers, the plans of its trade and paper size that print it: {}",
+            p.sheet,
+            p.scale,
+            p.peers.join(", ")
+        ));
+        let mut first = vec![took.clone()];
+        first.extend(p.others.iter().map(|(k, _)| super::planscale::scale_name(*k, k_in)));
+        super::planscale::ask(
+            job,
+            stage,
+            super::planscale::doubted_scale_question(
+                &p.sheet,
+                &format!(
+                    "no note, dimension strings or plan of its floor gave it a scale; {} plan(s) of its trade and paper size print {took} (taken)",
+                    p.peers.len()
+                ),
+            ),
+            "A set draws a trade's plans at one scale, so the plan takes theirs; give its scale as printed if it is drawn at another".into(),
+            &p.sheet,
+            super::planscale::scale_candidates(&first, &job.sheet_scales),
+            json!({"scale": p.scale, "was": "paper size", "peers": p.peers, "others": p.others}),
+            Some(super::planscale::KEEP_SCALE.into()),
+        );
+    }
+    if !by_peers.is_empty() {
+        let list: Vec<String> = by_peers
+            .iter()
+            .take(MAX_QUESTIONS_PER_STAGE)
+            .map(|p| format!("{} at {} from {}", p.sheet, super::planscale::scale_name(p.scale, k_in), p.peers.join(", ")))
+            .collect();
+        job.add_finding(
+            stage,
+            &format!("{} plan sheet(s) scaled from the plans of their trade and paper size (derived, not printed): {}", by_peers.len(), list.join("; ")),
+            "No scale note, dimension strings or plan of their floor gave them a scale; the plans of their trade on paper of their size agree on one, so they take it",
+            2,
+            vec![super::planscale::KEEP_SCALE.into(), "Give the sheet's scale (its scale note as printed)".into()],
+            None,
+            false,
+        );
+        let said: Vec<Value> =
+            by_peers.iter().map(|p| json!({"sheet": p.sheet, "scale": p.scale, "note": p.note, "peers": p.peers, "others": p.others})).collect();
+        job.audit("plan_scale_peers", "pipeline", None, Some(stage), Some(json!(said)));
+    }
+    Ok(k_in)
+}
+
+/// The sheets whose plans read at another scale than the set's other plans, and those left at paper size, said and asked (a step of [`ensure_sheets_loaded`]).
+fn sheets_scale_findings(job: &mut GuidedJob, s: &mut Session, stage: StageName, k_in: f64) -> Result<Vec<String>> {
+    // A plan left at paper size (no scale note, none in its lettering, no dimension strings that
+    // agree, no plan of its floor to take it from) can't be measured: a finding, never silent.
+    let paper: Vec<String> = job.sheet_scales.iter().filter(|sc| sc.plan_at_paper_size()).map(|sc| sc.sheet.clone()).collect();
+    // A plan read at another scale than the set's other plans of its paper size comes in a
+    // different size from them (Q6395): a finding, never silent.
+    let off = plans_off_set_scale(&job.sheet_scales);
+    if !off.is_empty() {
+        let list = off_set_scale_list(&off);
+        s.echo(format!("guided: {} plan sheet(s) read at another scale than the set's other plans: {list}", off.len()));
+        job.add_finding(
+            stage,
+            &format!("{} plan sheet(s) read at another scale than the set's other plans of their paper size ({list})", off.len()),
+            "A plan at the wrong scale is built the wrong size: its rooms, walls, openings and devices come out that much too small or too large, and its level loses what falls outside",
+            4,
+            vec![
+                "Check the sheet's scale note as printed and give the sheet's scale".into(),
+                "Keep the scale read when the sheet really is drawn at another scale".into(),
+            ],
+            None,
+            false,
+        );
+        // Each one asked, its candidates listed (Q6518): never only a line in the log.
+        for o in off.iter().take(MAX_QUESTIONS_PER_STAGE) {
+            let (read, set) = (super::planscale::scale_name(o.scale, k_in), super::planscale::scale_name(o.set_scale, k_in));
+            super::planscale::ask(
+                job,
+                stage,
+                super::planscale::doubted_scale_question(
+                    &o.sheet,
+                    &format!("read at {read} ({}), {} other plan(s) of its paper size print {set}", o.how, o.set_sheets),
+                ),
+                "A plan at the wrong scale is built the wrong size; no plan of its floor confirmed either scale. Give its scale as printed, or keep the one read if the sheet really is drawn at another".into(),
+                &o.sheet,
+                super::planscale::scale_candidates(&[set.clone(), read.clone()], &job.sheet_scales),
+                json!({"scale": o.scale, "how": o.how, "set_scale": o.set_scale, "set_sheets": o.set_sheets, "candidates": {"set": set, "read": read}}),
+                Some(super::planscale::KEEP_SCALE.into()),
+            );
+        }
+    }
+    if !paper.is_empty() {
+        let list = paper.iter().take(MAX_QUESTIONS_PER_STAGE).cloned().collect::<Vec<_>>().join(", ");
+        s.echo(format!("guided: {} plan sheet(s) left at paper size (no scale read): {list}", paper.len()));
+        job.add_finding(
+            stage,
+            &format!(
+                "{} plan sheet(s) imported at paper size: no scale note, no dimension strings that agree and no plan of the same floor to take it from ({list})",
+                paper.len()
+            ),
+            "A plan at paper size can't be measured: its rooms, openings and runs come out a fraction of their size",
+            4,
+            vec!["Give the sheet's scale (its scale note as printed)".into(), "Check that the sheet is a plan".into()],
+            None,
+            false,
+        );
+    }
+    Ok(paper)
 }
 
 /// Plan views one sheet's answer makes regions of, at most.
