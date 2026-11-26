@@ -2301,6 +2301,52 @@ pub(super) fn plumbing_fixtures_in(
         .filter(|r| cadaddy_mepfix::fixture_schedule::is_numbered_tag(&r.tag))
         .filter_map(|r| r.tag.trim().parse::<u32>().ok())
         .max();
+    fixture_tags_after_last_mark(last_mark, &mut found, job, d, &mut left);
+    // A table's column of marks printed on the plan sheet (a rough-in table's MARK column) is no
+    // fixture (Q6893).
+    let column = table_key_columns(&found);
+    if !column.is_empty() {
+        let mut k = 0usize;
+        found.retain(|(mark, _, _, sheet, handle)| {
+            let keep = !column.contains(&k);
+            k += 1;
+            if !keep {
+                left.push((
+                    handle.hex(),
+                    format!("the {mark} on {sheet} is one of a column of different marks lettered one under another: a table's key column (a schedule's, a rough-in table's), not a fixture's tag"),
+                ));
+            }
+            keep
+        });
+    }
+    // A bare mark outside the legend's fixture tag is another symbol's number (Q6893).
+    if let Some(tag) = tag {
+        found = in_legend_tags(d, job, tag, found, &mut left);
+    }
+    // One tag with a leader to each of several fixtures (two washer boxes drawn, one tag between
+    // them) names every one (Q6761).
+    let found = fixtures_on_leaders(d, &spans, found);
+    let mut heights: Vec<f64> = found.iter().map(|f| f.2).collect();
+    heights.sort_by(f64::total_cmp);
+    let usual = heights.get(heights.len() / 2).copied().unwrap_or(0.0);
+    let fixtures = found
+        .into_iter()
+        .filter(|(_, _, h, _, _)| *h <= 2.0 * usual)
+        .map(|(tag, at, _, sheet, handle)| super::readers::ReadDevice {
+            level: job.level_at(at).map_or_else(String::new, |r| r.level.clone()),
+            tag,
+            at,
+            sheet,
+            handle: handle.hex(),
+            kind: "plumbing fixture".into(),
+            ..Default::default()
+        })
+        .collect();
+    (fixtures, left)
+}
+
+/// The fixture tags a plumbing plan letters after its last mark's column, kept where they lie by a drawn fixture (a step of [`plumbing_fixtures_in`]).
+fn fixture_tags_after_last_mark(last_mark: Option<u32>, found: &mut Vec<(String, [f64; 2], f64, String, cadaddy_doc::Handle)>, job: &GuidedJob, d: &cadaddy_doc::Drawing, left: &mut Vec<(String, String)>) {
     if let Some(last) = last_mark {
         let marks_on: BTreeMap<String, Vec<f64>> =
             found.iter().filter(|f| cadaddy_mepfix::fixture_schedule::is_numbered_tag(&f.0)).fold(BTreeMap::new(), |mut m, f| {
@@ -2389,47 +2435,6 @@ pub(super) fn plumbing_fixtures_in(
             });
         }
     }
-    // A table's column of marks printed on the plan sheet (a rough-in table's MARK column) is no
-    // fixture (Q6893).
-    let column = table_key_columns(&found);
-    if !column.is_empty() {
-        let mut k = 0usize;
-        found.retain(|(mark, _, _, sheet, handle)| {
-            let keep = !column.contains(&k);
-            k += 1;
-            if !keep {
-                left.push((
-                    handle.hex(),
-                    format!("the {mark} on {sheet} is one of a column of different marks lettered one under another: a table's key column (a schedule's, a rough-in table's), not a fixture's tag"),
-                ));
-            }
-            keep
-        });
-    }
-    // A bare mark outside the legend's fixture tag is another symbol's number (Q6893).
-    if let Some(tag) = tag {
-        found = in_legend_tags(d, job, tag, found, &mut left);
-    }
-    // One tag with a leader to each of several fixtures (two washer boxes drawn, one tag between
-    // them) names every one (Q6761).
-    let found = fixtures_on_leaders(d, &spans, found);
-    let mut heights: Vec<f64> = found.iter().map(|f| f.2).collect();
-    heights.sort_by(f64::total_cmp);
-    let usual = heights.get(heights.len() / 2).copied().unwrap_or(0.0);
-    let fixtures = found
-        .into_iter()
-        .filter(|(_, _, h, _, _)| *h <= 2.0 * usual)
-        .map(|(tag, at, _, sheet, handle)| super::readers::ReadDevice {
-            level: job.level_at(at).map_or_else(String::new, |r| r.level.clone()),
-            tag,
-            at,
-            sheet,
-            handle: handle.hex(),
-            kind: "plumbing fixture".into(),
-            ..Default::default()
-        })
-        .collect();
-    (fixtures, left)
 }
 
 /// What a fixture row read off no schedule is built on (Q6878): said on every fixture it makes.
