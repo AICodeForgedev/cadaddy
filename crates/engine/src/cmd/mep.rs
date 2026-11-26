@@ -1002,13 +1002,7 @@ fn twin_by_labels(twin: &[(Vec<Vec2>, Vec<Handle>)], single: &[(Vec<Vec2>, Vec<H
     // drawn double) would all be dropped (Q6756).
     on_twin > on_single || (on_twin == 0 && on_single == 0)
 }
-
-fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let d = b - a;
-    let l2 = d.dot(d);
-    let t = if l2 > 1e-18 { ((p - a).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    p.dist(a + d * t)
-}
+use crate::cmd::helpers::seg_dist;
 
 /// The distance between two segments (0 where they cross).
 fn seg_seg_dist(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {

@@ -59,19 +59,7 @@ struct Source {
     /// An outline: its back side is unknown (decided by the nearest wall).
     free: bool,
 }
-
-/// A model's plan in inches: its bounds.
-fn plan_bounds(m: &Model) -> Bounds2 {
-    let d = Drawing::new_imperial();
-    let mut b = Bounds2::EMPTY;
-    for e in m.plan() {
-        let eb = cadaddy_doc::entity_bounds(&d, &e, 0);
-        if !eb.is_empty() {
-            b = b.union(&eb);
-        }
-    }
-    b
-}
+use crate::cmd::helpers::plan_bounds;
 
 /// Whether `layer` is one of `layers` (comma-separated wildcards).
 fn on_layers(layer: &str, layers: &str) -> bool {

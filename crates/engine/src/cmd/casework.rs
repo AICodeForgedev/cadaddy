@@ -8,9 +8,9 @@
 //! (casework stretched to its run), tagged with its id, source and status (xdata
 //! `CADADDY_CASEWORK`) so placing again adds only what is new.
 
-use cadaddy_doc::library::models3d::{self, Model};
+use cadaddy_doc::library::models3d;
 use cadaddy_doc::{Drawing, EntityKind, RawTag};
-use cadaddy_geom::{Bounds2, Vec2};
+use cadaddy_geom::Vec2;
 use cadaddy_mepfix::casework_reader::{self, Reading};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -106,19 +106,7 @@ fn sheet_name(s: &Session, d: &Drawing, p: &Value) -> String {
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| s.state().map(|st| st.title.chars().take(40).collect()).unwrap_or_default())
 }
-
-/// A model's plan bounds, inches.
-fn plan_bounds(m: &Model) -> Bounds2 {
-    let d = Drawing::new_imperial();
-    let mut b = Bounds2::EMPTY;
-    for e in m.plan() {
-        let eb = cadaddy_doc::entity_bounds(&d, &e, 0);
-        if !eb.is_empty() {
-            b = b.union(&eb);
-        }
-    }
-    b
-}
+use crate::cmd::helpers::plan_bounds;
 
 /// Drawing units per inch (INSUNITS; unitless follows MEASUREMENT).
 fn units_per_inch(d: &Drawing) -> f64 {

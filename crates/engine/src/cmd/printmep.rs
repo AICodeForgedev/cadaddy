@@ -123,14 +123,7 @@ fn invert_notes(sub: &Drawing) -> Vec<InvertNote> {
     }
     out.into_iter().map(|(n, _)| n).collect()
 }
-
-/// The distance from `p` to the segment `a`–`b`.
-fn seg_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    let l2 = dx * dx + dy * dy;
-    let t = if l2 > 1e-18 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    (p[0] - a[0] - dx * t).hypot(p[1] - a[1] - dy * t)
-}
+use crate::cmd::helpers::seg_dist_pts as seg_dist;
 
 /// Feet to one decimal (never `-0.0`).
 pub(crate) fn r1(v: f64) -> f64 {

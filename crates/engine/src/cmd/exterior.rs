@@ -1033,13 +1033,7 @@ fn note_slope(q: &[Vec2], notes: &[(Handle, String, Vec2, f64)], segs: &[(Vec2, 
     let direction_status = Some(if sa == sb { ValueStatus::Default } else { ValueStatus::Read });
     Some(RoofSlope { down: [dir.x / len, dir.y / len], rise_per_ft: rise, direction_status })
 }
-
-fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let d = b - a;
-    let l2 = d.dot(d);
-    let t = if l2 > 1e-18 { ((p - a).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    p.dist(a + d * t)
-}
+use crate::cmd::helpers::seg_dist;
 
 // ---------------- roof framing ----------------
 
