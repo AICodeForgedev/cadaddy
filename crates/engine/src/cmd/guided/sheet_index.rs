@@ -211,7 +211,47 @@ pub(super) fn run_classify(s: &mut Session, job: &mut GuidedJob) -> Result<Value
     }
 
     // MUST 2: Check each sheet's discipline; ask when unknown.
+    classify_questions(&sheets_vec, job, &classified)?;
+    // Q6514: a floor with no sheet titled as its floor plan while a sheet titled so was filed as
+    // something else is asked, not built from another plan of the floor without a word.
+    let filed_otherwise = classified.get("floor_plans_filed_otherwise").and_then(Value::as_array).cloned().unwrap_or_default();
+    for f in filed_otherwise.iter().take(MAX_QUESTIONS_PER_STAGE) {
+        let q = floor_plan_filed_question(job, f);
+        job.add_question_to_worklist(&q);
+        if let Some(st) = job.stage_mut(StageName::Classify) {
+            st.questions.push(q);
+        }
+    }
+
+    // MUST 3 (typicalfloors): a level with an architectural plan but no plan for a trade
+    // gets a finding.
     if let Some(ref sheets) = sheets_vec {
+        check_missing_trade_plans(sheets, job);
+    }
+
+    // Q6516: how each sheet's lettering read (the share drawn as strokes, the words read off
+    // them, how sure).
+    super::strokesheets::lettering_report(job, &mut classified);
+
+    // The sheet-index checkpoint (Q6517): the reading of every sheet as one packet, checked
+    // before the build.
+    if sheet_count > 0 {
+        let summary = super::sheetcheck::write_packet(job, &packet_dir);
+        let q = sheet_index_question(job, &summary);
+        job.add_question_to_worklist(&q);
+        if let Some(st) = job.stage_mut(StageName::Classify) {
+            st.questions.push(q);
+        }
+        classified["sheet_index"] = summary;
+    }
+
+    job.audit("stage_run", "pipeline", None, Some(StageName::Classify), Some(json!({"sheets": sheet_count})));
+    Ok(classified)
+}
+
+/// A question for each sheet the classifier is unsure of (its kind, discipline or level), with its crop and choices (a step of [`run_classify`]).
+fn classify_questions(sheets_vec: &Option<Vec<Value>>, job: &mut GuidedJob, classified: &Value) -> Result<()> {
+    if let Some(sheets) = sheets_vec {
         let mut unknown_count = 0usize;
         for sheet in sheets.iter().take(MAX_QUESTIONS_PER_STAGE) {
             let number = sheet.get("number").and_then(Value::as_str).unwrap_or("?");
@@ -325,41 +365,7 @@ pub(super) fn run_classify(s: &mut Session, job: &mut GuidedJob) -> Result<Value
             }
         }
     }
-    // Q6514: a floor with no sheet titled as its floor plan while a sheet titled so was filed as
-    // something else is asked, not built from another plan of the floor without a word.
-    let filed_otherwise = classified.get("floor_plans_filed_otherwise").and_then(Value::as_array).cloned().unwrap_or_default();
-    for f in filed_otherwise.iter().take(MAX_QUESTIONS_PER_STAGE) {
-        let q = floor_plan_filed_question(job, f);
-        job.add_question_to_worklist(&q);
-        if let Some(st) = job.stage_mut(StageName::Classify) {
-            st.questions.push(q);
-        }
-    }
-
-    // MUST 3 (typicalfloors): a level with an architectural plan but no plan for a trade
-    // gets a finding.
-    if let Some(ref sheets) = sheets_vec {
-        check_missing_trade_plans(sheets, job);
-    }
-
-    // Q6516: how each sheet's lettering read (the share drawn as strokes, the words read off
-    // them, how sure).
-    super::strokesheets::lettering_report(job, &mut classified);
-
-    // The sheet-index checkpoint (Q6517): the reading of every sheet as one packet, checked
-    // before the build.
-    if sheet_count > 0 {
-        let summary = super::sheetcheck::write_packet(job, &packet_dir);
-        let q = sheet_index_question(job, &summary);
-        job.add_question_to_worklist(&q);
-        if let Some(st) = job.stage_mut(StageName::Classify) {
-            st.questions.push(q);
-        }
-        classified["sheet_index"] = summary;
-    }
-
-    job.audit("stage_run", "pipeline", None, Some(StageName::Classify), Some(json!({"sheets": sheet_count})));
-    Ok(classified)
+    Ok(())
 }
 
 /// Flags the sheet-index checkpoint's question shows (an agent's answer stays small).
