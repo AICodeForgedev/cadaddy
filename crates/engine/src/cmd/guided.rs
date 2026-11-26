@@ -19,6 +19,10 @@ use crate::{Result, Session};
 
 // ─── Job stages (one file per stage under cmd/guided/, tools/split-guided) ─────
 
+mod bim_build;
+mod bim_build_checks;
+mod bim_build_devices;
+mod bim_build_spec;
 mod circuit_labels;
 mod devices_marks;
 mod keynote_steps;
@@ -54,6 +58,10 @@ use super::{
 #[cfg(test)]
 use super::agentready;
 
+pub(crate) use self::bim_build::*;
+pub(crate) use self::bim_build_checks::*;
+pub(crate) use self::bim_build_devices::*;
+pub(crate) use self::bim_build_spec::*;
 pub use self::devices_marks::*;
 pub(crate) use self::keynote_steps::keynote_marker_shapes;
 use self::keynote_steps::*;
