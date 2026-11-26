@@ -220,7 +220,7 @@ pub(crate) fn to_roof(sp: &mut BuildingSpec, rows: &[Scheduled], roof_read: &BTr
         let roof_has = on_roof.contains(&key) || moved_tags.contains(&key);
         // Any other unit: the roof's unit of its tag right over it (a roof fan its floor plan
         // tags at its duct) is that unit, read twice.
-        if !up && !(roof_has && roof_copy_over(sp, e, &roof, upf)) {
+        if !(up || (roof_has && roof_copy_over(sp, e, &roof, upf))) {
             continue;
         }
         let floor = e.clone();
