@@ -1060,7 +1060,7 @@ fn doc_objects_counts_against_notes(r: &'static super::doc_objects::Rules, st: &
 /// Each object built: its class, scope and host, its room and power, the site's and the ducts'
 /// (a step of [`doc_objects_step`]).
 fn doc_objects_built(s: &mut Session, result: &mut Value, r: &'static super::doc_objects::Rules, st: &mut DocObjects) -> Result<()> {
-    use super::doc_objects::{self as dob, Found, How};
+    use super::doc_objects::{self as dob, Found};
     use cadaddy_geom::Vec2;
 
     let DocObjects {
@@ -1246,341 +1246,497 @@ fn doc_objects_built(s: &mut Session, result: &mut Value, r: &'static super::doc
     *receptacles_built = 0usize;
     *loads = sp.mep.load_summaries.clone();
     for (fi, f) in found.iter().enumerate() {
-        let Some(class) = dob::class_by_kind(&f.kind) else { continue };
-        // A tag read off the plan keeps its code; another object is named by its kind (never
-        // initials: `RD` would read as another kind's code).
-        let prefix = if f.code.is_empty() { class.kind.to_ascii_uppercase() } else { f.code.clone() };
-        let tag = loop {
-            let n = seq.entry(prefix.clone()).or_insert(0);
-            *n += 1;
-            let t = format!("{prefix}-{n}");
-            if !used.contains(&t.to_ascii_uppercase()) && !new_equipment.contains(&t.to_ascii_uppercase()) {
-                break t;
+        doc_object_built(
+            r,
+            fi,
+            f,
+            sp,
+            upf,
+            boxes,
+            by_kind,
+            circuits_inferred,
+            &drawn_of,
+            &ducts,
+            listed,
+            new_equipment,
+            panels,
+            receptacle_fixes,
+            receptacles_built,
+            &receptacles,
+            *remote_tests,
+            rule_only,
+            &mut seq,
+            site_tags,
+            &mut spares_taken,
+            uncircuited,
+            unpowered,
+            &used,
+            &views_drawn,
+            &asked_of,
+            &room_at,
+            &scope_of,
+            &view_of,
+        )?;
+    }
+    Ok(())
+}
+
+fn doc_object_built(
+    r: &'static super::doc_objects::Rules,
+    fi: usize,
+    f: &super::doc_objects::Found,
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    upf: f64,
+    boxes: &mut BTreeMap<String, usize>,
+    by_kind: &mut BTreeMap<String, BTreeMap<String, usize>>,
+    circuits_inferred: &mut Vec<String>,
+    drawn_of: &[Option<usize>],
+    ducts: &[(String, Vec<cadaddy_geom::Vec2>, [f64; 2], Vec<f64>, String)],
+    listed: &mut Vec<Value>,
+    new_equipment: &mut BTreeSet<String>,
+    panels: &[String],
+    receptacle_fixes: &mut Vec<(cadaddy_doc::Handle, String, String, String, String, String)>,
+    receptacles_built: &mut usize,
+    receptacles: &[(cadaddy_doc::Handle, String, cadaddy_geom::Vec2, String, String)],
+    remote_tests: bool,
+    rule_only: &mut Vec<String>,
+    seq: &mut BTreeMap<String, usize>,
+    site_tags: &mut BTreeSet<String>,
+    spares_taken: &mut BTreeMap<String, usize>,
+    uncircuited: &super::provenance::PracticeRule,
+    unpowered: &mut Vec<String>,
+    used: &BTreeSet<String>,
+    views_drawn: &BTreeSet<String>,
+    asked_of: &dyn Fn(&super::doc_objects::Found) -> Option<(super::keynotes::EquipmentReceptacle, String)>,
+    room_at: &dyn Fn(&str, cadaddy_geom::Vec2) -> String,
+    scope_of: &dyn Fn(&super::doc_objects::Class) -> String,
+    view_of: &dyn Fn(&super::doc_objects::Found) -> String,
+) -> Result<()> {
+    use super::doc_objects::{self as dob, How};
+    use cadaddy_geom::Vec2;
+    let Some(class) = dob::class_by_kind(&f.kind) else { return Ok(()) };
+    // A tag read off the plan keeps its code; another object is named by its kind (never
+    // initials: `RD` would read as another kind's code).
+    let prefix = if f.code.is_empty() { class.kind.to_ascii_uppercase() } else { f.code.clone() };
+    let tag = loop {
+        let n = seq.entry(prefix.clone()).or_insert(0);
+        *n += 1;
+        let t = format!("{prefix}-{n}");
+        if !used.contains(&t.to_ascii_uppercase()) && !new_equipment.contains(&t.to_ascii_uppercase()) {
+            break t;
+        }
+        if *n > 100_000 {
+            break format!("{prefix}-X{}", listed.len() + 1);
+        }
+    };
+    let lvl = sp.level(&f.level);
+    let (floor_h, ceiling) = lvl.map_or((10.0, 9.0), |l| (l.height_ft, if l.ceiling_ft > 0.0 { l.ceiling_ft } else { l.height_ft.min(9.0) }));
+    let [w_in, d_in, h_in] = class.size_in;
+    let h_ft = (h_in / 12.0).max(0.1);
+    let mut at = f.at;
+    let mut bottom = match class.mount.as_str() {
+        "wall" => (class.height_in / 12.0 - h_ft / 2.0).max(0.0),
+        "ceiling" => (ceiling - h_ft).max(0.0),
+        "ceiling_below" => (ceiling - 1.0 - h_ft).max(0.0),
+        _ => 0.0,
+    };
+    let mut position = match f.how {
+        How::Tag => format!("{} tag {}{}", f.sheet, f.code, if f.number.is_empty() { String::new() } else { format!("-{}", f.number) }),
+        How::Keynote if !f.typical.is_empty() => {
+            format!("{}, at its marker in the typical view {}, laid into the room as the view goes into it", f.source, f.typical)
+        }
+        How::Keynote => format!("{}, at its marker", f.source),
+        How::Note => format!("proposed: {} names it but no plan draws where (the room by trade practice)", f.source),
+        How::Rooms => format!("{}; its place in the room not drawn", f.source),
+        How::Host => format!("{}, where its host stands", f.source),
+    };
+    if f.how == How::Keynote && !f.host.is_empty() {
+        position.push_str(&format!(", set at the host its note names: {}", f.host));
+    }
+    // At its host: the host's height and the note's (or the rules') distance off it.
+    if let Some(b) = f.bottom_ft.filter(|b| b.is_finite() && *b >= 0.0 && *b < floor_h.max(1.0)) {
+        bottom = b;
+    }
+    let mut systems: Vec<String> = Vec::new();
+    if class.mount == "duct" {
+        let near = ducts
+            .iter()
+            .filter(|d| same_level_name(&d.0, &f.level))
+            .filter_map(|d| dob::nearest_on_run(&d.1, f.at, r.duct_reach_ft * upf).map(|(seg, q, dist)| (d, seg, q, dist)))
+            .min_by(|a, b| a.3.total_cmp(&b.3));
+        match near {
+            Some((d, seg, q, _)) => {
+                at = q;
+                bottom = d.3.get(seg).or(d.3.last()).copied().filter(|v| v.is_finite()).unwrap_or(ceiling - 1.0);
+                systems.push(d.4.clone());
+                position.push_str(&format!(", in its duct ({} {}x{})", d.4, d.2[0], d.2[1]));
             }
-            if *n > 100_000 {
-                break format!("{prefix}-X{}", listed.len() + 1);
-            }
-        };
-        let lvl = sp.level(&f.level);
-        let (floor_h, ceiling) = lvl.map_or((10.0, 9.0), |l| (l.height_ft, if l.ceiling_ft > 0.0 { l.ceiling_ft } else { l.height_ft.min(9.0) }));
-        let [w_in, d_in, h_in] = class.size_in;
-        let h_ft = (h_in / 12.0).max(0.1);
-        let mut at = f.at;
-        let mut bottom = match class.mount.as_str() {
-            "wall" => (class.height_in / 12.0 - h_ft / 2.0).max(0.0),
-            "ceiling" => (ceiling - h_ft).max(0.0),
-            "ceiling_below" => (ceiling - 1.0 - h_ft).max(0.0),
-            _ => 0.0,
-        };
-        let mut position = match f.how {
-            How::Tag => format!("{} tag {}{}", f.sheet, f.code, if f.number.is_empty() { String::new() } else { format!("-{}", f.number) }),
-            How::Keynote if !f.typical.is_empty() => {
-                format!("{}, at its marker in the typical view {}, laid into the room as the view goes into it", f.source, f.typical)
-            }
-            How::Keynote => format!("{}, at its marker", f.source),
-            How::Note => format!("proposed: {} names it but no plan draws where (the room by trade practice)", f.source),
-            How::Rooms => format!("{}; its place in the room not drawn", f.source),
-            How::Host => format!("{}, where its host stands", f.source),
-        };
-        if f.how == How::Keynote && !f.host.is_empty() {
-            position.push_str(&format!(", set at the host its note names: {}", f.host));
-        }
-        // At its host: the host's height and the note's (or the rules') distance off it.
-        if let Some(b) = f.bottom_ft.filter(|b| b.is_finite() && *b >= 0.0 && *b < floor_h.max(1.0)) {
-            bottom = b;
-        }
-        let mut systems: Vec<String> = Vec::new();
-        if class.mount == "duct" {
-            let near = ducts
-                .iter()
-                .filter(|d| same_level_name(&d.0, &f.level))
-                .filter_map(|d| dob::nearest_on_run(&d.1, f.at, r.duct_reach_ft * upf).map(|(seg, q, dist)| (d, seg, q, dist)))
-                .min_by(|a, b| a.3.total_cmp(&b.3));
-            match near {
-                Some((d, seg, q, _)) => {
-                    at = q;
-                    bottom = d.3.get(seg).or(d.3.last()).copied().filter(|v| v.is_finite()).unwrap_or(ceiling - 1.0);
-                    systems.push(d.4.clone());
-                    position.push_str(&format!(", in its duct ({} {}x{})", d.4, d.2[0], d.2[1]));
-                }
-                None => {
-                    bottom = (ceiling - 1.0).max(0.0);
-                    position.push_str(&format!(": no duct within {} ft, set where the plan shows it", r.duct_reach_ft));
-                }
+            None => {
+                bottom = (ceiling - 1.0).max(0.0);
+                position.push_str(&format!(": no duct within {} ft, set where the plan shows it", r.duct_reach_ft));
             }
         }
-        let _ = floor_h;
-        let (hw, hd) = (w_in / 24.0 * upf, d_in / 24.0 * upf);
-        // (A typical room's object is the room's it was laid into, by its wall or not.)
-        let room = if f.room.is_empty() { room_at(&f.level, at) } else { f.room.clone() };
-        let scope = scope_of(class);
-        let mut props: BTreeMap<String, String> = BTreeMap::new();
-        props.insert("DOC_OBJECT".into(), f.how.label().into());
-        props.insert("NAME".into(), class.name.clone());
-        props.insert("DOCUMENTS_CALL_IT".into(), f.meaning.chars().take(KEYNOTE_TEXT_CHARS).collect());
-        props.insert("TRADE".into(), class.trade.clone());
-        props.insert("SCOPE".into(), scope.clone());
-        if !class.scope_kind.is_empty() {
-            props.insert("SCOPE_KIND".into(), class.scope_kind.clone());
-        }
-        if !class.fa_kind.is_empty() {
-            props.insert("FA_KIND".into(), class.fa_kind.clone());
-        }
-        if !f.code.is_empty() {
-            props.insert("CODE".into(), f.code.clone());
-        }
-        props.insert("TAG_SHEET".into(), f.sheet.clone());
-        if !f.also.is_empty() {
-            props.insert("ALSO_ON".into(), f.also.join(", "));
-        }
-        if let Some((n, t)) = &f.keynote {
-            props.insert("KEYNOTE".into(), format!("{} keynote {n}: {t}", f.sheet));
-        }
-        if !f.type_mark.is_empty() {
-            props.insert("TYPE_MARK".into(), f.type_mark.clone());
-            props.insert("TYPE_FROM".into(), format!("{}: the {} beside its marker is type {}", f.source, class.name, f.type_mark));
-        }
-        if !room.is_empty() {
-            props.insert("ROOM".into(), room.clone());
-        }
-        if f.how == How::Note {
-            // No plan draws it: its count and place are the note's, unsure until checked.
-            props.insert("STATUS".into(), "proposed".into());
-            props.insert("PROVENANCE".into(), "inferred".into());
-            props.insert("CERTAINTY".into(), "unsure".into());
-            props.insert("BASIS".into(), format!("inferred from a note, no plan draws it: {}", f.source));
-        }
-        // A note calls for it in every room of a type and no plan draws it there: derived from the
-        // note, its place in the room not drawn (Q6216).
-        if f.how == How::Rooms {
-            props.insert("STATUS".into(), "derived".into());
-            props.insert("BASIS".into(), format!("derived: {position}"));
-        }
-        // A note puts it at each object of a kind and no plan draws it: derived from the note,
-        // at its host (fix-note-device-per-instance).
-        if f.how == How::Host {
-            props.insert("STATUS".into(), "derived".into());
-            props.insert("PROVENANCE".into(), "derived".into());
-            props.insert("BASIS".into(), format!("derived from a note placing one at each of its hosts: {position} ({})", r.host_source));
-            props.insert("HOST".into(), f.host.clone());
-        }
-        // A typical room's view's keynote, laid into this room as the view's devices are: derived
-        // from the note at the view's marker, its basis; no plan of its floor draws it (Q6547).
-        if !f.typical.is_empty() {
-            props.insert("TYPICAL_VIEW".into(), f.typical.clone());
-            props.insert("STATUS".into(), "derived".into());
-            props.insert("BASIS".into(), format!("derived from a typical room's keynote: {position}"));
-        }
-        let site_work = class.mount == "site";
-        let mut sources = BTreeMap::new();
-        if site_work {
-            let why = format!("site work: a {} stands on the site, where its plan draws it ({})", class.name, class.source);
-            sources.insert(super::sitework::MARK.to_string(), why.clone());
-            props.insert("SITE_WORK".into(), why);
-            site_tags.insert(tag.to_ascii_uppercase());
-        }
-        sources.insert("kind".to_string(), format!("{} ({})", f.source, class.source));
-        sources.insert("position".to_string(), position.clone());
-        sources.insert("size".to_string(), format!("rules data: {}", class.source));
-        sources.insert(
-            "elevation".to_string(),
-            match (systems.is_empty(), f.bottom_ft.is_some()) {
-                (false, _) => "its duct's bottom".into(),
-                (true, true) => format!("its host's height ({}), {}", f.host, r.host_offset_source),
-                (true, false) => format!("rules data: {} mount", class.mount),
-            },
+    }
+    let _ = floor_h;
+    let (hw, hd) = (w_in / 24.0 * upf, d_in / 24.0 * upf);
+    // (A typical room's object is the room's it was laid into, by its wall or not.)
+    let room = if f.room.is_empty() { room_at(&f.level, at) } else { f.room.clone() };
+    let scope = scope_of(class);
+    let mut props: BTreeMap<String, String> = BTreeMap::new();
+    props.insert("DOC_OBJECT".into(), f.how.label().into());
+    props.insert("NAME".into(), class.name.clone());
+    props.insert("DOCUMENTS_CALL_IT".into(), f.meaning.chars().take(KEYNOTE_TEXT_CHARS).collect());
+    props.insert("TRADE".into(), class.trade.clone());
+    props.insert("SCOPE".into(), scope.clone());
+    if !class.scope_kind.is_empty() {
+        props.insert("SCOPE_KIND".into(), class.scope_kind.clone());
+    }
+    if !class.fa_kind.is_empty() {
+        props.insert("FA_KIND".into(), class.fa_kind.clone());
+    }
+    if !f.code.is_empty() {
+        props.insert("CODE".into(), f.code.clone());
+    }
+    props.insert("TAG_SHEET".into(), f.sheet.clone());
+    if !f.also.is_empty() {
+        props.insert("ALSO_ON".into(), f.also.join(", "));
+    }
+    if let Some((n, t)) = &f.keynote {
+        props.insert("KEYNOTE".into(), format!("{} keynote {n}: {t}", f.sheet));
+    }
+    if !f.type_mark.is_empty() {
+        props.insert("TYPE_MARK".into(), f.type_mark.clone());
+        props.insert("TYPE_FROM".into(), format!("{}: the {} beside its marker is type {}", f.source, class.name, f.type_mark));
+    }
+    if !room.is_empty() {
+        props.insert("ROOM".into(), room.clone());
+    }
+    if f.how == How::Note {
+        // No plan draws it: its count and place are the note's, unsure until checked.
+        props.insert("STATUS".into(), "proposed".into());
+        props.insert("PROVENANCE".into(), "inferred".into());
+        props.insert("CERTAINTY".into(), "unsure".into());
+        props.insert("BASIS".into(), format!("inferred from a note, no plan draws it: {}", f.source));
+    }
+    // A note calls for it in every room of a type and no plan draws it there: derived from the
+    // note, its place in the room not drawn (Q6216).
+    if f.how == How::Rooms {
+        props.insert("STATUS".into(), "derived".into());
+        props.insert("BASIS".into(), format!("derived: {position}"));
+    }
+    // A note puts it at each object of a kind and no plan draws it: derived from the note,
+    // at its host (fix-note-device-per-instance).
+    if f.how == How::Host {
+        props.insert("STATUS".into(), "derived".into());
+        props.insert("PROVENANCE".into(), "derived".into());
+        props.insert("BASIS".into(), format!("derived from a note placing one at each of its hosts: {position} ({})", r.host_source));
+        props.insert("HOST".into(), f.host.clone());
+    }
+    // A typical room's view's keynote, laid into this room as the view's devices are: derived
+    // from the note at the view's marker, its basis; no plan of its floor draws it (Q6547).
+    if !f.typical.is_empty() {
+        props.insert("TYPICAL_VIEW".into(), f.typical.clone());
+        props.insert("STATUS".into(), "derived".into());
+        props.insert("BASIS".into(), format!("derived from a typical room's keynote: {position}"));
+    }
+    let site_work = class.mount == "site";
+    let mut sources = BTreeMap::new();
+    if site_work {
+        let why = format!("site work: a {} stands on the site, where its plan draws it ({})", class.name, class.source);
+        sources.insert(super::sitework::MARK.to_string(), why.clone());
+        props.insert("SITE_WORK".into(), why);
+        site_tags.insert(tag.to_ascii_uppercase());
+    }
+    sources.insert("kind".to_string(), format!("{} ({})", f.source, class.source));
+    sources.insert("position".to_string(), position.clone());
+    sources.insert("size".to_string(), format!("rules data: {}", class.source));
+    sources.insert(
+        "elevation".to_string(),
+        match (systems.is_empty(), f.bottom_ft.is_some()) {
+            (false, _) => "its duct's bottom".into(),
+            (true, true) => format!("its host's height ({}), {}", f.host, r.host_offset_source),
+            (true, false) => format!("rules data: {} mount", class.mount),
+        },
+    );
+    // Its connection: what its note says, else its class's.
+    let via = if f.via.is_empty() { class.connection.clone() } else { f.via.clone() };
+    let mut conn: Value = Value::Null;
+    // A typical room's keynote calling for the object's receptacle (`PROVIDE 30A 120V
+    // RECEPTACLE FOR RANGE`): the receptacle the plan draws at its marker is it, the note's
+    // rating corrected onto it; where the view draws none, one of that rating is built; where
+    // it does and this room's isn't found, asked (Q6547).
+    let asked = asked_of(f);
+    let drawn = drawn_of.get(fi).copied().flatten().and_then(|j| receptacles.get(j));
+    let not_found = asked.is_some() && drawn.is_none() && views_drawn.contains(&view_of(f));
+    let note_cite = f.keynote.as_ref().map(|(n, t)| format!("{} keynote {n}: {t}", f.sheet)).unwrap_or_default();
+    let mounting = asked.as_ref().map(|(_, t)| mount_sentence(t, &r.mount_words)).unwrap_or_default();
+    let rating = asked.as_ref().and_then(|(rc, _)| rc.rating()).unwrap_or_default();
+    if not_found {
+        props.insert(
+            "REVIEW".into(),
+            format!("its typical view draws its receptacle at the marker; none is found by it in this room, so none is built twice: check its place ({note_cite})"),
         );
-        // Its connection: what its note says, else its class's.
-        let via = if f.via.is_empty() { class.connection.clone() } else { f.via.clone() };
-        let mut conn: Value = Value::Null;
-        // A typical room's keynote calling for the object's receptacle (`PROVIDE 30A 120V
-        // RECEPTACLE FOR RANGE`): the receptacle the plan draws at its marker is it, the note's
-        // rating corrected onto it; where the view draws none, one of that rating is built; where
-        // it does and this room's isn't found, asked (Q6547).
-        let asked = asked_of(f);
-        let drawn = drawn_of.get(fi).copied().flatten().and_then(|j| receptacles.get(j));
-        let not_found = asked.is_some() && drawn.is_none() && views_drawn.contains(&view_of(f));
-        let note_cite = f.keynote.as_ref().map(|(n, t)| format!("{} keynote {n}: {t}", f.sheet)).unwrap_or_default();
-        let mounting = asked.as_ref().map(|(_, t)| mount_sentence(t, &r.mount_words)).unwrap_or_default();
-        let rating = asked.as_ref().and_then(|(rc, _)| rc.rating()).unwrap_or_default();
-        if not_found {
-            props.insert(
-                "REVIEW".into(),
-                format!("its typical view draws its receptacle at the marker; none is found by it in this room, so none is built twice: check its place ({note_cite})"),
-            );
-            conn = json!({"via": "power", "receptacle": null, "review": "the view's receptacle is not found in this room", "source": note_cite});
+        conn = json!({"via": "power", "receptacle": null, "review": "the view's receptacle is not found in this room", "source": note_cite});
+    }
+    if let Some((h, _, _, circuit, _)) = drawn {
+        let what = if rating.is_empty() { String::new() } else { format!(", {rating} by its note") };
+        props.insert("RECEPTACLE".into(), format!("{} (drawn at its marker{what})", h.hex()));
+        if !circuit.is_empty() {
+            props.insert("POWER".into(), format!("circuit {circuit} (the receptacle drawn at its marker)"));
         }
-        if let Some((h, _, _, circuit, _)) = drawn {
-            let what = if rating.is_empty() { String::new() } else { format!(", {rating} by its note") };
-            props.insert("RECEPTACLE".into(), format!("{} (drawn at its marker{what})", h.hex()));
-            if !circuit.is_empty() {
-                props.insert("POWER".into(), format!("circuit {circuit} (the receptacle drawn at its marker)"));
-            }
-            receptacle_fixes.push((*h, tag.clone(), class.name.clone(), rating.clone(), mounting.clone(), note_cite.clone()));
-            conn = json!({"via": "power", "receptacle": h.hex(), "drawn": true, "circuit": circuit, "rating": rating, "source": note_cite});
+        receptacle_fixes.push((*h, tag.clone(), class.name.clone(), rating.clone(), mounting.clone(), note_cite.clone()));
+        conn = json!({"via": "power", "receptacle": h.hex(), "drawn": true, "circuit": circuit, "rating": rating, "source": note_cite});
+    }
+    // (A note's receptacle at the object's marker; another connection box beside it.)
+    let side = if asked.is_some() { Vec2::ZERO } else { Vec2::new(hw + 0.5 * upf, 0.0) };
+    doc_object_connected(
+        r,
+        f,
+        sp,
+        upf,
+        boxes,
+        by_kind,
+        circuits_inferred,
+        listed,
+        new_equipment,
+        panels,
+        receptacles_built,
+        remote_tests,
+        rule_only,
+        site_tags,
+        spares_taken,
+        uncircuited,
+        unpowered,
+        class,
+        tag,
+        h_ft,
+        at,
+        bottom,
+        systems,
+        hw,
+        hd,
+        room,
+        scope,
+        props,
+        site_work,
+        sources,
+        via,
+        conn,
+        asked,
+        drawn,
+        not_found,
+        mounting,
+        rating,
+        side,
+        note_cite,
+    )?;
+    Ok(())
+}
+
+/// The object connected by its via (power, a box, a duct, its host) and put into the spec with
+/// its props and sources (a step of [`doc_object_built`]).
+fn doc_object_connected(
+    r: &'static super::doc_objects::Rules,
+    f: &super::doc_objects::Found,
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    upf: f64,
+    boxes: &mut BTreeMap<String, usize>,
+    by_kind: &mut BTreeMap<String, BTreeMap<String, usize>>,
+    circuits_inferred: &mut Vec<String>,
+    listed: &mut Vec<Value>,
+    new_equipment: &mut BTreeSet<String>,
+    panels: &[String],
+    receptacles_built: &mut usize,
+    remote_tests: bool,
+    rule_only: &mut Vec<String>,
+    site_tags: &mut BTreeSet<String>,
+    spares_taken: &mut BTreeMap<String, usize>,
+    uncircuited: &super::provenance::PracticeRule,
+    unpowered: &mut Vec<String>,
+    class: &super::doc_objects::Class,
+    tag: String,
+    h_ft: f64,
+    at: cadaddy_geom::Vec2,
+    bottom: f64,
+    systems: Vec<String>,
+    hw: f64,
+    hd: f64,
+    room: String,
+    scope: String,
+    mut props: BTreeMap<String, String>,
+    site_work: bool,
+    sources: BTreeMap<String, String>,
+    via: String,
+    mut conn: Value,
+    asked: Option<(super::keynotes::EquipmentReceptacle, String)>,
+    drawn: Option<&(cadaddy_doc::Handle, String, cadaddy_geom::Vec2, String, String)>,
+    not_found: bool,
+    mounting: String,
+    rating: String,
+    side: cadaddy_geom::Vec2,
+    note_cite: String,
+) -> Result<()> {
+    use super::doc_objects::{self as dob, How};
+    use cadaddy_geom::Vec2;
+    let mut add_box = |sp: &mut cadaddy_walk3d::BuildingSpec, b: &dob::BoxRule, k: usize, extra: BTreeMap<String, String>, why: String| {
+        // No document draws or names it, only the rules data: proposed, out of the counts.
+        let by_rule = why.starts_with("rules data");
+        // Named by its own kind, its object in `FOR` (a box tagged with its object's tag
+        // reads as one more of that object).
+        let n = boxes.get(&b.kind).copied().unwrap_or(0) + 1;
+        let btag = format!("{}-{n}", b.kind.to_ascii_uppercase());
+        let half = b.box_in[0] / 24.0 * upf;
+        let p = at + side + Vec2::new(0.0, k as f64 * upf);
+        let mut bp = extra;
+        bp.insert("DOC_OBJECT".into(), "connection".into());
+        bp.insert("FOR".into(), tag.clone());
+        bp.insert("RULE".into(), b.source.clone());
+        bp.insert("SIZE".into(), format!("{}\"x{}\"x{}\"", b.box_in[0], b.box_in[1], b.box_in[2]));
+        if by_rule {
+            bp.insert("STATUS".into(), "proposed".into());
+            bp.insert("NOT_DRAWN".into(), format!("no document draws or names it: {why}"));
         }
-        // (A note's receptacle at the object's marker; another connection box beside it.)
-        let side = if asked.is_some() { Vec2::ZERO } else { Vec2::new(hw + 0.5 * upf, 0.0) };
-        let mut add_box = |sp: &mut cadaddy_walk3d::BuildingSpec, b: &dob::BoxRule, k: usize, extra: BTreeMap<String, String>, why: String| {
-            // No document draws or names it, only the rules data: proposed, out of the counts.
-            let by_rule = why.starts_with("rules data");
-            // Named by its own kind, its object in `FOR` (a box tagged with its object's tag
-            // reads as one more of that object).
-            let n = boxes.get(&b.kind).copied().unwrap_or(0) + 1;
-            let btag = format!("{}-{n}", b.kind.to_ascii_uppercase());
-            let half = b.box_in[0] / 24.0 * upf;
-            let p = at + side + Vec2::new(0.0, k as f64 * upf);
-            let mut bp = extra;
-            bp.insert("DOC_OBJECT".into(), "connection".into());
-            bp.insert("FOR".into(), tag.clone());
-            bp.insert("RULE".into(), b.source.clone());
-            bp.insert("SIZE".into(), format!("{}\"x{}\"x{}\"", b.box_in[0], b.box_in[1], b.box_in[2]));
-            if by_rule {
-                bp.insert("STATUS".into(), "proposed".into());
-                bp.insert("NOT_DRAWN".into(), format!("no document draws or names it: {why}"));
-            }
-            let mut bs = BTreeMap::new();
-            bs.insert("position".to_string(), format!("beside {tag} (rules data)"));
-            bs.insert("why".to_string(), why);
-            if site_work {
-                bs.insert(super::sitework::MARK.to_string(), format!("site work: the connection of {tag}, on the site"));
-                site_tags.insert(btag.to_ascii_uppercase());
-            }
-            let b_bottom = if b.height_in > 0.0 { (b.height_in / 12.0 - b.box_in[2] / 24.0).max(0.0) } else { bottom };
-            sp.mep.equipment.push(cadaddy_walk3d::MepEquipment {
-                tag: btag.clone(),
-                kind: b.kind.clone(),
-                level: f.level.clone(),
-                min: [p.x - half, p.y - half],
-                max: [p.x + half, p.y + half],
-                bottom_ft: b_bottom,
-                height_ft: (b.box_in[2] / 12.0).max(0.05),
-                systems: vec![if b.kind.starts_with("fa_") { "FA".into() } else { "E-EQUIP".into() }],
-                title: b.name.clone(),
-                properties: bp,
-                sources: bs,
-                confidence: 0.5,
-                ..Default::default()
-            });
-            new_equipment.insert(btag.to_ascii_uppercase());
-            *boxes.entry(b.kind.clone()).or_default() += 1;
-            if by_rule && rule_only.len() < 2_000 {
-                rule_only.push(format!("{btag} for {tag}"));
-            }
-            btag
-        };
-        match via.as_str() {
-            "power" if drawn.is_some() || not_found => {}
-            // Set over the outlet that is its connection (a wireless access point over its data
-            // outlet): no box of its own.
-            "data" if f.host_connects => {
-                conn = json!({"via": "data", "host": f.host, "source": f.source});
-            }
-            "power" => {
-                let pc = circuit_of(&f.via_source, &panels);
-                let mut extra = BTreeMap::new();
-                match &pc {
-                    Some((p, c)) => {
-                        extra.insert("PANEL".into(), p.clone());
-                        extra.insert("CIRCUIT".into(), c.clone());
-                        props.insert("POWER".into(), format!("panel {p}, circuit {c}"));
-                    }
-                    None => match spare_on_nearest_panel(&sp, &f.level, [at.x, at.y], &mut spares_taken) {
-                        // The field puts it on a spare of the nearest panel of its level (Q6216).
-                        Some((p, c, breaker)) => {
-                            let basis = uncircuited.basis_for(&format!("panel {p}, {breaker}"));
-                            extra.insert("PANEL".into(), p.clone());
-                            extra.insert("CIRCUIT".into(), c.clone());
-                            extra.insert("CIRCUIT_BASIS".into(), basis);
-                            props.insert("POWER".into(), format!("panel {p}, circuit {c} (inferred: {})", uncircuited.id));
-                            circuits_inferred.push(format!("{tag} on {p}-{c}"));
-                        }
-                        None => {
-                            extra.insert("CIRCUIT".into(), "not named".into());
-                            unpowered.push(format!("{tag} ({} {})", f.level, f.sheet));
-                        }
-                    },
-                }
-                let why = if f.via_source.is_empty() { format!("rules data: {} takes power", class.name) } else { f.via_source.clone() };
-                // The note's receptacle, none drawn at its marker: built of its rating, inferred.
-                let rule_box = if asked.is_some() {
-                    if !rating.is_empty() {
-                        extra.insert("RATING".into(), rating.clone());
-                    }
-                    if !mounting.is_empty() {
-                        extra.insert("MOUNTING".into(), mounting.clone());
-                    }
-                    extra.insert("PROVENANCE".into(), "inferred".into());
-                    extra.insert("STATUS".into(), "inferred".into());
-                    extra.insert("BASIS".into(), format!("inferred: no receptacle is drawn at its marker; {note_cite}"));
-                    *receptacles_built += 1;
-                    &r.receptacle_box
-                } else {
-                    &r.power_box
-                };
-                let b = add_box(sp, rule_box, 0, extra, why.clone());
-                conn = json!({"via": "power", "box": b, "panel": pc.as_ref().map(|x| x.0.clone()), "circuit": pc.as_ref().map(|x| x.1.clone()), "source": why});
-            }
-            "data" => {
-                let why = f.via_source.clone();
-                let b = add_box(sp, &r.data_outlet, 0, BTreeMap::new(), why.clone());
-                conn = json!({"via": "data", "box": b, "source": why});
-            }
-            "fire_alarm" => {
-                let why = f.via_source.clone();
-                let b = add_box(sp, &r.fa_module, 0, BTreeMap::new(), why.clone());
-                conn = json!({"via": "fire_alarm", "module": b, "source": why});
-            }
-            _ => {}
+        let mut bs = BTreeMap::new();
+        bs.insert("position".to_string(), format!("beside {tag} (rules data)"));
+        bs.insert("why".to_string(), why);
+        if site_work {
+            bs.insert(super::sitework::MARK.to_string(), format!("site work: the connection of {tag}, on the site"));
+            site_tags.insert(btag.to_ascii_uppercase());
         }
-        // The fire alarm class's own modules and its remote test station.
-        let mut modules = 0u32;
-        for k in 0..class.fa_modules {
-            let why = format!("rules data: {}", class.source);
-            add_box(sp, &r.fa_module, k as usize + 1, BTreeMap::new(), why);
-            modules += 1;
-        }
-        let rts = class.remote_test && *remote_tests;
-        if rts {
-            add_box(sp, &r.remote_test, 0, BTreeMap::new(), format!("the fire alarm drawings show remote test stations; {}", r.remote_test.source));
-        }
-        if modules > 0 {
-            props.insert("FA_MODULES".into(), format!("{modules} ({})", class.source));
-        }
+        let b_bottom = if b.height_in > 0.0 { (b.height_in / 12.0 - b.box_in[2] / 24.0).max(0.0) } else { bottom };
         sp.mep.equipment.push(cadaddy_walk3d::MepEquipment {
-            tag: tag.clone(),
-            kind: class.kind.clone(),
+            tag: btag.clone(),
+            kind: b.kind.clone(),
             level: f.level.clone(),
-            min: [at.x - hw, at.y - hd],
-            max: [at.x + hw, at.y + hd],
-            bottom_ft: bottom,
-            height_ft: h_ft,
-            systems,
-            title: match (f.code.is_empty(), f.type_mark.is_empty()) {
-                (false, _) => format!("{} ({})", class.name, f.code),
-                (true, false) => format!("{} (type {})", class.name, f.type_mark),
-                _ => class.name.clone(),
-            },
-            properties: props,
-            sources,
-            confidence: match f.how {
-                How::Tag => 0.8,
-                How::Keynote => 0.7,
-                How::Rooms | How::Host => 0.6,
-                How::Note => 0.4,
-            },
+            min: [p.x - half, p.y - half],
+            max: [p.x + half, p.y + half],
+            bottom_ft: b_bottom,
+            height_ft: (b.box_in[2] / 12.0).max(0.05),
+            systems: vec![if b.kind.starts_with("fa_") { "FA".into() } else { "E-EQUIP".into() }],
+            title: b.name.clone(),
+            properties: bp,
+            sources: bs,
+            confidence: 0.5,
             ..Default::default()
         });
-        new_equipment.insert(tag.to_ascii_uppercase());
-        *by_kind.entry(class.kind.clone()).or_default().entry(f.level.clone()).or_default() += 1;
-        if listed.len() < 300 {
-            listed.push(json!({
-                "tag": tag, "kind": class.kind, "read_as": f.how.label(), "sheet": f.sheet, "also_on": f.also, "level": f.level, "room": room,
-                "code": f.code, "documents_call_it": f.meaning.chars().take(120).collect::<String>(), "source": f.source,
-                "at_ft": [(at.x / upf * 10.0).round() / 10.0, (at.y / upf * 10.0).round() / 10.0], "bottom_ft": (bottom * 100.0).round() / 100.0,
-                "scope": scope, "connection": conn, "fa_modules": modules, "remote_test_station": rts, "proposed": f.how == How::Note, "unsure": f.how == How::Note, "type_mark": f.type_mark,
-            }));
+        new_equipment.insert(btag.to_ascii_uppercase());
+        *boxes.entry(b.kind.clone()).or_default() += 1;
+        if by_rule && rule_only.len() < 2_000 {
+            rule_only.push(format!("{btag} for {tag}"));
         }
+        btag
+    };
+    match via.as_str() {
+        "power" if drawn.is_some() || not_found => {}
+        // Set over the outlet that is its connection (a wireless access point over its data
+        // outlet): no box of its own.
+        "data" if f.host_connects => {
+            conn = json!({"via": "data", "host": f.host, "source": f.source});
+        }
+        "power" => {
+            let pc = circuit_of(&f.via_source, &panels);
+            let mut extra = BTreeMap::new();
+            match &pc {
+                Some((p, c)) => {
+                    extra.insert("PANEL".into(), p.clone());
+                    extra.insert("CIRCUIT".into(), c.clone());
+                    props.insert("POWER".into(), format!("panel {p}, circuit {c}"));
+                }
+                None => match spare_on_nearest_panel(&sp, &f.level, [at.x, at.y], spares_taken) {
+                    // The field puts it on a spare of the nearest panel of its level (Q6216).
+                    Some((p, c, breaker)) => {
+                        let basis = uncircuited.basis_for(&format!("panel {p}, {breaker}"));
+                        extra.insert("PANEL".into(), p.clone());
+                        extra.insert("CIRCUIT".into(), c.clone());
+                        extra.insert("CIRCUIT_BASIS".into(), basis);
+                        props.insert("POWER".into(), format!("panel {p}, circuit {c} (inferred: {})", uncircuited.id));
+                        circuits_inferred.push(format!("{tag} on {p}-{c}"));
+                    }
+                    None => {
+                        extra.insert("CIRCUIT".into(), "not named".into());
+                        unpowered.push(format!("{tag} ({} {})", f.level, f.sheet));
+                    }
+                },
+            }
+            let why = if f.via_source.is_empty() { format!("rules data: {} takes power", class.name) } else { f.via_source.clone() };
+            // The note's receptacle, none drawn at its marker: built of its rating, inferred.
+            let rule_box = if asked.is_some() {
+                if !rating.is_empty() {
+                    extra.insert("RATING".into(), rating.clone());
+                }
+                if !mounting.is_empty() {
+                    extra.insert("MOUNTING".into(), mounting.clone());
+                }
+                extra.insert("PROVENANCE".into(), "inferred".into());
+                extra.insert("STATUS".into(), "inferred".into());
+                extra.insert("BASIS".into(), format!("inferred: no receptacle is drawn at its marker; {note_cite}"));
+                *receptacles_built += 1;
+                &r.receptacle_box
+            } else {
+                &r.power_box
+            };
+            let b = add_box(sp, rule_box, 0, extra, why.clone());
+            conn = json!({"via": "power", "box": b, "panel": pc.as_ref().map(|x| x.0.clone()), "circuit": pc.as_ref().map(|x| x.1.clone()), "source": why});
+        }
+        "data" => {
+            let why = f.via_source.clone();
+            let b = add_box(sp, &r.data_outlet, 0, BTreeMap::new(), why.clone());
+            conn = json!({"via": "data", "box": b, "source": why});
+        }
+        "fire_alarm" => {
+            let why = f.via_source.clone();
+            let b = add_box(sp, &r.fa_module, 0, BTreeMap::new(), why.clone());
+            conn = json!({"via": "fire_alarm", "module": b, "source": why});
+        }
+        _ => {}
+    }
+    // The fire alarm class's own modules and its remote test station.
+    let mut modules = 0u32;
+    for k in 0..class.fa_modules {
+        let why = format!("rules data: {}", class.source);
+        add_box(sp, &r.fa_module, k as usize + 1, BTreeMap::new(), why);
+        modules += 1;
+    }
+    let rts = class.remote_test && remote_tests;
+    if rts {
+        add_box(sp, &r.remote_test, 0, BTreeMap::new(), format!("the fire alarm drawings show remote test stations; {}", r.remote_test.source));
+    }
+    if modules > 0 {
+        props.insert("FA_MODULES".into(), format!("{modules} ({})", class.source));
+    }
+    sp.mep.equipment.push(cadaddy_walk3d::MepEquipment {
+        tag: tag.clone(),
+        kind: class.kind.clone(),
+        level: f.level.clone(),
+        min: [at.x - hw, at.y - hd],
+        max: [at.x + hw, at.y + hd],
+        bottom_ft: bottom,
+        height_ft: h_ft,
+        systems,
+        title: match (f.code.is_empty(), f.type_mark.is_empty()) {
+            (false, _) => format!("{} ({})", class.name, f.code),
+            (true, false) => format!("{} (type {})", class.name, f.type_mark),
+            _ => class.name.clone(),
+        },
+        properties: props,
+        sources,
+        confidence: match f.how {
+            How::Tag => 0.8,
+            How::Keynote => 0.7,
+            How::Rooms | How::Host => 0.6,
+            How::Note => 0.4,
+        },
+        ..Default::default()
+    });
+    new_equipment.insert(tag.to_ascii_uppercase());
+    *by_kind.entry(class.kind.clone()).or_default().entry(f.level.clone()).or_default() += 1;
+    if listed.len() < 300 {
+        listed.push(json!({
+            "tag": tag, "kind": class.kind, "read_as": f.how.label(), "sheet": f.sheet, "also_on": f.also, "level": f.level, "room": room,
+            "code": f.code, "documents_call_it": f.meaning.chars().take(120).collect::<String>(), "source": f.source,
+            "at_ft": [(at.x / upf * 10.0).round() / 10.0, (at.y / upf * 10.0).round() / 10.0], "bottom_ft": (bottom * 100.0).round() / 100.0,
+            "scope": scope, "connection": conn, "fa_modules": modules, "remote_test_station": rts, "proposed": f.how == How::Note, "unsure": f.how == How::Note, "type_mark": f.type_mark,
+        }));
     }
     Ok(())
 }
