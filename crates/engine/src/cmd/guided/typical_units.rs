@@ -87,292 +87,32 @@ pub(super) fn stamp_typical_rooms(
         by_sheet.entry(sheet_key(&dv.sheet)).or_default().push(dv);
     }
     for (sheet, devices) in by_sheet.into_iter().filter(|(_, v)| v.len() >= 3).take(MAX_STAMP_SHEETS) {
-        let Some(sh) = refs.iter().find(|r| sheet_key(&r.number) == sheet && r.view.is_none()) else { continue };
-        let sub = super::printmep::sheet_drawing(d, sh);
-        let sheet_hinges = plan_hinges(&sub);
-        let mut turns: BTreeMap<([u64; 4], usize), (RoomFit, String)> = BTreeMap::new();
-        let mut told_fit: BTreeSet<([u64; 4], usize)> = BTreeSet::new();
-        // The typical views' rooms devices were stamped into (not those a view only lent its
-        // panel's lettering).
-        let mut stamped_into: BTreeSet<([u64; 4], usize)> = BTreeSet::new();
-        // A one-room plan's room laid round its tag where its trace leaked (by the view and room).
-        let mut leaked: BTreeMap<([u64; 4], usize), Option<(RoomFit, Vec<cadaddy_geom::Vec2>)>> = BTreeMap::new();
-        // The sheet's devices (where each view draws its own), and each view's linework.
-        let drawn: Vec<[f64; 2]> = devices.iter().map(|dv| dv.at).collect();
-        let reach = ROOM_WALL_FT * 12.0 * k_in;
-        let sheet_objects = super::bspec::plan_objects(&sub);
-        let mut view_lines: BTreeMap<[u64; 4], Vec<cadaddy_geom::Vec2>> = BTreeMap::new();
-        // Each view's unit: its plan's linework, the stray few (a leader, a title's rule) left off.
-        let mut unit_boxes: BTreeMap<[u64; 4], Option<[f64; 4]>> = BTreeMap::new();
-        let mut unit_box = |view: &[f64; 4]| -> Option<[f64; 4]> {
-            *unit_boxes.entry(view.map(f64::to_bits)).or_insert_with(|| {
-                let mine: Vec<&std::sync::Arc<cadaddy_doc::Entity>> = sheet_objects
-                    .iter()
-                    .filter(|e| super::bspec::centre(&sub, e).is_some_and(|c| c.x >= view[0] && c.x <= view[2] && c.y >= view[1] && c.y <= view[3]))
-                    .copied()
-                    .collect();
-                let pts = super::grids::line_samples(&mine, 12.0 * k_in);
-                if pts.len() < 8 {
-                    return None;
-                }
-                let cut = |mut v: Vec<f64>| {
-                    v.sort_by(f64::total_cmp);
-                    let k = v.len() / 40;
-                    (v.get(k).copied().unwrap_or(0.0), v.get(v.len().saturating_sub(1 + k)).copied().unwrap_or(0.0))
-                };
-                let (x0, x1) = cut(pts.iter().map(|p| p.x).collect());
-                let (y0, y1) = cut(pts.iter().map(|p| p.y).collect());
-                (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
-            })
-        };
-        let mut turn_of = |view: &[f64; 4], ri: usize, outline: &[cadaddy_geom::Vec2]| -> (RoomFit, String) {
-            turns
-                .entry((view.map(f64::to_bits), ri))
-                .or_insert_with(|| {
-                    let lines = view_lines.entry(view.map(f64::to_bits)).or_insert_with(|| {
-                        let mine: Vec<&std::sync::Arc<cadaddy_doc::Entity>> = sheet_objects
-                            .iter()
-                            .filter(|e| {
-                                super::bspec::centre(&sub, e).is_some_and(|c| c.x >= view[0] && c.x <= view[2] && c.y >= view[1] && c.y <= view[3])
-                            })
-                            .copied()
-                            .collect();
-                        super::grids::line_samples(&mine, FIT_SAMPLE_IN * k_in)
-                    });
-                    let margin = ROOM_FIT_MARGIN_FT * 12.0 * k_in;
-                    if let Some((fit, _)) = rigid_room_fit(lines, *view, bbox(outline), &floor_lines, margin, 6.0 * k_in) {
-                        // A symmetric room: the door swings choose the turn where they can.
-                        let (tied, k0) = (fit.ties, fit.k);
-                        let others: Vec<RoomFit> = tied_turns(tied)
-                            .filter_map(|t| rigid_room_fit_turns(lines, *view, bbox(outline), &floor_lines, margin, 6.0 * k_in, &[t]).map(|f| f.0))
-                            .collect();
-                        let (fit, settled) = settle_tie(
-                            fit,
-                            &others,
-                            *view,
-                            bbox(outline),
-                            &hinges_in(&sheet_hinges, *view, 0.0),
-                            &hinges_in(&floor_hinges, bbox(outline), near),
-                            SWING_MATCH_IN * k_in,
-                        );
-                        let lost = if settled { (tied | (1 << k0)) & !(1 << fit.k) } else { 0 };
-                        return (fit, fit_note(&fit, lost));
-                    }
-                    let mine: Vec<[f64; 2]> =
-                        drawn.iter().filter(|p| p[0] >= view[0] && p[0] <= view[2] && p[1] >= view[1] && p[1] <= view[3]).copied().collect();
-                    let k = room_turn_by(
-                        *view,
-                        bbox(outline),
-                        &hinges_in(&sheet_hinges, *view, 0.0),
-                        &hinges_in(&floor_hinges, bbox(outline), near),
-                        &mine,
-                        outline,
-                        reach,
-                    );
-                    let fit = RoomFit {
-                        k,
-                        from: cadaddy_geom::Vec2::new(0.0, 0.0),
-                        to: cadaddy_geom::Vec2::new(0.0, 0.0),
-                        rigid: false,
-                        fine: None,
-                        ties: 0,
-                    };
-                    (fit, fit_note(&fit, 0))
-                })
-                .clone()
-        };
-        // The typical-room views (a room type), and the views of one room (its number or its name
-        // in the title: "ENLARGED BOH ROOM #237", "1ST FLOOR - MEP ROOM").
-        let sheet_texts = cadaddy_mepfix::sheet_facts::texts(&sub);
-        let lettered: Vec<(String, [f64; 2])> =
-            sheet_texts.iter().filter_map(|t| Some((super::printcond::panel_lettering(&t.value)?, [t.at.x, t.at.y]))).take(MAX_STAMPED).collect();
-        let panels_in = |view: &[f64; 4]| -> Vec<(String, [f64; 2])> {
-            lettered.iter().filter(|(_, p)| p[0] >= view[0] && p[0] <= view[2] && p[1] >= view[1] && p[1] <= view[3]).cloned().collect()
-        };
-        let panel_into = |room: String,
-                          typical: bool,
-                          level: &str,
-                          view: &[f64; 4],
-                          outline: &[cadaddy_geom::Vec2],
-                          turn: RoomFit,
-                          panels: &mut BTreeMap<String, Vec<(String, [f64; 2])>>,
-                          panel_rooms: &mut BTreeMap<String, (String, Vec<cadaddy_geom::Vec2>, bool)>| {
-            if panels.contains_key(&room) {
-                return;
-            }
-            let at: Vec<(String, [f64; 2])> =
-                panels_in(view).into_iter().filter_map(|(n, p)| Some((n, place_in_room(p, *view, bbox(outline), turn)?))).collect();
-            if !at.is_empty() {
-                panel_rooms.insert(room.clone(), (level.to_string(), outline.to_vec(), typical));
-            }
-            panels.insert(room, at);
-        };
-        let (views, one_room) = room_views(&sub, &sheet_texts, &types, &vocabulary, &rooms);
-        let area = |r: &[f64; 4]| (r[2] - r[0]) * (r[3] - r[1]);
-        for dv in devices {
-            let inside = |r: &[f64; 4]| dv.at[0] >= r[0] && dv.at[0] <= r[2] && dv.at[1] >= r[1] && dv.at[1] <= r[3];
-            // A view of one room (the smallest holding it, unless a typical-room view is smaller):
-            // into that room, and the authority there (the overall plan's copies there go). A view
-            // whose title lists rooms: into each of them.
-            let typical = views.iter().filter(|(_, r, _)| inside(r)).map(|(_, r, _)| area(r)).fold(f64::INFINITY, f64::min);
-            if let Some(smallest) =
-                one_room.iter().filter(|(_, r, _)| inside(r) && area(r) < typical).map(|(_, r, _)| *r).min_by(|a, b| area(a).total_cmp(&area(b)))
-            {
-                for (title, view, i) in one_room.iter().filter(|(_, r, _)| *r == smallest) {
-                    if let Some((name, level, traced, number)) = rooms.get(*i)
-                        && out.len() < MAX_STAMPED
-                        && let fixed = leaked
-                            .entry((view.map(f64::to_bits), *i))
-                            .or_insert_with(|| {
-                                let unit = unit_box(view)?;
-                                let tag = job_room_tag(job, level, number, name)?;
-                                let mine: Vec<&std::sync::Arc<cadaddy_doc::Entity>> = sheet_objects
-                                    .iter()
-                                    .filter(|e| {
-                                        super::bspec::centre(&sub, e)
-                                            .is_some_and(|c| c.x >= view[0] && c.x <= view[2] && c.y >= view[1] && c.y <= view[3])
-                                    })
-                                    .copied()
-                                    .collect();
-                                let lines = super::grids::line_samples(&mine, 12.0 * k_in);
-                                one_room_round_its_tag(d, &lines, *view, unit, bbox(traced), tag, ROOM_FIT_MARGIN_FT * 12.0 * k_in, 6.0 * k_in)
-                            })
-                            .clone()
-                        && let (outline, turn, note) = match fixed {
-                            Some((fit, o)) => (o, fit, fit_note(&fit, 0)),
-                            None => {
-                                let (fit, note) = turn_of(view, *i, traced);
-                                (traced.clone(), fit, note)
-                            }
-                        }
-                        && let Some(at) = place_in_room(dv.at, *view, bbox(&outline), turn)
-                    {
-                        if told_fit.insert((view.map(f64::to_bits), *i)) {
-                            fits.push(ViewFit {
-                                view: format!("{sheet} {title}"),
-                                level: level.clone(),
-                                room: stamped_room(name, number, *i),
-                                fit: turn,
-                                note: note.clone(),
-                            });
-                            let how = if &outline == traced { "its box" } else { "its trace leaked past the view, laid round its tag: its box" };
-                            progress_line(&format!(
-                                "  one-room plan {sheet} {title}: room {number} {level}, {how} {:?}, the view {view:?} laid by {turn:?}",
-                                bbox(&outline)
-                            ));
-                        }
-                        if furnished(level, &outline) && !authority.iter().any(|(l, o, _)| l == level && *o == outline) {
-                            authority.push((level.clone(), outline.clone(), stamped_room(name, number, *i)));
-                        }
-                        let mut copy = (*dv).clone();
-                        copy.at = at;
-                        copy.level.clone_from(level);
-                        copy.room = stamped_room(name, number, *i);
-                        copy.registration = note;
-                        panel_into(copy.room.clone(), false, level, view, &outline, turn, &mut panels, &mut panel_rooms);
-                        out.push(copy);
-                        *report.entry(format!("{sheet} {title}")).or_default() += 1;
-                    }
-                }
-                continue;
-            }
-            let Some((title, view, words)) = views
-                .iter()
-                .filter(|(_, r, _)| inside(r))
-                .min_by(|a, b| ((a.1[2] - a.1[0]) * (a.1[3] - a.1[1])).total_cmp(&((b.1[2] - b.1[0]) * (b.1[3] - b.1[1]))))
-            else {
-                if !views.is_empty() || !one_room.is_empty() {
-                    *report.entry(format!("{sheet}: in no typical-room view")).or_default() += 1;
-                }
-                continue;
-            };
-            for (ri, (name, level, outline, number)) in rooms.iter().enumerate().filter(|(_, (n, _, _, _))| type_words(n, None) == *words) {
-                if out.len() >= MAX_STAMPED {
-                    continue;
-                }
-                let (turn, note) = turn_of(view, ri, outline);
-                let Some(at) = place_in_room(dv.at, *view, bbox(outline), turn) else { continue };
-                stamped_into.insert((view.map(f64::to_bits), ri));
-                let room = stamped_room(name, number, ri);
-                if !footprints.iter().any(|(l, r, _, _)| l == level && *r == room)
-                    && let Some(b) = unit_box(view)
-                {
-                    let corners: Vec<cadaddy_geom::Vec2> = [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]]
-                        .iter()
-                        .filter_map(|c| place_in_room(*c, *view, bbox(outline), turn))
-                        .map(|q| cadaddy_geom::Vec2::new(q[0], q[1]))
-                        .collect();
-                    if corners.len() == 4 {
-                        footprints.push((level.clone(), room.clone(), corners, outline.clone()));
-                    }
-                }
-                let mut copy = (*dv).clone();
-                copy.at = at;
-                copy.level.clone_from(level);
-                copy.room = room;
-                copy.template = format!("{sheet} {title}");
-                copy.registration = note;
-                panel_into(copy.room.clone(), true, level, view, outline, turn, &mut panels, &mut panel_rooms);
-                if sleeping_room(words) {
-                    sleeping.entry(ri).or_insert_with(|| (level.clone(), outline.clone()));
-                }
-                copies.push((out.len(), ri, format!("{sheet} {title}")));
-                out.push(copy);
-                *report.entry(format!("{sheet} {title}")).or_default() += 1;
-            }
-        }
-        // A guest room of a type no typical plan is drawn for, its name a typical type's words
-        // and more (a wider or reversed unit of the type): the unit panel the type's plan letters,
-        // laid into it as that plan lays into its rooms (taken below only where no plan of its own
-        // gave it one).
-        for (title, view, words) in &views {
-            let lettering = panels_in(view);
-            if lettering.is_empty() {
-                continue;
-            }
-            for (ri, (name, level, outline, number)) in rooms.iter().enumerate().take(MAX_STAMPED) {
-                if !variant_of(name, words) {
-                    continue;
-                }
-                let room = stamped_room(name, number, ri);
-                if variants.get(&room).is_some_and(|v| v.0 >= words.len()) {
-                    continue;
-                }
-                let (turn, _) = turn_of(view, ri, outline);
-                let at: Vec<(String, [f64; 2])> =
-                    lettering.iter().filter_map(|(n, p)| Some((n.clone(), place_in_room(*p, *view, bbox(outline), turn)?))).collect();
-                if !at.is_empty() {
-                    variants.insert(room, (words.len(), level.clone(), outline.clone(), at, format!("{sheet} {title}")));
-                }
-            }
-        }
-        // How each typical view went into its rooms: on the floor's lines (rigid), or by
-        // proportion of its box to the room's.
-        let mut laid: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-        for ((vb, ri), (f, note)) in &turns {
-            let Some((title, _, _)) = views.iter().find(|(_, r, _)| r.map(f64::to_bits) == *vb) else { continue };
-            let name = rooms.get(*ri).map_or("", |r| r.0.as_str());
-            if let Some((name, level, _, number)) = rooms.get(*ri)
-                && stamped_into.contains(&(*vb, *ri))
-            {
-                fits.push(ViewFit {
-                    view: format!("{sheet} {title}"),
-                    level: level.clone(),
-                    room: stamped_room(name, number, *ri),
-                    fit: *f,
-                    note: note.clone(),
-                });
-            }
-            let e = laid.entry(format!("{sheet} {title} into {name}")).or_default();
-            if f.rigid {
-                e.0 += 1;
-            } else {
-                e.1 += 1;
-            }
-        }
-        if !laid.is_empty() {
-            progress_line(&format!("  typical views into their rooms (rooms on the floor's lines, rooms by proportion): {laid:?}"));
-        }
+        stamp_sheet_views(
+            &refs,
+            &sheet,
+            d,
+            &devices,
+            k_in,
+            &bbox,
+            &floor_lines,
+            &floor_hinges,
+            near,
+            &types,
+            &vocabulary,
+            &rooms,
+            &mut out,
+            job,
+            &mut fits,
+            &mut authority,
+            &mut panels,
+            &mut panel_rooms,
+            &mut report,
+            &mut footprints,
+            &mut sleeping,
+            &mut copies,
+            &mut variants,
+            &furnished,
+        );
     }
     let mut derived_panels: BTreeMap<String, String> = BTreeMap::new();
     for (room, (_, level, outline, at, view)) in variants {
@@ -475,6 +215,315 @@ pub(super) fn stamp_typical_rooms(
         duplicates,
         derived_panels,
         fits,
+    }
+}
+
+/// One sheet's typical-room views stamped: each view's devices fitted onto every room of its type, its panels, footprints and differences from the floor plans (a step of [`stamp_typical_rooms`]).
+fn stamp_sheet_views(
+    refs: &[crate::cmd::printmep::SheetRef],
+    sheet: &str,
+    d: &cadaddy_doc::Drawing,
+    devices: &[&crate::cmd::readers::ReadDevice],
+    k_in: f64,
+    bbox: &dyn Fn(&[cadaddy_geom::Vec2]) -> [f64; 4],
+    floor_lines: &crate::cmd::guided::registration::FloorLines,
+    floor_hinges: &[cadaddy_geom::Vec2],
+    near: f64,
+    types: &BTreeSet<BTreeSet<String>>,
+    vocabulary: &BTreeSet<String>,
+    rooms: &[(String, String, Vec<cadaddy_geom::Vec2>, String)],
+    out: &mut Vec<crate::cmd::readers::ReadDevice>,
+    job: &GuidedJob,
+    fits: &mut Vec<ViewFit>,
+    authority: &mut Vec<(String, Vec<cadaddy_geom::Vec2>, String)>,
+    panels: &mut BTreeMap<String, Vec<(String, [f64; 2])>>,
+    panel_rooms: &mut BTreeMap<String, (String, Vec<cadaddy_geom::Vec2>, bool)>,
+    report: &mut BTreeMap<String, usize>,
+    footprints: &mut Vec<Footprint>,
+    sleeping: &mut BTreeMap<usize, (String, Vec<cadaddy_geom::Vec2>)>,
+    copies: &mut Vec<(usize, usize, String)>,
+    variants: &mut BTreeMap<String, (usize, String, Vec<cadaddy_geom::Vec2>, Vec<(String, [f64; 2])>, String)>,
+    furnished: &dyn Fn(&str, &[cadaddy_geom::Vec2]) -> bool,
+) {
+    let Some(sh) = refs.iter().find(|r| sheet_key(&r.number) == sheet && r.view.is_none()) else { return };
+    let sub = super::printmep::sheet_drawing(d, sh);
+    let sheet_hinges = plan_hinges(&sub);
+    let mut turns: BTreeMap<([u64; 4], usize), (RoomFit, String)> = BTreeMap::new();
+    let mut told_fit: BTreeSet<([u64; 4], usize)> = BTreeSet::new();
+    // The typical views' rooms devices were stamped into (not those a view only lent its
+    // panel's lettering).
+    let mut stamped_into: BTreeSet<([u64; 4], usize)> = BTreeSet::new();
+    // A one-room plan's room laid round its tag where its trace leaked (by the view and room).
+    let mut leaked: BTreeMap<([u64; 4], usize), Option<(RoomFit, Vec<cadaddy_geom::Vec2>)>> = BTreeMap::new();
+    // The sheet's devices (where each view draws its own), and each view's linework.
+    let drawn: Vec<[f64; 2]> = devices.iter().map(|dv| dv.at).collect();
+    let reach = ROOM_WALL_FT * 12.0 * k_in;
+    let sheet_objects = super::bspec::plan_objects(&sub);
+    let mut view_lines: BTreeMap<[u64; 4], Vec<cadaddy_geom::Vec2>> = BTreeMap::new();
+    // Each view's unit: its plan's linework, the stray few (a leader, a title's rule) left off.
+    let mut unit_boxes: BTreeMap<[u64; 4], Option<[f64; 4]>> = BTreeMap::new();
+    let mut unit_box = |view: &[f64; 4]| -> Option<[f64; 4]> {
+        *unit_boxes.entry(view.map(f64::to_bits)).or_insert_with(|| {
+            let mine: Vec<&std::sync::Arc<cadaddy_doc::Entity>> = sheet_objects
+                .iter()
+                .filter(|e| super::bspec::centre(&sub, e).is_some_and(|c| c.x >= view[0] && c.x <= view[2] && c.y >= view[1] && c.y <= view[3]))
+                .copied()
+                .collect();
+            let pts = super::grids::line_samples(&mine, 12.0 * k_in);
+            if pts.len() < 8 {
+                return None;
+            }
+            let cut = |mut v: Vec<f64>| {
+                v.sort_by(f64::total_cmp);
+                let k = v.len() / 40;
+                (v.get(k).copied().unwrap_or(0.0), v.get(v.len().saturating_sub(1 + k)).copied().unwrap_or(0.0))
+            };
+            let (x0, x1) = cut(pts.iter().map(|p| p.x).collect());
+            let (y0, y1) = cut(pts.iter().map(|p| p.y).collect());
+            (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
+        })
+    };
+    let mut turn_of = |view: &[f64; 4], ri: usize, outline: &[cadaddy_geom::Vec2]| -> (RoomFit, String) {
+        turns
+            .entry((view.map(f64::to_bits), ri))
+            .or_insert_with(|| {
+                let lines = view_lines.entry(view.map(f64::to_bits)).or_insert_with(|| {
+                    let mine: Vec<&std::sync::Arc<cadaddy_doc::Entity>> = sheet_objects
+                        .iter()
+                        .filter(|e| {
+                            super::bspec::centre(&sub, e).is_some_and(|c| c.x >= view[0] && c.x <= view[2] && c.y >= view[1] && c.y <= view[3])
+                        })
+                        .copied()
+                        .collect();
+                    super::grids::line_samples(&mine, FIT_SAMPLE_IN * k_in)
+                });
+                let margin = ROOM_FIT_MARGIN_FT * 12.0 * k_in;
+                if let Some((fit, _)) = rigid_room_fit(lines, *view, bbox(outline), &floor_lines, margin, 6.0 * k_in) {
+                    // A symmetric room: the door swings choose the turn where they can.
+                    let (tied, k0) = (fit.ties, fit.k);
+                    let others: Vec<RoomFit> = tied_turns(tied)
+                        .filter_map(|t| rigid_room_fit_turns(lines, *view, bbox(outline), &floor_lines, margin, 6.0 * k_in, &[t]).map(|f| f.0))
+                        .collect();
+                    let (fit, settled) = settle_tie(
+                        fit,
+                        &others,
+                        *view,
+                        bbox(outline),
+                        &hinges_in(&sheet_hinges, *view, 0.0),
+                        &hinges_in(&floor_hinges, bbox(outline), near),
+                        SWING_MATCH_IN * k_in,
+                    );
+                    let lost = if settled { (tied | (1 << k0)) & !(1 << fit.k) } else { 0 };
+                    return (fit, fit_note(&fit, lost));
+                }
+                let mine: Vec<[f64; 2]> =
+                    drawn.iter().filter(|p| p[0] >= view[0] && p[0] <= view[2] && p[1] >= view[1] && p[1] <= view[3]).copied().collect();
+                let k = room_turn_by(
+                    *view,
+                    bbox(outline),
+                    &hinges_in(&sheet_hinges, *view, 0.0),
+                    &hinges_in(&floor_hinges, bbox(outline), near),
+                    &mine,
+                    outline,
+                    reach,
+                );
+                let fit =
+                    RoomFit { k, from: cadaddy_geom::Vec2::new(0.0, 0.0), to: cadaddy_geom::Vec2::new(0.0, 0.0), rigid: false, fine: None, ties: 0 };
+                (fit, fit_note(&fit, 0))
+            })
+            .clone()
+    };
+    // The typical-room views (a room type), and the views of one room (its number or its name
+    // in the title: "ENLARGED BOH ROOM #237", "1ST FLOOR - MEP ROOM").
+    let sheet_texts = cadaddy_mepfix::sheet_facts::texts(&sub);
+    let lettered: Vec<(String, [f64; 2])> =
+        sheet_texts.iter().filter_map(|t| Some((super::printcond::panel_lettering(&t.value)?, [t.at.x, t.at.y]))).take(MAX_STAMPED).collect();
+    let panels_in = |view: &[f64; 4]| -> Vec<(String, [f64; 2])> {
+        lettered.iter().filter(|(_, p)| p[0] >= view[0] && p[0] <= view[2] && p[1] >= view[1] && p[1] <= view[3]).cloned().collect()
+    };
+    let panel_into = |room: String,
+                      typical: bool,
+                      level: &str,
+                      view: &[f64; 4],
+                      outline: &[cadaddy_geom::Vec2],
+                      turn: RoomFit,
+                      panels: &mut BTreeMap<String, Vec<(String, [f64; 2])>>,
+                      panel_rooms: &mut BTreeMap<String, (String, Vec<cadaddy_geom::Vec2>, bool)>| {
+        if panels.contains_key(&room) {
+            return;
+        }
+        let at: Vec<(String, [f64; 2])> =
+            panels_in(view).into_iter().filter_map(|(n, p)| Some((n, place_in_room(p, *view, bbox(outline), turn)?))).collect();
+        if !at.is_empty() {
+            panel_rooms.insert(room.clone(), (level.to_string(), outline.to_vec(), typical));
+        }
+        panels.insert(room, at);
+    };
+    let (views, one_room) = room_views(&sub, &sheet_texts, &types, &vocabulary, &rooms);
+    let area = |r: &[f64; 4]| (r[2] - r[0]) * (r[3] - r[1]);
+    for dv in devices {
+        let inside = |r: &[f64; 4]| dv.at[0] >= r[0] && dv.at[0] <= r[2] && dv.at[1] >= r[1] && dv.at[1] <= r[3];
+        // A view of one room (the smallest holding it, unless a typical-room view is smaller):
+        // into that room, and the authority there (the overall plan's copies there go). A view
+        // whose title lists rooms: into each of them.
+        let typical = views.iter().filter(|(_, r, _)| inside(r)).map(|(_, r, _)| area(r)).fold(f64::INFINITY, f64::min);
+        if let Some(smallest) =
+            one_room.iter().filter(|(_, r, _)| inside(r) && area(r) < typical).map(|(_, r, _)| *r).min_by(|a, b| area(a).total_cmp(&area(b)))
+        {
+            for (title, view, i) in one_room.iter().filter(|(_, r, _)| *r == smallest) {
+                if let Some((name, level, traced, number)) = rooms.get(*i)
+                    && out.len() < MAX_STAMPED
+                    && let fixed = leaked
+                        .entry((view.map(f64::to_bits), *i))
+                        .or_insert_with(|| {
+                            let unit = unit_box(view)?;
+                            let tag = job_room_tag(job, level, number, name)?;
+                            let mine: Vec<&std::sync::Arc<cadaddy_doc::Entity>> = sheet_objects
+                                .iter()
+                                .filter(|e| {
+                                    super::bspec::centre(&sub, e)
+                                        .is_some_and(|c| c.x >= view[0] && c.x <= view[2] && c.y >= view[1] && c.y <= view[3])
+                                })
+                                .copied()
+                                .collect();
+                            let lines = super::grids::line_samples(&mine, 12.0 * k_in);
+                            one_room_round_its_tag(d, &lines, *view, unit, bbox(traced), tag, ROOM_FIT_MARGIN_FT * 12.0 * k_in, 6.0 * k_in)
+                        })
+                        .clone()
+                    && let (outline, turn, note) = match fixed {
+                        Some((fit, o)) => (o, fit, fit_note(&fit, 0)),
+                        None => {
+                            let (fit, note) = turn_of(view, *i, traced);
+                            (traced.clone(), fit, note)
+                        }
+                    }
+                    && let Some(at) = place_in_room(dv.at, *view, bbox(&outline), turn)
+                {
+                    if told_fit.insert((view.map(f64::to_bits), *i)) {
+                        fits.push(ViewFit {
+                            view: format!("{sheet} {title}"),
+                            level: level.clone(),
+                            room: stamped_room(name, number, *i),
+                            fit: turn,
+                            note: note.clone(),
+                        });
+                        let how = if &outline == traced { "its box" } else { "its trace leaked past the view, laid round its tag: its box" };
+                        progress_line(&format!(
+                            "  one-room plan {sheet} {title}: room {number} {level}, {how} {:?}, the view {view:?} laid by {turn:?}",
+                            bbox(&outline)
+                        ));
+                    }
+                    if furnished(level, &outline) && !authority.iter().any(|(l, o, _)| l == level && *o == outline) {
+                        authority.push((level.clone(), outline.clone(), stamped_room(name, number, *i)));
+                    }
+                    let mut copy = (*dv).clone();
+                    copy.at = at;
+                    copy.level.clone_from(level);
+                    copy.room = stamped_room(name, number, *i);
+                    copy.registration = note;
+                    panel_into(copy.room.clone(), false, level, view, &outline, turn, panels, panel_rooms);
+                    out.push(copy);
+                    *report.entry(format!("{sheet} {title}")).or_default() += 1;
+                }
+            }
+            continue;
+        }
+        let Some((title, view, words)) = views
+            .iter()
+            .filter(|(_, r, _)| inside(r))
+            .min_by(|a, b| ((a.1[2] - a.1[0]) * (a.1[3] - a.1[1])).total_cmp(&((b.1[2] - b.1[0]) * (b.1[3] - b.1[1]))))
+        else {
+            if !views.is_empty() || !one_room.is_empty() {
+                *report.entry(format!("{sheet}: in no typical-room view")).or_default() += 1;
+            }
+            continue;
+        };
+        for (ri, (name, level, outline, number)) in rooms.iter().enumerate().filter(|(_, (n, _, _, _))| type_words(n, None) == *words) {
+            if out.len() >= MAX_STAMPED {
+                continue;
+            }
+            let (turn, note) = turn_of(view, ri, outline);
+            let Some(at) = place_in_room(dv.at, *view, bbox(outline), turn) else { continue };
+            stamped_into.insert((view.map(f64::to_bits), ri));
+            let room = stamped_room(name, number, ri);
+            if !footprints.iter().any(|(l, r, _, _)| l == level && *r == room)
+                && let Some(b) = unit_box(view)
+            {
+                let corners: Vec<cadaddy_geom::Vec2> = [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]]
+                    .iter()
+                    .filter_map(|c| place_in_room(*c, *view, bbox(outline), turn))
+                    .map(|q| cadaddy_geom::Vec2::new(q[0], q[1]))
+                    .collect();
+                if corners.len() == 4 {
+                    footprints.push((level.clone(), room.clone(), corners, outline.clone()));
+                }
+            }
+            let mut copy = (*dv).clone();
+            copy.at = at;
+            copy.level.clone_from(level);
+            copy.room = room;
+            copy.template = format!("{sheet} {title}");
+            copy.registration = note;
+            panel_into(copy.room.clone(), true, level, view, outline, turn, panels, panel_rooms);
+            if sleeping_room(words) {
+                sleeping.entry(ri).or_insert_with(|| (level.clone(), outline.clone()));
+            }
+            copies.push((out.len(), ri, format!("{sheet} {title}")));
+            out.push(copy);
+            *report.entry(format!("{sheet} {title}")).or_default() += 1;
+        }
+    }
+    // A guest room of a type no typical plan is drawn for, its name a typical type's words
+    // and more (a wider or reversed unit of the type): the unit panel the type's plan letters,
+    // laid into it as that plan lays into its rooms (taken below only where no plan of its own
+    // gave it one).
+    for (title, view, words) in &views {
+        let lettering = panels_in(view);
+        if lettering.is_empty() {
+            continue;
+        }
+        for (ri, (name, level, outline, number)) in rooms.iter().enumerate().take(MAX_STAMPED) {
+            if !variant_of(name, words) {
+                continue;
+            }
+            let room = stamped_room(name, number, ri);
+            if variants.get(&room).is_some_and(|v| v.0 >= words.len()) {
+                continue;
+            }
+            let (turn, _) = turn_of(view, ri, outline);
+            let at: Vec<(String, [f64; 2])> =
+                lettering.iter().filter_map(|(n, p)| Some((n.clone(), place_in_room(*p, *view, bbox(outline), turn)?))).collect();
+            if !at.is_empty() {
+                variants.insert(room, (words.len(), level.clone(), outline.clone(), at, format!("{sheet} {title}")));
+            }
+        }
+    }
+    // How each typical view went into its rooms: on the floor's lines (rigid), or by
+    // proportion of its box to the room's.
+    let mut laid: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for ((vb, ri), (f, note)) in &turns {
+        let Some((title, _, _)) = views.iter().find(|(_, r, _)| r.map(f64::to_bits) == *vb) else { continue };
+        let name = rooms.get(*ri).map_or("", |r| r.0.as_str());
+        if let Some((name, level, _, number)) = rooms.get(*ri)
+            && stamped_into.contains(&(*vb, *ri))
+        {
+            fits.push(ViewFit {
+                view: format!("{sheet} {title}"),
+                level: level.clone(),
+                room: stamped_room(name, number, *ri),
+                fit: *f,
+                note: note.clone(),
+            });
+        }
+        let e = laid.entry(format!("{sheet} {title} into {name}")).or_default();
+        if f.rigid {
+            e.0 += 1;
+        } else {
+            e.1 += 1;
+        }
+    }
+    if !laid.is_empty() {
+        progress_line(&format!("  typical views into their rooms (rooms on the floor's lines, rooms by proportion): {laid:?}"));
     }
 }
 
