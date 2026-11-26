@@ -38,6 +38,129 @@ pub(super) fn site_then_documented_objects(
     bim_step(s, job, "documented objects", t);
 }
 
+/// A sheet the documented objects are read off: its reference, texts, segments and rounds.
+struct DocObjectSheet {
+    r: super::printmep::SheetRef,
+    texts: Vec<cadaddy_mepfix::sheet_facts::TextItem>,
+    segs: Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2)>,
+    rounds: Vec<(cadaddy_geom::Vec2, f64)>,
+}
+
+/// What the documented objects step's parts hand one another (Q6212): the spec it builds into,
+/// the sheets and legends read, the objects found and what was made of them, for the findings and
+/// the result.
+#[derive(Default)]
+struct DocObjects {
+    /// The building spec the objects go into.
+    sp: cadaddy_walk3d::BuildingSpec,
+    /// Drawing units per foot.
+    upf: f64,
+    /// The objects found on the sheets.
+    found: Vec<super::doc_objects::Found>,
+    /// The legend pages' texts, by discipline and sheet.
+    legend_pages: Vec<(String, String, Vec<cadaddy_mepfix::sheet_facts::TextItem>)>,
+    /// The legend rows used, for the result.
+    legend_used: Vec<Value>,
+    /// Marks of other schedules, by kind.
+    of_other_schedules: BTreeMap<String, usize>,
+    /// Each sheet's own legend rows.
+    own_rows: BTreeMap<String, Vec<super::dampers::LegendEntry>>,
+    /// What each sheet gave, for the result.
+    read_by_sheet: Vec<Value>,
+    /// The typical rooms' view areas, by sheet.
+    room_view_areas: BTreeMap<String, Vec<[f64; 4]>>,
+    /// The legend rows read.
+    rows: Vec<(String, super::dampers::LegendEntry)>,
+    /// The scheduled marks and what they are.
+    scheduled: BTreeMap<String, String>,
+    /// The sheets read.
+    sheets: Vec<DocObjectSheet>,
+    /// Objects tagged by a keynote, by kind.
+    tagged_by_keynote: BTreeMap<String, usize>,
+    /// Objects no registration places, by kind.
+    unplaced: BTreeMap<String, (u32, String, String)>,
+    /// Sheets with no registration, by objects.
+    unregistered: BTreeMap<String, usize>,
+    /// Objects the model already held, by kind.
+    already: BTreeMap<String, usize>,
+    /// What each object connects to.
+    connected: BTreeMap<String, (String, String, Option<(String, String)>)>,
+    /// The objects the model holds.
+    existing: Vec<(String, String, String, cadaddy_geom::Vec2, String)>,
+    /// What the notes call for at hosts.
+    host_calls: Vec<Value>,
+    /// Objects hosted by a keynote.
+    keynote_hosted: usize,
+    /// Marks read before deduplication.
+    marks_read: usize,
+    /// The counts the notes name, by kind.
+    named: BTreeMap<String, (u32, String, String, String, String, Option<u32>)>,
+    /// Calls with no host.
+    no_host: Vec<Value>,
+    /// Notes that call for nothing.
+    not_calls: BTreeMap<String, String>,
+    /// The general notes read.
+    notes: Vec<(String, String, String)>,
+    /// The panels the schedules name.
+    panels: Vec<String>,
+    /// What the notes call for per room.
+    room_calls: Vec<(String, u32, String, String, String, String, Vec<usize>)>,
+    /// The rooms read.
+    rooms: Vec<(String, String, Vec<cadaddy_geom::Vec2>)>,
+    /// The notes' rules over all objects of a kind.
+    rules_over_all: BTreeMap<String, String>,
+    /// The typical rooms' keynote objects.
+    typical: Vec<super::doc_objects::Found>,
+    /// Typical rooms' objects read.
+    typical_read: usize,
+    /// The lowest level.
+    lowest: String,
+    /// The kinds the objects found mark.
+    marked: BTreeSet<String>,
+    /// Counts the notes give that differ from the objects marked.
+    note_counts_differ: Vec<Value>,
+    /// Objects proposed by the notes.
+    proposed: Vec<String>,
+    /// Proposed objects not placed.
+    proposed_not_placed: Vec<Value>,
+    /// The count RFIs asked.
+    count_rfis: Vec<String>,
+    /// Rooms the notes call for objects in.
+    rooms_called: Vec<Value>,
+    /// Boxes made, by kind.
+    boxes: BTreeMap<String, usize>,
+    /// Objects built by kind and how.
+    by_kind: BTreeMap<String, BTreeMap<String, usize>>,
+    /// Circuits inferred for objects.
+    circuits_inferred: Vec<String>,
+    /// The objects listed for the result.
+    listed: Vec<Value>,
+    /// Equipment new to the spec.
+    new_equipment: BTreeSet<String>,
+    /// Receptacles fixed.
+    receptacle_fixes: Vec<(cadaddy_doc::Handle, String, String, String, String, String)>,
+    /// Receptacles built.
+    receptacles_built: usize,
+    /// Whether the fire alarm sheets show remote tests.
+    remote_tests: bool,
+    /// Objects only a rule places.
+    rule_only: Vec<String>,
+    /// Site objects' tags.
+    site_tags: BTreeSet<String>,
+    /// The rule an uncircuited object's power is inferred by.
+    uncircuited: super::provenance::PracticeRule,
+    /// Objects asked of no drawn object.
+    unfound: Vec<String>,
+    /// Objects with no power.
+    unpowered: Vec<String>,
+    /// The load summaries.
+    loads: Vec<cadaddy_walk3d::LoadSummary>,
+    /// The typical rooms' load checks.
+    load_checks: Vec<Value>,
+    /// The typical rooms' objects built, by kind.
+    typical_built: BTreeMap<String, usize>,
+}
+
 pub(super) fn doc_objects_step(
     s: &mut Session,
     job: &mut GuidedJob,
@@ -45,15 +168,56 @@ pub(super) fn doc_objects_step(
     place: Option<&dyn Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::Sim>>,
     result: &mut Value,
 ) -> crate::Result<()> {
-    use super::doc_objects::{self as dob, Found, How};
-    use cadaddy_geom::Vec2;
-    use cadaddy_mepfix::sheet_facts::TextItem;
-    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
+    use super::doc_objects::{self as dob};
+
+    let Ok((sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
     let r = dob::rules();
+    let mut st = DocObjects { sp, ..Default::default() };
+    doc_objects_legends(s, job, pages, r, &mut st)?;
+    doc_objects_sheets_read(place, r, &mut st)?;
+    doc_objects_placed_once(s, job, r, &mut st)?;
+    doc_objects_notes_called(s, r, &mut st)?;
+    doc_objects_counts_against_notes(r, &mut st)?;
+    doc_objects_built(s, result, r, &mut st)?;
+    doc_objects_typical_and_hosts(s, job, r, &mut st)?;
+    doc_objects_findings(job, result, &mut st)?;
+    Ok(())
+}
+
+/// The sheets the documented objects are read off and their legends' rows, schedules and room views (a
+/// step of [`doc_objects_step`]).
+fn doc_objects_legends(
+    s: &mut Session,
+    job: &mut GuidedJob,
+    pages: &[(String, cadaddy_doc::Drawing)],
+    r: &'static super::doc_objects::Rules,
+    st: &mut DocObjects,
+) -> Result<()> {
+    use super::doc_objects::{self as dob};
+    use cadaddy_geom::Vec2;
+
+    type Sheet = DocObjectSheet;
+    let DocObjects {
+        sp,
+        upf,
+        found,
+        legend_pages,
+        legend_used,
+        of_other_schedules,
+        own_rows,
+        read_by_sheet,
+        room_view_areas,
+        rows,
+        scheduled,
+        sheets,
+        tagged_by_keynote,
+        unplaced,
+        unregistered,
+        ..
+    } = st;
     // A build run again: this step's own elements of the last run go first.
     sp.mep.equipment.retain(|e| !e.properties.contains_key("DOC_OBJECT"));
-    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
-    let is_plan = |k: &str| matches!(k, "plan" | "enlarged_plan");
+    *upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let all_refs = job_sheet_refs(job);
     // Every plan (a site plan's marks can't be placed on a level, but they count a class only a
     // note names).
@@ -70,13 +234,7 @@ pub(super) fn doc_objects_step(
         .take(r.max_sheets.max(1))
         .cloned()
         .collect();
-    struct Sheet {
-        r: super::printmep::SheetRef,
-        texts: Vec<TextItem>,
-        segs: Vec<(Vec2, Vec2)>,
-        rounds: Vec<(Vec2, f64)>,
-    }
-    let sheets: Vec<Sheet> = {
+    *sheets = {
         let d = s.doc()?;
         let attribs = attribute_texts(d);
         refs.into_iter()
@@ -107,10 +265,10 @@ pub(super) fn doc_objects_step(
     };
     // The legends and abbreviation lists, each with its sheet's discipline: the plans' own, each
     // discipline's legend sheets, the electrical pages.
-    let mut rows: Vec<(String, super::dampers::LegendEntry)> = Vec::new();
+    *rows = Vec::new();
     let mut disciplines: BTreeSet<String> = all_refs.iter().map(|r| r.discipline.to_ascii_uppercase()).collect();
     disciplines.insert("G".into());
-    let mut legend_pages: Vec<(String, String, Vec<TextItem>)> = Vec::new();
+    *legend_pages = Vec::new();
     for dsc in &disciplines {
         for (number, sub) in non_plan_pages(job, dsc) {
             legend_pages.push((dsc.clone(), number, cadaddy_mepfix::sheet_facts::texts(&sub)));
@@ -121,8 +279,8 @@ pub(super) fn doc_objects_step(
             legend_pages.push(("E".into(), number.clone(), cadaddy_mepfix::sheet_facts::texts(sub)));
         }
     }
-    let mut own_rows: BTreeMap<String, Vec<super::dampers::LegendEntry>> = BTreeMap::new();
-    for sh in &sheets {
+    *own_rows = BTreeMap::new();
+    for sh in sheets.iter() {
         let mut mine = super::dampers::legend(&sh.texts, &sh.r.number);
         mine.extend(dob::legend_rows(&sh.texts, &sh.r.number));
         for e in &mine {
@@ -130,7 +288,7 @@ pub(super) fn doc_objects_step(
         }
         own_rows.insert(sh.r.number.clone(), mine);
     }
-    for (dsc, number, texts) in &legend_pages {
+    for (dsc, number, texts) in legend_pages.iter() {
         for e in super::dampers::legend(texts, number).into_iter().chain(dob::legend_rows(texts, number)) {
             rows.push((dsc.clone(), e));
         }
@@ -139,14 +297,14 @@ pub(super) fn doc_objects_step(
     // The marks the set's schedules list (an air device schedule's `SD-5`, `SD-6`): a plan's tag
     // of one is that schedule's item, not the object a legend gives its code (`SD`, a duct
     // detector's symbol).
-    let mut scheduled: BTreeMap<String, String> = BTreeMap::new();
+    *scheduled = BTreeMap::new();
     for texts in legend_pages.iter().map(|(_, _, t)| t).chain(sheets.iter().map(|sh| &sh.texts)) {
         for (k, title) in dob::schedule_marks(texts) {
             scheduled.entry(k).or_insert(title);
         }
     }
-    let mut of_other_schedules: BTreeMap<String, usize> = BTreeMap::new();
-    let legend_used: Vec<Value> = rows
+    *of_other_schedules = BTreeMap::new();
+    *legend_used = rows
         .iter()
         .filter(|(_, e)| dob::class_of(&e.meaning).is_some())
         .take(100)
@@ -154,20 +312,48 @@ pub(super) fn doc_objects_step(
         .collect();
     // The typical rooms' views (an enlarged unit plan's): their keynote markers are read below,
     // into every room of the view's type, never put where the sheet's registration takes them.
-    let room_view_areas = {
+    *room_view_areas = {
         let numbers: BTreeSet<String> =
             sheets.iter().filter(|sh| !super::keynotes::lists(&sh.texts).is_empty()).map(|sh| sheet_key(&sh.r.number)).collect();
         room_view_regions(s.doc()?, job, &numbers)
     };
     // The objects, onto their levels' plans.
-    let mut found: Vec<Found> = Vec::new();
-    let mut unregistered: BTreeMap<String, usize> = BTreeMap::new();
-    let mut read_by_sheet: Vec<Value> = Vec::new();
+    *found = Vec::new();
+    *unregistered = BTreeMap::new();
+    *read_by_sheet = Vec::new();
     // class → (marks, sheet, source) on plans of no level (a site plan).
-    let mut unplaced: BTreeMap<String, (u32, String, String)> = BTreeMap::new();
+    *unplaced = BTreeMap::new();
     // class → keynote markers beside another object's tag (that object, described).
-    let mut tagged_by_keynote: BTreeMap<String, usize> = BTreeMap::new();
-    for sh in &sheets {
+    *tagged_by_keynote = BTreeMap::new();
+    Ok(())
+}
+
+/// Each sheet's documented objects read off its legend's symbols and keynotes (a step of
+/// [`doc_objects_step`]).
+fn doc_objects_sheets_read(
+    place: Option<&dyn Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::Sim>>,
+    r: &'static super::doc_objects::Rules,
+    st: &mut DocObjects,
+) -> Result<()> {
+    use super::doc_objects::{self as dob, Found, How};
+    use cadaddy_geom::Vec2;
+
+    let DocObjects {
+        sp,
+        found,
+        of_other_schedules,
+        own_rows,
+        read_by_sheet,
+        room_view_areas,
+        rows,
+        scheduled,
+        sheets,
+        tagged_by_keynote,
+        unplaced,
+        unregistered,
+        ..
+    } = st;
+    for sh in sheets.iter() {
         let mut levels = vec![sh.r.level.clone()];
         for l in &sh.r.levels {
             if !levels.iter().any(|x| x.eq_ignore_ascii_case(l)) {
@@ -299,18 +485,49 @@ pub(super) fn doc_objects_step(
             }
         }
     }
+    Ok(())
+}
+
+/// The typical rooms' keynote objects added, the objects deduplicated and paired with what the
+/// model already holds, the rooms and the general notes read (a step of [`doc_objects_step`]).
+fn doc_objects_placed_once(s: &mut Session, job: &mut GuidedJob, r: &'static super::doc_objects::Rules, st: &mut DocObjects) -> Result<()> {
+    use super::doc_objects::{self as dob, Found, How};
+    use cadaddy_geom::Vec2;
+
+    let DocObjects {
+        sp,
+        upf,
+        found,
+        legend_pages,
+        sheets,
+        already,
+        connected,
+        existing,
+        marks_read,
+        named,
+        not_calls,
+        notes,
+        panels,
+        room_calls,
+        rooms,
+        rules_over_all,
+        typical,
+        typical_read,
+        ..
+    } = st;
+    let upf = *upf;
     // A keynote marker in a typical room's view (an enlarged unit plan's range receptacle note):
     // its object in every room of the view's type, at the marker there (Q6547).
-    let mut typical = typical_keynote_objects(s.doc()?, job);
-    for f in &mut typical {
+    *typical = typical_keynote_objects(s.doc()?, job);
+    for f in typical.iter_mut() {
         if let Some(l) = sp.levels.iter().find(|l| same_level_name(&l.name, &f.level)) {
             f.level = l.name.clone();
         }
     }
-    let typical_read = typical.len();
-    found.extend(typical);
-    let marks_read = found.len();
-    let found = dob::dedupe(found, r.dedupe_ft * upf);
+    *typical_read = typical.len();
+    found.extend(std::mem::take(typical));
+    *marks_read = found.len();
+    *found = dob::dedupe(std::mem::take(found), r.dedupe_ft * upf);
     // What the model already has: a built element there naming the same class (another step's),
     // by its kind or its type's words, its own or the plan element's it was built from, or its
     // type's row in the fixture schedule (a luminaire whose type the schedule calls an exit sign).
@@ -333,7 +550,7 @@ pub(super) fn doc_objects_step(
         .filter(|e| !e.tag.trim().is_empty())
         .map(|e| (e.tag.trim().to_ascii_uppercase(), format!("{} {}", e.kind.replace('_', " "), e.title)))
         .collect();
-    let existing: Vec<(String, String, String, Vec2, String)> = {
+    *existing = {
         let d = s.doc()?;
         let text_of = |e: &cadaddy_doc::Entity, k: &str| cadaddy_doc::props::read(&e.common.xdata).get(k).map(|p| p.text()).unwrap_or_default();
         let words_of = |e: &cadaddy_doc::Entity| {
@@ -428,9 +645,9 @@ pub(super) fn doc_objects_step(
             (!mark.is_empty()).then(|| (f.sheet.clone(), n, f.level.clone(), f.at, mark))
         })
         .collect();
-    let mut already: BTreeMap<String, usize> = BTreeMap::new();
+    *already = BTreeMap::new();
     let mut kept: Vec<Found> = Vec::new();
-    for (mut f, t) in found.into_iter().zip(there) {
+    for (mut f, t) in std::mem::take(found).into_iter().zip(there) {
         if t.is_some() {
             *already.entry(f.kind.clone()).or_default() += 1;
             continue;
@@ -443,8 +660,8 @@ pub(super) fn doc_objects_step(
         }
         kept.push(f);
     }
-    let mut found = kept;
-    let rooms: Vec<(String, String, Vec<Vec2>)> = {
+    *found = kept;
+    *rooms = {
         let d = s.doc()?;
         super::bspec::room_elements(d)
             .into_iter()
@@ -460,6 +677,7 @@ pub(super) fn doc_objects_step(
     };
     // The notes naming the classes: the electrical, fire alarm and low-voltage pages' and plans'
     // keynotes and general notes; and the panel schedules' circuits naming one.
+    let is_plan = |k: &str| matches!(k, "plan" | "enlarged_plan");
     let level_of_sheet = |number: &str| {
         job.sheet_regions
             .iter()
@@ -468,7 +686,7 @@ pub(super) fn doc_objects_step(
             .unwrap_or_default()
     };
     let connecting = |dsc: &str| matches!(dob::trade_of_discipline(dsc), "electrical" | "fire alarm" | "low voltage");
-    let mut notes: Vec<(String, String, String)> = Vec::new();
+    *notes = Vec::new();
     let note_sources = legend_pages
         .iter()
         .filter(|(d, _, _)| connecting(d))
@@ -487,19 +705,52 @@ pub(super) fn doc_objects_step(
         }
     }
     notes.truncate(20_000);
-    let panels: Vec<String> = sp.mep.panel_schedules.iter().map(|p| p.panel.clone()).collect();
+    *panels = sp.mep.panel_schedules.iter().map(|p| p.panel.clone()).collect();
     // class → (count, via, sheet, level, text, the count the note gives in words): the note
     // giving it the most.
-    let mut named: BTreeMap<String, (u32, String, String, String, String, Option<u32>)> = BTreeMap::new();
+    *named = BTreeMap::new();
     // class → (via, the note): what connects it, for the ones the plans mark too.
-    let mut connected: BTreeMap<String, (String, String, Option<(String, String)>)> = BTreeMap::new();
+    *connected = BTreeMap::new();
     // class → the notes speaking of every one there is (a rule, no new object).
-    let mut rules_over_all: BTreeMap<String, String> = BTreeMap::new();
+    *rules_over_all = BTreeMap::new();
     // class → the notes naming it that call for none (how to wire the ones there are).
-    let mut not_calls: BTreeMap<String, String> = BTreeMap::new();
+    *not_calls = BTreeMap::new();
     // The notes calling for a class in every room of a type: (class, count each, via, sheet,
     // the note, the type's words, the rooms).
-    let mut room_calls: Vec<(String, u32, String, String, String, String, Vec<usize>)> = Vec::new();
+    *room_calls = Vec::new();
+    Ok(())
+}
+
+/// What the notes call for (by host, by room, over all), and the objects no sheet places (a step
+/// of [`doc_objects_step`]).
+fn doc_objects_notes_called(s: &mut Session, r: &'static super::doc_objects::Rules, st: &mut DocObjects) -> Result<()> {
+    use super::doc_objects::{self as dob, Found, How};
+
+    let DocObjects {
+        sp,
+        upf,
+        found,
+        unplaced,
+        connected,
+        existing,
+        host_calls,
+        keynote_hosted,
+        named,
+        no_host,
+        not_calls,
+        notes,
+        panels,
+        room_calls,
+        rooms,
+        rules_over_all,
+        lowest,
+        marked,
+        note_counts_differ,
+        proposed,
+        proposed_not_placed,
+        ..
+    } = st;
+    let upf = *upf;
     // The model's objects a note can put a class's object at (the outlet a wireless access point
     // goes over), read once a note names one (fix-note-device-per-instance).
     let keynote_host = |f: &Found| {
@@ -520,11 +771,10 @@ pub(super) fn doc_objects_step(
     };
     // A keynote's object its note puts at a host (`… ACCESS POINT MOUNTED OVER OUTLET`): at the
     // nearest such host by its marker in its own room (fix-note-device-per-instance).
-    let keynote_hosted =
-        if hosts.is_empty() { 0 } else { keynote_objects_to_hosts(&mut found, &hosts, &rooms, r.keynote_reach_ft.max(0.0) * upf, upf) };
-    let mut host_calls: Vec<Value> = Vec::new();
-    let mut no_host: Vec<Value> = Vec::new();
-    for (number, level, text) in &notes {
+    *keynote_hosted = if hosts.is_empty() { 0 } else { keynote_objects_to_hosts(found, &hosts, &rooms, r.keynote_reach_ft.max(0.0) * upf, upf) };
+    *host_calls = Vec::new();
+    *no_host = Vec::new();
+    for (number, level, text) in notes.iter() {
         for nm in dob::note_objects(text) {
             let (class, n, via) = (nm.class, nm.count, nm.via);
             let cite = format!("{number} note: {}", text.chars().take(KEYNOTE_TEXT_CHARS).collect::<String>());
@@ -547,8 +797,7 @@ pub(super) fn doc_objects_step(
             // room as below. A note whose hosts the model hasn't is listed and read on as a note
             // naming the class (fix-note-device-per-instance).
             if let Some(h) = nm.host.as_ref().filter(|h| host_rule(h)) {
-                let placed =
-                    place_at_hosts(&HostCall { class, n, host: h, level, number, cite: &cite, via }, &hosts, &rooms, &existing, &mut found, upf);
+                let placed = place_at_hosts(&HostCall { class, n, host: h, level, number, cite: &cite, via }, &hosts, &rooms, &existing, found, upf);
                 if ["placed", "already_there"].iter().any(|k| placed.get(*k).and_then(Value::as_u64).unwrap_or(0) > 0) {
                     if host_calls.len() < 100 {
                         host_calls.push(placed);
@@ -576,7 +825,7 @@ pub(super) fn doc_objects_step(
         }
     }
     // A site plan's marks of a class a note names give its count.
-    for (kind, (n, sheet, src)) in &unplaced {
+    for (kind, (n, sheet, src)) in unplaced.iter() {
         if let Some(e) = named.get_mut(kind)
             && *n > e.0
         {
@@ -588,8 +837,8 @@ pub(super) fn doc_objects_step(
     // level (any level for a general note), each in a room of the class's own by trade practice;
     // with no such room, listed for review and not built (Q6290; never beside a panel or at the
     // plan's middle: fix-objects-far-outside-building).
-    let marked: BTreeSet<String> = found.iter().map(|f| f.kind.clone()).collect();
-    let lowest = sp
+    *marked = found.iter().map(|f| f.kind.clone()).collect();
+    *lowest = sp
         .levels
         .iter()
         .min_by(|a, b| {
@@ -599,13 +848,42 @@ pub(super) fn doc_objects_step(
         })
         .map(|l| l.name.clone())
         .unwrap_or_else(|| "Level 1".into());
-    let mut proposed: Vec<String> = Vec::new();
-    let mut proposed_not_placed: Vec<Value> = Vec::new();
+    *proposed = Vec::new();
+    *proposed_not_placed = Vec::new();
     // A class the plans draw is counted from the plans: a note naming it proposes none of it
     // (fix-note-proposal-beside-drawn-devices). A note giving a count of its own that the
     // drawn count isn't is a question for review, never more objects.
-    let mut note_counts_differ: Vec<Value> = Vec::new();
-    for (kind, (n, via, number, level, cite, given)) in &named {
+    *note_counts_differ = Vec::new();
+    Ok(())
+}
+
+/// The counts the notes give against the objects marked, the room calls, the vias (a step of
+/// [`doc_objects_step`]).
+fn doc_objects_counts_against_notes(r: &'static super::doc_objects::Rules, st: &mut DocObjects) -> Result<()> {
+    use super::doc_objects::{self as dob, Found, How};
+    use cadaddy_geom::Vec2;
+
+    let DocObjects {
+        sp,
+        upf,
+        found,
+        already,
+        connected,
+        existing,
+        named,
+        room_calls,
+        rooms,
+        lowest,
+        marked,
+        note_counts_differ,
+        proposed,
+        proposed_not_placed,
+        count_rfis,
+        rooms_called,
+        ..
+    } = st;
+    let upf = *upf;
+    for (kind, (n, via, number, level, cite, given)) in named.iter() {
         let Some(class) = dob::class_by_kind(kind) else { continue };
         // (the note's level's when its sheet has one; a general note's, the whole set's)
         let on_level = |l: &str| level.is_empty() || same_level_name(l, level);
@@ -691,8 +969,8 @@ pub(super) fn doc_objects_step(
         }
     }
     // Each note whose count isn't the drawn count: one review item, the plan's count built.
-    let mut count_rfis: Vec<String> = Vec::new();
-    for v in &note_counts_differ {
+    *count_rfis = Vec::new();
+    for v in note_counts_differ.iter() {
         let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
         let (name, note, sheet) = (text("name"), text("note"), text("sheet"));
         let (said, drawn) = (v["note_count"].as_u64().unwrap_or(0), v["drawn"].as_u64().unwrap_or(0));
@@ -733,8 +1011,8 @@ pub(super) fn doc_objects_step(
     }
     // A class a note calls for in every room of a type: in each such room the plans mark none of
     // and the model has none of, its place in the room not drawn.
-    let mut rooms_called: Vec<Value> = Vec::new();
-    for (kind, n, via, number, cite, type_words, hits) in &room_calls {
+    *rooms_called = Vec::new();
+    for (kind, n, via, number, cite, type_words, hits) in room_calls.iter() {
         let Some(class) = dob::class_by_kind(kind) else { continue };
         let mut placed = 0usize;
         for &i in hits.iter().take(r.max_elements.max(1)) {
@@ -776,6 +1054,41 @@ pub(super) fn doc_objects_step(
         }
     }
     found.truncate(r.max_elements.max(1));
+    Ok(())
+}
+
+/// Each object built: its class, scope and host, its room and power, the site's and the ducts'
+/// (a step of [`doc_objects_step`]).
+fn doc_objects_built(s: &mut Session, result: &mut Value, r: &'static super::doc_objects::Rules, st: &mut DocObjects) -> Result<()> {
+    use super::doc_objects::{self as dob, Found, How};
+    use cadaddy_geom::Vec2;
+
+    let DocObjects {
+        sp,
+        upf,
+        found,
+        legend_pages,
+        sheets,
+        panels,
+        rooms,
+        lowest,
+        boxes,
+        by_kind,
+        circuits_inferred,
+        listed,
+        new_equipment,
+        receptacle_fixes,
+        receptacles_built,
+        remote_tests,
+        rule_only,
+        site_tags,
+        uncircuited,
+        unfound,
+        unpowered,
+        loads,
+        ..
+    } = st;
+    let upf = *upf;
     // A class mounted on the site (an EV charger, a site camera) is site work: on the slab level,
     // where its plan draws it, marked so, never a storey's equipment outside its walls
     // (fix-objects-far-outside-building).
@@ -784,7 +1097,7 @@ pub(super) fn doc_objects_step(
     for f in found.iter_mut().filter(|f| on_site(&f.kind)) {
         f.level = slab.clone();
     }
-    let mut site_tags: BTreeSet<String> = BTreeSet::new();
+    *site_tags = BTreeSet::new();
     // The ducts (a duct-mounted class sits in the nearest one).
     let duct_systems: BTreeSet<String> = sp.mep.systems.iter().filter(|y| y.kind == cadaddy_walk3d::MepKind::Duct).map(|y| y.name.clone()).collect();
     let ducts: Vec<(String, Vec<Vec2>, [f64; 2], Vec<f64>, String)> = sp
@@ -808,7 +1121,7 @@ pub(super) fn doc_objects_step(
         )
         .take(400_000)
         .collect();
-    let remote_tests = dob::shows_remote_tests(&fa_texts);
+    *remote_tests = dob::shows_remote_tests(&fa_texts);
     let room_at = |level: &str, p: Vec2| {
         rooms
             .iter()
@@ -836,18 +1149,18 @@ pub(super) fn doc_objects_step(
         }
     };
     let used: BTreeSet<String> = sp.mep.equipment.iter().map(|e| e.tag.to_ascii_uppercase()).collect();
-    let mut new_equipment: BTreeSet<String> = BTreeSet::new();
+    *new_equipment = BTreeSet::new();
     let mut seq: BTreeMap<String, usize> = BTreeMap::new();
-    let mut listed: Vec<Value> = Vec::new();
-    let mut by_kind: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
-    let mut boxes: BTreeMap<String, usize> = BTreeMap::new();
-    let mut unpowered: Vec<String> = Vec::new();
+    *listed = Vec::new();
+    *by_kind = BTreeMap::new();
+    *boxes = BTreeMap::new();
+    *unpowered = Vec::new();
     // Objects no note circuits, put on a spare of the nearest panel (Q6216, `E-UNCIRCUITED`).
-    let uncircuited = super::provenance::rule("E-UNCIRCUITED");
-    let mut circuits_inferred: Vec<String> = Vec::new();
+    *uncircuited = super::provenance::rule("E-UNCIRCUITED");
+    *circuits_inferred = Vec::new();
     let mut spares_taken: BTreeMap<String, usize> = BTreeMap::new();
     // Connections only a rule calls for (no document draws or names them): proposed.
-    let mut rule_only: Vec<String> = Vec::new();
+    *rule_only = Vec::new();
     // The model's receptacles (handle, level, point, circuit, room): a typical room's keynote
     // object's receptacle is the one drawn at its marker, when there is one (Q6547).
     #[allow(clippy::type_complexity)]
@@ -914,7 +1227,7 @@ pub(super) fn doc_objects_step(
         }
     }
     let views_drawn: BTreeSet<String> = found.iter().zip(&drawn_of).filter(|(_, d)| d.is_some()).map(|(f, _)| view_of(f)).collect();
-    let mut unfound: Vec<String> = Vec::new();
+    *unfound = Vec::new();
     for (i, f) in found.iter().enumerate().filter(|(i, _)| asks.get(*i).copied().unwrap_or(false)) {
         if drawn_of.get(i).is_some_and(Option::is_none) && views_drawn.contains(&view_of(f)) && !f.room.is_empty() {
             match nearest(f, RECEPTACLE_OWN_ROOM_REACH * r.receptacle_reach_ft.max(0.0) * upf, true, &taken) {
@@ -929,9 +1242,9 @@ pub(super) fn doc_objects_step(
         }
     }
     // (the drawn receptacle, the object's tag and name, the note's rating and mounting, the note)
-    let mut receptacle_fixes: Vec<(cadaddy_doc::Handle, String, String, String, String, String)> = Vec::new();
-    let mut receptacles_built = 0usize;
-    let loads = sp.mep.load_summaries.clone();
+    *receptacle_fixes = Vec::new();
+    *receptacles_built = 0usize;
+    *loads = sp.mep.load_summaries.clone();
     for (fi, f) in found.iter().enumerate() {
         let Some(class) = dob::class_by_kind(&f.kind) else { continue };
         // A tag read off the plan keeps its code; another object is named by its kind (never
@@ -1200,22 +1513,22 @@ pub(super) fn doc_objects_step(
                     extra.insert("PROVENANCE".into(), "inferred".into());
                     extra.insert("STATUS".into(), "inferred".into());
                     extra.insert("BASIS".into(), format!("inferred: no receptacle is drawn at its marker; {note_cite}"));
-                    receptacles_built += 1;
+                    *receptacles_built += 1;
                     &r.receptacle_box
                 } else {
                     &r.power_box
                 };
-                let b = add_box(&mut sp, rule_box, 0, extra, why.clone());
+                let b = add_box(sp, rule_box, 0, extra, why.clone());
                 conn = json!({"via": "power", "box": b, "panel": pc.as_ref().map(|x| x.0.clone()), "circuit": pc.as_ref().map(|x| x.1.clone()), "source": why});
             }
             "data" => {
                 let why = f.via_source.clone();
-                let b = add_box(&mut sp, &r.data_outlet, 0, BTreeMap::new(), why.clone());
+                let b = add_box(sp, &r.data_outlet, 0, BTreeMap::new(), why.clone());
                 conn = json!({"via": "data", "box": b, "source": why});
             }
             "fire_alarm" => {
                 let why = f.via_source.clone();
-                let b = add_box(&mut sp, &r.fa_module, 0, BTreeMap::new(), why.clone());
+                let b = add_box(sp, &r.fa_module, 0, BTreeMap::new(), why.clone());
                 conn = json!({"via": "fire_alarm", "module": b, "source": why});
             }
             _ => {}
@@ -1224,18 +1537,12 @@ pub(super) fn doc_objects_step(
         let mut modules = 0u32;
         for k in 0..class.fa_modules {
             let why = format!("rules data: {}", class.source);
-            add_box(&mut sp, &r.fa_module, k as usize + 1, BTreeMap::new(), why);
+            add_box(sp, &r.fa_module, k as usize + 1, BTreeMap::new(), why);
             modules += 1;
         }
-        let rts = class.remote_test && remote_tests;
+        let rts = class.remote_test && *remote_tests;
         if rts {
-            add_box(
-                &mut sp,
-                &r.remote_test,
-                0,
-                BTreeMap::new(),
-                format!("the fire alarm drawings show remote test stations; {}", r.remote_test.source),
-            );
+            add_box(sp, &r.remote_test, 0, BTreeMap::new(), format!("the fire alarm drawings show remote test stations; {}", r.remote_test.source));
         }
         if modules > 0 {
             props.insert("FA_MODULES".into(), format!("{modules} ({})", class.source));
@@ -1275,14 +1582,23 @@ pub(super) fn doc_objects_step(
             }));
         }
     }
+    Ok(())
+}
+
+/// The typical rooms' objects and loads checked, the new equipment and receptacle fixes made, the
+/// site tags and the hosts' calls (a step of [`doc_objects_step`]).
+fn doc_objects_typical_and_hosts(s: &mut Session, job: &mut GuidedJob, r: &'static super::doc_objects::Rules, st: &mut DocObjects) -> Result<()> {
+    use super::doc_objects::{self as dob};
+
+    let DocObjects { sp, found, host_calls, no_host, new_equipment, receptacle_fixes, site_tags, loads, load_checks, typical_built, .. } = st;
     // How many the load calculation's per-unit lines count (`RANGE CONNECTION (2,400VA/SUITE)`),
     // against how many the typical rooms' keynotes built: a difference is a finding (Q6547).
-    let mut typical_built: BTreeMap<String, usize> = BTreeMap::new();
+    *typical_built = BTreeMap::new();
     for f in found.iter().filter(|f| !f.typical.is_empty()) {
         *typical_built.entry(f.kind.clone()).or_default() += 1;
     }
-    let mut load_checks: Vec<Value> = Vec::new();
-    for (kind, n) in &typical_built {
+    *load_checks = Vec::new();
+    for (kind, n) in typical_built.iter() {
         let Some(class) = dob::class_by_kind(kind) else { continue };
         let mut counted = 0u32;
         let mut lines: Vec<String> = Vec::new();
@@ -1317,13 +1633,13 @@ pub(super) fn doc_objects_step(
             load_checks.push(json!({"kind": kind, "built": n, "load_calculation": counted, "agrees": agrees, "lines": lines}));
         }
     }
-    let made = build_new_mep(s, sp, Vec::new(), &new_equipment)?;
+    let made = build_new_mep(s, std::mem::take(sp), Vec::new(), &new_equipment)?;
     // Each drawn receptacle a typical room's keynote makes an object's: the note's rating on it
     // (the drawn value kept beside it), the object it feeds, the note's mounting (Q6547).
     if !receptacle_fixes.is_empty() {
         use cadaddy_doc::props::{Prop, Source, SourceKind};
         let d = s.doc_mut()?;
-        for (h, tag, name, rating, mounting, cite) in &receptacle_fixes {
+        for (h, tag, name, rating, mounting, cite) in receptacle_fixes.iter() {
             if !rating.is_empty() {
                 let design = d
                     .model
@@ -1429,6 +1745,56 @@ pub(super) fn doc_objects_step(
             false,
         );
     }
+    Ok(())
+}
+
+/// The step's findings (proposed, count RFIs, unplaced, unfound, rule-only, inferred circuits,
+/// unpowered) and its result (a step of [`doc_objects_step`]).
+fn doc_objects_findings(job: &mut GuidedJob, result: &mut Value, st: &mut DocObjects) -> Result<()> {
+    use super::doc_objects::How;
+
+    let DocObjects {
+        found,
+        legend_used,
+        of_other_schedules,
+        read_by_sheet,
+        tagged_by_keynote,
+        unplaced,
+        unregistered,
+        already,
+        host_calls,
+        keynote_hosted,
+        marks_read,
+        named,
+        no_host,
+        not_calls,
+        rules_over_all,
+        typical_read,
+        note_counts_differ,
+        proposed,
+        proposed_not_placed,
+        count_rfis,
+        rooms_called,
+        boxes,
+        by_kind,
+        circuits_inferred,
+        listed,
+        receptacle_fixes,
+        receptacles_built,
+        remote_tests,
+        rule_only,
+        uncircuited,
+        unfound,
+        unpowered,
+        load_checks,
+        typical_built,
+        ..
+    } = st;
+    let keynote_hosted = *keynote_hosted;
+    let marks_read = *marks_read;
+    let typical_read = *typical_read;
+    let receptacles_built = *receptacles_built;
+    let remote_tests = *remote_tests;
     if !proposed.is_empty() {
         job.add_finding(
             StageName::BimBuild,
