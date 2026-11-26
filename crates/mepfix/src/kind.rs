@@ -67,6 +67,8 @@ kinds! {
     Hoistway = "hoistway",
     Stair = "stair",
     Elevator = "elevator",
+    Space = "space",
+    Zone = "zone",
     // electrical
     Receptacle = "receptacle",
     GfciReceptacle = "gfci_receptacle",
@@ -107,6 +109,7 @@ kinds! {
     HandholeBase = "handhole_base",
     Sign = "sign",
     MonumentSign = "monument_sign",
+    Light = "light",
     // power
     Panel = "panel",
     Panelboard = "panelboard",
@@ -175,6 +178,9 @@ kinds! {
     Backboard = "backboard",
     Ring = "ring",
     Fitting = "fitting",
+    Saddle = "saddle",
+    RiserUp = "riser_up",
+    PanelMount = "panel_mount",
     // lowvoltage
     DataOutlet = "data_outlet",
     LowVoltageOutlet = "low_voltage_outlet",
@@ -276,6 +282,7 @@ kinds! {
     EquipmentStand = "equipment_stand",
     Pad = "pad",
     AccessPanel = "access_panel",
+    Terminal = "terminal",
     // plumbing
     Pipe = "pipe",
     PipeInsulation = "pipe_insulation",
@@ -398,6 +405,9 @@ kinds! {
     Ladder = "ladder",
     Platform = "platform",
     Track = "track",
+    Rim = "rim",
+    Tie = "tie",
+    Frame = "frame",
     // interior
     Casework = "casework",
     BaseCabinet = "base_cabinet",
@@ -413,6 +423,12 @@ kinds! {
     Carpet = "carpet",
     Tile = "tile",
     ShowerRodWords = "shower rod",
+    // trade pieces
+    Pour = "pour",
+    Planks = "planks",
+    Screws = "screws",
+    Tape = "tape",
+    Paint = "paint",
 }
 
 /// The text of a kind the code doesn't name. Only this module makes one ([`Kind::parse`]), so a
