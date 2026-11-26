@@ -82,9 +82,31 @@
       "pad_in": 3.0,
       "over_share": 0.75,
       "tread_max_in": 18.0,
+      "tread_min_in": 4.0,
       "landing_min_in": 30.0,
       "riser_max_in": 9.0,
       "top_reach_in": 12.0
+    },
+    {
+      "id": "A-STAIR-OPEN-STRINGER",
+      "trade": "architectural",
+      "fills": "the pieces of a stair the documents build on stringers (a note at the stair naming its stringers, or construction open_stringer from stairs.edit; Q6923): each tread a board tread_in thick at its step's height, a riser board riser_in thick under each nosing and under the landing's or floor's at a flight's head, stringer_in thick stringers stringer_depth_in deep square to their slope under each flight (the two at its sides and as many between as keep them at most stringer_spacing_in apart, unless the documents give the count), their tops on the line under the treads' backs, seat-cut on the floor or landing at the foot; a turning landing is its tread_in deck (its framing is the floor framing's, S-STAIR-FRAMING); open under the flights, or a soffit_in board under the stringers where a note boards the underside",
+      "basis": "trade practice: a wood stair's treads are 2x (1 1/2 in) boards and its risers 3/4 in plywood on cut or hanger-hung stringers (carriages) of LSL or 2x12, two at the sides and more between so a 2x tread spans no more than about 18 in; the stringers seat on the floor or landing at the foot and hang from the landing or header at the head; a stair open beneath is left open unless the documents finish its underside (a 5/8 in gypsum board soffit)",
+      "tread_in": 1.5,
+      "riser_in": 0.75,
+      "stringer_depth_in": 11.875,
+      "stringer_in": 1.75,
+      "stringer_spacing_in": 18.0,
+      "soffit_in": 0.625
+    },
+    {
+      "id": "A-STAIR-LANDING-DEPTH",
+      "trade": "architectural",
+      "fills": "a turning stair landing's depth (Q6923): a CLEAR dimension on the landing (min_in to reach_in past the flights' heads, not the landing's width across) gives it; else the landing's drawn outline: the nearest line across the landing between min_in and reach_in past the flights' heads spanning outline_share of its width; with neither, the landing is as deep as the stair is wide",
+      "basis": "code: a landing is at least as deep in the direction of travel as the stair is wide (IBC 1011.6); drafting convention: a stair's landing is drawn to its enclosure's face and dimensioned clear, and the field frames it to that dimension, not to the code minimum",
+      "reach_in": 144.0,
+      "min_in": 30.0,
+      "outline_share": 0.6
     },
     {
       "id": "S-FLOOR-JOIST-BEARING",
