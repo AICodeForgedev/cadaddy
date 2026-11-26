@@ -1281,7 +1281,7 @@ pub(crate) fn check(cx: &Ctx, r: &Effective, things: &[Thing], fields_size: &Has
     }
     let needs_areas = kn.notes_with(|c| c.conduits.iter().any(|x| x.corridor));
     let corridors: Vec<Area> = if needs_areas {
-        super::validate_packet::model_areas(cx.d, cx.frame).into_iter().filter(|a| Kind::Corridor.is(&a.kind)).collect()
+        super::validate_packet::model_areas(cx.d, cx.frame).into_iter().filter(|a| Kind::Corridor.is(a.kind)).collect()
     } else {
         Vec::new()
     };
@@ -1403,7 +1403,7 @@ pub(crate) fn check(cx: &Ctx, r: &Effective, things: &[Thing], fields_size: &Has
                     || t.name.is_some_and(|n| n.to_ascii_uppercase().contains("JUNCTION BOX"))
             };
             // Another size fails only for the called kind, or when the call is a plain box.
-            let plain_call = Kind::text_is_any(&b.kind, &[Kind::JunctionBox, Kind::PullBox]);
+            let plain_call = Kind::text_is_any(b.kind, &[Kind::JunctionBox, Kind::PullBox]);
             let judged = |t: &Thing| plain_call || t.kind.eq_ignore_ascii_case(b.kind);
             let mut boxes: Vec<(&Thing, f64, Option<([f64; 3], &'static str)>)> = near
                 .iter()

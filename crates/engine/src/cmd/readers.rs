@@ -1175,7 +1175,7 @@ pub(crate) fn legend_item(tag: &str, kind: &str, designations: &BTreeMap<String,
     if let Some(m) = designations.get(&tag) {
         return Some((core(m), m.clone(), catalog(m)));
     }
-    let mut rest = tag.strip_prefix('S').filter(|r| Kind::Switch.is(&kind) && !r.is_empty())?;
+    let mut rest = tag.strip_prefix('S').filter(|r| Kind::Switch.is(kind) && !r.is_empty())?;
     let mut parts: Vec<&String> = Vec::new();
     while !rest.is_empty() && parts.len() < 4 {
         let (k, m) = (1..=rest.len().min(3)).rev().find_map(|n| {
@@ -2021,7 +2021,7 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
         }
         // A mark nothing resolved: what a person is asked about (its sheet, symbol and the text
         // printed round it).
-        if Kind::Device.is(&kind) && (read.is_empty() || Kind::Device.is(read)) {
+        if Kind::Device.is(kind) && (read.is_empty() || Kind::Device.is(read)) {
             e.set("unresolved", if dv.near.is_empty() { "no text near it" } else { dv.near.as_str() }, "plan");
         }
         // A luminaire stays a `device` element by its mark; what it is, said for its readers.

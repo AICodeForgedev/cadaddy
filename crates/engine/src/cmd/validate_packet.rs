@@ -386,7 +386,7 @@ pub(crate) fn model_areas(d: &Drawing, frame: &Frame) -> Vec<Area> {
         }
         let kind = room_kind(&r.name);
         let (w, h) = (b[2] - b[0], b[3] - b[1]);
-        let split = w.max(h) > SPLIT_OVER_FT || (Kind::Corridor.is(&kind) && w.max(h) > STRETCH_FT);
+        let split = w.max(h) > SPLIT_OVER_FT || (Kind::Corridor.is(kind) && w.max(h) > STRETCH_FT);
         let base = Area {
             id: id.clone(),
             kind,

@@ -940,7 +940,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                         }
                         None => ty,
                     };
-                    let plumbing = Kind::PlumbingFixture.is(&kind);
+                    let plumbing = Kind::PlumbingFixture.is(kind);
                     // A plumbing fixture row that names equipment (a water heater: MasterFormat's
                     // plumbing equipment, `plumbing.equipment_fixture_words`) is taken off as such.
                     let fixture = f("fixture").map(|v| v.0.to_ascii_uppercase()).unwrap_or_default();
@@ -976,7 +976,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                             measures: None,
                         },
                     );
-                    if Kind::text_is_any(&kind, &[Kind::Receptacle, Kind::Switch, Kind::DataOutlet]) {
+                    if Kind::text_is_any(kind, &[Kind::Receptacle, Kind::Switch, Kind::DataOutlet]) {
                         let rule = "one box, plaster ring and plate per wall device (company default)".to_string();
                         // The ring its wall needs (the built box's mud_ring), else the default.
                         let ring = rings.get(&t.id).map(|v| format!("1 gang, {} deep", super::walltypes::frac(*v)));

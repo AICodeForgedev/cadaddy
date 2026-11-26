@@ -148,8 +148,7 @@ pub fn scan(src: &str, keys: &[&str], kinds: &[&str]) -> Vec<Hit> {
             }
             if s.get(j) == Some(&b'"') {
                 j += 1;
-                loop {
-                    let Some(&c) = s.get(j) else { break };
+                while let Some(&c) = s.get(j) {
                     if c == b'\n' {
                         line += 1;
                     }
@@ -177,8 +176,7 @@ pub fn scan(src: &str, keys: &[&str], kinds: &[&str]) -> Vec<Hit> {
             let start = i;
             let mut j = i + 1;
             let mut lines = 0usize;
-            loop {
-                let Some(&c) = s.get(j) else { break };
+            while let Some(&c) = s.get(j) {
                 if c == b'\\' {
                     j += 2;
                     continue;
@@ -414,10 +412,11 @@ fn allowed_in_macros(stack: &[Frame]) -> bool {
 /// a list of kinds) it is a kind.
 fn names_a_property(s: &[u8], start: usize, end: usize, stack: &[Frame]) -> bool {
     let next = s.get(end..).and_then(|t| t.iter().position(|b| !b.is_ascii_whitespace()).map(|p| end + p));
-    if let Some(n) = next {
-        if s.get(n) == Some(&b':') && s.get(n + 1) != Some(&b':') {
-            return true;
-        }
+    if let Some(n) = next
+        && s.get(n) == Some(&b':')
+        && s.get(n + 1) != Some(&b':')
+    {
+        return true;
     }
     let Some(f) = stack.last() else { return false };
     let Some(callee) = f.callee.as_deref() else { return false };

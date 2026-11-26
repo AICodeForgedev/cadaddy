@@ -1347,7 +1347,7 @@ fn gfci_checks(inp: &Input, r: &Effective, gf: &CodeRule, items: &[Lit], out: &m
         .map(|it| (it.level, it.at, it.handle))
         .collect();
     // Where each panel element is (by handle, and by its tag on a level).
-    let panels: Vec<&Lit> = items.iter().filter(|it| validate_kinds::in_family(it.kind, key::PANEL) || Kind::Panel.is(&it.kind)).collect();
+    let panels: Vec<&Lit> = items.iter().filter(|it| validate_kinds::in_family(it.kind, key::PANEL) || Kind::Panel.is(it.kind)).collect();
     let at_of: HashMap<String, [f64; 2]> = items.iter().map(|it| (it.handle.to_ascii_uppercase(), it.at)).collect();
     // The routed circuits' wiring order (Q6551): who is upstream of whom.
     let wiring = super::conduitroute::Wiring::stored(inp.d);
