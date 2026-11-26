@@ -1253,7 +1253,7 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
         .take(MAX_ROOMS * 10)
         .collect();
     // Where the plans label a room outside the building (`PATIO`): its label's other lines
-    // (`UPPER` over it, its number) are the same room's.
+    // (`COVERED` over it, its number) are the same room's.
     let exterior_at: Vec<Vec2> = texts.iter().filter(|(_, t, _, _)| exterior_label(t)).map(|(_, _, at, _)| *at).take(MAX_ROOMS * 10).collect();
     for (h, text, at, text_h) in texts {
         if out.len() >= MAX_ROOMS {
@@ -2692,6 +2692,15 @@ pub(crate) fn room_tag<'a>(e: &'a Entity, key: &str) -> Option<&'a str> {
     x.iter().skip(at + 4).take_while(|t| t.code != 1001).find_map(|t| t.value.strip_prefix(key)).map(str::trim)
 }
 
+/// The tag of a room element outside the building (a patio, a deck: Q6855).
+const OUTDOOR_TAG: &str = "space:exterior";
+
+/// Whether a room element is a room outside the building (a patio, a deck), traced to its drawn
+/// edges beside the building's shell: outside the shell by design (Q6855).
+pub(crate) fn outdoor_room(e: &Entity) -> bool {
+    wallgen::made_as(e).as_deref() == Some("room") && room_tag(e, "space:").is_some_and(|v| format!("space:{v}") == OUTDOOR_TAG)
+}
+
 /// A room element's `number` or `name` (Q6593: one room identity): the value its properties hold
 /// (a person's `bim.props.set`, a later reader's) outranks the label the build traced, so every
 /// layout, list and element reads the room as corrected. None: neither gives one.
@@ -2899,6 +2908,10 @@ fn add_room_elements(
             xdata.push(tg(1000, format!("number:{}", clip(n))));
         }
         xdata.push(tg(1000, format!("area_sf:{:.2}", area_sf)));
+        // A room outside the building (a patio): its slab edge, not walls, bounds it (Q6855).
+        if t.exterior {
+            xdata.push(tg(1000, OUTDOOR_TAG.into()));
+        }
         // Derived (no drawn line closes it), with its basis: what the provenance stamp keeps.
         if let Some(b) = &t.basis {
             xdata.extend(super::provenance::tags(cadaddy_walk3d::Made::Derived, b));
