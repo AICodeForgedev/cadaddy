@@ -71,6 +71,15 @@
     "height_source": "trade practice: an exterior wall-mounted luminaire (a wall pack, a sconce) 8 to 12 ft above grade, 10 ft where no document gives it (a luminaire table's mounting height, the elevations govern); a table's ON BUILDING or a wall bracket (WB) option is on the wall",
     "source": "a luminaire the site plan draws whose schedule row mounts it on the building, of a type no building plan places, is built on the building: on its wall (or under its canopy) at the point of its outline nearest where the site plan draws it (the building's elevations and plans govern)"
   },
+  "building_lights_fit": {
+    "min_lights": 3,
+    "on_wall_ft": 3.0,
+    "min_share": 0.6,
+    "sample_ft": 1.0,
+    "step_ft": [4.0, 1.0, 0.25],
+    "spacing_ft": 2.0,
+    "source": "trade practice: the luminaires a site plan draws on the building (wall packs, sconces, canopy lights: their schedule rows mount them on the building) mark the building's walls on it. A site plan at its printed scale whose drawn building outline does not lie on the model's walls is laid by them instead: turned square to the model, the place where most of them land within on_wall_ft of the model's walls (min_share at least, else it is said unsure). Each is then put on the exterior wall face nearest where it is drawn; two are never put within spacing_ft of each other unless the plan draws them that close"
+  },
   "building_only_words": ["EXIT"],
   "building_only_source": "life safety: an exit sign is mounted on the building at its exits (NFPA 101 7.10), never on a site pole",
   "tag_heads_source": "drafting convention: a count printed before a pole light's mark, (2)S1, is the heads on that pole",

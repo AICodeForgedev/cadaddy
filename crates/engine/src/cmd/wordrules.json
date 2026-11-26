@@ -3819,6 +3819,20 @@
     "EQUIPMENT"
    ]
   },
+  "rooms.ceiling_height_words": {
+   "source": "drafting convention: the ceiling words a plan prints on their own beside a ceiling height (above finished floor, ceiling, ceiling height), so the height beside one is read as the room's ceiling (Q6898; moved from guided/walls_rooms.rs `is_ceiling_word`)",
+   "words": [
+    "AFF",
+    "AFF.",
+    "A.F.F.",
+    "A.F.F",
+    "CLG",
+    "CLG.",
+    "CEILING",
+    "CLG HT",
+    "CLG. HT."
+   ]
+  },
   "rooms.finish_codes": {
    "source": "Run the rooms stage: detect rooms from labels (MUST 1, 4). Uses the same readers (rooms.list) that work directly on the job's sheets. Finish and material codes of the finish legend (gypsum board, carpet, vinyl and ceramic tile, acoustic tile, paint, rubber base, wood, epoxy, sealed concrete): a tag of one is no room. (drafting convention: finish legend codes; moved from guided.rs `FINISH_CODES`)",
    "words": [

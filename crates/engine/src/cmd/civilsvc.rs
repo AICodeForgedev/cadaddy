@@ -255,7 +255,7 @@ pub(crate) fn wall_samples(sp: &BuildingSpec, slab: &str, fp: [f64; 4], step: f6
 }
 
 /// The main direction of lines (radians, in [-π/4, π/4)), length-weighted four-fold.
-fn main_angle<'a>(segs: impl Iterator<Item = &'a ([f64; 2], [f64; 2])>) -> f64 {
+pub(crate) fn main_angle<'a>(segs: impl Iterator<Item = &'a ([f64; 2], [f64; 2])>) -> f64 {
     let (mut c, mut s) = (0.0, 0.0);
     for (a, b) in segs {
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
@@ -273,6 +273,19 @@ fn main_angle<'a>(segs: impl Iterator<Item = &'a ([f64; 2], [f64; 2])>) -> f64 {
 /// outside walls matched to the plan's lines around its `BUILDING` label (Q6597). None: the
 /// plan isn't at its printed scale, labels no building, or no place puts the walls on its lines.
 pub(crate) fn register_by_linework(read: &SiteRead, texts: &[TextItem], sp: &BuildingSpec, slab: &str, sheet_real: bool) -> Option<Fit> {
+    register_by_linework_at(read, texts, sp, slab, sheet_real, &[])
+}
+
+/// [`register_by_linework`], searched round `extra` places too (where the sheet draws the
+/// building's own luminaires), each with the words that say why.
+pub(crate) fn register_by_linework_at(
+    read: &SiteRead,
+    texts: &[TextItem],
+    sp: &BuildingSpec,
+    slab: &str,
+    sheet_real: bool,
+    extra: &[([f64; 2], String)],
+) -> Option<Fit> {
     let r = rules();
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     if !sheet_real {
@@ -316,6 +329,11 @@ pub(crate) fn register_by_linework(read: &SiteRead, texts: &[TextItem], sp: &Bui
         anchors.push((at, t.value.trim().to_string()));
         if anchors.len() >= 8 {
             break;
+        }
+    }
+    for (at, label) in extra.iter().take(8) {
+        if at.iter().all(|v| v.is_finite()) && !anchors.iter().any(|(p, _)| sitework::dist(*p, *at) < reach / 4.0) {
+            anchors.push((*at, label.clone()));
         }
     }
     let mut best: Option<(f64, f64, [f64; 2], String)> = None; // share, phi, sheet centre, label
