@@ -1049,265 +1049,7 @@ pub(super) fn typical_heights(
     let mut sheets: Vec<NotedSheet> = Vec::new();
     let mut defers: BTreeMap<String, super::archauthority::Deferral> = BTreeMap::new();
     for sh in job_sheet_refs(job).iter().filter(|r| r.view.is_none()).take(MAX_STAMP_SHEETS) {
-        let sub = super::printmep::sheet_drawing(d, sh);
-        let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
-        if sh.discipline.eq_ignore_ascii_case("E") {
-            let said = super::archauthority::read(&texts);
-            if said.any() {
-                defers.entry(sheet_key(&sh.number)).or_insert(said);
-            }
-        }
-        let mut notes: Vec<(&cadaddy_mepfix::sheet_facts::TextItem, f64)> = texts
-            .iter()
-            .filter_map(|t| Some((t, super::propfill::mount_height_in(&t.value)?)))
-            .filter(|(_, h)| *h > 0.0 && *h < 240.0)
-            .take(MAX_STAMPED)
-            .collect();
-        // Lettered like the sheet's other height notes: a reading of strokes many times their
-        // size (lettering read off a symbol's linework) is no note.
-        let mut sizes: Vec<f64> = notes.iter().map(|(t, _)| t.height).collect();
-        sizes.sort_by(f64::total_cmp);
-        if let Some(&mid) = sizes.get(sizes.len() / 2) {
-            notes.retain(|(t, _)| t.height <= NOTE_SIZE_RATIO * mid && t.height * NOTE_SIZE_RATIO >= mid);
-        }
-        if notes.is_empty() {
-            continue;
-        }
-        let (views, _) = room_views(&sub, &texts, &types, &vocabulary, &rooms);
-        if views.is_empty() {
-            continue;
-        }
-        // Every straight piece, and each short open polyline end to end (a leader ends on its
-        // symbol: no reader of linework keeps those; a leader with a tick by its note is one).
-        let mut segs: Vec<[[f64; 2]; 2]> = Vec::new();
-        for e in sub.model.iter() {
-            if segs.len() >= MAX_LEADER_PIECES {
-                break;
-            }
-            match &e.kind {
-                cadaddy_doc::EntityKind::Line(l) => segs.push([[l.a.x, l.a.y], [l.b.x, l.b.y]]),
-                cadaddy_doc::EntityKind::LwPolyline(pl) if !pl.closed && pl.vertices.len() <= 8 => {
-                    segs.extend(pl.vertices.windows(2).filter_map(|w| Some([[w.first()?.p.x, w.first()?.p.y], [w.get(1)?.p.x, w.get(1)?.p.y]])));
-                    if pl.vertices.len() > 2
-                        && let (Some(a), Some(b)) = (pl.vertices.first(), pl.vertices.last())
-                    {
-                        segs.push([[a.p.x, a.p.y], [b.p.x, b.p.y]]);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let rounds = cadaddy_mepfix::sheet_reader::round_shapes(&sub);
-        let mut noted: Vec<NotedView> = Vec::new();
-        // The round symbols the notes are on.
-        let mut noted_rounds: BTreeSet<usize> = BTreeSet::new();
-        for (t, h) in &notes {
-            let Some((vi, (title, view, words))) = views
-                .iter()
-                .enumerate()
-                .filter(|(_, (_, r, _))| inside(r, t.at))
-                .min_by(|a, b| ((a.1.1[2] - a.1.1[0]) * (a.1.1[3] - a.1.1[1])).total_cmp(&((b.1.1[2] - b.1.1[0]) * (b.1.1[3] - b.1.1[1]))))
-            else {
-                continue;
-            };
-            out.notes += 1;
-            // The note's box (its lettering along its direction).
-            let th = t.height.max(1e-9);
-            let dir = cadaddy_geom::Vec2::from_angle(t.rotation);
-            let end = t.at + dir * (NOTE_CHAR_W * th * t.value.chars().count() as f64);
-            let near_note = |p: cadaddy_geom::Vec2| {
-                let ab = end - t.at;
-                let len2 = ab.x * ab.x + ab.y * ab.y;
-                let u = if len2 > 0.0 { (((p - t.at).x * ab.x + (p - t.at).y * ab.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
-                p.dist(t.at + ab * u) <= 1.5 * th
-            };
-            // A leader from the note (or from its label's line just over it: `MICROWAVE` over
-            // `65" AFF`): its far end. Else the round symbol nearest the note.
-            let label = texts
-                .iter()
-                .filter(|o| {
-                    let dy = o.at.y - t.at.y;
-                    dy > 0.5 * th && dy <= NOTE_BLOCK_GAP * th && (o.at.x - t.at.x).abs() <= 1.5 * th && (o.height - th).abs() <= 0.25 * th
-                })
-                .min_by(|a, b| (a.at.y - t.at.y).total_cmp(&(b.at.y - t.at.y)));
-            let label_box =
-                label.map(|o| (o.at, o.at + cadaddy_geom::Vec2::from_angle(o.rotation) * (NOTE_CHAR_W * th * o.value.chars().count() as f64)));
-            let near_label = |p: cadaddy_geom::Vec2| {
-                label_box.is_some_and(|(s0, s1)| {
-                    let ab = s1 - s0;
-                    let len2 = ab.x * ab.x + ab.y * ab.y;
-                    let u = if len2 > 0.0 { (((p - s0).x * ab.x + (p - s0).y * ab.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
-                    p.dist(s0 + ab * u) <= 1.5 * th
-                })
-            };
-            let near_note = |p: cadaddy_geom::Vec2| near_note(p) || near_label(p);
-            let leader = segs
-                .iter()
-                .filter_map(|sg| {
-                    let (a, b) = (cadaddy_geom::Vec2::new(sg[0][0], sg[0][1]), cadaddy_geom::Vec2::new(sg[1][0], sg[1][1]));
-                    if a.dist(b) < 2.0 * th {
-                        return None;
-                    }
-                    if near_note(a) && !near_note(b) {
-                        Some(b)
-                    } else if near_note(b) && !near_note(a) {
-                        Some(a)
-                    } else {
-                        None
-                    }
-                })
-                .max_by(|x, y| x.dist(t.at).total_cmp(&y.dist(t.at)));
-            let reach = AFF_SYMBOL_FT * ft;
-            let symbol = |p: cadaddy_geom::Vec2, r: f64| {
-                rounds
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (c, _))| (i, cadaddy_geom::Vec2::new(c[0], c[1])))
-                    .filter(|(_, c)| c.dist(p) <= r)
-                    .min_by(|a, b| a.1.dist(p).total_cmp(&b.1.dist(p)))
-            };
-            let found = match leader {
-                Some(tip) => symbol(tip, 0.5 * reach),
-                None => symbol(t.at, reach),
-            };
-            if let Some((i, _)) = found {
-                noted_rounds.insert(i);
-            }
-            // Its device lettered as one gang of several marks (`$$`, `S-S`) by it, or at its
-            // leader's end, nearer this note than any other height note: the gang's middle is the
-            // spot when no round symbol is (Q6675).
-            let gang = texts
-                .iter()
-                .filter(|o| o.height <= NOTE_SIZE_RATIO * th && o.height * NOTE_SIZE_RATIO >= th && o.at.is_finite())
-                .filter_map(|o| Some((lettering_middle(o), gang_marks(&o.value)?)))
-                .filter(|(c, _)| {
-                    let mine = note_box_dist(*c, t);
-                    (mine <= GANG_MARK_GAP * th || leader.is_some_and(|tip| tip.dist(*c) <= GANG_MARK_GAP * th))
-                        && !notes.iter().any(|(o, _)| !std::ptr::eq(*o, *t) && note_box_dist(*c, o) < mine)
-                })
-                .min_by(|a, b| note_box_dist(a.0, t).total_cmp(&note_box_dist(b.0, t)));
-            let at = match (found, gang) {
-                (Some(f), _) => f.1,
-                (None, Some((c, _))) => c,
-                (None, None) => leader.unwrap_or(t.at),
-            };
-            let note = format!("{} on {}", t.value.trim(), sh.number);
-            // Its words and its label's naming an appliance: the height of the appliance's
-            // receptacle (or connection), no switch's.
-            let named = spaced_words(&format!("{} {}", label.map_or("", |o| o.value.as_str()), t.value));
-            let appliance = cadaddy_mepfix::wordrules::words("notes.appliance_words").iter().any(|w| named.contains(&spaced_words(w)));
-            // Which appliance (`MICROWAVE`: its receptacle is the one on the microwave's circuit).
-            let which = if appliance { appliance_named(&named) } else { String::new() };
-            let mark = |v: &mut NotedView| {
-                if let Some((_, g)) = gang {
-                    v.gangs.insert(v.notes.len(), g);
-                }
-            };
-            match noted.iter_mut().find(|v| v.index == vi) {
-                Some(v) => {
-                    mark(v);
-                    v.notes.push((at, *h, note, appliance, which));
-                }
-                None => noted.push(NotedView {
-                    index: vi,
-                    title: title.clone(),
-                    view: *view,
-                    words: words.clone(),
-                    notes: vec![(at, *h, note, appliance, which)],
-                    others: Vec::new(),
-                    dimensioned: BTreeMap::new(),
-                    gangs: gang.map(|(_, g)| (0, g)).into_iter().collect(),
-                }),
-            }
-        }
-        if noted.is_empty() {
-            continue;
-        }
-        // On the architecture's plans, the other symbols drawn like the noted ones (their size)
-        // are devices too: each takes its own device, so a note doesn't go to the device beside its
-        // own (a switch's note onto the receptacle under it).
-        if sh.discipline.eq_ignore_ascii_case("A") {
-            let sizes: Vec<f64> = noted_rounds.iter().filter_map(|i| rounds.get(*i).map(|r| r.1)).filter(|r| r.is_finite() && *r > 0.0).collect();
-            let lo = sizes.iter().copied().fold(f64::INFINITY, f64::min) * 0.8;
-            let hi = sizes.iter().copied().fold(0.0, f64::max) * 1.25;
-            for v in &mut noted {
-                let mine: Vec<(cadaddy_geom::Vec2, f64)> = rounds
-                    .iter()
-                    .map(|(c, r)| (cadaddy_geom::Vec2::new(c[0], c[1]), *r))
-                    .filter(|(c, _)| inside(&v.view, *c))
-                    .take(MAX_STAMPED)
-                    .collect();
-                // Not a ring of a burner or a drain (another round about the same middle), not a
-                // link of a coil or a row of studs (another of its size beside it).
-                let lone = |c: cadaddy_geom::Vec2, r: f64| {
-                    !mine.iter().any(|(o, s)| {
-                        let d = o.dist(c);
-                        d > 1e-9 && (d <= 0.3 * r.max(*s) || ((s - r).abs() <= 0.2 * r && d <= 2.5 * r))
-                    })
-                };
-                v.others = rounds
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, (c, r))| {
-                        let c = cadaddy_geom::Vec2::new(c[0], c[1]);
-                        !noted_rounds.contains(i) && *r >= lo && *r <= hi && inside(&v.view, c) && lone(c, *r)
-                    })
-                    .map(|(_, (c, _))| cadaddy_geom::Vec2::new(c[0], c[1]))
-                    .take(MAX_STAMPED)
-                    .collect();
-            }
-        }
-        // A dimensioned enlarged plan (Q6605): each symbol its dimension strings measure from a
-        // wall face or an edge stands at the dimensioned spot, not where it is drawn.
-        if sh.discipline.eq_ignore_ascii_case("A") {
-            let height_notes: Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2, f64)> = texts
-                .iter()
-                .filter(|t| super::propfill::mount_height_in(&t.value).is_some() && t.height > 0.0 && t.at.is_finite())
-                .take(MAX_STAMPED)
-                .map(|t| {
-                    (t.at, t.at + cadaddy_geom::Vec2::from_angle(t.rotation) * (NOTE_CHAR_W * t.height * t.value.chars().count() as f64), t.height)
-                })
-                .collect();
-            let in_height_note = |p: cadaddy_geom::Vec2| {
-                height_notes.iter().any(|(a, b, th)| {
-                    let ab = *b - *a;
-                    let len2 = ab.x * ab.x + ab.y * ab.y;
-                    let u = if len2 > 0.0 { (((p - *a).x * ab.x + (p - *a).y * ab.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
-                    p.dist(*a + ab * u) <= *th
-                })
-            };
-            let rects: Vec<[f64; 4]> = noted.iter().map(|v| v.view).collect();
-            let items = super::dimreader::items_by_rect(&sub, &rects);
-            for (v, it) in noted.iter_mut().zip(&items) {
-                // A value lettered in a mounting height note (`44\" AFF`, `COOKTOP 30\" AFF`) is
-                // the note's, never a dimension, whatever line it sits by.
-                let strings: Vec<super::dimreader::DimString> =
-                    super::dimreader::read(it, Some(1.0 / k_in)).strings.into_iter().filter(|st| !in_height_note(st.text_at)).collect();
-                if strings.is_empty() {
-                    continue;
-                }
-                let spots: Vec<cadaddy_geom::Vec2> = v.notes.iter().map(|n| n.0).chain(v.others.iter().copied()).collect();
-                let found = super::dimspot::dimensioned_spots(&strings, &spots, k_in, DIMENSIONED_MOVE_MAX_IN);
-                out.dimension_settled += found.settled;
-                out.dimension_too_far += found.too_far;
-                let n = v.notes.len();
-                for ds in found.spots {
-                    let slot = if ds.spot < n { v.notes.get_mut(ds.spot).map(|x| &mut x.0) } else { v.others.get_mut(ds.spot - n) };
-                    if let Some(at) = slot {
-                        *at = ds.to;
-                        v.dimensioned.insert(ds.spot, format!("{} on {} ({})", ds.why, sh.number, v.title));
-                    }
-                }
-            }
-        }
-        let objects = super::bspec::plan_objects(&sub);
-        let mut lines: Vec<Vec<cadaddy_geom::Vec2>> = Vec::new();
-        for v in &noted {
-            let mine: Vec<&std::sync::Arc<cadaddy_doc::Entity>> =
-                objects.iter().filter(|e| super::bspec::centre(&sub, e).is_some_and(|c| inside(&v.view, c))).copied().collect();
-            lines.push(super::grids::line_samples(&mine, ft));
-        }
-        sheets.push(NotedSheet { number: sh.number.clone(), architecture: sh.discipline.eq_ignore_ascii_case("A"), views: noted, lines });
+        typical_heights_sheet(d, sh, &mut defers, &types, &vocabulary, &rooms, &inside, &mut out, ft, k_in, &mut sheets);
     }
     let elevations = typical_elevations(d, job, &types, &vocabulary);
     out.elevations = elevations.len();
@@ -1319,7 +1061,23 @@ pub(super) fn typical_heights(
     let mut used: BTreeSet<(usize, usize, usize, usize)> = BTreeSet::new();
     let mut fits: BTreeMap<(usize, usize, usize), Option<RoomFit>> = BTreeMap::new();
     for first in [true, false] {
-        typical_heights_pass(first, &defers, &sheets, ft, &rooms, &bbox, &mut fits, &floor_lines, k_in, &mut used, devices, &drawn, schedules, &mut out, &elevations);
+        typical_heights_pass(
+            first,
+            &defers,
+            &sheets,
+            ft,
+            &rooms,
+            &bbox,
+            &mut fits,
+            &floor_lines,
+            k_in,
+            &mut used,
+            devices,
+            &drawn,
+            schedules,
+            &mut out,
+            &elevations,
+        );
     }
     // Last, the elevations' heights onto every typical-room device still without one.
     out.from_elevations += elevation_heights(devices, &rooms, &elevations, &sheets, &mut fits, &floor_lines, k_in, |_| true);
@@ -1327,8 +1085,297 @@ pub(super) fn typical_heights(
     out
 }
 
+/// One sheet's typical rooms' height notes read: its views, notes and labels, the devices' symbols they mark, the rooms' fits (a step of [`typical_heights`]).
+fn typical_heights_sheet(
+    d: &cadaddy_doc::Drawing,
+    sh: &crate::cmd::printmep::SheetRef,
+    defers: &mut BTreeMap<String, crate::cmd::archauthority::Deferral>,
+    types: &BTreeSet<BTreeSet<String>>,
+    vocabulary: &BTreeSet<String>,
+    rooms: &[(String, String, Vec<cadaddy_geom::Vec2>, String)],
+    inside: &dyn Fn(&[f64; 4], cadaddy_geom::Vec2) -> bool,
+    out: &mut TypicalNotes,
+    ft: f64,
+    k_in: f64,
+    sheets: &mut Vec<NotedSheet>,
+) {
+    let sub = super::printmep::sheet_drawing(d, sh);
+    let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
+    if sh.discipline.eq_ignore_ascii_case("E") {
+        let said = super::archauthority::read(&texts);
+        if said.any() {
+            defers.entry(sheet_key(&sh.number)).or_insert(said);
+        }
+    }
+    let mut notes: Vec<(&cadaddy_mepfix::sheet_facts::TextItem, f64)> = texts
+        .iter()
+        .filter_map(|t| Some((t, super::propfill::mount_height_in(&t.value)?)))
+        .filter(|(_, h)| *h > 0.0 && *h < 240.0)
+        .take(MAX_STAMPED)
+        .collect();
+    // Lettered like the sheet's other height notes: a reading of strokes many times their
+    // size (lettering read off a symbol's linework) is no note.
+    let mut sizes: Vec<f64> = notes.iter().map(|(t, _)| t.height).collect();
+    sizes.sort_by(f64::total_cmp);
+    if let Some(&mid) = sizes.get(sizes.len() / 2) {
+        notes.retain(|(t, _)| t.height <= NOTE_SIZE_RATIO * mid && t.height * NOTE_SIZE_RATIO >= mid);
+    }
+    if notes.is_empty() {
+        return;
+    }
+    let (views, _) = room_views(&sub, &texts, &types, &vocabulary, &rooms);
+    if views.is_empty() {
+        return;
+    }
+    // Every straight piece, and each short open polyline end to end (a leader ends on its
+    // symbol: no reader of linework keeps those; a leader with a tick by its note is one).
+    let mut segs: Vec<[[f64; 2]; 2]> = Vec::new();
+    for e in sub.model.iter() {
+        if segs.len() >= MAX_LEADER_PIECES {
+            break;
+        }
+        match &e.kind {
+            cadaddy_doc::EntityKind::Line(l) => segs.push([[l.a.x, l.a.y], [l.b.x, l.b.y]]),
+            cadaddy_doc::EntityKind::LwPolyline(pl) if !pl.closed && pl.vertices.len() <= 8 => {
+                segs.extend(pl.vertices.windows(2).filter_map(|w| Some([[w.first()?.p.x, w.first()?.p.y], [w.get(1)?.p.x, w.get(1)?.p.y]])));
+                if pl.vertices.len() > 2
+                    && let (Some(a), Some(b)) = (pl.vertices.first(), pl.vertices.last())
+                {
+                    segs.push([[a.p.x, a.p.y], [b.p.x, b.p.y]]);
+                }
+            }
+            _ => {}
+        }
+    }
+    let rounds = cadaddy_mepfix::sheet_reader::round_shapes(&sub);
+    let mut noted: Vec<NotedView> = Vec::new();
+    // The round symbols the notes are on.
+    let mut noted_rounds: BTreeSet<usize> = BTreeSet::new();
+    for (t, h) in &notes {
+        let Some((vi, (title, view, words))) = views
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, r, _))| inside(r, t.at))
+            .min_by(|a, b| ((a.1.1[2] - a.1.1[0]) * (a.1.1[3] - a.1.1[1])).total_cmp(&((b.1.1[2] - b.1.1[0]) * (b.1.1[3] - b.1.1[1]))))
+        else {
+            continue;
+        };
+        out.notes += 1;
+        // The note's box (its lettering along its direction).
+        let th = t.height.max(1e-9);
+        let dir = cadaddy_geom::Vec2::from_angle(t.rotation);
+        let end = t.at + dir * (NOTE_CHAR_W * th * t.value.chars().count() as f64);
+        let near_note = |p: cadaddy_geom::Vec2| {
+            let ab = end - t.at;
+            let len2 = ab.x * ab.x + ab.y * ab.y;
+            let u = if len2 > 0.0 { (((p - t.at).x * ab.x + (p - t.at).y * ab.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
+            p.dist(t.at + ab * u) <= 1.5 * th
+        };
+        // A leader from the note (or from its label's line just over it: `MICROWAVE` over
+        // `65" AFF`): its far end. Else the round symbol nearest the note.
+        let label = texts
+            .iter()
+            .filter(|o| {
+                let dy = o.at.y - t.at.y;
+                dy > 0.5 * th && dy <= NOTE_BLOCK_GAP * th && (o.at.x - t.at.x).abs() <= 1.5 * th && (o.height - th).abs() <= 0.25 * th
+            })
+            .min_by(|a, b| (a.at.y - t.at.y).total_cmp(&(b.at.y - t.at.y)));
+        let label_box =
+            label.map(|o| (o.at, o.at + cadaddy_geom::Vec2::from_angle(o.rotation) * (NOTE_CHAR_W * th * o.value.chars().count() as f64)));
+        let near_label = |p: cadaddy_geom::Vec2| {
+            label_box.is_some_and(|(s0, s1)| {
+                let ab = s1 - s0;
+                let len2 = ab.x * ab.x + ab.y * ab.y;
+                let u = if len2 > 0.0 { (((p - s0).x * ab.x + (p - s0).y * ab.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                p.dist(s0 + ab * u) <= 1.5 * th
+            })
+        };
+        let near_note = |p: cadaddy_geom::Vec2| near_note(p) || near_label(p);
+        let leader = segs
+            .iter()
+            .filter_map(|sg| {
+                let (a, b) = (cadaddy_geom::Vec2::new(sg[0][0], sg[0][1]), cadaddy_geom::Vec2::new(sg[1][0], sg[1][1]));
+                if a.dist(b) < 2.0 * th {
+                    return None;
+                }
+                if near_note(a) && !near_note(b) {
+                    Some(b)
+                } else if near_note(b) && !near_note(a) {
+                    Some(a)
+                } else {
+                    None
+                }
+            })
+            .max_by(|x, y| x.dist(t.at).total_cmp(&y.dist(t.at)));
+        let reach = AFF_SYMBOL_FT * ft;
+        let symbol = |p: cadaddy_geom::Vec2, r: f64| {
+            rounds
+                .iter()
+                .enumerate()
+                .map(|(i, (c, _))| (i, cadaddy_geom::Vec2::new(c[0], c[1])))
+                .filter(|(_, c)| c.dist(p) <= r)
+                .min_by(|a, b| a.1.dist(p).total_cmp(&b.1.dist(p)))
+        };
+        let found = match leader {
+            Some(tip) => symbol(tip, 0.5 * reach),
+            None => symbol(t.at, reach),
+        };
+        if let Some((i, _)) = found {
+            noted_rounds.insert(i);
+        }
+        // Its device lettered as one gang of several marks (`$$`, `S-S`) by it, or at its
+        // leader's end, nearer this note than any other height note: the gang's middle is the
+        // spot when no round symbol is (Q6675).
+        let gang = texts
+            .iter()
+            .filter(|o| o.height <= NOTE_SIZE_RATIO * th && o.height * NOTE_SIZE_RATIO >= th && o.at.is_finite())
+            .filter_map(|o| Some((lettering_middle(o), gang_marks(&o.value)?)))
+            .filter(|(c, _)| {
+                let mine = note_box_dist(*c, t);
+                (mine <= GANG_MARK_GAP * th || leader.is_some_and(|tip| tip.dist(*c) <= GANG_MARK_GAP * th))
+                    && !notes.iter().any(|(o, _)| !std::ptr::eq(*o, *t) && note_box_dist(*c, o) < mine)
+            })
+            .min_by(|a, b| note_box_dist(a.0, t).total_cmp(&note_box_dist(b.0, t)));
+        let at = match (found, gang) {
+            (Some(f), _) => f.1,
+            (None, Some((c, _))) => c,
+            (None, None) => leader.unwrap_or(t.at),
+        };
+        let note = format!("{} on {}", t.value.trim(), sh.number);
+        // Its words and its label's naming an appliance: the height of the appliance's
+        // receptacle (or connection), no switch's.
+        let named = spaced_words(&format!("{} {}", label.map_or("", |o| o.value.as_str()), t.value));
+        let appliance = cadaddy_mepfix::wordrules::words("notes.appliance_words").iter().any(|w| named.contains(&spaced_words(w)));
+        // Which appliance (`MICROWAVE`: its receptacle is the one on the microwave's circuit).
+        let which = if appliance { appliance_named(&named) } else { String::new() };
+        let mark = |v: &mut NotedView| {
+            if let Some((_, g)) = gang {
+                v.gangs.insert(v.notes.len(), g);
+            }
+        };
+        match noted.iter_mut().find(|v| v.index == vi) {
+            Some(v) => {
+                mark(v);
+                v.notes.push((at, *h, note, appliance, which));
+            }
+            None => noted.push(NotedView {
+                index: vi,
+                title: title.clone(),
+                view: *view,
+                words: words.clone(),
+                notes: vec![(at, *h, note, appliance, which)],
+                others: Vec::new(),
+                dimensioned: BTreeMap::new(),
+                gangs: gang.map(|(_, g)| (0, g)).into_iter().collect(),
+            }),
+        }
+    }
+    if noted.is_empty() {
+        return;
+    }
+    // On the architecture's plans, the other symbols drawn like the noted ones (their size)
+    // are devices too: each takes its own device, so a note doesn't go to the device beside its
+    // own (a switch's note onto the receptacle under it).
+    if sh.discipline.eq_ignore_ascii_case("A") {
+        let sizes: Vec<f64> = noted_rounds.iter().filter_map(|i| rounds.get(*i).map(|r| r.1)).filter(|r| r.is_finite() && *r > 0.0).collect();
+        let lo = sizes.iter().copied().fold(f64::INFINITY, f64::min) * 0.8;
+        let hi = sizes.iter().copied().fold(0.0, f64::max) * 1.25;
+        for v in &mut noted {
+            let mine: Vec<(cadaddy_geom::Vec2, f64)> = rounds
+                .iter()
+                .map(|(c, r)| (cadaddy_geom::Vec2::new(c[0], c[1]), *r))
+                .filter(|(c, _)| inside(&v.view, *c))
+                .take(MAX_STAMPED)
+                .collect();
+            // Not a ring of a burner or a drain (another round about the same middle), not a
+            // link of a coil or a row of studs (another of its size beside it).
+            let lone = |c: cadaddy_geom::Vec2, r: f64| {
+                !mine.iter().any(|(o, s)| {
+                    let d = o.dist(c);
+                    d > 1e-9 && (d <= 0.3 * r.max(*s) || ((s - r).abs() <= 0.2 * r && d <= 2.5 * r))
+                })
+            };
+            v.others = rounds
+                .iter()
+                .enumerate()
+                .filter(|(i, (c, r))| {
+                    let c = cadaddy_geom::Vec2::new(c[0], c[1]);
+                    !noted_rounds.contains(i) && *r >= lo && *r <= hi && inside(&v.view, c) && lone(c, *r)
+                })
+                .map(|(_, (c, _))| cadaddy_geom::Vec2::new(c[0], c[1]))
+                .take(MAX_STAMPED)
+                .collect();
+        }
+    }
+    // A dimensioned enlarged plan (Q6605): each symbol its dimension strings measure from a
+    // wall face or an edge stands at the dimensioned spot, not where it is drawn.
+    if sh.discipline.eq_ignore_ascii_case("A") {
+        let height_notes: Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2, f64)> = texts
+            .iter()
+            .filter(|t| super::propfill::mount_height_in(&t.value).is_some() && t.height > 0.0 && t.at.is_finite())
+            .take(MAX_STAMPED)
+            .map(|t| (t.at, t.at + cadaddy_geom::Vec2::from_angle(t.rotation) * (NOTE_CHAR_W * t.height * t.value.chars().count() as f64), t.height))
+            .collect();
+        let in_height_note = |p: cadaddy_geom::Vec2| {
+            height_notes.iter().any(|(a, b, th)| {
+                let ab = *b - *a;
+                let len2 = ab.x * ab.x + ab.y * ab.y;
+                let u = if len2 > 0.0 { (((p - *a).x * ab.x + (p - *a).y * ab.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                p.dist(*a + ab * u) <= *th
+            })
+        };
+        let rects: Vec<[f64; 4]> = noted.iter().map(|v| v.view).collect();
+        let items = super::dimreader::items_by_rect(&sub, &rects);
+        for (v, it) in noted.iter_mut().zip(&items) {
+            // A value lettered in a mounting height note (`44\" AFF`, `COOKTOP 30\" AFF`) is
+            // the note's, never a dimension, whatever line it sits by.
+            let strings: Vec<super::dimreader::DimString> =
+                super::dimreader::read(it, Some(1.0 / k_in)).strings.into_iter().filter(|st| !in_height_note(st.text_at)).collect();
+            if strings.is_empty() {
+                continue;
+            }
+            let spots: Vec<cadaddy_geom::Vec2> = v.notes.iter().map(|n| n.0).chain(v.others.iter().copied()).collect();
+            let found = super::dimspot::dimensioned_spots(&strings, &spots, k_in, DIMENSIONED_MOVE_MAX_IN);
+            out.dimension_settled += found.settled;
+            out.dimension_too_far += found.too_far;
+            let n = v.notes.len();
+            for ds in found.spots {
+                let slot = if ds.spot < n { v.notes.get_mut(ds.spot).map(|x| &mut x.0) } else { v.others.get_mut(ds.spot - n) };
+                if let Some(at) = slot {
+                    *at = ds.to;
+                    v.dimensioned.insert(ds.spot, format!("{} on {} ({})", ds.why, sh.number, v.title));
+                }
+            }
+        }
+    }
+    let objects = super::bspec::plan_objects(&sub);
+    let mut lines: Vec<Vec<cadaddy_geom::Vec2>> = Vec::new();
+    for v in &noted {
+        let mine: Vec<&std::sync::Arc<cadaddy_doc::Entity>> =
+            objects.iter().filter(|e| super::bspec::centre(&sub, e).is_some_and(|c| inside(&v.view, c))).copied().collect();
+        lines.push(super::grids::line_samples(&mine, ft));
+    }
+    sheets.push(NotedSheet { number: sh.number.clone(), architecture: sh.discipline.eq_ignore_ascii_case("A"), views: noted, lines });
+}
+
 /// One pass of the typical rooms' height notes over the devices: the architecture's plans first (the sheets that defer to them), then the rest (a step of [`typical_heights`]).
-fn typical_heights_pass(first: bool, defers: &BTreeMap<String, crate::cmd::archauthority::Deferral>, sheets: &[NotedSheet], ft: f64, rooms: &[(String, String, Vec<cadaddy_geom::Vec2>, String)], bbox: &dyn Fn(&[cadaddy_geom::Vec2]) -> [f64; 4], fits: &mut BTreeMap<(usize, usize, usize), Option<RoomFit>>, floor_lines: &crate::cmd::guided::registration::FloorLines, k_in: f64, used: &mut BTreeSet<(usize, usize, usize, usize)>, devices: &mut [crate::cmd::readers::ReadDevice], drawn: &[cadaddy_geom::Vec2], schedules: &[cadaddy_walk3d::PanelSchedule], out: &mut TypicalNotes, elevations: &[TypeElevation]) {
+fn typical_heights_pass(
+    first: bool,
+    defers: &BTreeMap<String, crate::cmd::archauthority::Deferral>,
+    sheets: &[NotedSheet],
+    ft: f64,
+    rooms: &[(String, String, Vec<cadaddy_geom::Vec2>, String)],
+    bbox: &dyn Fn(&[cadaddy_geom::Vec2]) -> [f64; 4],
+    fits: &mut BTreeMap<(usize, usize, usize), Option<RoomFit>>,
+    floor_lines: &crate::cmd::guided::registration::FloorLines,
+    k_in: f64,
+    used: &mut BTreeSet<(usize, usize, usize, usize)>,
+    devices: &mut [crate::cmd::readers::ReadDevice],
+    drawn: &[cadaddy_geom::Vec2],
+    schedules: &[cadaddy_walk3d::PanelSchedule],
+    out: &mut TypicalNotes,
+    elevations: &[TypeElevation],
+) {
     let deferral = |dv: &super::readers::ReadDevice| defers.get(&sheet_key(&dv.sheet));
     if first && defers.is_empty() {
         return;
@@ -1442,8 +1489,7 @@ fn typical_heights_pass(first: bool, defers: &BTreeMap<String, crate::cmd::archa
                                 .and_then(|(ni, _)| v.notes.get(*ni))
                                 .is_some_and(|n| n.3 && !n.4.is_empty() && fed.get(j).is_some_and(|f| *f == n.4))
                         };
-                        let near =
-                            |i: usize, j: usize| note_points.get(i).zip(points.get(j)).is_some_and(|(p, q)| p.dist(*q) <= reach) && wall(i, j);
+                        let near = |i: usize, j: usize| note_points.get(i).zip(points.get(j)).is_some_and(|(p, q)| p.dist(*q) <= reach) && wall(i, j);
                         let free = |i: usize, j: usize| {
                             spot_free.get(i).copied().unwrap_or(false)
                                 && mine.get(j).is_some_and(|k| !done.contains(k))
@@ -1478,8 +1524,7 @@ fn typical_heights_pass(first: bool, defers: &BTreeMap<String, crate::cmd::archa
                                 .zip(&points)
                                 .filter(|(k, p)| {
                                     **k == dj
-                                        || (p.dist(was) <= GANG_FT * ft
-                                            && super::archauthority::same_wall(**p, was, outline, ROOM_WALL_FT * ft, ft))
+                                        || (p.dist(was) <= GANG_FT * ft && super::archauthority::same_wall(**p, was, outline, ROOM_WALL_FT * ft, ft))
                                 })
                                 .map(|(k, _)| *k)
                                 .filter(|k| !done.contains(k))
@@ -1515,8 +1560,7 @@ fn typical_heights_pass(first: bool, defers: &BTreeMap<String, crate::cmd::archa
                             let mut gang_key = String::new();
                             if lettered.is_some() {
                                 let along = super::archauthority::wall_along(*q, outline).unwrap_or(cadaddy_geom::Vec2::new(1.0, 0.0));
-                                let drawn_at =
-                                    |k: usize| mine.iter().position(|m| *m == k).and_then(|x| points.get(x)).map_or(0.0, |p| p.dot(along));
+                                let drawn_at = |k: usize| mine.iter().position(|m| *m == k).and_then(|x| points.get(x)).map_or(0.0, |p| p.dot(along));
                                 let mut order = gang.clone();
                                 order.sort_by(|a, b| drawn_at(*a).total_cmp(&drawn_at(*b)).then(a.cmp(b)));
                                 let step = super::walllayout::box_per_gang_in() * k_in;
