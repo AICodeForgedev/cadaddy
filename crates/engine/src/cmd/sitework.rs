@@ -289,6 +289,10 @@ pub(crate) struct Rules {
     pub tag_size_source: String,
     pub head_spread_source: String,
     pub photometric_view_words: Vec<String>,
+    /// A photometric plan's luminaire within this of a lighting plan's of its mark (or of any, where
+    /// it prints no mark) is that fixture (Q6888).
+    pub photometric_same_fixture_ft: f64,
+    pub photometric_copy_source: String,
     pub views_source: String,
     pub pole_clear_ft: f64,
     pub pole_clear_source: String,
@@ -1131,6 +1135,57 @@ fn in_area(area: &[f64; 4], p: [f64; 2]) -> bool {
 /// Whether a sheet or view title names a photometric plan (`photometric_view_words`).
 pub(crate) fn photometric_title(title: &str) -> bool {
     has_any(&title.to_ascii_uppercase(), &rules().photometric_view_words)
+}
+
+/// One luminaire placed on its level's plan, for [`photometric_copies`]: its mark, its level (as
+/// the caller keys levels: one key a level), where it is (drawing units) and whether it was read
+/// off a photometric plan.
+#[derive(Debug, Clone)]
+pub(crate) struct PlacedLight<'a> {
+    pub mark: &'a str,
+    pub level: &'a str,
+    pub at: [f64; 2],
+    pub photometric: bool,
+}
+
+/// The photometric plans' luminaires that are copies of the lighting plans' (Q6888), by index,
+/// each with why: a photometric plan is the lighting designer's reference copy for the light
+/// calculation, so it adds only a luminaire no lighting plan of the building covers. One is a
+/// copy when a lighting plan's luminaire of its mark is within `photometric_same_fixture_ft` of
+/// it (of any mark, where it prints none), or when it lies inside its level's walls (`inside`)
+/// on a level a lighting plan places luminaires on. A level no lighting plan covers keeps its
+/// photometric luminaires; so does one outside the walls with no lighting plan's copy by it
+/// (a site wall pack only the photometric plan draws). `upf`: drawing units a foot.
+pub(crate) fn photometric_copies(lights: &[PlacedLight<'_>], inside: &dyn Fn(&str, [f64; 2]) -> bool, upf: f64) -> Vec<(usize, String)> {
+    let reach = rules().photometric_same_fixture_ft.max(0.0) * if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
+    let key = |m: &str| mark_key(m);
+    let plan: Vec<&PlacedLight<'_>> = lights.iter().filter(|l| !l.photometric).collect();
+    let mut out = Vec::new();
+    for (i, p) in lights.iter().enumerate().filter(|(_, l)| l.photometric) {
+        let mine: Vec<&&PlacedLight<'_>> = plan.iter().filter(|l| l.level == p.level).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let pk = key(p.mark);
+        let dist = |l: &PlacedLight<'_>| ((l.at[0] - p.at[0]).powi(2) + (l.at[1] - p.at[1]).powi(2)).sqrt();
+        let near = mine
+            .iter()
+            .filter(|l| pk.is_empty() || key(l.mark) == pk)
+            .map(|l| (dist(l), l.mark))
+            .filter(|(d, _)| d.is_finite() && *d <= reach)
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((d, mark)) = near {
+            let u = if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
+            out.push((i, format!("a photometric plan's copy of the lighting plan's {mark} {:.1} ft from it: the same fixture, built once", d / u)));
+        } else if inside(p.level, p.at) {
+            out.push((
+                i,
+                "a photometric plan's copy inside the building, which its level's lighting plan covers: built from the lighting plan only"
+                    .to_string(),
+            ));
+        }
+    }
+    out
 }
 
 pub(crate) fn site_views(page: &Drawing, area: [f64; 4], lum_types: &BTreeSet<String>) -> Vec<([f64; 4], bool)> {

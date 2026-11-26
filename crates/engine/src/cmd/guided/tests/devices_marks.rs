@@ -1342,6 +1342,62 @@ fn every_tagged_schedule_mark_is_a_luminaire_whatever_its_drawing() {
     assert_eq!(c.by_type.get("DN-2"), Some(&1), "{:?}", c.by_type);
 }
 
+/// fix-photometric-luminaires-duplicated (Q6888): a lighting plan's tag of a scheduled type that
+/// stands by no drawing the readers know is still placed at its tag (Q6906) when the only drawing
+/// of that type read anywhere is on the photometric plan: that sheet is the lighting designer's
+/// copy for the light calculation, not built, so it reads no type on the plans. Before the fix
+/// the photometric plan's symbol made the lighting plan's tag lettering and the type was built
+/// nowhere.
+#[test]
+fn a_photometric_plans_reading_leaves_the_lighting_plans_tags_standing() {
+    use cadaddy_mepfix::device_types::{Legend, LegendRow};
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheets = Some(json!({"sheets": [
+        {"number": "E-4", "sheet_type": "plan", "discipline": "E", "title": "LIGHTING PLAN"},
+        {"number": "E-9", "sheet_type": "plan", "discipline": "E", "title": "PHOTOMETRIC PLAN"},
+    ]}));
+    job.sheets_loaded = true;
+    let region = |number: &str, x0: f64| SheetRegion {
+        number: number.into(),
+        level: "1".into(),
+        discipline: "E".into(),
+        kind: "plan".into(),
+        rect: [x0, 0.0, x0 + 2000.0, 1000.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    };
+    // The lighting plan: the wall sconce's tag printed clear of its (unread) drawing.
+    let lo = s.doc().map_or(0, |d| d.handseed);
+    add_sheet(&mut s, &[("LIGHTING PLAN", 300.0, 150.0, 6.0), ("(QZ-5)", 700.0, 500.0, 4.0)], &[]);
+    let hi = s.doc().map_or(0, |d| d.handseed);
+    job.sheet_spans.push(SheetSpan { sheet: "E-4".into(), lo, hi });
+    job.sheet_regions.push(region("E-4", 0.0));
+    // The photometric plan: the same sconce as a symbol typed by its mark.
+    add_sheet(&mut s, &[("PHOTOMETRIC PLAN", 3300.0, 150.0, 6.0)], &[("QZ-5", 3700.0, 480.0)]);
+    let top = s.doc().map_or(0, |d| d.handseed);
+    job.sheet_spans.push(SheetSpan { sheet: "E-9".into(), lo: hi, hi: top });
+    job.sheet_regions.push(region("E-9", 3000.0));
+    let rows: BTreeMap<String, LegendRow> =
+        [("QZ-5".to_string(), LegendRow { table: "LIGHTING FIXTURE SCHEDULE".into(), description: "LED WALL SCONCE".into() })].into_iter().collect();
+    let schedule = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows, ..Default::default() };
+    let c = device_census(&s, &job, &[], &[("E-6".to_string(), schedule)]);
+    let on = |sheet: &str| -> Vec<[i64; 2]> {
+        c.placed
+            .iter()
+            .filter(|d| d.sheet == sheet && d.tag == "QZ-5" && d.kind.contains("luminaire"))
+            .map(|d| [d.at[0].round() as i64, d.at[1].round() as i64])
+            .collect()
+    };
+    assert_eq!(on("E-9").len(), 1, "the photometric plan's symbol is read: {:?}", c.placed);
+    assert_eq!(on("E-4"), vec![[700, 500]], "{:?}", c.placed);
+    let unsure = c.placed.iter().filter(|d| d.sheet == "E-4").all(|d| d.notes.iter().any(|(k, v)| k == "confidence" && v == "unsure"));
+    assert!(unsure, "{:?}", c.placed);
+}
+
 /// fix-leader-symbol-at-tag (Q6718): a wall fixture's type tag printed clear of its symbol with
 /// a leader to it names the symbol at the leader's far end. A corridor (each wall's two
 /// faces) with a wall sconce drawn as an arc on the lower wall's corridor face at four places,
