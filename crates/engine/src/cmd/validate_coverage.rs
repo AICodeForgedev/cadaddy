@@ -196,7 +196,7 @@ fn words_of(s: &str) -> Vec<String> {
 pub(crate) fn key_of(s: &str) -> String {
     let d = data();
     let s = s.trim();
-    let s = s.strip_prefix("legend:").unwrap_or(s);
+    let s = s.strip_prefix(cadaddy_mepfix::kind::LEGEND_PREFIX).unwrap_or(s);
     let mut out: Vec<String> = Vec::new();
     for w in words_of(s) {
         if w.len() < 2 || w.chars().any(|c| c.is_ascii_digit()) || listed(&d.stop_words, &w) {
@@ -957,7 +957,7 @@ fn read_defs(sheets: &mut [Sheet], keynotes: &super::validate_keynote::Keynotes,
                 let row = row.strip_prefix(m.text.trim()).filter(|_| !m.text.trim().is_empty()).unwrap_or(row);
                 name_of(row)
             } else {
-                kind.trim_start_matches("legend:").replace('_', " ").to_ascii_uppercase()
+                kind.trim_start_matches(cadaddy_mepfix::kind::LEGEND_PREFIX).replace('_', " ").to_ascii_uppercase()
             };
             let key = key_of(kind);
             let from = if m.what == "legend_row" { "inventory_row" } else { "inventory" };

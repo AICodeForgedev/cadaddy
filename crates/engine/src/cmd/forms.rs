@@ -563,9 +563,10 @@ fn read_folder(dir: &std::path::Path) -> Vec<Template> {
 /// words.
 pub fn norm_kind(kind: &str) -> String {
     let t = kind.trim();
-    if t.len() > 7 && t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("legend:")) {
-        let words: Vec<String> = t.get(7..).unwrap_or("").split_whitespace().map(str::to_ascii_lowercase).collect();
-        return cap(&format!("legend:{}", words.join(" ")), MAX_KIND);
+    let n = cadaddy_mepfix::kind::LEGEND_PREFIX.len();
+    if t.len() > n && t.get(..n).is_some_and(|p| p.eq_ignore_ascii_case(cadaddy_mepfix::kind::LEGEND_PREFIX)) {
+        let words: Vec<String> = t.get(n..).unwrap_or("").split_whitespace().map(str::to_ascii_lowercase).collect();
+        return cap(Kind::legend(&words.join(" ")).as_str(), MAX_KIND);
     }
     let w: String = t.chars().take(MAX_KIND).map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
     w.split('_').filter(|x| !x.is_empty()).collect::<Vec<_>>().join("_")
@@ -574,7 +575,7 @@ pub fn norm_kind(kind: &str) -> String {
 /// The words of a kind, `_`-joined, for matching (a `legend:` kind's row words).
 fn kind_words(kind: &str) -> String {
     let k = norm_kind(kind);
-    let k = k.strip_prefix("legend:").map_or(k.clone(), str::to_string);
+    let k = Kind::parse(&k).legend_desc().map_or_else(|| k.clone(), str::to_string);
     norm_kind(&k.replace(' ', "_"))
 }
 
@@ -1387,7 +1388,7 @@ fn run_promote(s: &mut Session, p: &Value) -> Result<Value> {
         about: "Object form templates promoted from a project (bim.form.promote).".into(),
         templates: Vec::new(),
     });
-    let name = if form.template == GENERIC || kind.starts_with("legend:") { kind.clone() } else { form.template.clone() };
+    let name = if form.template == GENERIC || matches!(Kind::parse(&kind), Kind::Legend(_)) { kind.clone() } else { form.template.clone() };
     let template = Template {
         kind: name.clone(),
         label: form.label.clone(),

@@ -384,7 +384,7 @@ pub(crate) fn legend_kind(description: &str) -> Option<String> {
         }
         out.push_str(w);
     }
-    out.chars().any(char::is_alphabetic).then(|| format!("legend:{out}"))
+    out.chars().any(char::is_alphabetic).then(|| Kind::legend(&out).into())
 }
 
 /// Longest description kept in a kind minted from a legend row.
