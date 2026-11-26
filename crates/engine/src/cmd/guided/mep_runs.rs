@@ -2090,43 +2090,7 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
     let mut civil_read: BTreeMap<usize, CivilRead> = BTreeMap::new();
     let mut civil_lines: Vec<String> = Vec::new();
     let mut site_refs: Vec<super::sitereg::SiteRef> = Vec::new();
-    {
-        let d = s.doc()?;
-        let mut civil_seen: BTreeSet<String> = BTreeSet::new();
-        for (i, r) in job.sheet_regions.iter().enumerate() {
-            if r.not_built != "site/civil" || picked.contains(&i) || !civil_seen.insert(r.number.to_ascii_uppercase()) {
-                continue;
-            }
-            if civil_read.len() >= MAX_CIVIL_SHEETS_READ {
-                break;
-            }
-            let Some(sh) = refs.get(i) else { continue };
-            let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
-            let area = r.area.unwrap_or(r.rect);
-            let texts = texts_in(&page, area);
-            // Read whole only when a trade's site plan may be laid by it, or it labels services.
-            let services = super::civilsvc::is_utility_plan(&texts);
-            if picked.is_empty() && services == 0 {
-                civil_lines.push(format!("{}: {services} service label(s)", r.number));
-                continue;
-            }
-            let sheet_real = job
-                .sheet_scales
-                .iter()
-                .find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number))
-                .is_some_and(|x| x.scale > 1.0);
-            let read = sitework::read(&r.number, &page, area, &lum_types, upf);
-            let fit = sitework::register(&read, &sp, &slab, sheet_real);
-            // A building outline drawn in pieces (no closed line its size): by its linework.
-            let fit = if fit.fitted() { fit } else { super::civilsvc::register_by_linework(&read, &texts, &sp, &slab, sheet_real).unwrap_or(fit) };
-            if site_refs.len() < super::sitereg::rules().max_ref_sheets.max(1)
-                && let Some(x) = super::sitereg::site_ref(&read, &fit, &sp, &slab)
-            {
-                site_refs.push(x);
-            }
-            civil_read.insert(i, (read, texts, fit));
-        }
-    }
+    site_civil_read(s, job, &mut sp, &texts_in, &mut civil_lines, &mut civil_read, &lum_types, &picked, &refs, &mut site_refs, &slab, upf)?;
     let mut seq = sitework::Seq::default();
     let mut all = sitework::Built::default();
     let mut lines: Vec<String> = Vec::new();
@@ -2137,77 +2101,23 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
         sp.mep.pole_lights.iter().filter(|p| !p.label.is_empty()).map(|p| (p.label.clone(), usize::try_from(p.heads).unwrap_or(1))).collect();
     let pole_sources: BTreeSet<String> =
         sp.mep.pole_lights.iter().filter_map(|p| p.source.split_whitespace().next()).map(|n| n.trim().to_ascii_uppercase()).collect();
-    {
-        let d = s.doc()?;
-        for i in picked.iter().take(rules.max_sheets.max(1)) {
-            let (Some(r), Some(sh)) = (job.sheet_regions.get(*i), refs.get(*i)) else { continue };
-            let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
-            let area = r.area.unwrap_or(r.rect);
-            let imported = job.sheet_scales.iter().find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number));
-            // A sheet printing its site plan beside its photometric plan: each view read and laid
-            // by itself, the site plan first (fix-site-poles-followup); else the sheet whole.
-            let views = sitework::site_views(&page, area, &lum_types);
-            // A sheet that is a photometric plan whole (its title, or its views' titles all name
-            // one): laid on another sheet's site plan below.
-            let sheet_photometric = sitework::photometric_title(&title_of(&r.number)) || {
-                let texts = texts_in(&page, area);
-                let titled: Vec<String> =
-                    cadaddy_mepfix::sheet_facts::view_titles(&page, &texts).into_iter().filter(|v| v.region.is_some()).map(|v| v.title).collect();
-                !titled.is_empty() && titled.iter().all(|t| sitework::photometric_title(t))
-            };
-            let areas: Vec<([f64; 4], bool)> = if views.is_empty() { vec![(area, sheet_photometric)] } else { views };
-            let first = reads.len();
-            let has_site_view = areas.iter().any(|(_, p)| !*p);
-            for (view_area, photometric_view) in areas {
-                let (mut read, fit) = sitework::read_laid(&r.number, &page, view_area, &lum_types, &sp, &slab, imported, &site_refs);
-                read.photometric_view = photometric_view;
-                // A photometric plan beside the site plan: laid onto the site plan's view by the
-                // poles both draw, its poles that site plan's (else laid by itself below).
-                if photometric_view
-                    && has_site_view
-                    && let Some((_, site_read, _)) = reads.get_mut(first)
-                    && let Some((shift, matched, added)) = sitework::merge_view(site_read, &read, &format!("{} photometric view", r.number))
-                {
-                    lines.push(format!(
-                        "{}: its photometric view laid on its site plan view by the poles both draw (moved {:.0} ft, {:.0} ft): {matched} pole(s) the same, {added} only it draws added ({})",
-                        r.number,
-                        shift[0] / read.upf.max(1e-9),
-                        shift[1] / read.upf.max(1e-9),
-                        rules.views_source
-                    ));
-                    continue;
-                }
-                // A site plan that is a luminaire table's photometric plan: its pole lights at the
-                // heads its labels mark (Q6787).
-                if pole_sources.contains(&r.number.split('/').next().unwrap_or(&r.number).trim().to_ascii_uppercase()) {
-                    let drawn = pole_lights_drawn(&page, &r.number, view_area, &pole_labels, read.upf);
-                    if !drawn.is_empty() {
-                        read.lights.retain(|l| !pole_labels.contains_key(&l.mark));
-                        read.lights.extend(drawn);
-                    }
-                }
-                reads.push((r.number.clone(), read, fit));
-            }
-            // A type whose tags on this sheet print one mounting height (`S1 @ 25'`) has it on the
-            // tags that print none (the site plan's beside the photometric plan's).
-            let mut heights: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
-            for (_, read, _) in reads.iter().skip(first) {
-                for l in read.lights.iter().filter(|l| !l.mark.is_empty()) {
-                    if let Some(m) = l.mount_ft {
-                        heights.entry(l.mark.clone()).or_default().insert((m * 12.0).round() as i64);
-                    }
-                }
-            }
-            for (_, read, _) in reads.iter_mut().skip(first) {
-                for l in read.lights.iter_mut().filter(|l| l.mount_ft.is_none()) {
-                    if let Some([inches]) = heights.get(&l.mark).map(|s| s.iter().copied().collect::<Vec<_>>()).as_deref() {
-                        l.mount_ft = Some(*inches as f64 / 12.0);
-                        l.mount_from = Some(format!("{}'s tags of type {}", r.number, l.mark));
-                    }
-                }
-            }
-        }
-    }
+    site_sheets_read(
+        s,
+        job,
+        &mut sp,
+        &texts_in,
+        &title_of,
+        &mut lines,
+        &lum_types,
+        &picked,
+        &pole_labels,
+        &pole_sources,
+        &mut reads,
+        &refs,
+        rules,
+        &site_refs,
+        &slab,
+    )?;
     // A sheet that is a photometric plan whole beside another sheet's site plan: laid onto that
     // site plan by the poles both draw, its poles that site plan's (fix-site-poles-followup).
     let mut merged: BTreeSet<usize> = BTreeSet::new();
@@ -2243,70 +2153,7 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
     }
     seq.assigned = sitework::assign_labels(&sp, &reads, &spots);
     seq.claimed = seq.assigned.values().filter_map(|(.., si)| spots.get(*si).map(|x| x.0)).collect();
-    {
-        for (number, read, fit) in reads.iter().chain(photometric.iter()) {
-            let built = sitework::plan(&sp, read, fit, &slab, &mut seq);
-            if !fit.fitted() {
-                unfitted.push(format!("{number}: {}", fit.why));
-            }
-            if fit.site.as_ref().is_some_and(|c| c.stale) {
-                stale_outlines.push((number.clone(), fit.clone()));
-            }
-            let ug_ft: f64 = built
-                .runs
-                .iter()
-                .filter(|x| x.points.len() >= 2)
-                .map(|x| {
-                    x.points
-                        .windows(2)
-                        .filter_map(|w| match w {
-                            [a, b] => Some((a[0] - b[0]).hypot(a[1] - b[1])),
-                            _ => None,
-                        })
-                        .sum::<f64>()
-                })
-                .sum::<f64>()
-                / upf;
-            lines.push(format!(
-                "{} ({}): {} luminaire(s) ({} luminaire(s) and {} equipment on the building left to its plans, {} of the luminaires mounted on it), {} pole(s) and base(s) carrying {} head(s), {} existing left out, {} site equipment ({} moved to where it is drawn; {} box mark(s) read: {} box(es) built one per drawn symbol, {} at an outline no box symbol's size and {} with no symbol by them not built, {} in a legend or note), {} drawn run(s), {} called, {} inferred, {:.0} ft of buried conduit; circuits {:?}; sizes on the sheet {}",
-                number,
-                fit.method,
-                built.tags.len(),
-                built.lights_on_building,
-                built.equipment_on_building,
-                built.lights_mounted_on_building,
-                built.poles,
-                built.heads,
-                built.existing,
-                built.equipment.iter().filter(|e| e.kind != "pole").count() + built.moved.len(),
-                built.moved.len(),
-                read.boxes.read,
-                read.boxes.built,
-                read.boxes.refused,
-                read.boxes.bare,
-                read.boxes.legend,
-                built.drawn_runs,
-                built.called_runs,
-                built.inferred_runs,
-                ug_ft,
-                built.circuits,
-                read.feet
-            ));
-            all.tags.extend(built.tags);
-            all.equipment.extend(built.equipment);
-            all.moved.extend(built.moved);
-            all.concrete.extend(built.concrete);
-            all.pads.extend(built.pads);
-            all.runs.extend(built.runs);
-            for (k, v) in built.circuits {
-                *all.circuits.entry(k).or_default() += v;
-            }
-            all.findings.extend(built.findings);
-            all.existing += built.existing;
-            all.lights_mounted_on_building += built.lights_mounted_on_building;
-            all.heads += built.heads;
-        }
-    }
+    site_built(&mut sp, &mut all, &mut lines, &photometric, &reads, &mut seq, &slab, &mut stale_outlines, &mut unfitted, upf)?;
     // The site loads the panel schedules name that no site plan carries: each out of its panel to
     // the site, proposed (Q6348: generated where the documents draw no route; where the load
     // stands is still asked).
@@ -2367,50 +2214,7 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
         super::propfill::rebuild_devices_where(s, "bim_build", Some(&mine))?;
     }
     let before: BTreeSet<cadaddy_doc::Handle> = s.doc()?.model.handles().into_iter().collect();
-    {
-        let d = s.doc_mut()?;
-        // The moved gear and its pad come down from where the gear step built them.
-        let old: Vec<cadaddy_doc::Handle> = d
-            .model
-            .iter()
-            .filter(|e| {
-                super::bimlook::made_tag(e, "tag").is_some_and(|t| {
-                    let t = t.trim().to_ascii_uppercase();
-                    all.moved.iter().any(|m| m.0.eq_ignore_ascii_case(&t) || format!("PAD-{}", m.0).eq_ignore_ascii_case(&t))
-                })
-            })
-            .map(|e| e.handle)
-            .collect();
-        for h in old {
-            d.model.remove(h);
-        }
-        let mut part =
-            cadaddy_walk3d::BuildingSpec { units_per_foot: sp.units_per_foot, levels: sp.levels.clone(), ..cadaddy_walk3d::BuildingSpec::default() };
-        part.mep.equipment = sp.mep.equipment.iter().filter(|e| new_tags.contains(&e.tag.to_ascii_uppercase())).cloned().collect();
-        part.concrete.elements = all.concrete.clone();
-        part.concrete.pads = sp.concrete.pads.iter().filter(|p| new_tags.contains(&p.equipment.trim().to_ascii_uppercase())).cloned().collect();
-        let top = d.model.iter().map(|e| e.handle.0).max().unwrap_or(0);
-        if !part.concrete.elements.is_empty() || !part.concrete.pads.is_empty() {
-            let _ = super::concrete::build(d, &part);
-        }
-        let made: Vec<cadaddy_doc::Handle> = d.model.iter().filter(|e| e.handle.0 > top).map(|e| e.handle).collect();
-        let off = d
-            .model
-            .iter()
-            .filter(|e| super::wallgen::made_as(e).as_deref() == Some("room"))
-            .find(|e| super::bspec::made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(&slab)))
-            .map(|e| super::bspec::stacked_by(e))
-            .unwrap_or(cadaddy_geom::Vec2::ZERO);
-        if off.len() > 1e-9 {
-            let m = cadaddy_geom::Mat3::translate(off);
-            for h in made {
-                let _ = d.modify_entity(h, |e| {
-                    e.kind.transform(&m);
-                    e.common.xdata = super::bspec::with_stacked(&e.common.xdata, off).into();
-                });
-            }
-        }
-    }
+    site_tags_into_spec(s, &mut sp, &all, &new_tags, &slab)?;
     // The civil utility plans' services into the building (Q6597): each site/civil sheet that
     // labels a water, fire, sewer or gas service, laid on the slab level by the building it
     // draws; the services carried to the wall, joined to the building's entries and split at the
@@ -2418,36 +2222,7 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
     let mut civil_runs: Vec<cadaddy_walk3d::MepRun> = Vec::new();
     let mut civil_findings: Vec<String> = Vec::new();
     let mut civil_feet: BTreeMap<String, f64> = BTreeMap::new();
-    {
-        use super::civilsvc;
-        let mut candidates: Vec<(usize, usize)> = Vec::new();
-        for (i, (_, texts, _)) in &civil_read {
-            let Some(r) = job.sheet_regions.get(*i) else { continue };
-            let n = civilsvc::is_utility_plan(texts);
-            if n > 0 {
-                candidates.push((n, *i));
-            }
-            civil_lines.push(format!("{}: {n} service label(s)", r.number));
-        }
-        candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        for (_, i) in candidates.into_iter().take(civilsvc::rules().max_sheets.max(1)) {
-            let (Some(r), Some((read, texts, fit))) = (job.sheet_regions.get(i), civil_read.get(&i)) else { continue };
-            let built = civilsvc::runs(&sp, read, texts, fit, &slab);
-            civil_lines.push(format!("{}: laid on {slab} by {} ({}); {} run(s)", r.number, fit.method, fit.why, built.runs.len()));
-            // A line an earlier sheet built (the same service on two sheets) once.
-            let earlier = civil_runs.len();
-            for run in built.runs {
-                if !civil_runs.iter().take(earlier).any(|x| civilsvc::same_service(x, &run, 2.0 * upf)) {
-                    civil_runs.push(run);
-                }
-            }
-            for (k, v) in built.feet {
-                *civil_feet.entry(k).or_default() += v;
-            }
-            civil_lines.extend(built.lines);
-            civil_findings.extend(built.findings);
-        }
-    }
+    site_civil_built(job, &mut sp, &mut civil_feet, &mut civil_findings, &mut civil_lines, &civil_read, &mut civil_runs, &slab, upf)?;
     super::civilsvc::systems(&mut sp, &civil_runs);
     let mut runs = all.runs.clone();
     runs.extend(civil_runs.iter().cloned());
@@ -2552,6 +2327,336 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
             "basis": [super::civilsvc::rules().line_source.clone(), super::civilsvc::rules().scope_source.clone()],
         },
     });
+    Ok(())
+}
+
+/// The civil sheets read for the site's utilities, each fitted onto the site plan (a step of
+/// [`site_work_step`]).
+fn site_civil_read(
+    s: &mut Session,
+    job: &mut GuidedJob,
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    texts_in: &dyn Fn(&cadaddy_doc::Drawing, [f64; 4]) -> Vec<cadaddy_mepfix::sheet_facts::TextItem>,
+    civil_lines: &mut Vec<String>,
+    civil_read: &mut BTreeMap<usize, (super::sitework::SiteRead, Vec<cadaddy_mepfix::sheet_facts::TextItem>, super::sitework::Fit)>,
+    lum_types: &BTreeSet<String>,
+    picked: &[usize],
+    refs: &[super::printmep::SheetRef],
+    site_refs: &mut Vec<super::sitereg::SiteRef>,
+    slab: &str,
+    upf: f64,
+) -> Result<()> {
+    {
+        let d = s.doc()?;
+        let mut civil_seen: BTreeSet<String> = BTreeSet::new();
+        for (i, r) in job.sheet_regions.iter().enumerate() {
+            if r.not_built != "site/civil" || picked.contains(&i) || !civil_seen.insert(r.number.to_ascii_uppercase()) {
+                continue;
+            }
+            if civil_read.len() >= MAX_CIVIL_SHEETS_READ {
+                break;
+            }
+            let Some(sh) = refs.get(i) else { continue };
+            let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
+            let area = r.area.unwrap_or(r.rect);
+            let texts = texts_in(&page, area);
+            // Read whole only when a trade's site plan may be laid by it, or it labels services.
+            let services = super::civilsvc::is_utility_plan(&texts);
+            if picked.is_empty() && services == 0 {
+                civil_lines.push(format!("{}: {services} service label(s)", r.number));
+                continue;
+            }
+            let sheet_real = job
+                .sheet_scales
+                .iter()
+                .find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number))
+                .is_some_and(|x| x.scale > 1.0);
+            let read = sitework::read(&r.number, &page, area, &lum_types, upf);
+            let fit = sitework::register(&read, &sp, &slab, sheet_real);
+            // A building outline drawn in pieces (no closed line its size): by its linework.
+            let fit = if fit.fitted() { fit } else { super::civilsvc::register_by_linework(&read, &texts, &sp, &slab, sheet_real).unwrap_or(fit) };
+            if site_refs.len() < super::sitereg::rules().max_ref_sheets.max(1)
+                && let Some(x) = super::sitereg::site_ref(&read, &fit, &sp, &slab)
+            {
+                site_refs.push(x);
+            }
+            civil_read.insert(i, (read, texts, fit));
+        }
+    }
+    Ok(())
+}
+
+/// Each site sheet's poles, luminaires and runs read and fitted, with their labels and sources (a
+/// step of [`site_work_step`]).
+fn site_sheets_read(
+    s: &mut Session,
+    job: &mut GuidedJob,
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    texts_in: &dyn Fn(&cadaddy_doc::Drawing, [f64; 4]) -> Vec<cadaddy_mepfix::sheet_facts::TextItem>,
+    title_of: &dyn Fn(&str) -> String,
+    lines: &mut Vec<String>,
+    lum_types: &BTreeSet<String>,
+    picked: &[usize],
+    pole_labels: &BTreeMap<String, usize>,
+    pole_sources: &BTreeSet<String>,
+    reads: &mut Vec<(String, super::sitework::SiteRead, super::sitework::Fit)>,
+    refs: &[super::printmep::SheetRef],
+    rules: &'static super::sitework::Rules,
+    site_refs: &[super::sitereg::SiteRef],
+    slab: &str,
+) -> Result<()> {
+    {
+        let d = s.doc()?;
+        for i in picked.iter().take(rules.max_sheets.max(1)) {
+            let (Some(r), Some(sh)) = (job.sheet_regions.get(*i), refs.get(*i)) else { continue };
+            let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
+            let area = r.area.unwrap_or(r.rect);
+            let imported = job.sheet_scales.iter().find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number));
+            // A sheet printing its site plan beside its photometric plan: each view read and laid
+            // by itself, the site plan first (fix-site-poles-followup); else the sheet whole.
+            let views = sitework::site_views(&page, area, &lum_types);
+            // A sheet that is a photometric plan whole (its title, or its views' titles all name
+            // one): laid on another sheet's site plan below.
+            let sheet_photometric = sitework::photometric_title(&title_of(&r.number)) || {
+                let texts = texts_in(&page, area);
+                let titled: Vec<String> =
+                    cadaddy_mepfix::sheet_facts::view_titles(&page, &texts).into_iter().filter(|v| v.region.is_some()).map(|v| v.title).collect();
+                !titled.is_empty() && titled.iter().all(|t| sitework::photometric_title(t))
+            };
+            let areas: Vec<([f64; 4], bool)> = if views.is_empty() { vec![(area, sheet_photometric)] } else { views };
+            let first = reads.len();
+            let has_site_view = areas.iter().any(|(_, p)| !*p);
+            for (view_area, photometric_view) in areas {
+                let (mut read, fit) = sitework::read_laid(&r.number, &page, view_area, &lum_types, &sp, &slab, imported, &site_refs);
+                read.photometric_view = photometric_view;
+                // A photometric plan beside the site plan: laid onto the site plan's view by the
+                // poles both draw, its poles that site plan's (else laid by itself below).
+                if photometric_view
+                    && has_site_view
+                    && let Some((_, site_read, _)) = reads.get_mut(first)
+                    && let Some((shift, matched, added)) = sitework::merge_view(site_read, &read, &format!("{} photometric view", r.number))
+                {
+                    lines.push(format!(
+                        "{}: its photometric view laid on its site plan view by the poles both draw (moved {:.0} ft, {:.0} ft): {matched} pole(s) the same, {added} only it draws added ({})",
+                        r.number,
+                        shift[0] / read.upf.max(1e-9),
+                        shift[1] / read.upf.max(1e-9),
+                        rules.views_source
+                    ));
+                    continue;
+                }
+                // A site plan that is a luminaire table's photometric plan: its pole lights at the
+                // heads its labels mark (Q6787).
+                if pole_sources.contains(&r.number.split('/').next().unwrap_or(&r.number).trim().to_ascii_uppercase()) {
+                    let drawn = pole_lights_drawn(&page, &r.number, view_area, &pole_labels, read.upf);
+                    if !drawn.is_empty() {
+                        read.lights.retain(|l| !pole_labels.contains_key(&l.mark));
+                        read.lights.extend(drawn);
+                    }
+                }
+                reads.push((r.number.clone(), read, fit));
+            }
+            // A type whose tags on this sheet print one mounting height (`S1 @ 25'`) has it on the
+            // tags that print none (the site plan's beside the photometric plan's).
+            let mut heights: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
+            for (_, read, _) in reads.iter().skip(first) {
+                for l in read.lights.iter().filter(|l| !l.mark.is_empty()) {
+                    if let Some(m) = l.mount_ft {
+                        heights.entry(l.mark.clone()).or_default().insert((m * 12.0).round() as i64);
+                    }
+                }
+            }
+            for (_, read, _) in reads.iter_mut().skip(first) {
+                for l in read.lights.iter_mut().filter(|l| l.mount_ft.is_none()) {
+                    if let Some([inches]) = heights.get(&l.mark).map(|s| s.iter().copied().collect::<Vec<_>>()).as_deref() {
+                        l.mount_ft = Some(*inches as f64 / 12.0);
+                        l.mount_from = Some(format!("{}'s tags of type {}", r.number, l.mark));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The site reads built: poles, bases, luminaires, runs, the photometric copies and the stale
+/// outlines (a step of [`site_work_step`]).
+fn site_built(
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    all: &mut super::sitework::Built,
+    lines: &mut Vec<String>,
+    photometric: &[(String, super::sitework::SiteRead, super::sitework::Fit)],
+    reads: &Vec<(String, super::sitework::SiteRead, super::sitework::Fit)>,
+    seq: &mut super::sitework::Seq,
+    slab: &str,
+    stale_outlines: &mut Vec<(String, super::sitework::Fit)>,
+    unfitted: &mut Vec<String>,
+    upf: f64,
+) -> Result<()> {
+    {
+        for (number, read, fit) in reads.iter().chain(photometric.iter()) {
+            let built = sitework::plan(&sp, read, fit, &slab, seq);
+            if !fit.fitted() {
+                unfitted.push(format!("{number}: {}", fit.why));
+            }
+            if fit.site.as_ref().is_some_and(|c| c.stale) {
+                stale_outlines.push((number.clone(), fit.clone()));
+            }
+            let ug_ft: f64 = built
+                .runs
+                .iter()
+                .filter(|x| x.points.len() >= 2)
+                .map(|x| {
+                    x.points
+                        .windows(2)
+                        .filter_map(|w| match w {
+                            [a, b] => Some((a[0] - b[0]).hypot(a[1] - b[1])),
+                            _ => None,
+                        })
+                        .sum::<f64>()
+                })
+                .sum::<f64>()
+                / upf;
+            lines.push(format!(
+                "{} ({}): {} luminaire(s) ({} luminaire(s) and {} equipment on the building left to its plans, {} of the luminaires mounted on it), {} pole(s) and base(s) carrying {} head(s), {} existing left out, {} site equipment ({} moved to where it is drawn; {} box mark(s) read: {} box(es) built one per drawn symbol, {} at an outline no box symbol's size and {} with no symbol by them not built, {} in a legend or note), {} drawn run(s), {} called, {} inferred, {:.0} ft of buried conduit; circuits {:?}; sizes on the sheet {}",
+                number,
+                fit.method,
+                built.tags.len(),
+                built.lights_on_building,
+                built.equipment_on_building,
+                built.lights_mounted_on_building,
+                built.poles,
+                built.heads,
+                built.existing,
+                built.equipment.iter().filter(|e| e.kind != "pole").count() + built.moved.len(),
+                built.moved.len(),
+                read.boxes.read,
+                read.boxes.built,
+                read.boxes.refused,
+                read.boxes.bare,
+                read.boxes.legend,
+                built.drawn_runs,
+                built.called_runs,
+                built.inferred_runs,
+                ug_ft,
+                built.circuits,
+                read.feet
+            ));
+            all.tags.extend(built.tags);
+            all.equipment.extend(built.equipment);
+            all.moved.extend(built.moved);
+            all.concrete.extend(built.concrete);
+            all.pads.extend(built.pads);
+            all.runs.extend(built.runs);
+            for (k, v) in built.circuits {
+                *all.circuits.entry(k).or_default() += v;
+            }
+            all.findings.extend(built.findings);
+            all.existing += built.existing;
+            all.lights_mounted_on_building += built.lights_mounted_on_building;
+            all.heads += built.heads;
+        }
+    }
+    Ok(())
+}
+
+/// The site's built objects into the spec by their tags (a step of [`site_work_step`]).
+fn site_tags_into_spec(
+    s: &mut Session,
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    all: &super::sitework::Built,
+    new_tags: &BTreeSet<String>,
+    slab: &str,
+) -> Result<()> {
+    {
+        let d = s.doc_mut()?;
+        // The moved gear and its pad come down from where the gear step built them.
+        let old: Vec<cadaddy_doc::Handle> = d
+            .model
+            .iter()
+            .filter(|e| {
+                super::bimlook::made_tag(e, "tag").is_some_and(|t| {
+                    let t = t.trim().to_ascii_uppercase();
+                    all.moved.iter().any(|m| m.0.eq_ignore_ascii_case(&t) || format!("PAD-{}", m.0).eq_ignore_ascii_case(&t))
+                })
+            })
+            .map(|e| e.handle)
+            .collect();
+        for h in old {
+            d.model.remove(h);
+        }
+        let mut part =
+            cadaddy_walk3d::BuildingSpec { units_per_foot: sp.units_per_foot, levels: sp.levels.clone(), ..cadaddy_walk3d::BuildingSpec::default() };
+        part.mep.equipment = sp.mep.equipment.iter().filter(|e| new_tags.contains(&e.tag.to_ascii_uppercase())).cloned().collect();
+        part.concrete.elements = all.concrete.clone();
+        part.concrete.pads = sp.concrete.pads.iter().filter(|p| new_tags.contains(&p.equipment.trim().to_ascii_uppercase())).cloned().collect();
+        let top = d.model.iter().map(|e| e.handle.0).max().unwrap_or(0);
+        if !part.concrete.elements.is_empty() || !part.concrete.pads.is_empty() {
+            let _ = super::concrete::build(d, &part);
+        }
+        let made: Vec<cadaddy_doc::Handle> = d.model.iter().filter(|e| e.handle.0 > top).map(|e| e.handle).collect();
+        let off = d
+            .model
+            .iter()
+            .filter(|e| super::wallgen::made_as(e).as_deref() == Some("room"))
+            .find(|e| super::bspec::made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(&slab)))
+            .map(|e| super::bspec::stacked_by(e))
+            .unwrap_or(cadaddy_geom::Vec2::ZERO);
+        if off.len() > 1e-9 {
+            let m = cadaddy_geom::Mat3::translate(off);
+            for h in made {
+                let _ = d.modify_entity(h, |e| {
+                    e.kind.transform(&m);
+                    e.common.xdata = super::bspec::with_stacked(&e.common.xdata, off).into();
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The civil utilities' runs built, their feet and findings (a step of [`site_work_step`]).
+fn site_civil_built(
+    job: &mut GuidedJob,
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    civil_feet: &mut BTreeMap<String, f64>,
+    civil_findings: &mut Vec<String>,
+    civil_lines: &mut Vec<String>,
+    civil_read: &BTreeMap<usize, (super::sitework::SiteRead, Vec<cadaddy_mepfix::sheet_facts::TextItem>, super::sitework::Fit)>,
+    civil_runs: &mut Vec<cadaddy_walk3d::MepRun>,
+    slab: &str,
+    upf: f64,
+) -> Result<()> {
+    {
+        use super::civilsvc;
+        let mut candidates: Vec<(usize, usize)> = Vec::new();
+        for (i, (_, texts, _)) in civil_read {
+            let Some(r) = job.sheet_regions.get(*i) else { continue };
+            let n = civilsvc::is_utility_plan(texts);
+            if n > 0 {
+                candidates.push((n, *i));
+            }
+            civil_lines.push(format!("{}: {n} service label(s)", r.number));
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        for (_, i) in candidates.into_iter().take(civilsvc::rules().max_sheets.max(1)) {
+            let (Some(r), Some((read, texts, fit))) = (job.sheet_regions.get(i), civil_read.get(&i)) else { continue };
+            let built = civilsvc::runs(&sp, read, texts, fit, &slab);
+            civil_lines.push(format!("{}: laid on {slab} by {} ({}); {} run(s)", r.number, fit.method, fit.why, built.runs.len()));
+            // A line an earlier sheet built (the same service on two sheets) once.
+            let earlier = civil_runs.len();
+            for run in built.runs {
+                if !civil_runs.iter().take(earlier).any(|x| civilsvc::same_service(x, &run, 2.0 * upf)) {
+                    civil_runs.push(run);
+                }
+            }
+            for (k, v) in built.feet {
+                *civil_feet.entry(k).or_default() += v;
+            }
+            civil_lines.extend(built.lines);
+            civil_findings.extend(built.findings);
+        }
+    }
     Ok(())
 }
 
