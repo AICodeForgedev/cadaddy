@@ -6142,6 +6142,12 @@ impl<'a> DoorTags<'a> {
             rows.entry(r.mark.trim().to_ascii_uppercase()).or_insert(r);
         }
         let row_of = |m: &str| rows.get(&m.trim().to_ascii_uppercase()).copied();
+        // A set with a door schedule numbers its doors as the schedule marks them (Q6903): a
+        // figure printed by a door that no row lists and that is not written as the rows' marks
+        // are, nor as their leading part (`1` by doors `201`–`208`: a dimension's or a keynote's)
+        // is no door's number.
+        let patterns = mark_patterns(rows.keys().map(String::as_str));
+        let numbers_a_door = |t: &str| rows.is_empty() || row_of(t).is_some() || patterns.contains(&mark_pattern(t));
         // A door built at its door schedule tag (Q6609) carries that tag's mark: its number,
         // whatever else is printed near it.
         let doors: Vec<(Handle, Vec2, Option<String>, Option<String>)> = work
@@ -6162,7 +6168,7 @@ impl<'a> DoorTags<'a> {
                 continue;
             }
             for (j, dd) in grid.near_ids(*at, DOOR_TAG_FT * upf) {
-                if grid.texts.get(j).is_some_and(|(t, _, _)| door_number(t) && !super::guided::is_circuit_tag(t)) {
+                if grid.texts.get(j).is_some_and(|(t, _, _)| door_number(t) && !super::guided::is_circuit_tag(t) && numbers_a_door(t)) {
                     pairs.push((i, j, dd));
                 }
             }
@@ -6239,6 +6245,30 @@ impl<'a> DoorTags<'a> {
     fn get(&self, h: &Handle) -> Option<&DoorTag<'a>> {
         self.by_door.get(h)
     }
+}
+
+/// How the schedule's marks are written (Q6903): each mark's [`mark_pattern`] and its leading
+/// part's (`12` of `12-1`: a tag printing its number over its leaf's).
+fn mark_patterns<'m>(marks: impl Iterator<Item = &'m str>) -> BTreeSet<String> {
+    marks.flat_map(|m| [mark_pattern(m), mark_pattern(m.split(['-', '.']).next().unwrap_or(m))]).collect()
+}
+
+/// How a mark is written (Q6903): each digit `9`, each letter `A`, the rest as printed (`101`
+/// and `204` alike, `D1` and `D12` not).
+fn mark_pattern(m: &str) -> String {
+    m.trim()
+        .chars()
+        .take(16)
+        .map(|c| {
+            if c.is_ascii_digit() {
+                '9'
+            } else if c.is_ascii_alphabetic() {
+                'A'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// One-to-one by distance: of the pairs `(a, b, distance)`, the nearest first, each `a` and each
@@ -6417,6 +6447,18 @@ fn run_fill(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Q6903: how a mark is written: `101` as `204`, never as `1` or `D1`.
+    #[test]
+    fn marks_written_alike() {
+        assert_eq!(mark_pattern("101"), mark_pattern(" 204 "));
+        assert_ne!(mark_pattern("1"), mark_pattern("100"));
+        assert_ne!(mark_pattern("D1"), mark_pattern("101"));
+        assert_eq!(mark_pattern("d-12"), mark_pattern("A-34"));
+        let p = mark_patterns(["212-1", "214-2"].into_iter());
+        assert!(p.contains(&mark_pattern("215")) && p.contains(&mark_pattern("216-1")), "{p:?}");
+        assert!(!p.contains(&mark_pattern("1")) && !p.contains(&mark_pattern("3P")), "{p:?}");
+    }
 
     /// Q6808: a body made the product's size keeps its back where it stood back to its wall (or
     /// on its symbol's drawn back), else its centre; a person's size stays.

@@ -1211,8 +1211,15 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                 // height of its own sits over the highest ceiling it passes under, and each
                 // diffuser is in its area's ceiling.
                 sp.circulation = circulation.clone();
-                let rcp_sheets: Vec<[f64; 4]> = job.sheet_regions.iter().filter(|r| r.kind == "rcp").map(|r| r.rect).collect();
-                let (mut areas, read) = rcp_ceiling_areas(s.doc()?, &sp, &rcp_sheets);
+                let rcp_sheets: Vec<&SheetRegion> = job.sheet_regions.iter().filter(|r| r.kind == "rcp").collect();
+                let traced: Vec<(String, Vec<[f64; 2]>, String)> = job_rooms(job)
+                    .into_iter()
+                    .filter_map(|(name, l, outline, n)| {
+                        let level = sp.level(&l)?.name.clone();
+                        Some((level, outline.iter().map(|v| [v.x, v.y]).collect(), if n.trim().is_empty() { name } else { n }))
+                    })
+                    .collect();
+                let (mut areas, read) = rcp_ceiling_areas(s.doc()?, &sp, &rcp_sheets, &traced);
                 for line in &read {
                     progress_line(&format!("  RCP {line}"));
                 }
@@ -1247,6 +1254,53 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                     other_level
                 ));
                 job.audit("ceiling_heights", "pipeline", None, Some(StageName::BimBuild), Some(settled.to_json()));
+                // Each rejected room asked (Q6898), at its place on the plan.
+                let placed: Vec<(String, Option<String>, [f64; 2], String)> = job_rooms(job)
+                    .into_iter()
+                    .map(|(name, l, outline, n)| {
+                        let k = outline.len().max(1) as f64;
+                        let at = [outline.iter().map(|p| p.x).sum::<f64>() / k, outline.iter().map(|p| p.y).sum::<f64>() / k];
+                        (name, sp.level(&l).map(|x| x.name.clone()), at, n)
+                    })
+                    .collect();
+                let at_of = |level: &str, room: &str| -> Option<[f64; 2]> {
+                    placed
+                        .iter()
+                        .find(|(name, l, _, n)| {
+                            (n.trim().eq_ignore_ascii_case(room) || (n.trim().is_empty() && name.trim().eq_ignore_ascii_case(room)))
+                                && l.as_deref().is_none_or(|x| x.eq_ignore_ascii_case(level))
+                        })
+                        .map(|(_, _, at, _)| *at)
+                };
+                let asked = super::ceilheight::raise_rfis(&mut sp, &settled, &rule, &at_of);
+                if asked > 0 {
+                    progress_line(&format!("  room ceiling heights not derived (over a one-storey building's most): {asked} rooms asked"));
+                }
+                if !settled.rejected.is_empty() {
+                    let first = settled.rejected.iter().take(12).map(|(_, r, _, _)| r.clone()).collect::<Vec<_>>().join(", ");
+                    let (most, kept) =
+                        settled.rejected.iter().fold((0.0f64, f64::NAN), |(m, k), (_, _, ft, left)| (m.max(*ft), if k.is_nan() { *left } else { k }));
+                    job.add_finding(
+                        StageName::BimBuild,
+                        &format!(
+                            "Ceiling heights not derived for {} rooms: the storey runs up to {} over them, more than a one-storey building's ceiling",
+                            settled.rejected.len(),
+                            ft_in_label(most)
+                        ),
+                        &format!(
+                            "No reflected ceiling plan, unit RCP, legend or section gives these rooms a ceiling height ({first}{}), and the underside of what is over them ({} at most) is the roof, parapet or canopy of a one-storey building, not a ceiling: over {} no ceiling is derived where no RCP prints it. They are left at the level's ceiling ({}), marked inferred: {}. The architect should give the heights (optional; alternative: the RCP's heights, or the structure left exposed if the rooms have no ceiling)",
+                            if settled.rejected.len() > 12 { ", …" } else { "" },
+                            ft_in_label(most),
+                            ft_in_label(rule.one_storey_most_ft),
+                            if kept.is_finite() { ft_in_label(kept) } else { "none".to_string() },
+                            rule.basis
+                        ),
+                        2,
+                        vec!["Give the rooms' ceiling heights (rcp.read or bspec.set rooms ceiling_ft)".into(), "Confirm the level's ceiling height".into()],
+                        None,
+                        false,
+                    );
+                }
                 if !settled.derived.is_empty() {
                     let mut by: BTreeMap<String, (usize, f64)> = BTreeMap::new();
                     for (level, _, ft, _) in &settled.derived {

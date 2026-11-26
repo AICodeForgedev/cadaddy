@@ -384,7 +384,7 @@
     {
       "id": "A-CEILING-HEIGHT",
       "trade": "architecture",
-      "fills": "each room's ceiling height, from the first source in `order` that gives one (numbers: clear_ft, the least ceiling height a derived one is set to; default_size_in, the depth of the floor/ceiling or roof/ceiling assembly over a room when its framing is not read; deck_in, the deck or topping over the members; membrane_in, the ceiling's channel and board under them)",
+      "fills": "each room's ceiling height, from the first source in `order` that gives one (numbers: clear_ft, the least ceiling height a derived one is set to; default_size_in, the depth of the floor/ceiling or roof/ceiling assembly over a room when its framing is not read; deck_in, the deck or topping over the members; membrane_in, the ceiling's channel and board under them; one_storey_most_ft, the most a derived ceiling is in a one-storey building, where no RCP prints a higher one: over it the storey runs up to its roof, parapet or canopy and the room is left at its level's ceiling and asked; least_tag_ft, the least height a ceiling plan's bare height tag is read as a ceiling at, where its view is read whole or names no level: under it the tag is a note's mounting height, the code's least ceiling being 7 ft in baths and storage, IBC 1208.2)",
       "basis": "trade practice: the reflected ceiling plans set ceiling heights; a room takes its own RCP tag or note first, then the enlarged plan or unit RCP of its room type, then its ceiling type's legend, then a section or interior elevation that dimensions it; only where none gives one is it derived, at the underside of the assembly over the room (the floor to floor less the members, deck and ceiling membrane), never under the least ceiling height the code allows (IBC 1208.2: 7'-6\" in habitable spaces and corridors); a derived height is inferred, marked as such with its basis, and asked of the architect; alternative: the height the architect gives",
       "order": [
         {"key": "room_rcp", "label": "room RCP"},
@@ -396,7 +396,9 @@
       "clear_ft": 7.5,
       "default_size_in": 24.0,
       "deck_in": 1.5,
-      "membrane_in": 1.5
+      "membrane_in": 1.5,
+      "one_storey_most_ft": 14.0,
+      "least_tag_ft": 7.0
     },
     {
       "id": "A-MEZZANINE",
@@ -695,7 +697,7 @@
     {
       "id": "A-SWING-IS-A-DOOR",
       "trade": "architectural",
-      "fills": "which swings a plan draws are doors: a swing in a wall gap is a door only at a door's width, and a row of swings on a line too thin to frame a door in, none tagged from the door schedule, is a row of toilet stalls (numbers: min_door_width_in, the narrowest door people pass through, the narrowest door the door schedule lists when that is narrower; width_slack_in, how much narrower a drawn swing may print and still be one; min_framed_wall_in, the thinnest wall a door frame is set in; stall_row_ft, how far apart the swings of one row of stalls hang, at most; pair_meet_in, how close the arcs of a pair's two leaves meet: one door, no row of stalls; stall_row_min, the fewest swings a row of stalls has, two side by side being two rooms' doors)",
+      "fills": "which swings a plan draws are doors: a swing in a wall gap is a door only at a door's width, and a row of swings on a line too thin to frame a door in, none tagged from the door schedule, is a row of toilet stalls (numbers: min_door_width_in, the narrowest door people pass through, the narrowest door the door schedule lists when that is narrower; width_slack_in, how much narrower a drawn swing may print and still be one; min_framed_wall_in, the thinnest wall a door frame is set in; stall_row_ft, how far apart the swings of one row of stalls hang, at most; pair_meet_in, how close the arcs of a pair's two leaves meet: one door, no row of stalls; stall_row_min, the fewest swings a row of stalls has, two side by side being two rooms' doors); where the set has a door schedule, a swing it lists nowhere is a door only in a wall a frame is set in (min_framed_wall_in: a lone stall's door hung off a partition panel is the partition's, Q6903)",
       "basis": "trade practice: a cabinet's, an access panel's or equipment's door swing (13 to 20 in) is drawn like a door's but is millwork or equipment, not a door of the building (doors people pass through are 24 in or wider; IBC 1010.1.1 asks 32 in clear on a means of egress, the 24 in leaf is the narrowest closet or toilet door hung); toilet partitions are 1 in panels on posts (the panel maker's stall doors, specified with the partitions, not in the door schedule), while a framed door needs a stud wall 3-1/2 in or thicker (2-1/2 in studs with board each side)",
       "min_door_width_in": 24.0,
       "width_slack_in": 1.0,
