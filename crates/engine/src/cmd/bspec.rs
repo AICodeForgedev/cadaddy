@@ -482,7 +482,15 @@ pub(crate) fn room_plan_for(s: &Session, sp: Option<BuildingSpec>) -> Result<Opt
     let sp = sp.filter(|sp| sp.layers.iter().any(|r| matches!(r.role, Role::Wall | Role::CurtainWall))).filter(|sp| {
         d.model.iter().any(|e| !generated(e) && sp.role(&e.common.layer).is_some_and(|r| matches!(r.role, Role::Wall | Role::CurtainWall)))
     });
-    let keep = |e: &Entity| !generated(e) && sp.as_ref().is_none_or(|sp| bounds_rooms(sp, &e.common.layer));
+    // Dashed linework never bounds a room (Q6932): a turning or clearance circle, a door's swing,
+    // an overhead or hidden line. Nor does a mask (a wipeout behind a room's name or a tag): it
+    // hides what is under it and draws no line.
+    let dashed = {
+        let ents: Vec<&Arc<Entity>> = d.model.iter().filter(|e| !generated(e)).take(MAX_OBJECTS).collect();
+        super::perceive::geometry::dashed_objects(&ents, super::perceive::units_per_inch(d))
+    };
+    let keep =
+        |e: &Entity| !generated(e) && !is_mask(e) && !dashed.contains(&e.handle) && sp.as_ref().is_none_or(|sp| bounds_rooms(sp, &e.common.layer));
     if d.model.iter().all(|e| keep(e)) && sp.as_ref().is_none_or(|sp| !sp.wall_types.iter().any(|t| t.from == cadaddy_walk3d::WallFrom::Centerline)) {
         return Ok(None);
     }
@@ -532,16 +540,30 @@ pub(crate) fn room_plan_for(s: &Session, sp: Option<BuildingSpec>) -> Result<Opt
     Ok(Some(t))
 }
 
+/// A mask (a wipeout): it hides what is under it (a room name's or a tag's background) and
+/// bounds no room (Q6932).
+fn is_mask(e: &Entity) -> bool {
+    matches!(e.kind, cadaddy_doc::EntityKind::Wipeout(_))
+}
+
 /// A plan to trace rooms on from the objects that bound them, picked by handle: a plan with no
 /// layer roles (a PDF-converted sheet), its walls, doors and windows as `plan.classify` reads
 /// them. Everything else (MEP, stairs, tags, furniture, dimensions) is left out, so it never
-/// splits a room. None: nothing picked (trace on the drawing itself).
+/// splits a room. Dashed linework and masks are left out too, whatever is picked (Q6932: the mask
+/// behind a room's name traced as the room, and the room was lost; a turning circle's dashes,
+/// closed across their spaces, trace a loop round it). None: nothing picked (trace on the
+/// drawing itself).
 pub(crate) fn room_plan_of(s: &Session, keep: &std::collections::HashSet<Handle>) -> Result<Option<Session>> {
     if keep.is_empty() {
         return Ok(None);
     }
     let mut wd = (*s.doc()?).clone();
-    let drop: Vec<Handle> = wd.model.iter().map(|e| e.handle).filter(|h| !keep.contains(h)).collect();
+    let dashed = {
+        let picked: Vec<&Arc<Entity>> = wd.model.iter().filter(|e| keep.contains(&e.handle)).take(MAX_OBJECTS).collect();
+        super::perceive::geometry::dashed_objects(&picked, super::perceive::units_per_inch(&wd))
+    };
+    let drop: Vec<Handle> =
+        wd.model.iter().filter(|e| !keep.contains(&e.handle) || dashed.contains(&e.handle) || is_mask(e)).map(|e| e.handle).collect();
     for h in drop {
         wd.model.remove(h);
     }

@@ -7861,6 +7861,19 @@ const STRING_WALL_PARALLEL: f64 = 0.02;
 const STRING_WALL_MIN_IN: f64 = 2.0;
 /// A wall's face on a dimension string's line: this far off it at most, inches.
 const STRING_LINE_TOL_IN: f64 = 0.75;
+/// A wall kept beside a dimension string runs on from a wall read outside the string's band
+/// across at most this, inches (the wall drawn in pieces, cut where another meets or crosses it).
+const STRING_WALL_JOIN_IN: f64 = 8.0;
+/// Two pieces of one wall are as thick within this, inches, or within [`STRING_WALL_SAME_SHARE`].
+const STRING_WALL_SAME_IN: f64 = 1.0;
+/// Two pieces of one wall are as thick within this share of the thicker.
+const STRING_WALL_SAME_SHARE: f64 = 0.25;
+/// A wall a kept piece's end stands on runs across it: their directions' cross product at least
+/// this (30°).
+const STRING_WALL_ACROSS: f64 = 0.5;
+/// Pieces beside dimension strings weighed for a partition, at most (hostile drawings: each is
+/// weighed against each).
+const MAX_STRING_WALL_PIECES: usize = 2_000;
 
 /// A text that is a figure in feet (`12'-6"`, `38'-8 3/8"`, `3'`): a dimension's.
 fn is_dimension_figure(e: &Entity) -> bool {
@@ -7927,20 +7940,115 @@ fn drop_dimension_strings(found: &mut Vec<super::perceive::geometry::Pair>, figu
                 || lines.iter().any(|l| (off - q.thickness / 2.0 - l).abs() <= tol || (off + q.thickness / 2.0 - l).abs() <= tol)
         })
     };
-    let kept: Vec<bool> = found.iter().map(face_of_string).collect();
     let strings: Vec<(Vec2, Vec2, f64)> = strings.iter().map(|p| (p.c0, p.c1, p.thickness)).collect();
-    let before = found.len();
     let side = |p: Vec2, q: Vec2, r: Vec2| (q - p).cross(r - p);
+    let reaches = |p: &super::perceive::geometry::Pair| {
+        strings.iter().any(|&(a, b, t)| {
+            // Reaching the string: an end within its width, or crossing it.
+            let crosses = side(a, b, p.c0) * side(a, b, p.c1) < 0.0 && side(p.c0, p.c1, a) * side(p.c0, p.c1, b) < 0.0;
+            crosses || seg_dist(p.c0, a, b) <= t / 2.0 || seg_dist(p.c1, a, b) <= t / 2.0
+        })
+    };
+    // The face-of-a-string pair is kept only where it is a partition really drawn (Q6932: kept
+    // alone it added walls no plan draws: a string's line paired with a lining or the edge of a
+    // counter). It runs on from a wall read outside the strings' band (the same wall's line, about
+    // as thick, the two ends at most a crossing wall apart; or from another such kept piece), or
+    // both its ends stand on walls read outside the band.
+    let solid: Vec<&super::perceive::geometry::Pair> = found.iter().filter(|p| !is_string(p) && !reaches(p)).collect();
+    let tol = STRING_LINE_TOL_IN * k;
+    let axis = |p: &super::perceive::geometry::Pair| {
+        let l = p.c0.dist(p.c1);
+        (l.is_finite() && l > 0.0).then(|| ((p.c1 - p.c0) * (1.0 / l), l))
+    };
+    let continues = |q: &super::perceive::geometry::Pair, r: &super::perceive::geometry::Pair| {
+        let (Some((uq, lq)), Some((ur, _))) = (axis(q), axis(r)) else { return false };
+        if ur.cross(uq).abs() > STRING_WALL_PARALLEL
+            || (r.thickness - q.thickness).abs() > (STRING_WALL_SAME_IN * k).max(STRING_WALL_SAME_SHARE * q.thickness)
+        {
+            return false;
+        }
+        let off = (r.c0.mid(r.c1) - q.c0).cross(uq).abs();
+        let (s0, s1) = {
+            let (a, b) = ((r.c0 - q.c0).dot(uq), (r.c1 - q.c0).dot(uq));
+            (a.min(b), a.max(b))
+        };
+        let apart = if s1 < 0.0 {
+            -s1
+        } else if s0 > lq {
+            s0 - lq
+        } else {
+            0.0
+        };
+        off <= tol + (r.thickness - q.thickness).abs() / 2.0 && apart <= STRING_WALL_JOIN_IN * k
+    };
+    let on_wall = |q: &super::perceive::geometry::Pair, end: Vec2| {
+        let Some((uq, _)) = axis(q) else { return false };
+        solid.iter().any(|r| {
+            axis(r).is_some_and(|(ur, _)| ur.cross(uq).abs() > STRING_WALL_ACROSS)
+                && seg_dist(end, r.c0, r.c1) <= (r.thickness + q.thickness) / 2.0 + tol
+        })
+    };
+    // The pieces beside a string, run by run: a run is the pieces of one wall end to end (the
+    // wall drawn in pieces; its stretches outside the band may pair with the string's line too).
+    let candidates: Vec<usize> = (0..found.len()).filter(|&i| found.get(i).is_some_and(face_of_string)).take(MAX_STRING_WALL_PIECES).collect();
+    let mut run_of: Vec<usize> = (0..candidates.len()).collect();
+    fn root(run_of: &mut [usize], mut i: usize) -> usize {
+        while let Some(&p) = run_of.get(i) {
+            if p == i {
+                break;
+            }
+            let up = run_of.get(p).copied().unwrap_or(p);
+            if let Some(r) = run_of.get_mut(i) {
+                *r = up;
+            }
+            i = p;
+        }
+        i
+    }
+    for x in 0..candidates.len() {
+        for y in x + 1..candidates.len() {
+            let (Some(q), Some(r)) = (candidates.get(x).and_then(|&i| found.get(i)), candidates.get(y).and_then(|&i| found.get(i))) else {
+                continue;
+            };
+            if continues(q, r) || continues(r, q) {
+                let (a, b) = (root(&mut run_of, x), root(&mut run_of, y));
+                if let Some(v) = run_of.get_mut(a) {
+                    *v = b;
+                }
+            }
+        }
+    }
+    let mut runs: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for x in 0..candidates.len() {
+        let r = root(&mut run_of, x);
+        if let Some(&i) = candidates.get(x) {
+            runs.entry(r).or_default().push(i);
+        }
+    }
+    let mut kept = vec![false; found.len()];
+    for members in runs.values() {
+        let pieces: Vec<&super::perceive::geometry::Pair> = members.iter().filter_map(|&i| found.get(i)).collect();
+        let Some(longest) = pieces.iter().copied().max_by(|a, b| a.c0.dist(a.c1).total_cmp(&b.c0.dist(b.c1))) else { continue };
+        let Some((u, _)) = axis(longest) else { continue };
+        // The run's two far ends, along the longest piece's line.
+        let ends = pieces.iter().flat_map(|p| [p.c0, p.c1]);
+        let lo = ends.clone().min_by(|a, b| (*a - longest.c0).dot(u).total_cmp(&(*b - longest.c0).dot(u)));
+        let hi = ends.max_by(|a, b| (*a - longest.c0).dot(u).total_cmp(&(*b - longest.c0).dot(u)));
+        let held = pieces.iter().any(|q| solid.iter().any(|r| continues(q, r)))
+            || lo.zip(hi).is_some_and(|(lo, hi)| on_wall(longest, lo) && on_wall(longest, hi));
+        if held {
+            for &i in members {
+                if let Some(k) = kept.get_mut(i) {
+                    *k = true;
+                }
+            }
+        }
+    }
+    let before = found.len();
     let mut spared = kept.iter();
     found.retain(|p| {
         let spare = spared.next().copied().unwrap_or(false);
-        !is_string(p)
-            && (spare
-                || !strings.iter().any(|&(a, b, t)| {
-                    // Reaching the string: an end within its width, or crossing it.
-                    let crosses = side(a, b, p.c0) * side(a, b, p.c1) < 0.0 && side(p.c0, p.c1, a) * side(p.c0, p.c1, b) < 0.0;
-                    crosses || seg_dist(p.c0, a, b) <= t / 2.0 || seg_dist(p.c1, a, b) <= t / 2.0
-                }))
+        !is_string(p) && (spare || !reaches(p))
     });
     before - found.len()
 }
@@ -8974,6 +9082,38 @@ mod tests {
         assert_eq!(dropped, 2);
         assert_eq!(found.len(), 2);
         assert!(found.iter().all(|p| p.thickness == 8.0 && p.c1.y <= 400.0), "the two walls stay");
+    }
+
+    /// Q6932: beside a dimension string only a partition really drawn is kept: one that runs on
+    /// from a wall read outside the string's band (here in pieces, the stretches outside the band
+    /// pairing with the string's line too). A lining 3½" off the exterior wall's inside face with
+    /// a string beside it (a furring strip, a counter's edge) runs on from no wall as thick and
+    /// stands on none at its ends: no wall.
+    #[test]
+    fn beside_a_dimension_string_only_a_drawn_partition_is_kept() {
+        let mut found = vec![
+            // The exterior walls, south and north (faces y 0/8 and 232/240).
+            line_pair([0.0, 4.0], [360.0, 4.0], 8.0),
+            line_pair([0.0, 236.0], [360.0, 236.0], 8.0),
+            // A lining (faces y 8 and 11.5) and the string beside it (its line at y 22, its figure
+            // between).
+            line_pair([100.0, 9.75], [140.0, 9.75], 3.5),
+            line_pair([100.0, 16.75], [140.0, 16.75], 10.5),
+            // The string's line paired with the wall's inside face as well: the lining between.
+            line_pair([100.0, 15.0], [140.0, 15.0], 14.0),
+            // An 8" partition (faces x 176/184) in three pieces; a string beside the middle one
+            // (its line at x 196), and the string's line paired with the far face too.
+            line_pair([180.0, 8.0], [180.0, 60.0], 8.0),
+            line_pair([180.0, 60.0], [180.0, 120.0], 8.0),
+            line_pair([180.0, 120.0], [180.0, 232.0], 8.0),
+            line_pair([190.0, 60.0], [190.0, 120.0], 12.0),
+            line_pair([186.0, 60.0], [186.0, 120.0], 20.0),
+        ];
+        drop_dimension_strings(&mut found, &[Vec2::new(120.0, 17.0), Vec2::new(190.0, 80.0)], 1.0);
+        let listed: Vec<String> = found.iter().map(|p| format!("{:?}-{:?} {}", p.c0, p.c1, p.thickness)).collect();
+        assert!(!found.iter().any(|p| p.thickness == 3.5), "the lining: {listed:?}");
+        assert_eq!(found.iter().filter(|p| p.thickness == 8.0 && p.c0.x == 180.0).count(), 3, "the partition whole: {listed:?}");
+        assert_eq!(found.len(), 5, "{listed:?}");
     }
 
     #[test]
