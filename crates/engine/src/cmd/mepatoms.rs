@@ -35,6 +35,7 @@ pub(crate) mod bodyfollow;
 pub(crate) mod boxcircuit;
 pub(crate) mod boxclear;
 pub(crate) mod build;
+pub(crate) mod erasedlegs;
 pub(crate) mod follow;
 pub(crate) mod jboxaccess;
 pub(crate) mod joinfix;
@@ -1677,6 +1678,16 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&std::sync::Arc<Draw
         (Some(b), Ok(st)) if uid.is_none_or(|u| u == st.uid) && !std::sync::Arc::ptr_eq(b, &st.doc) => wirefollow::touched_wires(b, &st.doc),
         _ => Default::default(),
     };
+    // And the sticks it erased by hand: their legs stay erased at every re-cut (Q6926).
+    let erased = match (before, s.state()) {
+        (Some(b), Ok(st)) if uid.is_none_or(|u| u == st.uid) && !std::sync::Arc::ptr_eq(b, &st.doc) => erasedlegs::erased_by_hand(b, &st.doc),
+        _ => Vec::new(),
+    };
+    if !erased.is_empty()
+        && let Ok(d) = s.doc_mut()
+    {
+        erasedlegs::after_command(d, erased);
+    }
     // First the boxes follow the devices the command moved (Q6725): the index takes them in.
     follow::after_command(s, before, uid);
     // Then each box the command could have changed takes its devices' circuits (Q6807).

@@ -7,7 +7,8 @@
 //!
 //! - **Every other run stays as it is.** Only the named run's points change in the stored spec;
 //!   the pieces are cut again from the spec as it stands ([`super::cut_pieces`]), so each other
-//!   run's pieces come out where they were. No other run is routed again.
+//!   run's pieces come out where they were, a leg whose sticks were erased by hand left out
+//!   (Q6926). No other run is routed again.
 //! - **The run keeps its circuit, size and conductors.** Its id (the circuit it carries), its
 //!   raceway size and size source, its system and level stay; its ends (the boxes, the gear) stay
 //!   where they are, with the drops at them; only its travel between them is laid again. Its
@@ -792,7 +793,9 @@ fn run_json(sp: &BuildingSpec, r: &MepRun, with_points: bool) -> Value {
 }
 
 /// The pieces cut again from `sp` (stored), the routing's report kept with the edits' line.
-fn cut_and_store(s: &mut Session, sp: &BuildingSpec, delta_ft: f64, line: Value) -> Result<Value> {
+/// The pieces cut again from `sp` (stored), the edit `line` in the stored report; the runs `laid`
+/// (laid again by name) are cut whole, every other run as its sticks stand (Q6926).
+fn cut_and_store(s: &mut Session, sp: &BuildingSpec, delta_ft: f64, line: Value, laid: &[String]) -> Result<Value> {
     let d = s.doc_mut()?;
     let mut report = super::stored_report(d).unwrap_or_else(|| json!({}));
     if let Some(ft) = report.get("routed_ft").and_then(Value::as_f64) {
@@ -828,11 +831,13 @@ fn cut_and_store(s: &mut Session, sp: &BuildingSpec, delta_ft: f64, line: Value)
         report["box_fill"]["pending"] = p;
     }
     d.building_spec = Some(sp.to_json()).into();
-    let cut = super::cut_pieces(d, sp, &report);
+    let cut = super::cut_pieces(d, sp, &report, laid);
     s.touch();
-    Ok(
-        json!({"removed": cut.removed, "atoms": cut.atoms["atoms"], "open_ends": cut.atoms["openEnds"], "ends_at_equipment": cut.atoms["endsAtEquipment"]}),
-    )
+    let mut out = json!({"removed": cut.removed, "atoms": cut.atoms["atoms"], "open_ends": cut.atoms["openEnds"], "ends_at_equipment": cut.atoms["endsAtEquipment"]});
+    if !cut.left_out.is_null() {
+        out["erased_legs_left_out"] = cut.left_out;
+    }
+    Ok(out)
 }
 
 // ─── Commands ───────────────────────────────────────────────────────────────
@@ -855,7 +860,7 @@ pub fn specs() -> Vec<CommandSpec> {
             target_doc!(),
             ", ",
             lay_doc!(),
-            "} → {edit, run: {run, system, level, circuit, size_in, length_ft, bends, outside_ft, outside_len_ft, points, bottoms_ft}, before: {length_ft, bends, outside_ft, outside_len_ft}, other_runs_kept, routing_stored?, removed, atoms}: ONE routed run (a branch circuit's leg, a low-voltage pathway, a fire alarm cable or a feeder's conduit) laid again between its ends (its boxes or gear and the drops at them stay), keeping its circuit, size and conductors; every other run stays as it is (only the pieces are cut again from the spec). The routed path is kept beside it as a correction (`route`). Kept in the drawing and laid again after every routing (conduit.reroute, model.build): found by its circuit and ends, else listed as orphaned (conduit.run_edits)"
+            "} → {edit, run: {run, system, level, circuit, size_in, length_ft, bends, outside_ft, outside_len_ft, points, bottoms_ft}, before: {length_ft, bends, outside_ft, outside_len_ft}, other_runs_kept, routing_stored?, removed, atoms, erased_legs_left_out?: {sticks, pieces, rule}}: ONE routed run (a branch circuit's leg, a low-voltage pathway, a fire alarm cable or a feeder's conduit) laid again between its ends (its boxes or gear and the drops at them stay), keeping its circuit, size and conductors; every other run stays as it is (only the pieces are cut again from the spec, a leg whose sticks were erased by hand left out). The routed path is kept beside it as a correction (`route`). Kept in the drawing and laid again after every routing (conduit.reroute, model.build): found by its circuit and ends, else listed as orphaned (conduit.run_edits)"
         )),
         CommandSpec::new("conduit.add_run", "Add Conduit Run", run_add_run).params(concat!(
             "{from: equipment tag (where the run starts), to: equipment tag (where it ends), level?: name (when tags repeat on several levels; both on it), system?: feeder|branch (default feeder when the spec's feeders list one between them), feeder?: tag (which of several feeders between them), circuit?: label or tag (a branch link's circuit: its conductors), size_in?: inches (default the feeder's conduit, a branch circuit's routed size, else 3/4), ",
@@ -917,7 +922,7 @@ fn run_reroute_run(s: &mut Session, p: &Value) -> Result<Value> {
     list.push(e.clone());
     store_edits(s.doc_mut()?, &list);
     let line = json!({"edit": e.id, "op": e.op, "run": e.run, "circuit": e.circuit, "level": e.level, "status": "applied", "why": ""});
-    let cut = cut_and_store(s, &sp, after_ft - before_ft, line)?;
+    let cut = cut_and_store(s, &sp, after_ft - before_ft, line, &[super::super::mep::run_base(&r)])?;
     s.echo(format!(
         "{} reroute: run {} laid again ({:.1} ft → {:.1} ft), every other run kept; kept in the drawing and laid again after every routing.",
         e.id, e.run, before_ft, after_ft
@@ -926,6 +931,9 @@ fn run_reroute_run(s: &mut Session, p: &Value) -> Result<Value> {
         "edit": serde_json::to_value(&e).unwrap_or(Value::Null), "run": after, "before": before,
         "other_runs_kept": kept, "removed": cut["removed"], "atoms": cut["atoms"], "open_ends": cut["open_ends"],
     });
+    if let Some(v) = cut.get("erased_legs_left_out") {
+        out["erased_legs_left_out"] = v.clone();
+    }
     if stored_now {
         out["routing_stored"] = json!(true);
     }
@@ -1133,13 +1141,16 @@ fn run_add_run(s: &mut Session, p: &Value) -> Result<Value> {
     let kept = before_runs.iter().enumerate().filter(|(k, x)| sp.mep.runs.get(*k) == Some(*x)).count();
     store_edits(s.doc_mut()?, &list);
     let line = json!({"edit": id, "op": "add", "run": runs.first().map(|r| r.id.clone()).unwrap_or_default(), "circuit": runs.first().map(carried).unwrap_or_default(), "level": a.level, "status": "applied", "why": ""});
-    let cut = cut_and_store(s, &sp, added_ft, line)?;
+    let cut = cut_and_store(s, &sp, added_ft, line, &[])?;
     s.echo(format!("{id} add: {} run(s) from {} to {} ({added_ft:.1} ft), every other run kept.", runs.len(), a.tag, b.tag));
     let mut out = json!({
         "edit": id, "run": runs.first().map(|r| run_json(&sp, r, true)).unwrap_or(Value::Null), "conduits": runs.len(),
         "system": if as_feeder { "feeder" } else { "branch" }, "other_runs_kept": kept,
         "removed": cut["removed"], "atoms": cut["atoms"], "open_ends": cut["open_ends"], "ends_at_equipment": cut["ends_at_equipment"],
     });
+    if let Some(v) = cut.get("erased_legs_left_out") {
+        out["erased_legs_left_out"] = v.clone();
+    }
     if stored_now {
         out["routing_stored"] = json!(true);
     }
@@ -1219,9 +1230,12 @@ fn run_edits(s: &mut Session, p: &Value) -> Result<Value> {
             if bool_param(C, p, "rebuild")?.unwrap_or(true) {
                 let line =
                     json!({"edit": e.id, "op": "revert", "run": e.run, "circuit": e.circuit, "level": e.level, "status": "reverted", "why": ""});
-                let cut = cut_and_store(s, &sp, 0.0, line)?;
+                let cut = cut_and_store(s, &sp, 0.0, line, &[])?;
                 reverted["removed"] = cut["removed"].clone();
                 reverted["atoms"] = cut["atoms"].clone();
+                if let Some(v) = cut.get("erased_legs_left_out") {
+                    reverted["erased_legs_left_out"] = v.clone();
+                }
             } else {
                 s.doc_mut()?.building_spec = Some(sp.to_json()).into();
                 s.touch();
