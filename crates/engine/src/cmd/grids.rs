@@ -2624,6 +2624,13 @@ impl Backgrounds {
         self.lines[i].iter().copied().filter(|p| b.contains(*p)).collect()
     }
 
+    /// The sheet holding `p` and its background outlines, at most `max`, largest first (Q6908:
+    /// each view's background, for weighing the sheet's placements against each other).
+    pub(crate) fn outlines_at(&self, p: [f64; 2], max: usize) -> Option<([f64; 4], Vec<cadaddy_geom::Bounds2>)> {
+        let (r, cs) = self.sheets.iter().find(|(r, _)| p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3])?;
+        Some((*r, cs.iter().take(max).copied().collect()))
+    }
+
     /// The background outline holding `p` (the smallest that does: a view, not the sheet).
     pub(crate) fn around(&self, p: [f64; 2]) -> Option<cadaddy_geom::Bounds2> {
         let at = Vec2::new(p[0], p[1]);
