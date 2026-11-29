@@ -1526,8 +1526,9 @@ pub(super) fn arch_placer(
         let targets = targets.clone();
         move |key: &str| targets.iter().find(|(k, _, _)| k == key).map(|(_, i, _)| *i)
     };
-    // Whether a sheet's frame placement onto its level's plan holds (once per sheet and level).
-    let frame_checks: std::sync::Mutex<std::collections::HashMap<(usize, String), bool>> = Default::default();
+    // Whether a sheet's frame placement onto its level's plan holds, and whether it holds alone
+    // (once per sheet and level, [`FrameCheck`]).
+    let frame_checks: std::sync::Mutex<std::collections::HashMap<(usize, String), FrameCheck>> = Default::default();
     let (lines_f, target_f, log_f, planless_f) = (lines.clone(), target.clone(), log.clone(), planless.clone());
     // The parts of the site each sheet's lettering names (BUILDING 2 - UNIT 6).
     let part_texts = cadaddy_mepfix::sheet_facts::texts(d);
@@ -1535,52 +1536,70 @@ pub(super) fn arch_placer(
     drop(part_texts);
     let parts = std::sync::Arc::new(parts);
     let parts_f = parts.clone();
-    let frame_holds = move |i: usize, onto_i: usize, number: &str, onto: &str, level: &str, key: &str, m: &cadaddy_mepfix::tagid::Sim| -> bool {
-        let id = (i, key.to_string());
-        if let Some(h) = frame_checks.lock().ok().and_then(|c| c.get(&id).copied()) {
-            return h;
-        }
-        // A level with no plan: no frame puts anything on it.
-        let planless = planless_f.contains(key);
-        // A sheet of another part of the site (its views say so): never on this plan.
-        let other = match (parts_f.get(i), parts_f.get(onto_i)) {
-            (Some(a), Some(b)) => super::sheetreg::other_parts(a, b),
-            _ => None,
+    let frame_holds =
+        move |i: usize, onto_i: usize, number: &str, onto: &str, level: &str, key: &str, m: &cadaddy_mepfix::tagid::Sim| -> FrameCheck {
+            let id = (i, key.to_string());
+            if let Some(h) = frame_checks.lock().ok().and_then(|c| c.get(&id).copied()) {
+                return h;
+            }
+            // A level with no plan: no frame puts anything on it.
+            let planless = planless_f.contains(key);
+            // A sheet of another part of the site (its views say so): never on this plan.
+            let other = match (parts_f.get(i), parts_f.get(onto_i)) {
+                (Some(a), Some(b)) => super::sheetreg::other_parts(a, b),
+                _ => None,
+            };
+            let share = if planless || other.is_some() { None } else { lines_f.frame_share(i, m, &target_f(key)) };
+            // Too little linework to tell: the frame, as drawn alike.
+            let holds = !planless && other.is_none() && share.is_none_or(|(a, b)| super::sheetreg::frame_holds(a, b));
+            // Held alone (Q6908): its lines on the plan's both ways as a sibling's are (Q6801). Else a
+            // guess that the two sheets draw the building in the same spot, weighed against the
+            // sheet's other placements by how much of its drawing each lands on the building.
+            let alone = holds && share.is_some_and(|(a, b)| frame_alone(a, b));
+            let why_not = if planless {
+                Some("its level has no plan to put it onto".to_string())
+            } else if let Some(o) = &other {
+                Some(format!("its views name another part of the site: {o}"))
+            } else {
+                (!holds).then(|| "its linework doesn't lie on the plan's (another part of the site on the same size of sheet)".to_string())
+            };
+            progress_line(&format!(
+                "  placer: {number} on {level} by the frame of {onto}: {}{}",
+                match share {
+                    None if planless || other.is_some() => String::new(),
+                    None => "no linework to check it by, ".to_string(),
+                    Some((a, b)) => format!("{:.0}% of its linework on the plan's, {:.0}% of the plan's on its, ", a * 100.0, b * 100.0),
+                },
+                why_not.as_ref().map_or_else(
+                    || if alone {
+                        "used".to_string()
+                    } else {
+                        format!(
+                            "used unless another placement of it lands more of its drawing on the building (under {:.0}% both ways)",
+                            super::sheetreg::SIBLING_SHARE * 100.0
+                        )
+                    },
+                    |w| format!("not used ({w})")
+                )
+            ));
+            log_sheet(
+                &log_f,
+                json!({"sheet": number, "level": level, "onto": onto, "method": "frame", "transform": {"a": m.a, "b": m.b, "tx": m.tx, "ty": m.ty},
+                "linework_on_plan": share.map(|s| s.0), "plan_on_linework": share.map(|s| s.1), "used": holds, "alone": alone, "why_not": why_not}),
+            );
+            let check = FrameCheck { holds, alone };
+            if let Ok(mut c) = frame_checks.lock() {
+                c.insert(id, check);
+            }
+            check
         };
-        let share = if planless || other.is_some() { None } else { lines_f.frame_share(i, m, &target_f(key)) };
-        // Too little linework to tell: the frame, as drawn alike.
-        let holds = !planless && other.is_none() && share.is_none_or(|(a, b)| super::sheetreg::frame_holds(a, b));
-        let why_not = if planless {
-            Some("its level has no plan to put it onto".to_string())
-        } else if let Some(o) = &other {
-            Some(format!("its views name another part of the site: {o}"))
-        } else {
-            (!holds).then(|| "its linework doesn't lie on the plan's (another part of the site on the same size of sheet)".to_string())
-        };
-        progress_line(&format!(
-            "  placer: {number} on {level} by the frame of {onto}: {}{}",
-            match share {
-                None if planless || other.is_some() => String::new(),
-                None => "no linework to check it by, ".to_string(),
-                Some((a, b)) => format!("{:.0}% of its linework on the plan's, {:.0}% of the plan's on its, ", a * 100.0, b * 100.0),
-            },
-            why_not.as_ref().map_or_else(|| "used".to_string(), |w| format!("not used ({w})"))
-        ));
-        log_sheet(
-            &log_f,
-            json!({"sheet": number, "level": level, "onto": onto, "method": "frame", "transform": {"a": m.a, "b": m.b, "tx": m.tx, "ty": m.ty},
-                "linework_on_plan": share.map(|s| s.0), "plan_on_linework": share.map(|s| s.1), "used": holds, "why_not": why_not}),
-        );
-        if let Ok(mut c) = frame_checks.lock() {
-            c.insert(id, holds);
-        }
-        holds
-    };
     // A sheet its view's grid lines place is registered by them: said once per sheet and level, so
     // the log names every way a sheet was placed (Q6679: a report of a mark left out tells a sheet
     // with no registration from one whose registration puts the mark off the plan).
     let (log_g, grid_said) = (log.clone(), std::sync::Mutex::new(BTreeSet::<(usize, String)>::new()));
-    let place = move |p: [f64; 2], level: &str| -> Option<cadaddy_mepfix::tagid::Sim> {
+    // The sheet's placement by its grid lines, its tags or its frame; `true` with a frame that
+    // doesn't hold alone (Q6908).
+    let place = move |p: [f64; 2], level: &str| -> Option<(cadaddy_mepfix::tagid::Sim, bool)> {
         if not_plan.iter().any(|r| inside(r, p)) && !plan_views.iter().any(|r| inside(r, p)) {
             return None;
         }
@@ -1597,7 +1616,7 @@ pub(super) fn arch_placer(
             if grid_said.lock().is_ok_and(|mut g| g.insert((si, level_key(level)))) {
                 log_sheet(&log_g, json!({"sheet": sheet.number, "level": level, "method": "grid", "scale": k, "used": true}));
             }
-            return Some(cadaddy_mepfix::tagid::Sim::scale_offset(k, t));
+            return Some((cadaddy_mepfix::tagid::Sim::scale_offset(k, t), false));
         }
         // Else the sheet's fit by its tags; one on a few tags or off 1:1 is no fit.
         if let Some(t) = fit.filter(|t| tag_fit_holds(t.matched, t.transform.scale(), t.transform.rotation_deg())) {
@@ -1615,7 +1634,7 @@ pub(super) fn arch_placer(
                 m.tx += to.rect[0] - from.rect[0];
                 m.ty += to.rect[1] - from.rect[1];
             }
-            return Some(m);
+            return Some((m, false));
         }
         // Else the frame: a sheet the size of the level's architectural plan sheet has
         // its plan in the same place on the page.
@@ -1630,10 +1649,15 @@ pub(super) fn arch_placer(
         let m = cadaddy_mepfix::tagid::Sim::scale_offset(1.0, [arch.rect[0] - sheet.rect[0], arch.rect[1] - sheet.rect[1]]);
         // The plan itself, or a sheet whose linework lies on it there.
         let ai = sheets.iter().position(|b| std::ptr::eq(b, arch)).unwrap_or(si);
-        (std::ptr::eq(arch, sheet) || frame_holds(si, ai, &sheet.number, &arch.number, level, &level_key(level), &m)).then_some(m)
+        if std::ptr::eq(arch, sheet) {
+            return Some((m, false));
+        }
+        let check = frame_holds(si, ai, &sheet.number, &arch.number, level, &level_key(level), &m);
+        check.holds.then_some((m, !check.alone))
     };
     // A view with neither grids nor tags: its screened background laid over the floor plan.
-    let backgrounds = super::grids::Backgrounds::new(d, &others);
+    let backgrounds = std::sync::Arc::new(super::grids::Backgrounds::new(d, &others));
+    let backgrounds_w = backgrounds.clone();
     lap("backgrounds grouped");
     // Each level's floor plan linework (points every foot), for laying a view's background on it.
     let k_in = super::perceive::units_per_inch(d);
@@ -2170,106 +2194,220 @@ pub(super) fn arch_placer(
         }
     };
     let lines_pl = lines.clone();
-    let place = move |p: [f64; 2], level: &str, lands: &dyn Fn(&cadaddy_mepfix::tagid::Sim) -> bool| {
-        place(p, level)
-            .filter(|m| lands(m))
-            .or_else(|| {
-                let bg = backgrounds.around(p)?;
-                let key = level_key(level);
-                let id = (bg.min.x.round() as i64, bg.min.y.round() as i64, key.clone());
-                if let Some(f) = fits.lock().ok()?.get(&id) {
-                    return f.filter(|m| lands(m));
-                }
-                // The same view fitted for another level: the levels' plans lie apart by their
-                // base points (a view of the typical floor is asked for each of its levels).
-                let base = |k: &str| bases.iter().find(|(b, _)| b == k).map(|(_, v)| *v);
-                let fitted =
-                    fits.lock().ok()?.iter().find(|((x, y, k), _)| *x == id.0 && *y == id.1 && *k != key).map(|((_, _, k), f)| (k.clone(), *f));
-                if let Some((k, f)) = fitted
-                    && let (Some(from), Some(to)) = (base(&k), base(&key))
-                {
-                    let got = f.map(|m| cadaddy_mepfix::tagid::Sim { tx: m.tx + to[0] - from[0], ty: m.ty + to[1] - from[1], ..m });
-                    fits.lock().ok()?.insert(id, got);
-                    return got.filter(|m| lands(m));
-                }
-                let tgt = plan_lines.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_slice()).unwrap_or(&[]);
-                let started = web_time::Instant::now();
-                let pts = backgrounds.points_in(&bg);
-                // A whole floor's background at any scale, a near tie settled by the scale its sheet
-                // prints (Q6606); else a part of one (an enlarged view of a few rooms) at its
-                // sheet's scale.
-                let ratio = lines.sheet_at(p).map_or(1.0, |i| ratio_bg(i, &key));
-                let whole = super::grids::whole_view_fit(&pts, tgt, k_in, ratio, 0.9, 0.03);
-                let fitd = whole
-                    .fit()
-                    .or_else(|| part_of_plan(&pts, tgt).then(|| super::grids::linework_fit_part_detail(&pts, tgt, k_in, 0.95, 1.05)).flatten());
-                let fit = fitd.map(|f| (f.scale, f.offset, f.score, f.margin));
-                progress_line(&format!("  placer: a view's background fitted in {:.1} s", started.elapsed().as_secs_f64()));
-                let at = [bg.min.x.round(), bg.min.y.round()];
-                let said = |f: &super::grids::LineworkFit| {
-                    format!(
-                        "scale {:.3}, offset [{:.0}, {:.0}], {:.0}% on the plan, {:.0} points over the next best{}",
-                        f.scale,
-                        f.offset.x,
-                        f.offset.y,
-                        f.score * 100.0,
-                        f.margin * 100.0,
-                        f.runner.map_or_else(String::new, |(s2, t2, sc2)| format!(
-                            " (next: scale {s2:.3}, offset [{:.0}, {:.0}], {:.0}%)",
-                            t2.x,
-                            t2.y,
-                            sc2 * 100.0
-                        ))
-                    )
-                };
-                let how = match (&whole, &fitd) {
-                    (super::grids::ViewFit::PrintedScale { tie, .. }, Some(f)) => format!(
-                        "{}; over every scale a near tie ({}), settled by the scale its sheet prints (ratio {ratio:.3})",
-                        said(f),
-                        tie.as_ref().map_or_else(|| "no fit".to_string(), said)
-                    ),
-                    (super::grids::ViewFit::Uncertain { tie, at_scale }, None) => format!(
-                        "uncertain, left for review: over every scale {}; at the scale its sheet prints (ratio {ratio:.3}) {}",
-                        tie.as_ref().map_or_else(|| "no fit".to_string(), said),
-                        at_scale.as_ref().map_or_else(|| "no fit".to_string(), said)
-                    ),
-                    (_, Some(f)) => said(f),
-                    (_, None) => "no fit".to_string(),
-                };
-                progress_line(&format!("  background view at {at:?} onto level {level}: {how}"));
-                log_sheet(
-                    &log_bg,
-                    json!({"background": at, "level": level, "method": "background", "used": fitd.is_some(),
-                        "near_tie": !matches!(whole, super::grids::ViewFit::Decisive(_)), "how": how}),
-                );
-                // 90% of both ways, and 3 points over the best placement 10' or more away: a floor of
-                // repeating bays one bay over scores close behind (only its ends differ).
-                let part = part_of_plan(&pts, tgt);
-                // A part of the floor fitted a few percent off one to one: its sampling's error (a
-                // few rooms can't tell 3% apart), so one to one about the view's middle.
-                let mid = pts.iter().fold(cadaddy_geom::Vec2::new(0.0, 0.0), |a, q| a + *q) * (1.0 / pts.len().max(1) as f64);
-                let got = fit.filter(|f| (f.2 >= 0.9 || (f.2 >= LEVEL_VIEW_F1 && part)) && f.3 >= 0.03).map(|(s, t, _, _)| {
-                    let (s, t) = if part && (s - 1.0).abs() < 0.05 { (1.0, t + mid * (s - 1.0)) } else { (s, t) };
-                    cadaddy_mepfix::tagid::Sim::scale_offset(s, [t.x, t.y])
-                });
-                fits.lock().ok()?.insert(id, got);
-                got.filter(|m| lands(m))
-            })
-            .or_else(|| {
-                // A level's view on a sheet of several levels' plans: its whole linework laid on the
-                // level's plan.
-                let key = level_key(level);
-                let i = level_views.iter().position(|(k, r, _)| *k == key && inside(r, p))?;
-                level_view_fit(i, level).filter(|m| lands(m))
-            })
+    // A view's screened background laid on its level's floor plan; once per background and level.
+    let background_fit = move |p: [f64; 2], level: &str| -> Option<cadaddy_mepfix::tagid::Sim> {
+        let bg = backgrounds.around(p)?;
+        let key = level_key(level);
+        let id = (bg.min.x.round() as i64, bg.min.y.round() as i64, key.clone());
+        if let Some(f) = fits.lock().ok()?.get(&id) {
+            return *f;
+        }
+        // The same view fitted for another level: the levels' plans lie apart by their
+        // base points (a view of the typical floor is asked for each of its levels).
+        let base = |k: &str| bases.iter().find(|(b, _)| b == k).map(|(_, v)| *v);
+        let fitted = fits.lock().ok()?.iter().find(|((x, y, k), _)| *x == id.0 && *y == id.1 && *k != key).map(|((_, _, k), f)| (k.clone(), *f));
+        if let Some((k, f)) = fitted
+            && let (Some(from), Some(to)) = (base(&k), base(&key))
+        {
+            let got = f.map(|m| cadaddy_mepfix::tagid::Sim { tx: m.tx + to[0] - from[0], ty: m.ty + to[1] - from[1], ..m });
+            fits.lock().ok()?.insert(id, got);
+            return got;
+        }
+        let tgt = plan_lines.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_slice()).unwrap_or(&[]);
+        let started = web_time::Instant::now();
+        let pts = backgrounds.points_in(&bg);
+        // A whole floor's background at any scale, a near tie settled by the scale its sheet
+        // prints (Q6606); else a part of one (an enlarged view of a few rooms) at its
+        // sheet's scale.
+        let ratio = lines.sheet_at(p).map_or(1.0, |i| ratio_bg(i, &key));
+        let whole = super::grids::whole_view_fit(&pts, tgt, k_in, ratio, 0.9, 0.03);
+        let fitd =
+            whole.fit().or_else(|| part_of_plan(&pts, tgt).then(|| super::grids::linework_fit_part_detail(&pts, tgt, k_in, 0.95, 1.05)).flatten());
+        let fit = fitd.map(|f| (f.scale, f.offset, f.score, f.margin));
+        progress_line(&format!("  placer: a view's background fitted in {:.1} s", started.elapsed().as_secs_f64()));
+        let at = [bg.min.x.round(), bg.min.y.round()];
+        let said = |f: &super::grids::LineworkFit| {
+            format!(
+                "scale {:.3}, offset [{:.0}, {:.0}], {:.0}% on the plan, {:.0} points over the next best{}",
+                f.scale,
+                f.offset.x,
+                f.offset.y,
+                f.score * 100.0,
+                f.margin * 100.0,
+                f.runner.map_or_else(String::new, |(s2, t2, sc2)| format!(
+                    " (next: scale {s2:.3}, offset [{:.0}, {:.0}], {:.0}%)",
+                    t2.x,
+                    t2.y,
+                    sc2 * 100.0
+                ))
+            )
+        };
+        let how = match (&whole, &fitd) {
+            (super::grids::ViewFit::PrintedScale { tie, .. }, Some(f)) => format!(
+                "{}; over every scale a near tie ({}), settled by the scale its sheet prints (ratio {ratio:.3})",
+                said(f),
+                tie.as_ref().map_or_else(|| "no fit".to_string(), said)
+            ),
+            (super::grids::ViewFit::Uncertain { tie, at_scale }, None) => format!(
+                "uncertain, left for review: over every scale {}; at the scale its sheet prints (ratio {ratio:.3}) {}",
+                tie.as_ref().map_or_else(|| "no fit".to_string(), said),
+                at_scale.as_ref().map_or_else(|| "no fit".to_string(), said)
+            ),
+            (_, Some(f)) => said(f),
+            (_, None) => "no fit".to_string(),
+        };
+        progress_line(&format!("  background view at {at:?} onto level {level}: {how}"));
+        log_sheet(
+            &log_bg,
+            json!({"background": at, "level": level, "method": "background", "used": fitd.is_some(),
+                "near_tie": !matches!(whole, super::grids::ViewFit::Decisive(_)), "how": how}),
+        );
+        // 90% of both ways, and 3 points over the best placement 10' or more away: a floor of
+        // repeating bays one bay over scores close behind (only its ends differ).
+        let part = part_of_plan(&pts, tgt);
+        // A part of the floor fitted a few percent off one to one: its sampling's error (a
+        // few rooms can't tell 3% apart), so one to one about the view's middle.
+        let mid = pts.iter().fold(cadaddy_geom::Vec2::new(0.0, 0.0), |a, q| a + *q) * (1.0 / pts.len().max(1) as f64);
+        let got = fit.filter(|f| (f.2 >= 0.9 || (f.2 >= LEVEL_VIEW_F1 && part)) && f.3 >= 0.03).map(|(s, t, _, _)| {
+            let (s, t) = if part && (s - 1.0).abs() < 0.05 { (1.0, t + mid * (s - 1.0)) } else { (s, t) };
+            cadaddy_mepfix::tagid::Sim::scale_offset(s, [t.x, t.y])
+        });
+        fits.lock().ok()?.insert(id, got);
+        got
+    };
+    // The ways after the sheet's grid lines, tags and frame, in turn, each placement that lands
+    // `p`: the first alone, or (`all`) every one, for a frame that doesn't hold alone to be weighed
+    // against (Q6908); or (`Ways::Sheet`) every placement of the sheet holding `p` that no point
+    // chooses: each of its views' background fits, its level views' and its linework's.
+    let lines_lw = lines_pl.clone();
+    let later_ways = move |p: [f64; 2], level: &str, lands: &dyn Fn(&cadaddy_mepfix::tagid::Sim) -> bool, ways_of: Ways| {
+        let key = level_key(level);
+        if ways_of == Ways::Sheet {
+            let (rect, outlines) = backgrounds_w.outlines_at(p, MAX_WEIGHED_BACKGROUNDS).unwrap_or(([p[0], p[1], p[0], p[1]], Vec::new()));
+            let mut got: Vec<(&'static str, cadaddy_mepfix::tagid::Sim)> = Vec::new();
+            got.extend(outlines.iter().filter_map(|b| background_fit([b.center().x, b.center().y], level)).map(|m| ("its view's background fit", m)));
+            got.extend(
+                (0..level_views.len())
+                    .filter(|v| level_views.get(*v).is_some_and(|(k, r, _)| *k == key && inside(&rect, mid(r))))
+                    .take(MAX_SIBLING_VIEWS)
+                    .filter_map(|v| level_view_fit(v, level))
+                    .map(|m| ("its level view's fit", m)),
+            );
+            got.extend(lines_lw.sheet_at(p).and_then(|i| fit_of(i, level, &key)).map(|m| ("its linework's fit", m)));
+            return got;
+        }
+        let all = ways_of == Ways::All;
+        let ways: [(&'static str, &dyn Fn() -> Option<cadaddy_mepfix::tagid::Sim>); 4] = [
+            ("its view's background fit", &|| background_fit(p, level)),
+            // A level's view on a sheet of several levels' plans: its whole linework laid on the
+            // level's plan.
+            ("its level view's fit", &|| level_view_fit(level_views.iter().position(|(k, r, _)| *k == key && inside(r, p))?, level)),
             // Another plan view of the floor beside the plan on its own sheet (Q6641).
-            .or_else(|| beside_fit(p, level).filter(|m| lands(m)))
-            .or_else(|| {
-                // The sheet's own linework laid on its level's plan (Q6284: a trade plan whose tags
-                // are few or disagree draws the floor plan's walls all the same).
-                let i = lines.sheet_at(p)?;
-                fit_of(i, level, &level_key(level)).filter(|m| lands(m))
-            })
+            ("its plan view's fit beside the plan", &|| beside_fit(p, level)),
+            // The sheet's own linework laid on its level's plan (Q6284: a trade plan whose tags
+            // are few or disagree draws the floor plan's walls all the same), or a sibling's.
+            ("its linework's fit", &|| fit_of(lines_lw.sheet_at(p)?, level, &key)),
+        ];
+        let mut got: Vec<(&'static str, cadaddy_mepfix::tagid::Sim)> = Vec::new();
+        for (name, way) in ways {
+            if let Some(m) = way().filter(|m| lands(m)) {
+                got.push((name, m));
+                if !all {
+                    break;
+                }
+            }
+        }
+        got
+    };
+    // A frame placement that doesn't hold alone is a guess that the two sheets draw the building
+    // in the same spot (Q6908: a plumbing plan laid by the architect's frame 30' off, its view's
+    // background fit at 98%): weighed against the sheet's other placements by the share of its
+    // drawing each lands on the building ([`frame_gives_way`]), never taken on order alone.
+    let land_memo: std::sync::Mutex<std::collections::HashMap<(usize, String, [u64; 4]), Option<f64>>> = Default::default();
+    let weighed_said: std::sync::Mutex<BTreeSet<(usize, String, [i64; 2])>> = Default::default();
+    let verdicts: std::sync::Mutex<std::collections::HashMap<(usize, String), bool>> = Default::default();
+    let (lines_w, lands_w, log_w, names_w) = (lines_pl.clone(), lands_at.clone(), log.clone(), sheet_names.clone());
+    let place = move |p: [f64; 2], level: &str, lands: &dyn Fn(&cadaddy_mepfix::tagid::Sim) -> bool| {
+        let frame = match place(p, level).filter(|(m, _)| lands(m)) {
+            Some((m, false)) => return Some(m),
+            Some((m, true)) => Some(m),
+            None => None,
+        };
+        let Some(fm) = frame else { return later_ways(p, level, lands, Ways::First).first().map(|w| w.1) };
+        let Some(i) = lines_w.sheet_at(p) else { return Some(fm) };
+        let key = level_key(level);
+        let land = |m: &cadaddy_mepfix::tagid::Sim| -> Option<f64> {
+            let id = (i, key.clone(), [m.a.to_bits(), m.b.to_bits(), m.tx.to_bits(), m.ty.to_bits()]);
+            if let Some(l) = land_memo.lock().ok().and_then(|c| c.get(&id).copied()) {
+                return l;
+            }
+            let l = lines_w.land_share(i, m, &|q| lands_w(&key, q));
+            if let Ok(mut c) = land_memo.lock()
+                && c.len() < MAX_PLACER_MEMO
+            {
+                c.insert(id, l);
+            }
+            l
+        };
+        let on_frame = land(&fm);
+        let pct = |l: Option<f64>| l.map_or_else(|| "too little linework to tell".to_string(), |l| format!("{:.0}%", l * 100.0));
+        let tf = |m: &cadaddy_mepfix::tagid::Sim| json!({"a": m.a, "b": m.b, "tx": m.tx, "ty": m.ty});
+        let number = names_w.get(i).cloned().unwrap_or_default();
+        // Whether the frame gives way, for the whole sheet (never point by point: one sheet laid
+        // two ways would draw its fixtures twice): once per sheet and level.
+        let lost = match verdicts.lock().ok().and_then(|v| v.get(&(i, key.clone())).copied()) {
+            Some(l) => l,
+            None => {
+                let weighed: Vec<(&'static str, cadaddy_mepfix::tagid::Sim, Option<f64>)> =
+                    later_ways(p, level, lands, Ways::Sheet).into_iter().map(|(n, m)| (n, m, land(&m))).collect();
+                let best = most_landed(&weighed);
+                let lost = best.is_some_and(|b| frame_gives_way(on_frame, b.2));
+                progress_line(&format!(
+                    "  placer: {number} on {level} by the frame, under {:.0}% both ways, weighed by its drawing on the building: its frame (offset [{:.0}, {:.0}]) {}{}: {}",
+                    super::sheetreg::SIBLING_SHARE * 100.0,
+                    fm.tx,
+                    fm.ty,
+                    pct(on_frame),
+                    weighed.iter().map(|(n, m, l)| format!(", {n} (offset [{:.0}, {:.0}]) {}", m.tx, m.ty, pct(*l))).collect::<String>(),
+                    if lost {
+                        format!("the frame not used, {} lands more", best.map_or("another placement", |b| b.0))
+                    } else if weighed.is_empty() {
+                        "the frame used, no other placement of it".to_string()
+                    } else {
+                        format!("the frame used, no other lands {:.0} points more", FRAME_LAND_GAIN * 100.0)
+                    }
+                ));
+                log_sheet(
+                    &log_w,
+                    json!({"sheet": number, "level": level, "method": "frame weighed", "frame": {"transform": tf(&fm), "on_building": on_frame},
+                        "others": weighed.iter().map(|(n, m, l)| json!({"way": n, "transform": tf(m), "on_building": l})).collect::<Vec<_>>(),
+                        "used": !lost, "why_not": lost.then_some("another placement of the sheet lands clearly more of its drawing on the building")}),
+                );
+                if let Ok(mut v) = verdicts.lock() {
+                    v.insert((i, key.clone()), lost);
+                }
+                lost
+            }
+        };
+        if !lost {
+            return Some(fm);
+        }
+        // The frame given way: of the placements that land the point, the one landing most of the
+        // sheet's drawing; none, and the point is left to the ways after (its level's plan).
+        let weighed: Vec<(&'static str, cadaddy_mepfix::tagid::Sim, Option<f64>)> =
+            later_ways(p, level, lands, Ways::All).into_iter().map(|(n, m)| (n, m, land(&m))).collect();
+        let used = most_landed(&weighed).or(weighed.first()).map(|w| w.1)?;
+        if weighed_said
+            .lock()
+            .is_ok_and(|mut s| s.len() < MAX_PLACER_MEMO && s.insert((i, key.clone(), [used.tx.round() as i64, used.ty.round() as i64])))
+        {
+            log_sheet(
+                &log_w,
+                json!({"sheet": number, "level": level, "method": "frame given way", "transform": tf(&used),
+                    "others": weighed.iter().map(|(n, m, l)| json!({"way": n, "transform": tf(m), "on_building": l})).collect::<Vec<_>>()}),
+            );
+        }
+        Some(used)
     };
     // Each way of placing it is tried in turn until one lands on the building ([`lands_at`]; a
     // tag fit that puts a second level's view of the sheet off the building leaves it to the
@@ -2408,6 +2546,62 @@ pub(super) const SIBLING_LAND_GAIN: f64 = 0.2;
 /// off its floor, beside a power plan drawing the same background that its view placed.
 pub(super) fn sibling_lands_better(own: Option<f64>, sibling: f64) -> bool {
     own.is_some_and(|o| sibling >= 2.0 * o && sibling - o >= SIBLING_LAND_GAIN)
+}
+
+/// A sheet's frame placement onto its level's plan, as weighed ([`super::sheetreg::frame_holds`]):
+/// whether it holds, and whether it holds alone ([`frame_alone`]); one that holds but not alone
+/// gives way to another placement of the sheet landing at least as much of its drawing on the
+/// building ([`frame_gives_way`], Q6908).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FrameCheck {
+    pub(super) holds: bool,
+    pub(super) alone: bool,
+}
+
+/// Whether a frame placement whose lines lie `on_plan` on the plan's and the plan's `on_sheet` on
+/// its holds alone (Q6908): both ways as a sibling sheet's must ([`super::sheetreg::SIBLING_SHARE`],
+/// Q6801). Under it, the two sheets may draw the building a room's depth apart in the same frame
+/// (a plumbing plan at 41% and 49% laid 30' off its floor, its own view's background fit at 98%).
+pub(super) fn frame_alone(on_plan: f64, on_sheet: f64) -> bool {
+    on_plan.min(on_sheet) >= super::sheetreg::SIBLING_SHARE
+}
+
+/// Another placement of a sheet lands this much more of its drawing on the building than its
+/// frame for the frame to give way (Q6908): placements a few inches apart land within it of each
+/// other (a retail set's plumbing plans laid by their frames and by their views' fits a foot
+/// apart landed 51% and 51%, 58% and 58%), a sheet laid a room's depth off far more (a plumbing
+/// plan by its frame 27%, by its view's background fit 49%).
+pub(super) const FRAME_LAND_GAIN: f64 = 0.03;
+
+/// Whether a frame placement that doesn't hold alone, landing `frame` of the sheet's drawing on
+/// the building, gives way to another placement of it landing `other` (`None`: too little
+/// linework to tell, so the frame stays): one landing [`FRAME_LAND_GAIN`] more. The frame is a
+/// guess the other placements are weighed against, never taken on order alone (Q6908).
+pub(super) fn frame_gives_way(frame: Option<f64>, other: Option<f64>) -> bool {
+    matches!((frame, other), (Some(f), Some(o)) if o >= f + FRAME_LAND_GAIN)
+}
+
+/// Which of the ways after a sheet's grid lines, tags and frame are asked for (Q6908).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ways {
+    /// The first that lands the point.
+    First,
+    /// Every one that lands the point.
+    All,
+    /// Every placement of the sheet holding the point, whatever it lands.
+    Sheet,
+}
+
+/// A sheet's views' backgrounds weighed against its frame at most (Q6908).
+pub(super) const MAX_WEIGHED_BACKGROUNDS: usize = 8;
+
+/// The placement landing most of a sheet's drawing on the building, the earliest of a tie (`None`:
+/// none can tell).
+pub(super) fn most_landed<'a, T>(weighed: &'a [(&'static str, T, Option<f64>)]) -> Option<&'a (&'static str, T, Option<f64>)> {
+    weighed
+        .iter()
+        .filter(|w| w.2.is_some())
+        .fold(None, |b: Option<&'a (&'static str, T, Option<f64>)>, w| if b.is_none_or(|b| w.2 > b.2) { Some(w) } else { b })
 }
 
 /// Fewest tags a sheet's fit by its tags is taken on.
