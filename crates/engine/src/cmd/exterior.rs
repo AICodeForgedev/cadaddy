@@ -174,7 +174,7 @@ pub(crate) fn pitch(t: &str) -> Option<f64> {
 }
 
 /// A facade side named in a title.
-fn side_in(t: &str) -> Option<Side> {
+pub(crate) fn side_in(t: &str) -> Option<Side> {
     let up = t.to_ascii_uppercase();
     if !up.contains("ELEVATION") {
         return None;

@@ -3601,6 +3601,9 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     // every run, before the build lays the trades' pieces out. The window details and approved
     // window submittals too: each window's frame depth and plane (Q6828).
     layer_documents_step(s, job)?;
+    // The windows the exterior elevations draw (Q6929): the build places a scheduled window type
+    // no plan places (above the plans' cut) where an elevation draws it.
+    elevation_windows_step(s, job)?;
     // What a general note calls for at every exposed corner (Q6869: corner guards), before the
     // build lays the specialties out.
     corner_documents_step(s, job)?;

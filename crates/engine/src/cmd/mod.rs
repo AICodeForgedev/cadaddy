@@ -59,6 +59,7 @@ pub(crate) mod ductrisers;
 mod edit;
 mod edit3d;
 pub mod elemprops;
+pub(crate) mod elevwindows;
 mod equipconn;
 mod equipdisc;
 pub mod equipsize;

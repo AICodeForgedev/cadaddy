@@ -1228,6 +1228,79 @@ pub(super) fn window_types_off_sheets(job: &GuidedJob, d: Option<&cadaddy_doc::D
     window_types_on(&titled)
 }
 
+/// Exterior elevation sheets read again for the windows they draw, at most.
+pub(super) const MAX_ELEVATION_SHEETS: usize = 6;
+
+/// Whether a sheet of the set may draw its exterior elevations, and how soon to read it (lower
+/// first): an architectural sheet (`discipline`, `kind` lower case, as the classify stage files
+/// them) titled for elevations and not for interior ones, an exterior or building one first,
+/// else one the classifier filed as elevations. Never a plan.
+pub(super) fn elevation_sheet_rank(discipline: &str, kind: &str, title: &str) -> Option<u8> {
+    let u = title.to_ascii_uppercase();
+    if !discipline.eq_ignore_ascii_case("a") || kind.contains("plan") || u.contains("INTERIOR") {
+        return None;
+    }
+    if u.contains("ELEVATION") {
+        Some(if u.contains("EXTERIOR") || u.contains("BUILDING") { 0 } else { 1 })
+    } else if kind.contains("elevation") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// The windows the set's exterior elevations draw by the tags of its scheduled window types
+/// (Q6929), into the building spec (`trades.elevation_windows`), for the build to place the types
+/// no plan places (above the plans' cut): each elevation sheet read again off its file
+/// ([`super::elevwindows::read`]). Nothing when the set schedules no window type. Read every run
+/// (a resumed job's spec may predate the reader).
+pub(super) fn elevation_windows_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
+    let mut types: Vec<super::elevwindows::TypeSize> = Vec::new();
+    for r in sp.schedule.rows.iter().filter(|r| r.kind == cadaddy_walk3d::FamilyKind::Window) {
+        if !r.mark.trim().is_empty() && !types.iter().any(|t| t.mark.eq_ignore_ascii_case(r.mark.trim())) {
+            types.push(super::elevwindows::TypeSize { mark: r.mark.trim().to_string(), width_in: r.width_in, height_in: r.height_in });
+        }
+    }
+    let had = sp.trades.get(super::elevwindows::KEY).is_some();
+    if types.is_empty() {
+        if had && let Some(o) = sp.trades.as_object_mut() {
+            o.remove(super::elevwindows::KEY);
+            s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+        }
+        return Ok(());
+    }
+    let t = web_time::Instant::now();
+    let rank = |_: &str, discipline: &str, kind: &str, title: &str| elevation_sheet_rank(discipline, kind, title);
+    let pages = sheet_pages_ranked(job, &rank, false, MAX_ELEVATION_SHEETS, &BTreeSet::new());
+    if pages.is_empty() && !had {
+        return Ok(());
+    }
+    let mut found: Vec<super::elevwindows::ElevWindow> = Vec::new();
+    let mut why: Vec<String> = Vec::new();
+    for (number, d) in &pages {
+        let (w, n) = super::elevwindows::read(d, number, &types);
+        found.extend(w);
+        why.extend(n);
+    }
+    found.truncate(super::elevwindows::MAX_WINDOWS);
+    let mut trades = if sp.trades.is_object() { sp.trades.clone() } else { json!({}) };
+    trades[super::elevwindows::KEY] = serde_json::to_value(&found).unwrap_or(Value::Null);
+    sp.trades = trades;
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    let marks: BTreeSet<&str> = found.iter().map(|w| w.mark.as_str()).collect();
+    progress_line(&format!(
+        "  exterior elevations: {} tagged windows of {} scheduled types read off {} sheet(s) ({}){} ({:.1} s)",
+        found.len(),
+        marks.len(),
+        pages.len(),
+        pages.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "),
+        if why.is_empty() { String::new() } else { format!("; {}", why.iter().take(6).cloned().collect::<Vec<_>>().join("; ")) },
+        t.elapsed().as_secs_f64()
+    ));
+    Ok(())
+}
+
 /// Whether a sheet of the set may print its window types, and how soon to read it (lower
 /// first): a sheet the job's drawing holds that prints a title naming window types (`heads`,
 /// [`sheets_titling_window_types`]: a plan sheet too) first; else one the drawing doesn't hold

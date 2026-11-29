@@ -876,6 +876,9 @@ pub(crate) fn build_with_progress(
     // A mezzanine in a storey (Q6322): built once, the storey's walls under its slab stop there.
     let bases = cadaddy_walk3d::level_bases(s.doc()?, &g.rules);
     fit_mezzanines(&mut planned, &plates, &scene, &bases, &slab_of, upf, &mut notes);
+    // The scheduled window types no plan placed that an exterior elevation draws (Q6929).
+    let level_names: Vec<String> = planned.iter().map(|(si, _)| scene.levels.get(*si).map_or_else(String::new, |l| l.name.clone())).collect();
+    let from_elevations = place_from_elevations(g.spec.as_ref(), &mut planned, &level_names, upf, &mut notes);
     let d = s.doc_mut()?;
     let removed = remove_made(d);
     let mut counts: HashMap<&'static str, usize> = HashMap::new();
@@ -1038,7 +1041,7 @@ pub(crate) fn build_with_progress(
     let mut r = json!({
         "walls": c("wall"), "doors": c("door"), "windows": c("window"), "floors": c("floor"), "ceilings": c("ceiling"),
         "levels": scene.levels.len(), "removed": removed, "notes": notes, "window_tags": window_tags, "openings_by_level": by_level,
-        "window_types_short": short,
+        "window_types_short": short, "elevation_windows": from_elevations,
     });
     // Each level's doors built at door schedule tags with no opening drawn (Q6609).
     let schedule_doors: Vec<Value> = planned
@@ -2286,6 +2289,10 @@ enum WindowBasis {
     /// jambs across the wall): the tag's window centred in that opening, the one nearest the tag
     /// (drawn, Q6730), never at the tag.
     TagOpening,
+    /// A scheduled window type no plan places, drawn on an exterior elevation (above the plan's
+    /// cut): cut into the facade's wall where the elevation draws it, at its sill and head there
+    /// (derived, Q6929).
+    Elevation,
 }
 
 impl WindowBasis {
@@ -2302,6 +2309,7 @@ impl WindowBasis {
             Self::TagTypicalWidth => "tag_typical_width",
             Self::TagOpenEnd => "tag_open_end",
             Self::TagOpening => "tag_opening",
+            Self::Elevation => "elevation",
         }
     }
 
@@ -2314,7 +2322,7 @@ impl WindowBasis {
     fn made(self) -> cadaddy_walk3d::Made {
         match self {
             _ if self.drawn() => cadaddy_walk3d::Made::Drawn,
-            Self::GlazingType | Self::GlazingTypeHeights => cadaddy_walk3d::Made::Derived,
+            Self::GlazingType | Self::GlazingTypeHeights | Self::Elevation => cadaddy_walk3d::Made::Derived,
             _ => cadaddy_walk3d::Made::Inferred,
         }
     }
@@ -2342,6 +2350,9 @@ impl WindowBasis {
             }
             Self::GlazingTypeHeights => {
                 "glazing drawn across the opening with no window tag, no type scheduled at its width: its sill and head those most of the set's window types share (the schedule's or its elevations'), not the building's default"
+            }
+            Self::Elevation => {
+                "from the elevation: a scheduled window type no plan places (above the plan's cut), drawn on an exterior elevation by its tag: cut into the outermost wall of that facade where the elevation draws it (its distance from the facade's end as seen from outside), at the sill and head the elevation draws, its width the schedule's"
             }
             Self::Tag | Self::Glazing | Self::Symbol | Self::TagOpening => "",
         }
@@ -6938,6 +6949,328 @@ fn window_types_short(spec: Option<&cadaddy_walk3d::BuildingSpec>, planned: &[(u
             (built < n).then_some((mark, built, n))
         })
         .collect()
+}
+
+/// A facade's length on an elevation and on the plan agree within this many feet, or this share
+/// of it (the larger): else the elevation is not the plan's facade (another wing, a canopy
+/// drawn to its ends), and none of its windows is placed.
+const FACADE_TOL_FT: f64 = 2.0;
+const FACADE_TOL_SHARE: f64 = 0.08;
+/// A wall runs along a facade when its direction is the facade's within this (cosine).
+const FACADE_PARALLEL: f64 = 0.98;
+/// Openings overlap when they share more than this many inches along the wall and up it.
+const OVERLAP_IN: f64 = 1.0;
+/// Pieces of a facade's wall line hold a window across them when they leave no gap wider than
+/// this many inches (they meet, or a joint between them).
+const GAP_IN_LINE_IN: f64 = 6.0;
+/// Most windows read off the elevations looked at.
+const MAX_ELEVATION_WINDOWS: usize = super::elevwindows::MAX_WINDOWS;
+
+/// The scheduled window types the plans built fewer windows of than the schedule gives, placed
+/// from the exterior elevations (Q6929): each window an elevation draws by its tag
+/// (`trades.elevation_windows`, [`super::elevwindows`]) of a type still short is cut into its
+/// facade's wall on the level its sill stands on ([`place_one`]), until the type has as many as
+/// the schedule gives. Each window placed (mark, level, facade, sheet), and a note for each the
+/// plan's facade refused.
+fn place_from_elevations(
+    spec: Option<&cadaddy_walk3d::BuildingSpec>,
+    planned: &mut [(usize, PlanLevel)],
+    level_names: &[String],
+    upf: f64,
+    notes: &mut Vec<String>,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Some(sp) = spec else { return out };
+    let wins: Vec<super::elevwindows::ElevWindow> =
+        sp.trades.get(super::elevwindows::KEY).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    if wins.is_empty() {
+        return out;
+    }
+    let short = window_types_short(spec, planned);
+    let ground = planned.iter().map(|(_, pl)| pl.z0).fold(f64::INFINITY, f64::min);
+    if short.is_empty() || !ground.is_finite() {
+        return out;
+    }
+    for (mark, built, scheduled) in short {
+        let mut need = scheduled.saturating_sub(built);
+        let row = window_row(sp, &mark);
+        for w in wins.iter().take(MAX_ELEVATION_WINDOWS).filter(|w| w.mark.trim().eq_ignore_ascii_case(&mark)) {
+            if need == 0 {
+                break;
+            }
+            let Some(side) = w.facade else { continue };
+            // Its level: the highest floor at or under its sill.
+            let sill_z = ground + w.sill_ft * upf;
+            let Some(li) = (0..planned.len())
+                .filter(|i| planned.get(*i).is_some_and(|(_, pl)| pl.z0 <= sill_z + 1e-6 && !pl.walls.is_empty()))
+                .max_by(|a, b| {
+                    let z = |i: &usize| planned.get(*i).map_or(f64::NEG_INFINITY, |(_, pl)| pl.z0);
+                    z(a).total_cmp(&z(b))
+                })
+            else {
+                continue;
+            };
+            let level = level_names.get(li).cloned().unwrap_or_default();
+            let Some((_, pl)) = planned.get_mut(li) else { continue };
+            let facade = side.name().to_ascii_lowercase();
+            match place_one(pl, w, side, row, &mark, ground, upf) {
+                Ok(Placed::Cut) => {
+                    need -= 1;
+                    out.push(json!({"mark": mark, "level": level, "facade": facade, "sheet": w.sheet, "view": w.view, "from_ft": w.from_ft, "to_ft": w.to_ft, "sill_ft": w.sill_ft, "head_ft": w.head_ft, "placed": "cut"}));
+                }
+                Ok(Placed::Typed) => {
+                    need -= 1;
+                    out.push(json!({"mark": mark, "level": level, "facade": facade, "sheet": w.sheet, "view": w.view, "from_ft": w.from_ft, "to_ft": w.to_ft, "sill_ft": w.sill_ft, "head_ft": w.head_ft, "placed": "typed"}));
+                }
+                Ok(Placed::Already) => {}
+                Err(why) => notes.push(format!(
+                    "{level}: window type {mark} the {facade} elevation ({} {}) draws {:.1}-{:.1} ft along the facade is not placed: {why}.",
+                    w.sheet, w.view, w.from_ft, w.to_ft
+                )),
+            }
+        }
+    }
+    if !out.is_empty() {
+        let marks: Vec<String> = out.iter().filter_map(|v| v["mark"].as_str().map(str::to_string)).collect();
+        notes.push(format!(
+            "{} window(s) of scheduled types no plan places built from the exterior elevations (above the plans' cut): {} (derived, from the elevation).",
+            out.len(),
+            marks.join(", ")
+        ));
+    }
+    out
+}
+
+/// What [`place_one`] did with an elevation's window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placed {
+    /// Cut into its wall: a window of its own.
+    Cut,
+    /// The plan's untyped window there (the same place, the same heights) given its type.
+    Typed,
+    /// A window of its type is there already (an elevation drawn on two sheets).
+    Already,
+}
+
+/// The window `w` an elevation draws on facade `side`, of type `mark` (its schedule row `row`),
+/// on the level plan `pl` (`ground`: the lowest floor, the elevation's floor line): the plan's
+/// facade is its walls' outer extent across the facade; the elevation's must be as long
+/// ([`FACADE_TOL_FT`]). Its centre goes as far along the plan's facade from its left end (as seen
+/// from outside) as the elevation draws it (in proportion to the two lengths), into the outermost
+/// wall running along that facade there, at the schedule's width (else the elevation's) and the
+/// sill the elevation draws, its head the schedule's height above it (else the elevation's).
+/// Never over the wall's top, past its ends or into another opening it would overlap.
+fn place_one(
+    pl: &mut PlanLevel,
+    w: &super::elevwindows::ElevWindow,
+    side: cadaddy_walk3d::Side,
+    row: Option<&cadaddy_walk3d::ScheduleRow>,
+    mark: &str,
+    ground: f64,
+    upf: f64,
+) -> std::result::Result<Placed, String> {
+    use cadaddy_walk3d::Side;
+    let k = pl.k;
+    // The plan's facade: its walls' outer extent.
+    let mut bb = cadaddy_geom::Bounds2::EMPTY;
+    for wall in &pl.walls {
+        let len = wall.a.dist(wall.b);
+        if len <= 1e-9 {
+            continue;
+        }
+        let n = ((wall.b - wall.a) * (1.0 / len)).perp() * (wall.thickness / 2.0);
+        bb = bb.union(&cadaddy_geom::Bounds2::from_points([wall.a + n, wall.a - n, wall.b + n, wall.b - n]));
+    }
+    if bb.is_empty() {
+        return Err("the level has no walls".into());
+    }
+    let (axis, out_dir) = match side {
+        Side::South => (Vec2::new(1.0, 0.0), Vec2::new(0.0, -1.0)),
+        Side::North => (Vec2::new(-1.0, 0.0), Vec2::new(0.0, 1.0)),
+        Side::East => (Vec2::new(0.0, 1.0), Vec2::new(1.0, 0.0)),
+        Side::West => (Vec2::new(0.0, -1.0), Vec2::new(-1.0, 0.0)),
+    };
+    // The facade's left end as seen from outside, and its length (feet).
+    let start = match side {
+        Side::South => Vec2::new(bb.min.x, bb.min.y),
+        Side::North => Vec2::new(bb.max.x, bb.max.y),
+        Side::East => Vec2::new(bb.max.x, bb.min.y),
+        Side::West => Vec2::new(bb.min.x, bb.max.y),
+    };
+    let plan_ft = if matches!(side, Side::South | Side::North) { bb.width() } else { bb.height() } / upf;
+    if !(w.facade_ft > 0.0 && (w.facade_ft - plan_ft).abs() <= FACADE_TOL_FT.max(FACADE_TOL_SHARE * plan_ft)) {
+        return Err(format!("the elevation's facade is {:.1} ft long, the plan's {:.1} ft (not the same facade)", w.facade_ft, plan_ft));
+    }
+    let stretch = plan_ft / w.facade_ft;
+    let centre = 0.5 * (w.from_ft + w.to_ft) * stretch * upf;
+    let width = row.and_then(|r| r.width_in).filter(|v| *v > 0.0).map_or((w.to_ft - w.from_ft) * stretch * upf, |v| v * k);
+    let at = start.dot(axis) + centre;
+    // The outermost wall line along the facade over its span: the walls running along it that
+    // overlap the span, the outermost, and the pieces in line with it (a wall parted at an
+    // opening under the window, a clerestory over a service window).
+    let tol = OVERLAP_IN * k;
+    let span_of = |x: &PlanWall| {
+        let len = x.a.dist(x.b);
+        let (p, q) = (x.a.dot(axis), x.b.dot(axis));
+        (len > 1e-9 && ((x.b - x.a) * (1.0 / len)).dot(axis).abs() >= FACADE_PARALLEL).then_some((p.min(q), p.max(q)))
+    };
+    let offset = |x: &PlanWall| ((x.a + x.b) * 0.5).dot(out_dir);
+    let (lo, hi) = (at - width / 2.0, at + width / 2.0);
+    let outer = pl
+        .walls
+        .iter()
+        .filter(|x| span_of(x).is_some_and(|(p, q)| q.min(hi) - p.max(lo) > tol))
+        .max_by(|a, b| offset(a).total_cmp(&offset(b)))
+        .ok_or_else(|| "no wall runs along the plan's facade there".to_string())?;
+    let (o, t) = (offset(outer), outer.thickness);
+    let line: Vec<(usize, f64, f64)> = pl
+        .walls
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| (offset(x) - o).abs() <= 0.5 * t.max(x.thickness))
+        .filter_map(|(i, x)| span_of(x).map(|(p, q)| (i, p, q)))
+        .collect();
+    // Slid along the line to stand on it, then the line drawn under all of it.
+    let (line_lo, line_hi) = line.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, (_, p, q)| (a.0.min(*p), a.1.max(*q)));
+    if width > line_hi - line_lo + tol {
+        return Err(format!("it is wider ({:.1} ft) than its wall ({:.1} ft)", width / upf, (line_hi - line_lo) / upf));
+    }
+    let shift = (line_lo - lo).max(0.0) - (hi - line_hi).max(0.0);
+    let (lo, hi) = (lo + shift, hi + shift);
+    // The boxes across the line's gaps (a gap window's sill and header, a cased opening's header)
+    // hold it there too.
+    let on_line = |a: Vec2, b: Vec2| ((a + b) * 0.5).dot(out_dir) - o;
+    let boxes: Vec<(f64, f64)> = line
+        .iter()
+        .filter_map(|(i, ..)| pl.walls.get(*i))
+        .flat_map(|x| x.extra.iter())
+        .filter(|(a, b, ..)| on_line(*a, *b).abs() <= 0.5 * t)
+        .map(|(a, b, ..)| (a.dot(axis).min(b.dot(axis)), a.dot(axis).max(b.dot(axis))))
+        .collect();
+    let mut spans: Vec<(f64, f64)> =
+        line.iter().map(|(_, p, q)| (*p, *q)).chain(boxes).map(|(p, q)| (p.max(lo), q.min(hi))).filter(|(a, b)| b > a).collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut reach = lo;
+    for (a, b) in &spans {
+        if *a > reach + GAP_IN_LINE_IN * k {
+            return Err("its wall is not drawn across all of it".into());
+        }
+        reach = reach.max(*b);
+    }
+    if reach < hi - GAP_IN_LINE_IN * k {
+        return Err("its wall is not drawn across all of it".into());
+    }
+    let sill = ground + w.sill_ft * upf - pl.z0;
+    let height = row.and_then(|r| r.height_in).filter(|v| *v > 0.0).map_or((w.head_ft - w.sill_ft) * upf, |v| v * k);
+    let head = sill + height;
+    if !(sill >= -tol && height > 0.0) {
+        return Err("its sill is under the level's floor".into());
+    }
+    // Each piece's share of it (along the piece).
+    let mut shares: Vec<(usize, f64, f64)> = Vec::new();
+    for (i, p, q) in &line {
+        let (a, b) = (p.max(lo), q.min(hi));
+        if b - a <= tol {
+            continue;
+        }
+        let Some(x) = pl.walls.get(*i) else { continue };
+        if pl.z0 + head > x.top + tol {
+            return Err(format!("its head ({:.2} ft) stands over the wall's top ({:.2} ft)", head / upf, (x.top - pl.z0) / upf));
+        }
+        let len = x.a.dist(x.b);
+        let ua = ((x.b - x.a) * (1.0 / len)).dot(axis);
+        let s_of = |c: f64| ((c - x.a.dot(axis)) / ua).clamp(0.0, len);
+        shares.push((*i, s_of(a).min(s_of(b)), s_of(a).max(s_of(b))));
+    }
+    // The plan's door or window it would overlap there: along the line and up it.
+    let (def_sill, def_head, door_head) = (pl.sill, pl.head, pl.door_head);
+    let overlaps = |l: &Leaf| {
+        let (f0, f1) = l.frame.unwrap_or((l.a, l.b));
+        let (lo_l, hi_l) = if l.window {
+            (l.lift + l.sill.unwrap_or(def_sill), l.lift + l.head.unwrap_or(def_head))
+        } else {
+            (l.lift + l.sill.unwrap_or(0.0), l.lift + l.head.unwrap_or(door_head))
+        };
+        let along = hi.min(f0.dot(axis).max(f1.dot(axis))) - lo.max(f0.dot(axis).min(f1.dot(axis)));
+        on_line(f0, f1).abs() <= 0.5 * t.max(l.thickness) && along > tol && head.min(hi_l) - sill.max(lo_l) > tol
+    };
+    if let Some(l) = pl.leaves.iter_mut().find(|l| overlaps(l)) {
+        if !l.window {
+            return Err("it would overlap the door the plan draws there".into());
+        }
+        return match l.mark.as_deref() {
+            Some(m) if m.trim().eq_ignore_ascii_case(mark) => Ok(Placed::Already),
+            None => {
+                l.mark = Some(mark.to_string());
+                *pl.window_tally.built.entry(mark.to_string()).or_default() += 1;
+                pl.window_tally.untyped = pl.window_tally.untyped.saturating_sub(1);
+                Ok(Placed::Typed)
+            }
+            Some(_) => Err("it would overlap another window the plan draws there".into()),
+        };
+    }
+    // The window's body on the outermost piece's line, its whole width.
+    let host = shares.iter().max_by(|a, b| (a.2 - a.1).total_cmp(&(b.2 - b.1))).map(|s| s.0);
+    let Some(x) = host.and_then(|i| pl.walls.get(i)) else { return Err("no wall".into()) };
+    let u = (x.b - x.a) * (1.0 / x.a.dist(x.b));
+    let ua = u.dot(axis);
+    let at_line = |c: f64| x.a + u * ((c - x.a.dot(axis)) / ua);
+    let (e0, e1) = (at_line(lo), at_line(hi));
+    let (thickness, source) = (x.thickness, x.source);
+    for (i, s0, s1) in shares {
+        if let Some(x) = pl.walls.get_mut(i) {
+            x.cuts.push(Cut { s0, s1, window: true, head: Some(head), sill: Some(sill), lift: 0.0 });
+        }
+    }
+    // The boxes across the line's gaps it stands in: open from its sill to its head over it.
+    let (z_sill, z_head) = (pl.z0 + sill, pl.z0 + head);
+    for (i, ..) in &line {
+        let Some(x) = pl.walls.get_mut(*i) else { continue };
+        let mut kept: Vec<(Vec2, Vec2, f64, f64)> = Vec::with_capacity(x.extra.len());
+        for &(a, b, b_lo, b_hi) in &x.extra {
+            let (pa, pb) = (a.dot(axis), b.dot(axis));
+            let (m0, m1) = (pa.min(pb).max(lo), pa.max(pb).min(hi));
+            if on_line(a, b).abs() > 0.5 * t || m1 - m0 <= tol || z_head.min(b_hi) - z_sill.max(b_lo) <= tol || (pb - pa).abs() <= 1e-9 {
+                kept.push((a, b, b_lo, b_hi));
+                continue;
+            }
+            let at_c = |c: f64| a + (b - a) * ((c - pa) / (pb - pa));
+            let (c_lo, c_hi) = (pa.min(pb), pa.max(pb));
+            if m0 > c_lo + tol {
+                kept.push((at_c(c_lo), at_c(m0), b_lo, b_hi));
+            }
+            if m1 < c_hi - tol {
+                kept.push((at_c(m1), at_c(c_hi), b_lo, b_hi));
+            }
+            if z_sill > b_lo + tol {
+                kept.push((at_c(m0), at_c(m1), b_lo, z_sill));
+            }
+            if z_head < b_hi - tol {
+                kept.push((at_c(m0), at_c(m1), z_head, b_hi));
+            }
+        }
+        x.extra = kept;
+    }
+    pl.leaves.push(Leaf {
+        a: e0,
+        b: e1,
+        window: true,
+        thickness,
+        source,
+        head: Some(head),
+        sill: Some(sill),
+        along: None,
+        pair: None,
+        frame: Some((e0, e1)),
+        mark: Some(mark.to_string()),
+        basis: Some(WindowBasis::Elevation),
+        at_tag: None,
+        lift: 0.0,
+        storefront: None,
+    });
+    *pl.window_tally.built.entry(mark.to_string()).or_default() += 1;
+    *pl.window_tally.by_basis.entry(WindowBasis::Elevation.as_str()).or_default() += 1;
+    Ok(Placed::Cut)
 }
 
 /// The set's window types (Q6711): each scheduled window's mark and width (drawing units, `k`
