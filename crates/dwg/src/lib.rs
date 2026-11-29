@@ -562,7 +562,115 @@ mod native {
         table_cell_heights(doc);
         table_style_rows(doc, false);
         keep_sort_handles(doc);
-        drop_orphaned_dgn_components(doc)
+        let orphans = drop_orphaned_dgn_components(doc);
+        answer_record_dictionaries(doc);
+        orphans
+    }
+
+    /// acadrust's DXF writer asks every table record (and block clip) for its extension
+    /// dictionary, and for one without any (most block records: every dimension and anonymous
+    /// block has one) that question scans every object in the drawing. That is records × objects:
+    /// a 500k-object drawing's DWG opened in 62 s, 12 times the 100k time (Q6858). The answers are
+    /// worked out here in one pass instead, and each record without a dictionary is given one the
+    /// writer finds at once: a handle that is not in the file, which it leaves out as it does any
+    /// such handle, so the DXF is the same byte for byte. Records a dictionary names are left to
+    /// the writer (it finds theirs). Returns the records answered. The handle allocator is put
+    /// back as it was; when it can't be, nothing is done (the writer is slow, not wrong).
+    pub(crate) fn answer_record_dictionaries(doc: &mut acadrust::CadDocument) -> usize {
+        use acadrust::objects::ObjectType;
+        use acadrust::tables::TableEntry;
+        use acadrust::types::Handle;
+        // The records only: a table's own dictionary is written without the check that leaves
+        // out a handle not in the file (and there are ten tables).
+        fn entries<T: TableEntry>(t: &acadrust::tables::Table<T>) -> impl Iterator<Item = Handle> + '_ {
+            t.iter().map(TableEntry::handle)
+        }
+        let owned: std::collections::HashSet<Handle> = doc
+            .objects
+            .iter()
+            .filter_map(|(h, o)| match o {
+                ObjectType::Dictionary(d) if !h.is_null() => Some(d.owner),
+                _ => None,
+            })
+            .collect();
+        let clips = doc.objects.iter().filter(|(_, o)| matches!(o, ObjectType::SpatialFilter(_))).map(|(h, _)| *h);
+        let records: Vec<Handle> = entries(&doc.block_records)
+            .chain(entries(&doc.layers))
+            .chain(entries(&doc.line_types))
+            .chain(entries(&doc.text_styles))
+            .chain(entries(&doc.dim_styles))
+            .chain(entries(&doc.app_ids))
+            .chain(entries(&doc.views))
+            .chain(entries(&doc.vports))
+            .chain(entries(&doc.ucss))
+            .chain(entries(&doc.vx_table))
+            .filter(|h| !doc.objects.contains_key(h))
+            .chain(clips)
+            .filter(|h| !h.is_null() && !owned.contains(h) && doc.get_entity(*h).is_none())
+            .collect();
+        if records.is_empty() {
+            return 0;
+        }
+        // The allocator as it is, set up on a scratch document to be copied back after.
+        let (next, seed) = (doc.next_handle(), doc.header.handle_seed);
+        let mut was = acadrust::CadDocument::new();
+        was.header.handle_seed = next.saturating_sub(1);
+        was.allocate_handle();
+        // The answers' handles lie far past every handle in the drawing and every one the writer
+        // adds (it numbers what it adds from the drawing's highest), so none is ever written.
+        let Some(first) = top_handle(doc).max(next).max(seed).checked_add(STAND_IN_GAP) else { return 0 };
+        if was.next_handle() != next || first.checked_add(records.len() as u64 + 1).is_none() {
+            return 0;
+        }
+        // With no objects to scan, each answer is a look-up; the dictionary made for it is
+        // dropped at once, so only the handle (not in the file) is left behind.
+        doc.header.handle_seed = first;
+        let objects = std::mem::take(&mut doc.objects);
+        let answered = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            for &h in &records {
+                let made = doc.ensure_extension_dictionary(h);
+                doc.objects.remove(&made);
+            }
+        }));
+        doc.objects = objects;
+        acadrust::CadDocument::align_added_entity_structure(doc, &was, &[Handle::new(u64::MAX)]);
+        doc.header.handle_seed = seed;
+        if answered.is_ok() { records.len() } else { 0 }
+    }
+
+    /// How far past the drawing's handles [`answer_record_dictionaries`] numbers its answers: more
+    /// than the DXF writer ever adds.
+    const STAND_IN_GAP: u64 = 1 << 32;
+
+    /// The highest handle in `doc`: its objects, entities (and their attributes), block records'
+    /// entities and table entries.
+    fn top_handle(doc: &acadrust::CadDocument) -> u64 {
+        use acadrust::tables::TableEntry;
+        fn top<T: TableEntry>(t: &acadrust::tables::Table<T>) -> u64 {
+            t.iter().map(|e| e.handle().value()).fold(t.handle().value(), u64::max)
+        }
+        let objects = doc.objects.keys().map(|h| h.value());
+        let entities = doc.entities().flat_map(|e| {
+            let attributes = match e {
+                acadrust::EntityType::Insert(i) => i.attributes.iter().map(|a| a.common.handle.value()).collect(),
+                _ => Vec::new(),
+            };
+            std::iter::once(e.common().handle.value()).chain(attributes)
+        });
+        let owned = doc.block_records.iter().flat_map(|r| r.entity_handles.iter().map(|h| h.value()));
+        let tables = [
+            top(&doc.block_records),
+            top(&doc.layers),
+            top(&doc.line_types),
+            top(&doc.text_styles),
+            top(&doc.dim_styles),
+            top(&doc.app_ids),
+            top(&doc.views),
+            top(&doc.vports),
+            top(&doc.ucss),
+            top(&doc.vx_table),
+        ];
+        objects.chain(entities).chain(owned).chain(tables).max().unwrap_or(0)
     }
 
     /// Runs `f`, turning a panic into an error (the reader and writer are guarded the same way).
@@ -799,6 +907,46 @@ mod native {
             }
         }
         out
+    }
+
+    /// acadrust 0.6.5's DWG writer works out each entity's mode (model space, paper space, or
+    /// owned by what it names) by searching the block records for its owner, unless the entity
+    /// carries the mode. An INSERT's attributes are owned by the INSERT, which no block record
+    /// is, so each attribute was a search of every block record: attributes × blocks (Q6858: 166k
+    /// attributes in a drawing of 47k blocks, 6 of a 500k-object save's 19 s). The DXF reader
+    /// gives the drawing's own entities their mode; this gives the attributes theirs, by the
+    /// writer's own rule, so the DWG is the same. Returns the attributes given one.
+    pub(crate) fn attribute_entity_modes(doc: &mut acadrust::CadDocument) -> usize {
+        let mut modes: std::collections::HashMap<acadrust::Handle, u8> = std::collections::HashMap::new();
+        for r in doc.block_records.iter() {
+            let name = r.name.to_ascii_uppercase();
+            let mode = match name.as_str() {
+                "*MODEL_SPACE" => 2,
+                "*PAPER_SPACE" => 1,
+                _ => 0,
+            };
+            // The first record with a handle decides, as the writer's search in table order does.
+            modes.entry(r.handle).or_insert(mode);
+        }
+        // Only the INSERTs concerned are touched (changing an entity drops the bytes a DWG read
+        // keeps of it).
+        let inserts: Vec<acadrust::Handle> = doc
+            .entities()
+            .filter_map(|e| match e {
+                acadrust::EntityType::Insert(i) if i.attributes.iter().any(|a| a.common.entity_mode.is_none()) => Some(i.common.handle),
+                _ => None,
+            })
+            .collect();
+        let mut given = 0;
+        for h in inserts {
+            let mode = modes.get(&h).copied().unwrap_or(0);
+            let Some(acadrust::EntityType::Insert(insert)) = doc.get_entity_mut(h) else { continue };
+            for a in insert.attributes.iter_mut().filter(|a| a.common.entity_mode.is_none()) {
+                a.common.entity_mode = Some(mode);
+                given += 1;
+            }
+        }
+        given
     }
 
     /// The DWG dimension flags byte. Its bit 1 is DXF group 70's bit 32 (ODA DWG specification,
@@ -1313,6 +1461,7 @@ mod native {
             field_classes(&mut doc);
             let unwritten = drop_unwritable(&mut doc);
             add_variable_dictionary(&mut doc);
+            attribute_entity_modes(&mut doc);
             unwritten
         }))
         .map_err(|_| "the DXF to DWG conversion failed on this file".to_string())?;
@@ -1888,6 +2037,128 @@ mod tests {
         assert_eq!(ls.iter().filter(|t| t.ends_with("COMPONENT")).count(), 5, "{ls:?}");
         assert!(ls.contains(&"LSDEFINITION") && !ls.contains(&"LSINTERNALCOMPONENT"), "{ls:?}");
         assert_eq!(notes, ["DWG: 3 DGN line style components that no line style definition uses were left out"]);
+    }
+
+    /// A drawing of `blocks` block records and as many XRECORDs, one block record ("KEYED") and one
+    /// layer ("NOTED") with an extension dictionary that only its owner names (none of the reader's
+    /// look-up entries), each holding a record.
+    fn many_blocks(blocks: usize) -> acadrust::CadDocument {
+        use acadrust::objects::{Dictionary, ObjectType, XRecord};
+        use acadrust::tables::{BlockRecord, Layer};
+        let mut doc = acadrust::CadDocument::new();
+        let record = |doc: &mut acadrust::CadDocument, name: &str| {
+            let mut r = BlockRecord::new(name);
+            r.handle = doc.allocate_handle();
+            r.block_entity_handle = doc.allocate_handle();
+            r.block_end_handle = doc.allocate_handle();
+            let h = r.handle;
+            doc.block_records.add(r).unwrap();
+            h
+        };
+        for i in 0..blocks {
+            record(&mut doc, &format!("B{i}"));
+        }
+        let nod = doc.header.named_objects_dict_handle;
+        let mut list = Dictionary::new();
+        list.handle = doc.allocate_handle();
+        list.owner = nod;
+        for i in 0..blocks {
+            let mut x = XRecord::new();
+            x.handle = doc.allocate_handle();
+            x.owner = list.handle;
+            x.add_string(1, format!("note {i}"));
+            list.add_entry(format!("N{i}"), x.handle);
+            doc.objects.insert(x.handle, ObjectType::XRecord(x));
+        }
+        let list_handle = list.handle;
+        doc.objects.insert(list_handle, ObjectType::Dictionary(list));
+        if let Some(ObjectType::Dictionary(d)) = doc.objects.get_mut(&nod) {
+            d.add_entry("ACME_NOTES", list_handle);
+        }
+        let mut layer = Layer::new("NOTED");
+        layer.handle = doc.allocate_handle();
+        let layer_handle = layer.handle;
+        doc.layers.add(layer).unwrap();
+        for owner in [record(&mut doc, "KEYED"), layer_handle] {
+            let mut x = XRecord::new();
+            x.handle = doc.allocate_handle();
+            x.add_string(1, "keyed");
+            let mut d = Dictionary::new();
+            d.handle = doc.allocate_handle();
+            d.owner = owner;
+            x.owner = d.handle;
+            d.add_entry("ACME_KEY", x.handle);
+            doc.objects.insert(x.handle, ObjectType::XRecord(x));
+            doc.objects.insert(d.handle, ObjectType::Dictionary(d));
+        }
+        doc
+    }
+
+    fn dxf_of(doc: &acadrust::CadDocument) -> String {
+        let mut dxf = Vec::new();
+        acadrust::DxfWriter::new(doc).write_to_writer(&mut dxf).unwrap();
+        String::from_utf8(dxf).unwrap()
+    }
+
+    /// Q6858: answering the table records' extension dictionaries before the DXF writer asks
+    /// (which scanned every object per record) leaves the DXF byte for byte as it was, the
+    /// dictionaries the records have included, and the handle allocator as it was.
+    #[test]
+    fn records_answered_ahead_write_the_same_dxf() {
+        let doc = many_blocks(40);
+        let before = dxf_of(&doc);
+        let mut answered = doc.clone();
+        // The 40 blocks, the model and paper space and the other tables' entries.
+        assert!(native::answer_record_dictionaries(&mut answered) > 40);
+        assert_eq!((answered.next_handle(), answered.header.handle_seed), (doc.next_handle(), doc.header.handle_seed));
+        assert_eq!(answered.objects, doc.objects);
+        let after = dxf_of(&answered);
+        assert!(before == after, "the DXF changed");
+        // The keyed block record and layer still name theirs.
+        assert_eq!(after.matches("{ACAD_XDICTIONARY").count(), before.matches("{ACAD_XDICTIONARY").count());
+        assert!(after.matches("{ACAD_XDICTIONARY").count() >= 2);
+        // And through the bridge, a DWG read.
+        let dwg = acadrust::DwgWriter::write_to_vec(&doc).unwrap();
+        let (dxf, _) = dwg_to_dxf_noted(&dwg, Limits::DEFAULT).unwrap();
+        let dxf = String::from_utf8(dxf).unwrap();
+        assert_eq!(dxf.matches("ACME_KEY").count(), 2, "an extension dictionary was lost");
+    }
+
+    /// Q6858: giving an INSERT's attributes their entity mode before the DWG writer searches the
+    /// block records for it leaves the DWG byte for byte as it was.
+    #[test]
+    fn attributes_given_their_mode_write_the_same_dwg() {
+        use acadrust::entities::{AttributeEntity, EntityType, Insert};
+        let mut doc = many_blocks(30);
+        for i in 0..20 {
+            let mut insert = Insert::new(format!("B{i}"), acadrust::types::Vector3::new(f64::from(i), 0.0, 0.0));
+            insert.attributes.push(AttributeEntity::new("ROOM".into(), format!("{i}")));
+            insert.attributes.push(AttributeEntity::new("AREA".into(), "12".into()));
+            if i % 2 == 0 {
+                doc.add_entity(EntityType::Insert(insert)).unwrap();
+            } else {
+                doc.add_paper_space_entity(EntityType::Insert(insert)).unwrap();
+            }
+        }
+        let read = acadrust::DxfReader::from_reader(std::io::Cursor::new(dxf_of(&doc).into_bytes())).and_then(|r| r.read()).unwrap();
+        let mut given = read.clone();
+        // Paper space attributes carry their mode in the DXF (group 67); the others are given one.
+        assert_eq!(native::attribute_entity_modes(&mut given), 20);
+        assert_eq!(native::attribute_entity_modes(&mut given), 0, "given twice");
+        let before = acadrust::DwgWriter::write_to_vec(&read).unwrap();
+        assert!(acadrust::DwgWriter::write_to_vec(&given).unwrap() == before, "the DWG changed");
+    }
+
+    /// Q6858: a drawing whose handles leave no room past them for the answers is left as it is.
+    #[test]
+    fn records_are_not_answered_without_room_past_the_handles() {
+        let mut doc = many_blocks(3);
+        let mut x = acadrust::objects::XRecord::new();
+        x.handle = acadrust::Handle::new(u64::MAX - 8);
+        doc.objects.insert(x.handle, acadrust::objects::ObjectType::XRecord(x));
+        let was = doc.clone();
+        assert_eq!(native::answer_record_dictionaries(&mut doc), 0);
+        assert!(doc == was);
     }
 
     #[test]

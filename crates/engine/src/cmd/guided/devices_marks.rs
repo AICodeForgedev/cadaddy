@@ -29,6 +29,12 @@ pub(super) struct DeviceCensus {
     /// Of the luminaires read from a mark alone, those with no circuit label under it: the mark
     /// beside the fixture's outline or on a leader to it (Q6639).
     pub(super) bare_marks: usize,
+    /// Luminaires typed by the schedule mark printed beside their symbol, the lettering inside
+    /// the drawing (`EB` in an emergency unit) kept as an attribute (Q6886): by that lettering.
+    pub(super) inner_labels: BTreeMap<String, usize>,
+    /// Symbols the import made round such a mark over the same drawing: the same fixture, left
+    /// out as copies (Q6886).
+    pub(super) inner_label_copies: usize,
     /// Mark-shaped texts the electrical plans print again and again that no loaded legend or
     /// schedule lists, by text: a fixture schedule on a sheet not loaded may (Q6639).
     pub(super) unread_marks: BTreeMap<String, usize>,
@@ -581,6 +587,20 @@ pub(super) fn device_census(
         .flatten()
         .chain(job.sheets.as_ref().and_then(|i| i.get("sheets")).and_then(Value::as_array).into_iter().flatten())
         .filter(|sh| sh.get("title").and_then(Value::as_str).is_some_and(lighting_plan_title))
+        .filter_map(|sh| sh.get("number").and_then(Value::as_str).map(|n| n.trim().to_ascii_uppercase()))
+        .collect();
+    // The photometric plans (Q6888): the lighting designer's copy of the luminaires for the light
+    // calculation. A type read on one is no type read on the plans: the lighting plans' own tags
+    // of it still stand.
+    let photometric_plans: BTreeSet<String> = job
+        .index
+        .as_ref()
+        .and_then(|i| i.get("sheets"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .chain(job.sheets.as_ref().and_then(|i| i.get("sheets")).and_then(Value::as_array).into_iter().flatten())
+        .filter(|sh| sh.get("title").and_then(Value::as_str).is_some_and(crate::cmd::sitework::photometric_title))
         .filter_map(|sh| sh.get("number").and_then(Value::as_str).map(|n| n.trim().to_ascii_uppercase()))
         .collect();
     let electrical = |sheet: &str| {
@@ -1388,6 +1408,168 @@ pub(super) fn device_census(
                 }
             }
         }
+        // A symbol's own lettering inside its drawing (`EB` in an emergency unit, `NL`), smaller
+        // than the plan's type marks, with a luminaire schedule's mark printed by the symbol (`E`
+        // beside it): the luminaire is that mark's type and the lettering an attribute; a symbol
+        // the import made round the mark over the same drawing is that fixture again (Q6886).
+        let mut adopted_marks: Vec<cadaddy_geom::Vec2> = Vec::new();
+        if electrical(&sheet) && kind.is_empty() {
+            // Which list a mark is a row of: the submittals', else its schedule or legend table.
+            let submitted = |m: &str| {
+                job.luminaire_types.iter().chain(&job.wall_luminaire_types).any(|l| cadaddy_walk3d::marks::bare_mark(l).eq_ignore_ascii_case(m))
+            };
+            let list_of = |m: &str| {
+                let m = cadaddy_walk3d::marks::bare_mark(m).trim().to_ascii_uppercase();
+                if submitted(&m) {
+                    return Some(String::new());
+                }
+                every_row.get(&m).map(|(sh, r)| format!("{sh} {}", r.table.trim()))
+            };
+            let extent_of = |h: cadaddy_doc::Handle| {
+                d.model.get(h).map(|e| cadaddy_doc::entity_bounds(d, e, 0)).filter(|b| !b.is_empty()).map(|b| [b.min.x, b.min.y, b.max.x, b.max.y])
+            };
+            let placed_here: BTreeMap<String, usize> = c
+                .placed
+                .iter()
+                .enumerate()
+                .filter(|(_, dv)| dv.sheet == sheet && !dv.handle.is_empty())
+                .map(|(i, dv)| (dv.handle.clone(), i))
+                .collect();
+            let unlisted_here: BTreeSet<u64> = unlisted.iter().map(|(h, _)| *h).collect();
+            let mut cands: Vec<InnerLabelSymbol> = Vec::new();
+            let mut printed: Vec<PrintedMark> = Vec::new();
+            let mut others: Vec<(cadaddy_doc::Handle, [f64; 4])> = Vec::new();
+            let mut tags_printed: Vec<(String, cadaddy_geom::Vec2, f64)> = Vec::new();
+            for (tag, at, h, tag_at) in syms {
+                let Some(extent) = extent_of(*h) else { continue };
+                let read = placed_here.get(&h.hex()).and_then(|i| c.placed.get(*i));
+                let luminaire = read.is_some_and(|dv| dv.kind.contains("luminaire") || dv.ifc_class == "IfcLightFixture");
+                let bare = cadaddy_walk3d::marks::bare_mark(tag).trim().to_ascii_uppercase();
+                let sized = tag_at.filter(|(_, th)| th.is_finite() && *th > 0.0);
+                if let Some((p, th)) = sized
+                    && !bare.is_empty()
+                {
+                    tags_printed.push((bare.clone(), p, th));
+                }
+                if let Some((p, lh)) = sized
+                    && !bare.is_empty()
+                    && !legend.covers(*at)
+                    && (luminaire || (unlisted_here.contains(&h.0) && building_at(&sheet, [at.x, at.y])))
+                {
+                    cands.push(InnerLabelSymbol { handle: *h, label: bare.clone(), label_at: p, label_h: lh, extent });
+                }
+                match sized {
+                    Some((p, th)) if luminaire_mark(tag) => printed.push(PrintedMark { value: bare, at: p, height: th, block: Some((*h, extent)) }),
+                    _ => others.push((*h, extent)),
+                }
+            }
+            // The plan's own copies of a symbol's tag (its device-layer text) are that tag.
+            for t in page_texts.iter().filter(|t| luminaire_mark(&t.value) && !legend.covers(t.at)) {
+                let v = cadaddy_walk3d::marks::bare_mark(&t.value).trim().to_ascii_uppercase();
+                if !tags_printed.iter().any(|(m, p, th)| *m == v && p.dist(t.at) <= 0.5 * th.max(t.height)) {
+                    printed.push(PrintedMark { value: v, at: t.at, height: t.height, block: None });
+                }
+            }
+            let mut heights: Vec<f64> = printed.iter().map(|m| m.height).collect();
+            heights.sort_by(f64::total_cmp);
+            let type_h = heights.get(heights.len() / 2).copied().unwrap_or(0.0);
+            let lists = |label: &str, mark: &str| list_of(label).is_some_and(|l| list_of(mark).is_some_and(|m| m == l));
+            let found = inner_label_marks(&cands, &printed, &others, type_h, &lists);
+            let mut gone: BTreeSet<String> = BTreeSet::new();
+            for (ci, mi) in found {
+                let (Some(cand), Some(mark)) = (cands.get(ci), printed.get(mi)) else { continue };
+                let (lum, source) = luminaire_of(&mark.value);
+                let means = every_row
+                    .get(&cand.label)
+                    .map(|(sh, r)| format!(" ({sh} {}: {} {})", r.table.trim(), cand.label, r.description.trim()))
+                    .unwrap_or_default();
+                let basis = format!(
+                    "{} is lettered inside its symbol{means}: an attribute, not its type; its type is the luminaire schedule mark {} printed by the symbol on {sheet} (one symbol, one fixture)",
+                    cand.label, mark.value
+                );
+                let why = format!("its type mark {} is printed by it; {} inside its drawing is an attribute", mark.value, cand.label);
+                let hex = cand.handle.hex();
+                let notes = [("symbol_label".to_string(), cand.label.clone()), ("symbol_label_basis".to_string(), basis)];
+                match placed_here.get(&hex).and_then(|i| c.placed.get_mut(*i)) {
+                    Some(dv) => {
+                        if let Some(n) = c.by_type.get_mut(&dv.tag) {
+                            *n = n.saturating_sub(1);
+                        }
+                        dv.tag = mark.value.clone();
+                        dv.kind = lum.clone();
+                        dv.kind_source = source.clone();
+                        dv.ifc_class = "IfcLightFixture".into();
+                        dv.notes.extend(notes);
+                    }
+                    None => {
+                        unlisted.retain(|(h, _)| *h != cand.handle.0);
+                        if let Some(u) = c.unlisted.get_mut(&cand.label) {
+                            u.count = u.count.saturating_sub(1);
+                            u.handles.retain(|x| *x != hex);
+                        }
+                        let at = syms.iter().find(|(_, _, h, _)| *h == cand.handle).map_or(cand.label_at, |(_, a, _, _)| *a);
+                        let tag_at = Some((cand.label_at, cand.label_h));
+                        c.placed.push(super::readers::ReadDevice {
+                            tag: mark.value.clone(),
+                            at: [at.x, at.y],
+                            sheet: sheet.clone(),
+                            level: job.level_at([at.x, at.y]).map_or_else(String::new, |r| r.level.clone()),
+                            circuit: super::readers::circuit_of(page_texts, &circuits, &cand.label, tag_at, at),
+                            handle: hex.clone(),
+                            kind: lum.clone(),
+                            kind_source: source.clone(),
+                            ifc_class: "IfcLightFixture".into(),
+                            notes: notes.to_vec(),
+                            ..super::readers::ReadDevice::default()
+                        });
+                    }
+                }
+                *c.by_type.entry(mark.value.clone()).or_default() += 1;
+                *c.inner_labels.entry(cand.label.clone()).or_default() += 1;
+                c.fates.push((cand.handle.0, MarkFate::object(&lum, &why).with_source(&source)));
+                adopted_marks.push(mark.at);
+                // The symbol the import made round the mark, over the same drawing: this fixture.
+                if let Some((bh, extent)) = mark.block
+                    && bh != cand.handle
+                    && rect_gap(&extent, &cand.extent) <= INNER_COPY_GAP_H * mark.height
+                {
+                    gone.insert(bh.hex());
+                    // (A mark no legend lists, the submittals' type, was an unlisted symbol.)
+                    if unlisted.iter().any(|(h, _)| *h == bh.0) {
+                        unlisted.retain(|(h, _)| *h != bh.0);
+                        if let Some(u) = c.unlisted.get_mut(&mark.value) {
+                            u.count = u.count.saturating_sub(1);
+                            u.handles.retain(|x| *x != bh.hex());
+                        }
+                        c.inner_label_copies += 1;
+                    }
+                    c.fates.push((
+                        bh.0,
+                        MarkFate::duplicate(
+                            &lum,
+                            &hex,
+                            &format!(
+                                "the type mark {} of the symbol lettered {} beside it, made a symbol of its own: one fixture",
+                                mark.value, cand.label
+                            ),
+                        ),
+                    ));
+                }
+            }
+            if !gone.is_empty() {
+                let before = c.placed.len();
+                c.placed.retain(|dv| {
+                    let copy = dv.sheet == sheet && gone.contains(&dv.handle);
+                    if copy && let Some(n) = c.by_type.get_mut(&dv.tag) {
+                        *n = n.saturating_sub(1);
+                    }
+                    !copy
+                });
+                c.inner_label_copies += before.saturating_sub(c.placed.len());
+            }
+            c.by_type.retain(|_, n| *n > 0);
+            c.unlisted.retain(|_, u| u.count > 0);
+        }
         // Labels set off their symbols on leaders: the sheet's straight pieces (Q6337), read once.
         let leaders_g = std::cell::OnceCell::new();
         let leaders_of = |h: f64| {
@@ -1408,8 +1590,13 @@ pub(super) fn device_census(
             // The labels the read symbols carry as their tags: each is its own device's (one label
             // names one device), never a mark's beside it.
             let read_handles: BTreeSet<String> = c.placed.iter().filter(|dv| dv.sheet == sheet).map(|dv| dv.handle.clone()).collect();
-            let taken_labels: Vec<cadaddy_geom::Vec2> =
-                syms.iter().filter(|(_, _, h, _)| read_handles.contains(&h.hex())).filter_map(|(_, _, _, at)| at.map(|(p, _)| p)).collect();
+            // (So are the type marks printed by symbols lettered inside, Q6886.)
+            let taken_labels: Vec<cadaddy_geom::Vec2> = syms
+                .iter()
+                .filter(|(_, _, h, _)| read_handles.contains(&h.hex()))
+                .filter_map(|(_, _, _, at)| at.map(|(p, _)| p))
+                .chain(adopted_marks.iter().copied())
+                .collect();
             let mut lone: Vec<super::readers::ReadDevice> = Vec::new();
             // Mark-shaped lettering printed on the plan that no loaded legend lists: a fixture
             // schedule on a sheet not loaded may list it (the devices stage reads those then).
@@ -1709,7 +1896,14 @@ pub(super) fn device_census(
     // A scheduled luminaire type the plans tag but no device of which was read anywhere (its
     // symbol drawn as nothing the readers know): one at each of its tags, unsure, rather than a
     // type on no plan (Q6906). A type read elsewhere keeps its count: its loose marks are lettering.
-    let read_types: BTreeSet<String> = c.placed.iter().map(|dv| dv.tag.trim().to_ascii_uppercase()).collect();
+    // A photometric plan's reading of it is no reading on the plans (Q6888): its copies are not
+    // built, so the plans' tags would otherwise build nothing.
+    let read_types: BTreeSet<String> = c
+        .placed
+        .iter()
+        .filter(|dv| !photometric_plans.contains(&dv.sheet.split('/').next().unwrap_or(&dv.sheet).trim().to_ascii_uppercase()))
+        .map(|dv| dv.tag.trim().to_ascii_uppercase())
+        .collect();
     for dv in unlocated.into_iter().filter(|dv| !read_types.contains(&dv.tag)) {
         *c.by_type.entry(dv.tag.clone()).or_default() += 1;
         c.bare_marks += 1;
@@ -2622,6 +2816,111 @@ pub(super) fn beside_label(label: &cadaddy_mepfix::sheet_facts::TextItem, toward
     if along.abs() > 0.5 * w { mid + u * (along.signum() * (0.5 * w + h)) } else { mid + v * (if across < 0.0 { -1.5 * h } else { 1.5 * h }) }
 }
 
+/// A symbol's lettering inside its drawing is lettered at most this share of the plan's type
+/// marks' height (an emergency unit's `EB` under the `E` beside it, Q6886).
+pub(super) const INNER_LABEL_SHARE: f64 = 0.8;
+/// A type mark printed by a symbol: its lettering within this many of its heights of the
+/// symbol's drawing (Q6886).
+pub(super) const INNER_MARK_REACH_H: f64 = 1.5;
+/// A symbol the import made round a type mark is over the same drawing as the symbol the mark
+/// types when their extents come this close (in the mark's heights) or overlap (Q6886).
+pub(super) const INNER_COPY_GAP_H: f64 = 0.25;
+
+/// A symbol whose tag may be lettering inside its drawing (Q6886): the tag, where it is printed
+/// and how tall, and the drawing's extent.
+pub(super) struct InnerLabelSymbol {
+    pub(super) handle: cadaddy_doc::Handle,
+    pub(super) label: String,
+    pub(super) label_at: cadaddy_geom::Vec2,
+    pub(super) label_h: f64,
+    pub(super) extent: [f64; 4],
+}
+
+/// A luminaire schedule mark printed on a plan (Q6886): plain lettering, or a symbol's tag (the
+/// symbol and its extent).
+pub(super) struct PrintedMark {
+    pub(super) value: String,
+    pub(super) at: cadaddy_geom::Vec2,
+    pub(super) height: f64,
+    pub(super) block: Option<(cadaddy_doc::Handle, [f64; 4])>,
+}
+
+/// How far apart two extents (`[x0, y0, x1, y1]`) are: 0 where they touch or overlap.
+pub(super) fn rect_gap(a: &[f64; 4], b: &[f64; 4]) -> f64 {
+    let dx = (a[0].min(a[2]) - b[0].max(b[2])).max(b[0].min(b[2]) - a[0].max(a[2])).max(0.0);
+    let dy = (a[1].min(a[3]) - b[1].max(b[3])).max(b[1].min(b[3]) - a[1].max(a[3])).max(0.0);
+    dx.hypot(dy)
+}
+
+/// A mark's lettering as an extent: from where it is printed, its characters wide, one height tall.
+fn mark_box(m: &PrintedMark) -> [f64; 4] {
+    let w = m.value.chars().count().clamp(1, 64) as f64 * LABEL_CHAR_W_H * m.height;
+    [m.at.x, m.at.y, m.at.x + w, m.at.y + m.height]
+}
+
+/// The luminaire schedule mark that types each symbol whose tag is lettering inside its drawing
+/// (Q6886), as (symbol, mark) indices. A symbol's tag is such lettering when it is printed inside
+/// the drawing, at most [`INNER_LABEL_SHARE`] of the plan's type marks' height (`type_h`) and of
+/// the mark's. The mark is another one, printed within [`INNER_MARK_REACH_H`] of its heights of
+/// the drawing, of another list than the lettering (`same_list`: one schedule's two rows are two
+/// types, not a type and its attribute), and no nearer to a symbol of no type mark (`others`: an
+/// untagged symbol, one tagged with a circuit). A mark that is a symbol's own tag types this one
+/// only when that symbol is over the same drawing (the import made a symbol of the mark); else
+/// it is that fixture's. Each mark types one symbol, the nearest.
+pub(super) fn inner_label_marks(
+    cands: &[InnerLabelSymbol],
+    marks: &[PrintedMark],
+    others: &[(cadaddy_doc::Handle, [f64; 4])],
+    type_h: f64,
+    same_list: &dyn Fn(&str, &str) -> bool,
+) -> Vec<(usize, usize)> {
+    if !(type_h.is_finite() && type_h > 0.0) {
+        return Vec::new();
+    }
+    let inside = |p: cadaddy_geom::Vec2, e: &[f64; 4], pad: f64| {
+        p.x >= e[0].min(e[2]) - pad && p.x <= e[0].max(e[2]) + pad && p.y >= e[1].min(e[3]) - pad && p.y <= e[1].max(e[3]) + pad
+    };
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for (ci, c) in cands.iter().enumerate().take(MAX_SHEET_TEXTS) {
+        if !(c.label_h.is_finite() && c.label_h > 0.0) || c.label_h > INNER_LABEL_SHARE * type_h || !inside(c.label_at, &c.extent, 0.5 * c.label_h) {
+            continue;
+        }
+        for (mi, m) in marks.iter().enumerate().take(MAX_SHEET_TEXTS) {
+            if m.value.eq_ignore_ascii_case(&c.label)
+                || !(m.height.is_finite() && m.height > 0.0)
+                || c.label_h > INNER_LABEL_SHARE * m.height
+                || m.block.is_some_and(|(h, _)| h == c.handle)
+                || same_list(&c.label, &m.value)
+            {
+                continue;
+            }
+            let lettering = mark_box(m);
+            let gap = rect_gap(&lettering, &c.extent);
+            if gap > INNER_MARK_REACH_H * m.height {
+                continue;
+            }
+            if m.block.is_some_and(|(_, e)| rect_gap(&e, &c.extent) > INNER_COPY_GAP_H * m.height) {
+                continue;
+            }
+            if others.iter().any(|(h, e)| *h != c.handle && m.block.is_none_or(|(bh, _)| bh != *h) && rect_gap(&lettering, e) < gap) {
+                continue;
+            }
+            pairs.push((gap, ci, mi));
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let (mut used_c, mut used_m) = (BTreeSet::new(), BTreeSet::new());
+    let mut out = Vec::new();
+    for (_, ci, mi) in pairs {
+        if !used_c.contains(&ci) && !used_m.contains(&mi) {
+            used_c.insert(ci);
+            used_m.insert(mi);
+            out.push((ci, mi));
+        }
+    }
+    out
+}
+
 /// A receptacle's designations among the texts printed by it, in a fixed order: `GFCI` (or
 /// `GFI`), `WP` weatherproof, `WR` weather-resistant, `TR` tamper-resistant, `USB`.
 pub(super) fn receptacle_designations(texts: &[&str]) -> Vec<&'static str> {
@@ -2796,6 +3095,14 @@ pub(super) fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value>
     results["circuit_tagged_retyped"] = json!(census.retyped);
     results["luminaires_by_mark_alone"] = json!(census.lone_marks);
     results["luminaires_by_bare_mark"] = json!(census.bare_marks);
+    if !census.inner_labels.is_empty() {
+        results["luminaires_by_mark_beside_inner_lettering"] =
+            json!({"by_lettering": census.inner_labels, "mark_symbols_left_out_as_copies": census.inner_label_copies});
+        progress_line(&format!(
+            "  luminaires typed by the schedule mark printed by their symbol, the lettering inside it an attribute: {:?}; symbols made of those marks over the same drawing left out as copies: {}",
+            census.inner_labels, census.inner_label_copies
+        ));
+    }
     let not_devices: usize = census.not_device.values().sum();
     results["non_device_tags"] = json!(not_devices);
     results["device_types"] = json!({

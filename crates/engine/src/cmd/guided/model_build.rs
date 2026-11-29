@@ -987,6 +987,10 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                     }
                     None => false,
                 });
+                // The units the roof plans read, before their sheets are placed: a tag the floors
+                // print once that the roof reads is the roof's unit though its sheet won't line up
+                // (Q6897).
+                let roof_read = crate::cmd::roofunits::roof_marks(&sp.mep.equipment);
                 sp.mep.equipment.retain_mut(|e| match sim(e.min, &e.level) {
                     Some(m) => {
                         let (a, b) = (m.apply(e.min), m.apply(e.max));
@@ -1209,8 +1213,15 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                 // height of its own sits over the highest ceiling it passes under, and each
                 // diffuser is in its area's ceiling.
                 sp.circulation = circulation.clone();
-                let rcp_sheets: Vec<[f64; 4]> = job.sheet_regions.iter().filter(|r| r.kind == "rcp").map(|r| r.rect).collect();
-                let (mut areas, read) = rcp_ceiling_areas(s.doc()?, &sp, &rcp_sheets);
+                let rcp_sheets: Vec<&SheetRegion> = job.sheet_regions.iter().filter(|r| r.kind == "rcp").collect();
+                let traced: Vec<(String, Vec<[f64; 2]>, String)> = job_rooms(job)
+                    .into_iter()
+                    .filter_map(|(name, l, outline, n)| {
+                        let level = sp.level(&l)?.name.clone();
+                        Some((level, outline.iter().map(|v| [v.x, v.y]).collect(), if n.trim().is_empty() { name } else { n }))
+                    })
+                    .collect();
+                let (mut areas, read) = rcp_ceiling_areas(s.doc()?, &sp, &rcp_sheets, &traced);
                 for line in &read {
                     progress_line(&format!("  RCP {line}"));
                 }
@@ -1245,6 +1256,53 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                     other_level
                 ));
                 job.audit("ceiling_heights", "pipeline", None, Some(StageName::BimBuild), Some(settled.to_json()));
+                // Each rejected room asked (Q6898), at its place on the plan.
+                let placed: Vec<(String, Option<String>, [f64; 2], String)> = job_rooms(job)
+                    .into_iter()
+                    .map(|(name, l, outline, n)| {
+                        let k = outline.len().max(1) as f64;
+                        let at = [outline.iter().map(|p| p.x).sum::<f64>() / k, outline.iter().map(|p| p.y).sum::<f64>() / k];
+                        (name, sp.level(&l).map(|x| x.name.clone()), at, n)
+                    })
+                    .collect();
+                let at_of = |level: &str, room: &str| -> Option<[f64; 2]> {
+                    placed
+                        .iter()
+                        .find(|(name, l, _, n)| {
+                            (n.trim().eq_ignore_ascii_case(room) || (n.trim().is_empty() && name.trim().eq_ignore_ascii_case(room)))
+                                && l.as_deref().is_none_or(|x| x.eq_ignore_ascii_case(level))
+                        })
+                        .map(|(_, _, at, _)| *at)
+                };
+                let asked = super::ceilheight::raise_rfis(&mut sp, &settled, &rule, &at_of);
+                if asked > 0 {
+                    progress_line(&format!("  room ceiling heights not derived (over a one-storey building's most): {asked} rooms asked"));
+                }
+                if !settled.rejected.is_empty() {
+                    let first = settled.rejected.iter().take(12).map(|(_, r, _, _)| r.clone()).collect::<Vec<_>>().join(", ");
+                    let (most, kept) =
+                        settled.rejected.iter().fold((0.0f64, f64::NAN), |(m, k), (_, _, ft, left)| (m.max(*ft), if k.is_nan() { *left } else { k }));
+                    job.add_finding(
+                        StageName::BimBuild,
+                        &format!(
+                            "Ceiling heights not derived for {} rooms: the storey runs up to {} over them, more than a one-storey building's ceiling",
+                            settled.rejected.len(),
+                            ft_in_label(most)
+                        ),
+                        &format!(
+                            "No reflected ceiling plan, unit RCP, legend or section gives these rooms a ceiling height ({first}{}), and the underside of what is over them ({} at most) is the roof, parapet or canopy of a one-storey building, not a ceiling: over {} no ceiling is derived where no RCP prints it. They are left at the level's ceiling ({}), marked inferred: {}. The architect should give the heights (optional; alternative: the RCP's heights, or the structure left exposed if the rooms have no ceiling)",
+                            if settled.rejected.len() > 12 { ", …" } else { "" },
+                            ft_in_label(most),
+                            ft_in_label(rule.one_storey_most_ft),
+                            if kept.is_finite() { ft_in_label(kept) } else { "none".to_string() },
+                            rule.basis
+                        ),
+                        2,
+                        vec!["Give the rooms' ceiling heights (rcp.read or bspec.set rooms ceiling_ft)".into(), "Confirm the level's ceiling height".into()],
+                        None,
+                        false,
+                    );
+                }
                 if !settled.derived.is_empty() {
                     let mut by: BTreeMap<String, (usize, f64)> = BTreeMap::new();
                     for (level, _, ft, _) in &settled.derived {
@@ -1465,6 +1523,27 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                         merged.len(),
                         merged.iter().take(10).cloned().collect::<Vec<_>>().join(", ")
                     ));
+                }
+                // A rooftop unit a floor plan tags (at its duct drop, by its sensor) is on the roof,
+                // never on the floor below: the roof's unit kept, else moved over the tag, its drops
+                // built from the floor's drawn ducts (Q6897).
+                let roof_units = crate::cmd::roofunits::to_roof(&mut sp, &found.rows, &roof_read);
+                if !roof_units.is_empty() {
+                    progress_line(&format!("  rooftop units the floor plans tag: {}", roof_units.to_json()));
+                    if !roof_units.moved.is_empty() {
+                        job.add_finding(
+                            StageName::BimBuild,
+                            &format!("{} rooftop unit(s) only a floor plan tags, set on the roof over the tag", roof_units.moved.len()),
+                            &format!(
+                                "a rooftop unit stands on the roof over the drops its floor plan tags (M-ROOF-UNIT); no roof plan places these, so each is on the roof over its floor tag (inferred): {}",
+                                roof_units.moved.iter().take(20).cloned().collect::<Vec<_>>().join("; ")
+                            ),
+                            1,
+                            vec!["Check each unit's place on the roof plan".into()],
+                            None,
+                            false,
+                        );
+                    }
                 }
                 // The equipment built some other way (a typical room's stamped fan) that a
                 // schedule row lists or whose kind's row serves its room: that row's type and
@@ -2043,10 +2122,46 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                         sim_sheet(dv.at, &dv.level).map_or_else(|| Placed::Nowhere(unplaced_said(dv)), Placed::By)
                     }
                 }));
+                // A photometric plan's luminaires (its sheet's title, or the view of its sheet they
+                // lie in, names one): the lighting designer's copy for the light calculation (Q6888).
+                let photometric_sheets: BTreeSet<String> = job
+                    .sheets
+                    .as_ref()
+                    .and_then(|v| v.get("sheets"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| c.get("title").and_then(Value::as_str).is_some_and(crate::cmd::sitework::photometric_title))
+                    .filter_map(|c| c.get("number").and_then(Value::as_str).map(sheet_key))
+                    .collect();
+                let photometric_view = |dv: &super::readers::ReadDevice| {
+                    let mut titled = titled.borrow_mut();
+                    let views = titled.entry(sheet_key(&dv.sheet)).or_insert_with(|| {
+                        sheet_boxes
+                            .iter()
+                            .find(|b| sheet_key(&b.number) == sheet_key(&dv.sheet))
+                            .map_or_else(TitledViews::default, |b| own_views_titled(&sheet_views, doc_now, &b.rect))
+                    });
+                    let inside = |r: &[f64; 4]| {
+                        dv.at[0] >= r[0].min(r[2]) && dv.at[0] <= r[0].max(r[2]) && dv.at[1] >= r[1].min(r[3]) && dv.at[1] <= r[1].max(r[3])
+                    };
+                    let area = |r: &[f64; 4]| ((r[2] - r[0]) * (r[3] - r[1])).abs();
+                    views
+                        .0
+                        .iter()
+                        .filter(|(r, _)| inside(r))
+                        .min_by(|a, b| area(&a.0).total_cmp(&area(&b.0)))
+                        .is_some_and(|(_, t)| crate::cmd::sitework::photometric_title(t))
+                };
+                let from_photometric = |dv: &super::readers::ReadDevice| {
+                    super::devices_marks::read_luminaire(dv) && (photometric_sheets.contains(&sheet_key(&dv.sheet)) || photometric_view(dv))
+                };
+                let mut photometric_flags: Vec<bool> = Vec::new();
                 let out: Vec<_> = all_devices
                     .iter()
                     .filter_map(|dv| {
                         let m = placeable(dv)?;
+                        photometric_flags.push(from_photometric(dv));
                         let mut dv = dv.clone();
                         dv.at = m.apply(dv.at);
                         Some(dv)
@@ -2055,6 +2170,9 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                 progress_line(&format!("  devices onto the plans: {} placed, {} not placeable", out.len(), all_devices.len() - out.len()));
                 // Nothing more than 5' outside its storey's shell (as for the MEP).
                 let upf_dev = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+                // A photometric plan adds only the luminaires no lighting plan covers (Q6888): its
+                // copy of a lighting plan's fixture is not built again.
+                let out = drop_photometric_copies(job, out, &photometric_flags, shells.as_deref().unwrap_or(&[]), upf_dev, &mut left_out);
                 let placed_n = out.len();
                 let plan_regions = level_plan_regions(&sp);
                 let out: Vec<_> = out
@@ -5225,6 +5343,73 @@ pub(super) struct SprinklerFa {
 }
 
 /// What a read device is: its sheet's or legend's kind, else its mark's.
+/// The placed devices less the photometric plans' copies of the lighting plans' luminaires
+/// (Q6888, [`crate::cmd::sitework::photometric_copies`]): `photometric` says, device by device,
+/// which were read off a photometric plan; each copy's fate says why it is not built, and the log
+/// counts them by sheet and mark.
+pub(super) fn drop_photometric_copies(
+    job: &mut GuidedJob,
+    out: Vec<super::readers::ReadDevice>,
+    photometric: &[bool],
+    shells: &[(String, Vec<[cadaddy_geom::Vec2; 2]>)],
+    upf: f64,
+    left_out: &mut Vec<Value>,
+) -> Vec<super::readers::ReadDevice> {
+    if !photometric.iter().any(|p| *p) {
+        return out;
+    }
+    let keys: Vec<String> = out.iter().map(|dv| plan_level_key(&dv.level)).collect();
+    let lights: Vec<crate::cmd::sitework::PlacedLight<'_>> = out
+        .iter()
+        .zip(&keys)
+        .enumerate()
+        .filter(|(i, (dv, _))| super::devices_marks::read_luminaire(dv) || photometric.get(*i).copied().unwrap_or(false))
+        .map(|(i, (dv, k))| crate::cmd::sitework::PlacedLight {
+            mark: dv.tag.as_str(),
+            level: k.as_str(),
+            at: dv.at,
+            photometric: photometric.get(i).copied().unwrap_or(false),
+        })
+        .collect();
+    // Which of `out` each light is.
+    let index: Vec<usize> = (0..out.len())
+        .filter(|i| out.get(*i).is_some_and(super::devices_marks::read_luminaire) || photometric.get(*i).copied().unwrap_or(false))
+        .collect();
+    let inside = |key: &str, p: [f64; 2]| {
+        shells
+            .iter()
+            .filter(|(l, _)| plan_level_key(l) == key)
+            .any(|(_, rects)| rects.iter().any(|[a, b]| p[0] >= a.x.min(b.x) && p[0] <= a.x.max(b.x) && p[1] >= a.y.min(b.y) && p[1] <= a.y.max(b.y)))
+    };
+    let copies: BTreeMap<usize, String> =
+        crate::cmd::sitework::photometric_copies(&lights, &inside, upf).into_iter().filter_map(|(i, why)| index.get(i).map(|j| (*j, why))).collect();
+    if copies.is_empty() {
+        return out;
+    }
+    let mut by: BTreeMap<String, usize> = BTreeMap::new();
+    let mut kept = Vec::with_capacity(out.len());
+    for (i, dv) in out.into_iter().enumerate() {
+        match copies.get(&i) {
+            Some(why) => {
+                *by.entry(format!("{} {}", dv.sheet, dv.tag)).or_default() += 1;
+                fate(job, &dv.handle, MarkFate::not_object(why));
+            }
+            None => kept.push(dv),
+        }
+    }
+    let n: usize = by.values().sum();
+    progress_line(&format!(
+        "  photometric plans' copies of the lighting plans' luminaires, not built again: {n} {by:?} ({})",
+        crate::cmd::sitework::rules().photometric_copy_source
+    ));
+    left_out.push(json!({
+        "what": "photometric plan luminaires",
+        "count": n,
+        "why": "a photometric plan's copy of a luminaire its level's lighting plan draws: the same fixture, built once from the lighting plan",
+    }));
+    kept
+}
+
 pub(crate) fn device_kind_of(dv: &super::readers::ReadDevice) -> &str {
     if dv.kind.is_empty() { super::readers::device_kind(&dv.tag) } else { &dv.kind }
 }

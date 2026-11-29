@@ -268,3 +268,40 @@ fn each_tagged_row_is_built_once_as_high_as_its_row() {
     assert_eq!(tops(&near(118.0, 237.0)), Some(84), "108 is 7'-0\" high");
     assert!(near(112.0, 120.0).is_empty(), "no door at room 103's label");
 }
+
+/// Q6903: a door tag's rounded box drawn in pieces (its rounded ends as one open outline, the
+/// line closing them apart) is a tag; three sides of a box left open are not, nor is a loop
+/// smaller than the text over it (a glyph's strokes). Before, the pieced box was no outline: the
+/// tag was lost and the door's number came from a dimension's figure beside it.
+#[test]
+fn a_tag_box_drawn_in_pieces_is_a_tag() {
+    let mut s = Session::new();
+    layer(&mut s, "A-ANNO");
+    // `300`: a 22 x 7 box with rounded ends, open along its bottom, the bottom a line of its own.
+    let (x0, y0) = (100.0, 100.0);
+    let mut vs = vec![[x0 + 3.5, y0]];
+    for i in 1..=6 {
+        let a = std::f64::consts::PI * (1.5 - f64::from(i) / 6.0);
+        vs.push([x0 + 3.5 + 3.5 * a.cos(), y0 + 3.5 + 3.5 * a.sin()]);
+    }
+    for i in 0..=6 {
+        let a = std::f64::consts::PI * (0.5 - f64::from(i) / 6.0);
+        vs.push([x0 + 18.5 + 3.5 * a.cos(), y0 + 3.5 + 3.5 * a.sin()]);
+    }
+    s.execute("pline", &json!({"vertices": vs, "closed": false})).unwrap();
+    s.execute("line", &json!({"points": [[x0 + 18.5, y0], [x0 + 3.5, y0]]})).unwrap();
+    text(&mut s, [x0 + 4.5, y0 + 1.2], "300", 4.5);
+    // `301`: three sides of a box, open on its right.
+    let (x1, y1) = (200.0, 100.0);
+    s.execute("pline", &json!({"vertices": [[x1 + 22.0, y1], [x1, y1], [x1, y1 + 7.0], [x1 + 22.0, y1 + 7.0]], "closed": false})).unwrap();
+    text(&mut s, [x1 + 4.5, y1 + 1.2], "301", 4.5);
+    // `302` over a loop of two strokes smaller than it (an `0`'s strokes).
+    let (x2, y2) = (300.0, 100.0);
+    s.execute("pline", &json!({"vertices": [[x2 + 3.0, y2], [x2 + 5.0, y2], [x2 + 5.0, y2 + 4.0]], "closed": false})).unwrap();
+    s.execute("pline", &json!({"vertices": [[x2 + 5.0, y2 + 4.0], [x2 + 3.0, y2 + 4.0], [x2 + 3.0, y2]], "closed": false})).unwrap();
+    text(&mut s, [x2, y2], "302", 4.5);
+    let r = s.execute("schedules.read", &json!({})).unwrap();
+    let mut tags: Vec<String> = r["tags"].as_array().unwrap().iter().map(|t| t["mark"].as_str().unwrap().to_string()).collect();
+    tags.sort();
+    assert_eq!(tags, ["300"], "{r}");
+}

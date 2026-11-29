@@ -71,6 +71,15 @@
     "height_source": "trade practice: an exterior wall-mounted luminaire (a wall pack, a sconce) 8 to 12 ft above grade, 10 ft where no document gives it (a luminaire table's mounting height, the elevations govern); a table's ON BUILDING or a wall bracket (WB) option is on the wall",
     "source": "a luminaire the site plan draws whose schedule row mounts it on the building, of a type no building plan places, is built on the building: on its wall (or under its canopy) at the point of its outline nearest where the site plan draws it (the building's elevations and plans govern)"
   },
+  "building_lights_fit": {
+    "min_lights": 3,
+    "on_wall_ft": 3.0,
+    "min_share": 0.6,
+    "sample_ft": 1.0,
+    "step_ft": [4.0, 1.0, 0.25],
+    "spacing_ft": 2.0,
+    "source": "trade practice: the luminaires a site plan draws on the building (wall packs, sconces, canopy lights: their schedule rows mount them on the building) mark the building's walls on it. A site plan at its printed scale whose drawn building outline does not lie on the model's walls is laid by them instead: turned square to the model, the place where most of them land within on_wall_ft of the model's walls (min_share at least, else it is said unsure). Each is then put on the exterior wall face nearest where it is drawn; two are never put within spacing_ft of each other unless the plan draws them that close"
+  },
   "building_only_words": ["EXIT"],
   "building_only_source": "life safety: an exit sign is mounted on the building at its exits (NFPA 101 7.10), never on a site pole",
   "tag_heads_source": "drafting convention: a count printed before a pole light's mark, (2)S1, is the heads on that pole",
@@ -80,6 +89,8 @@
   "tag_size_min": 0.7,
   "tag_size_source": "drafting convention: a plan prints a type's tags in one text size; a letter of that type under seven tenths of its tags' usual size (with three or more to tell it) is another note's or a stray letter, no tag",
   "photometric_view_words": ["PHOTOMETRIC", "PHOTOMETRICS", "ILLUMINATION", "LIGHTING CALC", "FOOTCANDLE"],
+  "photometric_same_fixture_ft": 6.0,
+  "photometric_copy_source": "drafting convention: a photometric plan is the lighting designer's copy of the luminaires for the light calculation (point-by-point values), drawn over the same building as the lighting plans; it adds only luminaires no lighting plan covers (site poles, a site wall pack). A photometric luminaire within 6 ft of a lighting plan's of its mark (registration between the two sheets is good to a few feet; fixtures of one type are rarely closer), or inside the walls of a level a lighting plan covers, is that plan's fixture",
   "views_source": "drafting convention: a sheet printing a site plan beside its photometric plan draws the same poles twice at one scale; each view is read by itself, the photometric plan laid on the site plan by the shift most of their poles agree on, a photometric pole within same_pole_ft of the site plan's pole of its type taken as that pole (its printed height and its tagged heads shared) and one of a type the site plan draws that it does not draw built where the photometric plan puts it; types only the photometric plan tags are the building's plans'",
   "pole_clear_ft": 10.0,
   "pole_clear_source": "trade practice: a luminaire whose schedule row names no mounting, drawn standing clear of the building in the lot, is an area light on a pole; one drawn within this distance of the building is on its wall (alternative: a pole beside the wall; the schedule or a pole detail governs)",

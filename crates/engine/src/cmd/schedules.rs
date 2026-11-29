@@ -17,6 +17,7 @@ use cadaddy_doc::{Drawing, Entity, EntityKind, Handle};
 use cadaddy_geom::Vec2;
 use cadaddy_walk3d::{FamilyKind, OpeningTag, ScheduleRow};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::bspec::{current, plan_objects};
@@ -684,6 +685,90 @@ fn closes_on_itself(vs: &[cadaddy_geom::PolyVertex], k: f64) -> bool {
     }
 }
 
+/// The small open pieces (lines and open polylines) read for outlines drawn in pieces, at most.
+const MAX_OUTLINE_PIECES: usize = 200_000;
+/// How near two pieces' ends meet to join, inches.
+const PIECE_JOIN_IN: f64 = 0.05;
+
+/// Small outlines drawn in pieces (Q6903): open polylines and lines, each within `size` across,
+/// whose ends meet end to end round a closed loop (a tag's rounded box drawn as its arc ends and
+/// the line closing them). Each as its bounds. A chain left open, or one where three pieces meet
+/// at a point (a mark, a cross), is no outline.
+fn pieced_outlines(ents: &[&Arc<Entity>], size: f64, join: f64) -> Vec<cadaddy_geom::Bounds2> {
+    let small = |b: &cadaddy_geom::Bounds2| !b.is_empty() && b.width().max(b.height()) <= size;
+    let mut pieces: Vec<(Vec2, Vec2, cadaddy_geom::Bounds2)> = Vec::new();
+    for e in ents {
+        if pieces.len() >= MAX_OUTLINE_PIECES {
+            break;
+        }
+        let (a, b, bounds) = match &e.kind {
+            EntityKind::Line(l) => (l.a.xy(), l.b.xy(), cadaddy_geom::Bounds2::from_points([l.a.xy(), l.b.xy()])),
+            EntityKind::LwPolyline(p) if !p.closed && p.vertices.len() >= 2 && p.vertices.len() <= MAX_TAG_VERTICES => {
+                let (Some(a), Some(b)) = (p.vertices.first(), p.vertices.last()) else { continue };
+                (a.p, b.p, cadaddy_geom::Bounds2::from_points(p.vertices.iter().map(|v| v.p)))
+            }
+            _ => continue,
+        };
+        if small(&bounds) && a.dist(b) > join && a.is_finite() && b.is_finite() {
+            pieces.push((a, b, bounds));
+        }
+    }
+    // The pieces' ends as points joined within `join`: a grid of `join` cells.
+    let cell = |p: Vec2| ((p.x / join).floor() as i64, (p.y / join).floor() as i64);
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let mut points: Vec<Vec2> = Vec::new();
+    let mut point_of = |p: Vec2, points: &mut Vec<Vec2>| -> usize {
+        let (cx, cy) = cell(p);
+        let found = (cx - 1..=cx + 1)
+            .flat_map(|x| (cy - 1..=cy + 1).map(move |y| (x, y)))
+            .flat_map(|c| grid.get(&c).into_iter().flatten().copied())
+            .find(|&i| points.get(i).is_some_and(|q| q.dist(p) <= join));
+        found.unwrap_or_else(|| {
+            points.push(p);
+            grid.entry((cx, cy)).or_default().push(points.len() - 1);
+            points.len() - 1
+        })
+    };
+    let ends: Vec<(usize, usize)> = pieces.iter().map(|(a, b, _)| (point_of(*a, &mut points), point_of(*b, &mut points))).collect();
+    // The loops: pieces joined at their ends, each point the end of exactly two of them.
+    let mut degree = vec![0usize; points.len()];
+    let mut parent: Vec<usize> = (0..points.len()).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while let Some(&p) = parent.get(i) {
+            if p == i {
+                break;
+            }
+            let up = parent.get(p).copied().unwrap_or(p);
+            if let Some(x) = parent.get_mut(i) {
+                *x = up;
+            }
+            i = p;
+        }
+        i
+    }
+    for &(a, b) in &ends {
+        for x in [a, b] {
+            if let Some(n) = degree.get_mut(x) {
+                *n += 1;
+            }
+        }
+        let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+        if let Some(x) = parent.get_mut(ra) {
+            *x = rb;
+        }
+    }
+    let mut loops: HashMap<usize, (cadaddy_geom::Bounds2, usize, bool)> = HashMap::new();
+    for (&(a, b), (_, _, bounds)) in ends.iter().zip(&pieces) {
+        let r = root(&mut parent, a);
+        let ok = degree.get(a) == Some(&2) && degree.get(b) == Some(&2);
+        let entry = loops.entry(r).or_insert((cadaddy_geom::Bounds2::EMPTY, 0, true));
+        entry.0 = entry.0.union(bounds);
+        entry.1 += 1;
+        entry.2 &= ok;
+    }
+    loops.into_values().filter(|(b, n, ok)| *ok && *n >= 2 && small(b)).map(|(b, ..)| b).collect()
+}
+
 /// Tags: short marks inside a small circle or closed outline (a tag symbol, a masking wipeout),
 /// or attributes of a block named like a tag.
 pub(crate) fn tags(d: &Drawing, ents: &[&Arc<Entity>], skip: &[Handle]) -> Vec<(String, Vec2, Handle)> {
@@ -710,6 +795,13 @@ pub(crate) fn tags(d: &Drawing, ents: &[&Arc<Entity>], skip: &[Handle]) -> Vec<(
         !t.is_empty() && t.len() <= 6 && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
     };
     let all = texts(ents);
+    // Outlines drawn in pieces (Q6903): a tag's text inside one, not over its line (a glyph's
+    // strokes close loops too, smaller than the text they spell).
+    let pieced = pieced_outlines(ents, 24.0 * k, PIECE_JOIN_IN * k);
+    let in_pieced = |at: Vec2, t: &str, ht: f64| {
+        let (w, m) = (text_width(t, ht), 0.25 * ht);
+        pieced.iter().any(|b| at.x >= b.min.x - m && at.x + w <= b.max.x + m && at.y >= b.min.y - m && at.y + ht <= b.max.y + m)
+    };
     // A room's label: its name printed over or under its number, or after it on its line, the
     // number often boxed like a tag (Q6874). The names: texts of words, no mark.
     let names: Vec<(Vec2, f64, f64)> = all
@@ -732,7 +824,7 @@ pub(crate) fn tags(d: &Drawing, ents: &[&Arc<Entity>], skip: &[Handle]) -> Vec<(
         if skip.contains(&h) || !short(&t) {
             continue;
         }
-        if shapes.iter().any(|(c, r)| c.dist(at) <= r + ht) && !under_a_name(at, t.trim(), ht) {
+        if (shapes.iter().any(|(c, r)| c.dist(at) <= r + ht) || in_pieced(at, t.trim(), ht)) && !under_a_name(at, t.trim(), ht) {
             out.push((t.trim().to_string(), at, h));
         }
     }

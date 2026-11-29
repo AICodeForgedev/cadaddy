@@ -54,6 +54,48 @@ pub struct StairRule {
     pub z_top_ft: f64,
     #[serde(default)]
     pub ramp: bool,
+    /// A turning landing's depth (drawing units), as drawn (its CLEAR dimension or its outline);
+    /// none = as deep as the stair is wide (IBC 1011.6). A landing between runs in line is as
+    /// long as the gap between them either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_depth: Option<f64>,
+    /// An open stringer stair's pieces; none = a solid stair (each step a block to the floor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<OpenBuild>,
+}
+
+/// An open stringer stair's pieces, inches: treads and risers as boards on stringers, the
+/// underside open (or boarded).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenBuild {
+    /// The tread board's thickness (a landing's deck is one too).
+    pub tread_in: f64,
+    /// The riser board's thickness; 0 = open risers.
+    pub riser_in: f64,
+    /// Stringers under each flight (the outer two at its sides, the rest evenly between); 0 =
+    /// none of its own (the floor's framing lays them).
+    pub stringers: u32,
+    /// A stringer's depth square to its slope, and its thickness.
+    pub stringer_depth_in: f64,
+    pub stringer_in: f64,
+    /// The board under the stringers; 0 = open under the flights.
+    pub soffit_in: f64,
+}
+
+/// Most stringers one flight has (hostile input).
+pub const MAX_STRINGERS: u32 = 24;
+
+/// A sloped member, feet: on `a`–`b`, `width` wide, its top at `za` at `a` and `zb` at `b`, `dv`
+/// deep plumb, its underside cut level where it would go below `floor` (a stringer's seat).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Member {
+    pub a: Vec2,
+    pub b: Vec2,
+    pub width: f64,
+    pub za: f64,
+    pub zb: f64,
+    pub dv: f64,
+    pub floor: f64,
 }
 
 /// A walkable surface, feet: the rectangle `half_width` either side of `a`–`b`, at height `za`
@@ -122,6 +164,9 @@ pub struct StairGeometry {
     pub rails: Vec<([f64; 3], [f64; 3])>,
     /// Guards on the landings' open sides.
     pub guards: Vec<Guard>,
+    /// An open stringer stair's stringers and the boards under them.
+    pub stringers: Vec<Member>,
+    pub soffits: Vec<Member>,
     pub slopes: Vec<Slope>,
     /// Risers and their height (feet); 0 for a ramp.
     pub risers: u32,
@@ -169,11 +214,14 @@ impl StairRule {
             let u = (b - a) * (1.0 / len);
             let side = Vec2 { x: -u.y, y: u.x };
             let z_end = if self.ramp { z + rise * len / total_len.max(1e-9) } else { z + h * f64::from(r.treads.min(MAX_STEPS) + 1) };
+            let treads = r.treads.min(MAX_STEPS);
+            let t = len / f64::from(treads.max(1));
             if self.ramp {
                 g.wedges.push(Wedge { a, b, width: w, z0: zb, za: z, zb: z_end });
+            } else if let Some(o) = self.open.filter(|_| h > 1e-6) {
+                open_flight(&mut g, &o, (a, b, u, side), (w, t, h), (z, z_end), treads);
             } else {
-                let t = len / f64::from(r.treads.max(1));
-                for k in 0..r.treads.min(MAX_STEPS) {
+                for k in 0..treads {
                     let (s0, s1) = (f64::from(k) * t, f64::from(k + 1) * t);
                     g.blocks.push(Block { a: a + u * s0, b: a + u * s1, width: w, z0: zb, z1: z + h * f64::from(k + 1) });
                 }
@@ -186,8 +234,8 @@ impl StairRule {
                 let (p, q) = (a + off, b + off);
                 g.rails.push(([p.x, p.y, first + HANDRAIL_FT], [q.x, q.y, z_end + HANDRAIL_FT]));
             }
-            // A landing to the next run: across both ends, as deep as the stair is wide (or up to
-            // the next run when it carries straight on).
+            // A landing to the next run: across both ends, as deep as drawn (else as the stair is
+            // wide), or up to the next run when it carries straight on.
             if let Some(next) = self.runs.get(i + 1).filter(|_| i + 1 < n) {
                 let (na, nb) = (world(next.from), world(next.to));
                 let rel = |p: Vec2| ((p - b).dot(u), (p - b).dot(side));
@@ -199,10 +247,17 @@ impl StairRule {
                 let (lo, hi) = pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), (_, s)| (l.min(*s), h.max(*s)));
                 let ahead = (nb - na).dot(u) / nlen;
                 let gap = rel(na).0;
-                let depth = if ahead > 0.99 && gap > 0.05 { gap } else { w };
+                let drawn = self.landing_depth.map(|d| d / upf).filter(|d| d.is_finite() && *d > 0.05 && *d < 100.0);
+                let depth = if ahead > 0.99 && gap > 0.05 { gap } else { drawn.unwrap_or(w) };
                 let mid = (lo + hi) / 2.0;
                 let (la, lb) = (b + side * mid, b + side * mid + u * depth);
-                g.blocks.push(Block { a: la, b: lb, width: hi - lo, z0: zb, z1: z_end });
+                // An open stair's landing is its deck (its framing is the floor framing's); a
+                // solid one a block to the floor.
+                let bottom = match self.open.filter(|_| h > 1e-6) {
+                    Some(o) => z_end - deck(&o, h),
+                    None => zb,
+                };
+                g.blocks.push(Block { a: la, b: lb, width: hi - lo, z0: bottom, z1: z_end });
                 g.slopes.push(Slope { a: la, b: lb, half_width: (hi - lo) / 2.0, za: z_end, zb: z_end });
                 // Guards on its open sides: every edge but the one this run arrives at and the
                 // one the next run leaves from (a switchback leaves from the same edge, so its
@@ -232,12 +287,82 @@ impl StairRule {
     }
 }
 
+/// A tread board's thickness, feet: as given, under the riser.
+fn deck(o: &OpenBuild, h: f64) -> f64 {
+    let t = o.tread_in / 12.0;
+    let t = if t.is_finite() && t > 1e-3 { t } else { 1.5 / 12.0 };
+    t.min(0.9 * h)
+}
+
+/// One flight of an open stringer stair, feet: its treads (boards at their thickness), risers
+/// (boards under each nosing and the landing's or floor's at its head), stringers (along the
+/// line under the treads' backs, seat-cut on the floor at the foot) and the board under them.
+/// `a`–`b` up the flight, `u` its way and `side` across; `w` wide, treads `t` deep a riser `h`
+/// apart, from the surface at `z` to `z_end`.
+fn open_flight(
+    g: &mut StairGeometry,
+    o: &OpenBuild,
+    (a, b, u, side): (Vec2, Vec2, Vec2, Vec2),
+    (w, t, h): (f64, f64, f64),
+    (z, z_end): (f64, f64),
+    treads: u32,
+) {
+    let tt = deck(o, h);
+    let rt = (o.riser_in / 12.0).clamp(0.0, 0.5 * t);
+    for k in 0..treads {
+        let (s0, s1) = (f64::from(k) * t, f64::from(k + 1) * t);
+        let top = z + h * f64::from(k + 1);
+        g.blocks.push(Block { a: a + u * s0, b: a + u * s1, width: w, z0: top - tt, z1: top });
+        if rt > 1e-6 && top - tt > z + h * f64::from(k) + 1e-6 {
+            g.blocks.push(Block { a: a + u * s0, b: a + u * (s0 + rt), width: w, z0: z + h * f64::from(k), z1: top - tt });
+        }
+    }
+    // The riser under the landing's (or the floor's) nosing.
+    let last = z + h * f64::from(treads);
+    if rt > 1e-6 && z_end - tt > last + 1e-6 {
+        g.blocks.push(Block { a: b, b: b + u * rt, width: w, z0: last, z1: z_end - tt });
+    }
+    // The stringers: their tops on the line through the treads' back undersides, from the first
+    // tread's back to the head; depth square to the slope.
+    let slope = h / t.max(1e-9);
+    let dv = (o.stringer_depth_in / 12.0).max(1e-3) * (1.0 + slope * slope).sqrt();
+    let line = |s: f64| z - tt + slope * s;
+    let len = a.dist(b);
+    let st = (o.stringer_in / 12.0).clamp(1e-3, w / 2.0);
+    let n = if o.stringers == 0 { 0 } else { o.stringers.clamp(2, MAX_STRINGERS) };
+    if treads >= 2 && len > t + 1e-6 {
+        for j in 0..n {
+            let c = -w / 2.0 + st / 2.0 + f64::from(j) * (w - st) / f64::from(n - 1);
+            let (p, q) = (a + u * t + side * c, b + side * c);
+            g.stringers.push(Member { a: p, b: q, width: st, za: line(t), zb: line(len), dv, floor: z });
+        }
+        // The board under them, from where it clears the floor to the head.
+        let sf = o.soffit_in / 12.0;
+        if sf > 1e-6 && sf.is_finite() {
+            let s0 = ((dv + tt + sf) / slope).max(t);
+            if s0 < len - 1e-6 {
+                g.soffits.push(Member { a: a + u * s0, b, width: w, za: line(s0) - dv, zb: line(len) - dv, dv: sf, floor: z });
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn rule(runs: Vec<StairRun>, ramp: bool) -> StairRule {
-        StairRule { name: "S1".into(), level: "L1".into(), runs, width: 48.0, z_bottom_ft: 0.0, z_top_ft: 10.0, ramp }
+        StairRule {
+            name: "S1".into(),
+            level: "L1".into(),
+            runs,
+            width: 48.0,
+            z_bottom_ft: 0.0,
+            z_top_ft: 10.0,
+            ramp,
+            landing_depth: None,
+            open: None,
+        }
     }
 
     #[test]
@@ -300,6 +425,74 @@ mod tests {
         let g = r.geometry(Vec2 { x: 0.0, y: 0.0 }, 12.0);
         assert_eq!(g.guards.len(), 2, "{:?}", g.guards);
         assert!(g.guards.iter().all(|q| (q.a.y - q.b.y).abs() < 1e-9 && ((q.a.x - q.b.x).abs() - 4.0).abs() < 1e-9));
+    }
+
+    /// A U stair in inches: two 48" flights of 9 treads of 11" side by side, 10' floor to floor.
+    fn u_stair(landing_in: Option<f64>, open: Option<OpenBuild>) -> StairRule {
+        StairRule {
+            landing_depth: landing_in,
+            open,
+            ..rule(
+                vec![StairRun { from: [0.0, 24.0], to: [99.0, 24.0], treads: 9 }, StairRun { from: [99.0, 76.0], to: [0.0, 76.0], treads: 9 }],
+                false,
+            )
+        }
+    }
+
+    const OPEN: OpenBuild = OpenBuild { tread_in: 1.5, riser_in: 0.75, stringers: 3, stringer_depth_in: 11.875, stringer_in: 1.75, soffit_in: 0.0 };
+
+    #[test]
+    fn a_turning_landing_is_as_deep_as_drawn() {
+        // Drawn 74" clear: the landing runs 74" past the flights' heads, not the stair's 48".
+        let landing = |g: &StairGeometry| g.blocks.iter().copied().find(|b| b.width > 8.0).map(|b| (b.b - b.a).len() * 12.0);
+        let drawn = u_stair(Some(74.0), None).geometry(Vec2 { x: 0.0, y: 0.0 }, 12.0);
+        assert!(landing(&drawn).is_some_and(|d| (d - 74.0).abs() < 1e-6), "{:?}", landing(&drawn));
+        let undrawn = u_stair(None, None).geometry(Vec2 { x: 0.0, y: 0.0 }, 12.0);
+        assert!(landing(&undrawn).is_some_and(|d| (d - 48.0).abs() < 1e-6), "{:?}", landing(&undrawn));
+        // Its guards follow it: the outer edge 74" out.
+        assert!(drawn.guards.iter().any(|q| (q.a.x * 12.0 - 173.0).abs() < 1e-6 && (q.b.x * 12.0 - 173.0).abs() < 1e-6), "{:?}", drawn.guards);
+    }
+
+    #[test]
+    fn an_open_stringer_stair_is_boards_on_stringers_open_underneath() {
+        let g = u_stair(Some(74.0), Some(OPEN)).geometry(Vec2 { x: 0.0, y: 0.0 }, 12.0);
+        let h = 10.0 / 20.0;
+        // Treads: 18 boards 1½" thick at the step heights, none down to the floor.
+        let treads: Vec<&Block> = g.blocks.iter().filter(|b| ((b.b - b.a).len() * 12.0 - 11.0).abs() < 1e-6).collect();
+        assert_eq!(treads.len(), 18, "{:?}", g.blocks);
+        assert!(treads.iter().all(|b| ((b.z1 - b.z0) * 12.0 - 1.5).abs() < 1e-6), "{treads:?}");
+        assert!(g.blocks.iter().all(|b| b.z0 > 1e-9 || b.z1 <= h + 1e-9), "nothing but the first riser stands on the floor: {:?}", g.blocks);
+        // Risers: a board under each nosing and under the landing's and the floor's, ¾" thick.
+        let risers: Vec<&Block> = g.blocks.iter().filter(|b| ((b.b - b.a).len() * 12.0 - 0.75).abs() < 1e-6).collect();
+        assert_eq!(risers.len(), 20, "{risers:?}");
+        // The landing: a deck 1½" thick, 74" deep.
+        let deck = g.blocks.iter().find(|b| b.width > 8.0).copied();
+        assert!(deck.is_some_and(|d| ((d.z1 - d.z0) * 12.0 - 1.5).abs() < 1e-6 && ((d.b - d.a).len() * 12.0 - 74.0).abs() < 1e-6), "{deck:?}");
+        // Three stringers a flight, the outer two at its sides, sloped at the rise over the run.
+        assert_eq!(g.stringers.len(), 6, "{:?}", g.stringers);
+        let first: Vec<&Member> = g.stringers.iter().filter(|m| m.floor.abs() < 1e-9).collect();
+        assert_eq!(first.len(), 3);
+        let ys: Vec<f64> = first.iter().map(|m| m.a.y * 12.0).collect();
+        assert!(
+            ys.iter().any(|y| (y - 0.875).abs() < 1e-6) && ys.iter().any(|y| (y - 47.125).abs() < 1e-6) && ys.iter().any(|y| (y - 24.0).abs() < 1e-6),
+            "{ys:?}"
+        );
+        let m = first[0];
+        let slope = (m.zb - m.za) / m.a.dist(m.b);
+        assert!((slope - h / (11.0 / 12.0)).abs() < 1e-9, "{slope}");
+        // Under the treads, never through them: the top under each tread's back underside.
+        assert!((m.za * 12.0 - (6.0 - 1.5)).abs() < 1e-6, "{m:?}");
+        assert!(g.soffits.is_empty());
+        // Boarded under: one board a flight, clear of the floor.
+        let boarded = u_stair(Some(74.0), Some(OpenBuild { soffit_in: 0.625, ..OPEN })).geometry(Vec2 { x: 0.0, y: 0.0 }, 12.0);
+        assert_eq!(boarded.soffits.len(), 2);
+        assert!(boarded.soffits.iter().all(|s| s.za - s.dv >= s.floor - 1e-9), "{:?}", boarded.soffits);
+        // Stringers the floor's framing lays: none of its own, the rest as before.
+        let framed = u_stair(Some(74.0), Some(OpenBuild { stringers: 0, ..OPEN })).geometry(Vec2 { x: 0.0, y: 0.0 }, 12.0);
+        assert!(framed.stringers.is_empty() && framed.blocks == g.blocks);
+        // The walking surface and the rails are the solid stair's.
+        let solid = u_stair(Some(74.0), None).geometry(Vec2 { x: 0.0, y: 0.0 }, 12.0);
+        assert_eq!((g.slopes.clone(), g.rails.clone(), g.guards.clone()), (solid.slopes, solid.rails, solid.guards));
     }
 
     #[test]
