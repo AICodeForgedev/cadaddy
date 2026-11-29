@@ -19,6 +19,7 @@
 //! spec (`sequence`); the sequence itself is built from the model each time, so it follows the
 //! model as it changes.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::{Drawing, EntityKind, Handle};
@@ -104,18 +105,18 @@ impl El {
         self.tags.get(k).map(String::as_str).unwrap_or_default()
     }
     fn kind(&self) -> &str {
-        self.tag("kind")
+        self.tag(key::KIND)
     }
     /// The kind of the run a pipe's or duct's insulation, hanger or riser clamp serves (Q6915),
     /// else its own.
     fn run_kind(&self) -> &str {
-        match self.tag("serves") {
+        match self.tag(key::SERVES) {
             "" => self.kind(),
             k => k,
         }
     }
     fn system(&self) -> &str {
-        self.tag("system")
+        self.tag(key::SYSTEM)
     }
     fn center(&self) -> [f64; 2] {
         [(self.bx[0] + self.bx[2]) / 2.0, (self.bx[1] + self.bx[3]) / 2.0]
@@ -143,14 +144,14 @@ fn read_elements(d: &Drawing) -> Vec<El> {
         // A pipe's or duct's insulation, hanger or riser clamp (Q6915): a kind of its own (not a
         // pipe's length or a run in the ceiling space), the run it serves kept.
         if let Some(piece) = super::pipeaccess::accessory_of(e) {
-            let run = el.tag("kind").to_string();
-            el.tags.insert("serves".into(), run);
-            el.tags.insert("kind".into(), piece.into());
+            let run = el.tag(key::KIND).to_string();
+            el.tags.insert(key::SERVES.into(), run);
+            el.tags.insert(key::KIND.into(), piece.into());
         }
         if el.part == "device" {
             // A device's kind is in its properties (`mep.read_devices`, `model.build`).
             let pr = cadaddy_doc::props::read(x);
-            for k in ["type", "type_mark"] {
+            for k in ["type", key::TYPE_MARK] {
                 if let Some(v) = pr.get(k).map(|p| p.text()).filter(|v| !v.trim().is_empty()) {
                     el.tags.insert(k.into(), v.trim().chars().take(200).collect());
                 }
@@ -572,7 +573,7 @@ fn trade_piece(e: &El) -> Vec<Contribution> {
 }
 
 fn device(c: &Ctx, e: &El) -> Vec<Contribution> {
-    let ty = format!("{} {} {}", e.tag("type"), e.tag("type_mark"), e.tag("name")).to_ascii_uppercase();
+    let ty = format!("{} {} {}", e.tag("type"), e.tag(key::TYPE_MARK), e.tag("name")).to_ascii_uppercase();
     let has = |keys: &[&str]| keys.iter().any(|k| ty.contains(k));
     let (item, fallback) = if has(&["SENSOR"]) {
         ("Occupancy sensor", 0.45)
@@ -1368,9 +1369,9 @@ impl Sequence {
         let mut v = json!({
             "id": a.id,
             "name": a.name(),
-            "level": a.level,
+            key::LEVEL: a.level,
             "zone": a.zone,
-            "kind": a.kind.code(),
+            key::KIND: a.kind.code(),
             "trade": a.kind.trade(),
             "quantity": qty,
             "unit": unit,
@@ -1433,7 +1434,7 @@ impl Sequence {
             "working_days": span.map_or(0, |(a, b)| working_between(a, b, self.settings.workdays)),
             "hours": round2(self.acts.iter().map(|a| a.hours).sum()),
             "by_trade": by_trade.iter().map(|(t, (n, h))| json!({"trade": t, "activities": n, "hours": round2(*h)})).collect::<Vec<_>>(),
-            "by_level": by_level.iter().map(|(l, (n, h, s, f))| json!({"level": l, "activities": n, "hours": round2(*h), "start": iso(*s), "finish": iso(*f)})).collect::<Vec<_>>(),
+            "by_level": by_level.iter().map(|(l, (n, h, s, f))| json!({key::LEVEL: l, "activities": n, "hours": round2(*h), "start": iso(*s), "finish": iso(*f)})).collect::<Vec<_>>(),
             "not_sequenced": self.not_sequenced,
             "notes": self.notes,
             "start": iso(self.start),
@@ -1476,7 +1477,7 @@ fn run_build(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn filtered<'a>(seq: &'a Sequence, p: &Value) -> Vec<&'a Activity> {
-    let level = str_param(p, "level");
+    let level = str_param(p, key::LEVEL);
     let trade = str_param(p, "trade");
     let zone = str_param(p, "zone");
     seq.ordered()
@@ -1633,8 +1634,23 @@ fn write_file(cmd: &str, path: &str, bytes: &[u8]) -> Result<()> {
 
 // ── export ───────────────────────────────────────────────────────────────────
 
-const COLUMNS: [&str; 15] =
-    ["id", "activity", "level", "zone", "trade", "kind", "quantity", "unit", "hours", "crew", "days", "start", "finish", "predecessors", "elements"];
+const COLUMNS: [&str; 15] = [
+    "id",
+    "activity",
+    key::LEVEL,
+    "zone",
+    "trade",
+    key::KIND,
+    "quantity",
+    "unit",
+    "hours",
+    "crew",
+    "days",
+    "start",
+    "finish",
+    "predecessors",
+    "elements",
+];
 
 fn rows(seq: &Sequence) -> Vec<Vec<String>> {
     let mut out = vec![COLUMNS.iter().map(|c| c.to_string()).collect::<Vec<_>>()];
@@ -1755,7 +1771,7 @@ fn run_takeoff(s: &mut Session, p: &Value) -> Result<Value> {
             hours += a.hours;
             material += m;
             json!({
-                "id": a.id, "name": a.name(), "level": a.level, "zone": a.zone, "trade": a.kind.trade(), "kind": a.kind.code(),
+                "id": a.id, "name": a.name(), key::LEVEL: a.level, "zone": a.zone, "trade": a.kind.trade(), key::KIND: a.kind.code(),
                 "hours": round2(a.hours), "material": round2(m), "start": iso(a.start), "finish": iso(a.finish),
                 "items": a.items.iter().map(|((item, size, unit), (q, h, m))| json!({"item": item, "size": size, "unit": unit, "qty": round2(*q), "labor_hours": round2(*h), "material": round2(*m)})).collect::<Vec<_>>(),
             })
@@ -1913,7 +1929,7 @@ fn run_fit(s: &mut Session, p: &Value) -> Result<Value> {
     let c = Ctx::new(&sp);
     let els = read_elements(s.doc()?);
     let by_handle: HashMap<Handle, &El> = els.iter().map(|e| (e.handle, e)).collect();
-    let all = fits(&c, &els, str_param(p, "level"), clearance);
+    let all = fits(&c, &els, str_param(p, key::LEVEL), clearance);
     let mut findings = Vec::new();
     let areas: Vec<Value> = all
         .iter()
@@ -1922,18 +1938,18 @@ fn run_fit(s: &mut Session, p: &Value) -> Result<Value> {
                 .governing
                 .iter()
                 .filter_map(|h| by_handle.get(h))
-                .map(|e| json!({"handle": e.handle.hex(), "system": e.system(), "kind": e.kind(), "size": e.tag("size"), "depth_in": round2(c.inches(e.z[1] - e.z[0]))}))
+                .map(|e| json!({"handle": e.handle.hex(), key::SYSTEM: e.system(), key::KIND: e.kind(), "size": e.tag("size"), "depth_in": round2(c.inches(e.z[1] - e.z[0]))}))
                 .collect();
             let fits = f.margin() >= 0.0;
             if !fits {
                 findings.push(json!({
-                    "area": f.area, "number": f.number, "level": f.level,
+                    "area": f.area, "number": f.number, key::LEVEL: f.level,
                     "message": format!("{} on {}: {:.1}\" of runs stack where {:.1}\" is free between the structure and the ceiling ({:.1}\" short)", f.area, f.level, f.required_in, f.available_in, -f.margin()),
                     "elements": f.governing.iter().map(|h| h.hex()).collect::<Vec<_>>(),
                 }));
             }
             json!({
-                "area": f.area, "number": f.number, "level": f.level,
+                "area": f.area, "number": f.number, key::LEVEL: f.level,
                 "available_in": f.available_in, "required_in": f.required_in, "margin_in": round2(f.margin()),
                 "fits": fits, "tight": f.margin() < tight,
                 "governing": {"at": [round2(f.at[0]), round2(f.at[1])], "elements": elements},
@@ -1990,7 +2006,7 @@ struct Finding {
 impl Finding {
     fn json(&self) -> Value {
         let mut v = json!({
-            "kind": self.kind, "severity": self.severity, "level": self.level, "zone": self.zone,
+            key::KIND: self.kind, "severity": self.severity, key::LEVEL: self.level, "zone": self.zone,
             "tasks": self.tasks, "elements": self.elements.iter().take(FINDING_ELEMENTS).map(|h| h.hex()).collect::<Vec<_>>(),
             "count": self.count, "message": self.message,
         });
@@ -2037,7 +2053,7 @@ fn run_conflicts(s: &mut Session, p: &Value) -> Result<Value> {
     if !(0.0..=120.0).contains(&tight) {
         return Err(bad(CMD, "`tight_in` is 0 to 120 inches"));
     }
-    let only = str_param(p, "level");
+    let only = str_param(p, key::LEVEL);
     let doc = s.doc()?;
     let sc = super::fourd::load(doc).map_err(|e| bad(CMD, e))?;
     if sc.tasks.is_empty() {

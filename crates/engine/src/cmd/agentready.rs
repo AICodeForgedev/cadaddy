@@ -21,6 +21,7 @@
 //! authors, the change log, the revision) and is undoable like any edit. Review item ids are
 //! stable: a hash of what the item is about, not its position in a list.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_doc::Drawing;
@@ -251,9 +252,9 @@ fn items(s: &mut Session) -> Vec<Item> {
                 continue;
             }
             let about = r["about"].as_str().unwrap_or_default();
-            let level = r["level"].as_str().unwrap_or_default().to_string();
+            let level = r[key::LEVEL].as_str().unwrap_or_default().to_string();
             let at = r["at"].as_array().map(|a| a.iter().filter_map(Value::as_f64).map(r1).collect::<Vec<_>>()).unwrap_or_default();
-            let id = format!("RV-R{}", hash(&format!("{}|{about}|{level}|{at:?}|{}", r["kind"], r["issue"])));
+            let id = format!("RV-R{}", hash(&format!("{}|{about}|{level}|{at:?}|{}", r[key::KIND], r["issue"])));
             let rank = match r["severity"].as_str() {
                 Some("high") => 0.0,
                 Some("medium") => 1.0,
@@ -261,7 +262,7 @@ fn items(s: &mut Session) -> Vec<Item> {
             };
             // Documents that disagree: a conflict, each document's word a candidate answer.
             let sides: Vec<&Value> = r["sides"].as_array().into_iter().flatten().take(8).collect();
-            let conflict = r["kind"] == "conflict";
+            let conflict = r[key::KIND] == "conflict";
             let mut cands = Vec::new();
             if conflict {
                 for side in &sides {
@@ -327,12 +328,12 @@ fn items(s: &mut Session) -> Vec<Item> {
     }
     if let Some(systems) = mep_systems {
         for r in &mep_items {
-            let conf = r["confidence"].as_str().unwrap_or("low");
+            let conf = r[key::CONFIDENCE].as_str().unwrap_or("low");
             if conf == "high" || r["reviewed"].as_bool() == Some(true) {
                 continue;
             }
-            let system = r["system"].as_str().unwrap_or_default().to_string();
-            let level = r["level"].as_str().unwrap_or_default().to_string();
+            let system = r[key::SYSTEM].as_str().unwrap_or_default().to_string();
+            let level = r[key::LEVEL].as_str().unwrap_or_default().to_string();
             // Identity: the plan objects the run was read from (stable while the plan is).
             let objects: Vec<&str> = r["objects"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             let id = format!(
@@ -350,11 +351,11 @@ fn items(s: &mut Session) -> Vec<Item> {
             ];
             // Sizes and heights tagged on other runs of the system.
             let mut seen = Vec::new();
-            for o in mep_items.iter().filter(|o| o["system"] == r["system"] && o["confidence"] == "high") {
+            for o in mep_items.iter().filter(|o| o[key::SYSTEM] == r[key::SYSTEM] && o[key::CONFIDENCE] == "high") {
                 let c = json!({"size_in": o["size_in"], "bottom_ft": o["bottoms_ft"].get(0)});
                 if !seen.contains(&c) && seen.len() < 3 {
                     seen.push(c.clone());
-                    cands.push(json!({"answer": c, "from": format!("a tagged {system} run on {}", o["level"].as_str().unwrap_or_default())}));
+                    cands.push(json!({"answer": c, "from": format!("a tagged {system} run on {}", o[key::LEVEL].as_str().unwrap_or_default())}));
                 }
             }
             out.push(Item {
@@ -362,9 +363,9 @@ fn items(s: &mut Session) -> Vec<Item> {
                 kind: "mep_guess",
                 level: level.clone(),
                 title: cut(&format!("{system} run on {level}: {} guessed", guessed.join(" and ")), 120),
-                detail: json!({"system": system, "size_in": r["size_in"], "bottoms_ft": r["bottoms_ft"], "segments": r["segments"], "confidence": conf, "objects": objects.iter().take(4).collect::<Vec<_>>()}),
+                detail: json!({key::SYSTEM: system, "size_in": r["size_in"], "bottoms_ft": r["bottoms_ft"], "segments": r["segments"], key::CONFIDENCE: conf, "objects": objects.iter().take(4).collect::<Vec<_>>()}),
                 candidates: cands,
-                documents: vec![format!("the {level} plan sheet showing {system} (a size or height tag at the run)"), format!("the {} schedule or legend", sy.and_then(|x| x["kind"].as_str()).unwrap_or("system"))],
+                documents: vec![format!("the {level} plan sheet showing {system} (a size or height tag at the run)"), format!("the {} schedule or legend", sy.and_then(|x| x[key::KIND].as_str()).unwrap_or(key::SYSTEM))],
                 documented: true,
                 rank: if conf == "low" { 3.0 } else { 3.5 },
                 key: r["id"].clone(),
@@ -383,16 +384,16 @@ fn items(s: &mut Session) -> Vec<Item> {
         for c in v["clashes"].as_array().into_iter().flatten().take(MAX_QUEUED_CLASHES) {
             let at = c["at"].as_array().map(|a| a.iter().filter_map(Value::as_f64).map(r1).collect::<Vec<_>>()).unwrap_or_default();
             let systems: Vec<String> = c["systems"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-            let id = format!("RV-C{}", hash(&format!("{}|{systems:?}|{at:?}|{}|{}", c["kind"], c["message"], c["handles"])));
+            let id = format!("RV-C{}", hash(&format!("{}|{systems:?}|{at:?}|{}|{}", c[key::KIND], c["message"], c["handles"])));
             out.push(Item {
                 id,
                 kind: "clash",
-                level: c["level"].as_str().unwrap_or_default().to_string(),
+                level: c[key::LEVEL].as_str().unwrap_or_default().to_string(),
                 title: cut(c["message"].as_str().unwrap_or("a clash"), 120),
                 // What to look at: its objects, and the spot to zoom to (a run not built as
                 // objects has none to select).
                 detail: json!({
-                    "kind": c["kind"], "systems": systems, "at": at, "by_in": c["by_in"], "handles": c["handles"],
+                    key::KIND: c[key::KIND], "systems": systems, "at": at, "by_in": c["by_in"], "handles": c["handles"],
                     "zoom": {"call": "zoom", "params": {"mode": "center", "center": at, "height": CLASH_ZOOM_HEIGHT}},
                 }),
                 candidates: vec![
@@ -419,7 +420,7 @@ fn items(s: &mut Session) -> Vec<Item> {
                         c["a"]["what"].as_str().unwrap_or("conduit"),
                         c["a"]["circuit"].as_str().unwrap_or_default(),
                         c["b"]["category"].as_str().unwrap_or_default(),
-                        c["b"]["system"].as_str().unwrap_or_default(),
+                        c["b"][key::SYSTEM].as_str().unwrap_or_default(),
                         c["pair"].as_str().unwrap_or_default(),
                         c["fix"].as_str().unwrap_or_default()
                     ),
@@ -428,7 +429,7 @@ fn items(s: &mut Session) -> Vec<Item> {
                 out.push(Item {
                     id,
                     kind,
-                    level: c["level"].as_str().unwrap_or_default().to_string(),
+                    level: c[key::LEVEL].as_str().unwrap_or_default().to_string(),
                     title: cut(&title, 120),
                     detail: c.clone(),
                     candidates: vec![
@@ -447,7 +448,7 @@ fn items(s: &mut Session) -> Vec<Item> {
         // or taken off for it; are its devices missing from the model, or is it no circuit?
         for u in r["unrouted"].as_array().into_iter().flatten().filter(|u| u["no_device"] == json!(true)).take(MAX_QUEUED_QUESTIONS) {
             let text = |k: &str| u[k].as_str().unwrap_or_default().to_string();
-            let (label, level, sheet, tag) = (text("circuit"), text("level"), text("sheet"), text("tag"));
+            let (label, level, sheet, tag) = (text(key::CIRCUIT), text(key::LEVEL), text("sheet"), text("tag"));
             out.push(Item {
                 id: format!("RV-U{}", hash(&format!("unrouted|{tag}|{label}|{level}"))),
                 kind: "question",
@@ -461,7 +462,7 @@ fn items(s: &mut Session) -> Vec<Item> {
                 documents: [sheet.clone(), "the panel schedule of its panel".into()].into_iter().filter(|x| !x.is_empty()).collect(),
                 documented: true,
                 rank: 1.5,
-                key: json!({"unrouted": tag, "circuit": label, "level": level}),
+                key: json!({"unrouted": tag, key::CIRCUIT: label, key::LEVEL: level}),
                 system: super::conduitroute::BRANCH_SYSTEM.into(),
             });
         }
@@ -543,7 +544,7 @@ fn validation_items(s: &mut Session) -> Vec<Item> {
     for f in report["failures"].as_array().into_iter().flatten().take(MAX_QUEUED_FAILURES) {
         let fid = f["id"].as_str().unwrap_or_default();
         let rule = f["rule"].as_str().unwrap_or_default();
-        let level = f["level"].as_str().unwrap_or_default().to_string();
+        let level = f[key::LEVEL].as_str().unwrap_or_default().to_string();
         let severity = f["severity"].as_str().unwrap_or("medium");
         let fix = f["fix"].as_str().unwrap_or_default();
         let element = f["element"].as_str().unwrap_or_default();
@@ -723,7 +724,7 @@ fn conflict_items(s: &Session) -> Vec<Item> {
                 kind: "conflict",
                 level,
                 title: cut(&format!("{} {} {}: the documents disagree: {}", c.kind, c.handle, c.key, said.join(" vs ")), 120),
-                detail: json!({"conflict": c.id, "handle": c.handle, "kind": c.kind, "key": c.key, "values": c.values}),
+                detail: json!({"conflict": c.id, "handle": c.handle, key::KIND: c.kind, "key": c.key, "values": c.values}),
                 candidates: c.values.iter().take(4).map(|g| json!({"answer": g.value, "from": format!("{} {}", g.source.kind.as_str(), g.source.doc.clone().unwrap_or_default()).trim().to_string()})).collect(),
                 documents: c.values.iter().filter_map(|g| g.source.doc.clone()).take(8).collect(),
                 documented: true,
@@ -775,7 +776,7 @@ fn breaker_items(s: &Session) -> Vec<Item> {
             kind: "conflict",
             level: m.level.clone(),
             title: cut(&m.title(), 160),
-            detail: json!({"breakers": m.kind, "panel": m.panel, "circuit": m.circuit, "devices": m.devices, "rooms": m.rooms, "description": m.description, "sheet": m.sheet, "elements": m.elements}),
+            detail: json!({"breakers": m.kind, key::PANEL: m.panel, key::CIRCUIT: m.circuit, "devices": m.devices, "rooms": m.rooms, "description": m.description, "sheet": m.sheet, "elements": m.elements}),
             candidates,
             documents: [m.sheet.clone(), "the plans the circuit is on".into()].into_iter().filter(|x| !x.is_empty()).collect(),
             documented: true,
@@ -828,8 +829,8 @@ fn answer_question(s: &mut Session, item: &Item, answer: &Value, cite: Option<&C
     } else {
         for t in sp.tags.iter_mut().filter(|t| ours(t)) {
             t.kind = kind.to_ascii_lowercase().replace(' ', "_");
-            t.set("device_type", format!("{} {mark}", kind.to_ascii_lowercase()), "user");
-            t.set("kind_source", source.clone(), "user");
+            t.set(key::DEVICE_TYPE, format!("{} {mark}", kind.to_ascii_lowercase()), "user");
+            t.set(key::KIND_SOURCE, source.clone(), "user");
             t.fields.remove("unresolved");
         }
     }
@@ -856,7 +857,7 @@ fn all_items(s: &mut Session, st: &State) -> Vec<Item> {
 }
 
 fn compact(i: &Item, st: &State) -> Value {
-    json!({ "id": i.id, "kind": i.kind, "level": i.level, "title": i.title, "status": status_of(st, &i.id) })
+    json!({ "id": i.id, key::KIND: i.kind, key::LEVEL: i.level, "title": i.title, "status": status_of(st, &i.id) })
 }
 
 fn how(i: &Item) -> Value {
@@ -865,28 +866,28 @@ fn how(i: &Item) -> Value {
     }
     match i.kind {
         "mep_guess" => {
-            json!({"call": "review.resolve", "example": {"id": i.id, "answer": {"size_in": [14, 10], "bottom_ft": 10.5}, "citation": {"kind": "drawing", "document": "M-101", "ref": "tag at grid C-4"}}})
+            json!({"call": "review.resolve", "example": {"id": i.id, "answer": {"size_in": [14, 10], "bottom_ft": 10.5}, "citation": {key::KIND: "drawing", "document": "M-101", "ref": "tag at grid C-4"}}})
         }
         "rfi" => {
-            json!({"call": "review.resolve", "example": {"id": i.id, "answer": "Type 3A, full height to deck", "citation": {"kind": "rfi", "document": "RFI-012"}}, "or": "review.rfi_draft {id, question} to ask the design team"})
+            json!({"call": "review.resolve", "example": {"id": i.id, "answer": "Type 3A, full height to deck", "citation": {key::KIND: "rfi", "document": "RFI-012"}}, "or": "review.rfi_draft {id, question} to ask the design team"})
         }
         "clash" => {
             json!({"call": "review.resolve", "example": {"id": i.id, "answer": "coordinated: sprinkler main drops below the duct per FP-101"}, "or": "review.defer {id, reason}"})
         }
         "conflict" => {
-            json!({"call": "review.resolve", "example": {"id": i.id, "answer": "20A 125V", "citation": {"kind": "submittal", "document": "the approved product data", "ref": "page 2"}}, "or": "review.rfi_draft {id, question} when no document settles it"})
+            json!({"call": "review.resolve", "example": {"id": i.id, "answer": "20A 125V", "citation": {key::KIND: "submittal", "document": "the approved product data", "ref": "page 2"}}, "or": "review.rfi_draft {id, question} when no document settles it"})
         }
         "question" if i.key.get("unrouted").is_some() => {
-            json!({"call": "review.resolve", "example": {"id": i.id, "answer": "its devices are missing: build them, then route again", "citation": {"kind": "drawing", "document": i.documents.first().cloned().unwrap_or_default(), "ref": "the circuit's devices"}}, "or": "review.rfi_draft {id, question} when no document settles it"})
+            json!({"call": "review.resolve", "example": {"id": i.id, "answer": "its devices are missing: build them, then route again", "citation": {key::KIND: "drawing", "document": i.documents.first().cloned().unwrap_or_default(), "ref": "the circuit's devices"}}, "or": "review.rfi_draft {id, question} when no document settles it"})
         }
         "question" if i.key.get("scope").is_some() => {
-            json!({"call": "review.resolve", "example": {"id": i.id, "answer": if i.key["aspect"] == "ours" { json!({"ours": ["box", "conduit"]}) } else { json!("fire alarm") }, "citation": {"kind": "spec", "document": "the division of work", "ref": "the section that says"}}, "or": "review.rfi_draft {id, question} when no document settles it"})
+            json!({"call": "review.resolve", "example": {"id": i.id, "answer": if i.key["aspect"] == "ours" { json!({"ours": ["box", "conduit"]}) } else { json!("fire alarm") }, "citation": {key::KIND: "spec", "document": "the division of work", "ref": "the section that says"}}, "or": "review.rfi_draft {id, question} when no document settles it"})
         }
         "question" => {
-            json!({"call": "review.resolve", "example": {"id": i.id, "answer": "luminaire", "citation": {"kind": "schedule", "document": "E-001", "ref": "light fixture schedule, type C"}}, "or": "answer \"not a device\" for a grid bubble or another trade's tag"})
+            json!({"call": "review.resolve", "example": {"id": i.id, "answer": "luminaire", "citation": {key::KIND: "schedule", "document": "E-001", "ref": "light fixture schedule, type C"}}, "or": "answer \"not a device\" for a grid bubble or another trade's tag"})
         }
         _ => {
-            json!({"call": "review.resolve", "example": {"id": i.id, "answer": "covered: GFCI breaker on circuit 12", "citation": {"kind": "schedule", "document": "E-601 panel L1"}}})
+            json!({"call": "review.resolve", "example": {"id": i.id, "answer": "covered: GFCI breaker on circuit 12", "citation": {key::KIND: "schedule", "document": "E-601 panel L1"}}})
         }
     }
 }
@@ -964,7 +965,8 @@ fn run_briefing(s: &mut Session, _p: &Value) -> Result<Value> {
     for i in &open {
         *by_kind.entry(i.kind).or_default() += 1;
     }
-    let top: Vec<Value> = open.iter().take(5).map(|i| json!({"id": i.id, "kind": i.kind, "level": i.level, "title": cut(&i.title, 90)})).collect();
+    let top: Vec<Value> =
+        open.iter().take(5).map(|i| json!({"id": i.id, key::KIND: i.kind, key::LEVEL: i.level, "title": cut(&i.title, 90)})).collect();
     let recent: Vec<Value> = st
         .log
         .iter()
@@ -1115,7 +1117,7 @@ fn run_note(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
     let st = load(s.doc()?);
-    let kind = str_param(p, "kind");
+    let kind = str_param(p, key::KIND);
     if kind.is_some_and(|k| !["rfi", "mep_guess", "clash", "concern", "validation", "question", "conflict"].contains(&k)) {
         return Err(bad("review.list", "`kind` is rfi, mep_guess, clash, concern, validation, question or conflict"));
     }
@@ -1123,7 +1125,7 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
     if !["open", "deferred", "resolved", "orphaned", "all"].contains(&status) {
         return Err(bad("review.list", "`status` is open, deferred, resolved, orphaned or all"));
     }
-    let level = str_param(p, "level");
+    let level = str_param(p, key::LEVEL);
     let (cursor, limit) = page(p);
     let mut all: Vec<Value> = all_items(s, &st)
         .iter()
@@ -1138,12 +1140,12 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
             if d.status != "orphaned" {
                 continue;
             }
-            all.push(json!({"id": id, "kind": "orphaned", "level": "", "title": d.title, "status": "orphaned"}));
+            all.push(json!({"id": id, key::KIND: "orphaned", key::LEVEL: "", "title": d.title, "status": "orphaned"}));
         }
     }
     let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
     for i in &all {
-        let k = i["kind"].as_str().unwrap_or("unknown");
+        let k = i[key::KIND].as_str().unwrap_or("unknown");
         *by_kind.entry(k).or_default() += 1;
     }
     let items: Vec<&Value> = all.iter().skip(cursor).take(limit).collect();
@@ -1157,8 +1159,8 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn run_next(s: &mut Session, p: &Value) -> Result<Value> {
     let st = load(s.doc()?);
-    let kind = str_param(p, "kind");
-    let level = str_param(p, "level");
+    let kind = str_param(p, key::KIND);
+    let level = str_param(p, key::LEVEL);
     let want = str_param(p, "id");
     let open: Vec<Item> = all_items(s, &st)
         .into_iter()
@@ -1173,7 +1175,7 @@ fn run_next(s: &mut Session, p: &Value) -> Result<Value> {
         );
     };
     let v = json!({
-        "item": {"id": i.id, "kind": i.kind, "level": i.level, "title": i.title, "detail": i.detail, "candidates": i.candidates, "documents": i.documents, "needs_citation": i.documented, "how": how(i)},
+        "item": {"id": i.id, key::KIND: i.kind, key::LEVEL: i.level, "title": i.title, "detail": i.detail, "candidates": i.candidates, "documents": i.documents, "needs_citation": i.documented, "how": how(i)},
         "remaining": open.len() - 1,
     });
     Ok(capped(v, "candidates", ANSWER_MAX))
@@ -1261,7 +1263,7 @@ fn apply(s: &mut Session, item: &Item, answer: &Value, cite: Option<&Citation>, 
         "mep_guess" => {
             let size = answer.get("size_in").filter(|v| v.is_array());
             let bottom = answer.get("bottom_ft").and_then(Value::as_f64);
-            let system = answer.get("system").and_then(Value::as_str);
+            let system = answer.get(key::SYSTEM).and_then(Value::as_str);
             if size.is_none() && bottom.is_none() && system.is_none() {
                 return Err(bad(
                     "review.resolve",
@@ -1280,7 +1282,7 @@ fn apply(s: &mut Session, item: &Item, answer: &Value, cite: Option<&Citation>, 
                     o.insert("bottom_ft".into(), json!(b));
                 }
                 if let Some(sy) = system {
-                    o.insert("system".into(), json!(sy));
+                    o.insert(key::SYSTEM.into(), json!(sy));
                 }
             }
             s.execute("mep.edit", &params).map(|_| ())
@@ -1436,9 +1438,9 @@ fn run_rfi_draft(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn run_batch(s: &mut Session, p: &Value) -> Result<Value> {
     let st = load(s.doc()?);
-    let kind = str_param(p, "kind").ok_or_else(|| bad("review.batch", "`kind` is required (e.g. mep_guess)"))?;
-    let level = str_param(p, "level");
-    let system = str_param(p, "system");
+    let kind = str_param(p, key::KIND).ok_or_else(|| bad("review.batch", "`kind` is required (e.g. mep_guess)"))?;
+    let level = str_param(p, key::LEVEL);
+    let system = str_param(p, key::SYSTEM);
     let answer = clamp_value(
         p.get("answer")
             .filter(|a| !a.is_null())
@@ -1572,7 +1574,7 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     if !stored {
         return Err(bad("bim.build", "the building spec couldn't be drafted — call bspec.draft {store: true} to see why"));
     }
-    let level = str_param(p, "level");
+    let level = str_param(p, key::LEVEL);
     if let Some(l) = level
         && sp.level(l).is_none()
     {
@@ -1667,7 +1669,7 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut warnings: Vec<Value> = r["warnings"].as_array().into_iter().flatten().take(10).cloned().collect();
     warnings.extend(mep_warnings.into_iter().map(Value::from));
-    let mut out = json!({"level": level, "built": built, "unchanged": unchanged, "warnings": warnings});
+    let mut out = json!({key::LEVEL: level, "built": built, "unchanged": unchanged, "warnings": warnings});
     if let Some(d) = drafted {
         out["drafted"] = d;
     }
@@ -1709,8 +1711,8 @@ pub fn reapply_decisions(s: &mut Session) {
                 if let Some(v) = answer.get("bottom_ft").filter(|v| !v.is_null()) {
                     o.insert("bottom_ft".into(), v.clone());
                 }
-                if let Some(v) = answer.get("system").filter(|v| !v.is_null()) {
-                    o.insert("system".into(), v.clone());
+                if let Some(v) = answer.get(key::SYSTEM).filter(|v| !v.is_null()) {
+                    o.insert(key::SYSTEM.into(), v.clone());
                 }
             }
             let _ = s.execute("mep.edit", &params);

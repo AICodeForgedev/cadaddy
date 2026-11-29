@@ -9,6 +9,7 @@
 //! names nothing in the model matches nothing, never everything.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// Most handles, rooms or levels one scope names.
 const MAX_NAMES: usize = 10_000;
@@ -290,8 +291,8 @@ fn facts(e: &cadaddy_doc::Entity) -> (String, String, String, String, String, Op
         .map(str::to_string)
         .unwrap_or_else(|| text(super::super::mepatoms::ATOM_KEY));
     let level = super::super::bspec::made_level(e).unwrap_or_default();
-    let host = handle_of(&text("host"));
-    (trade, kind, level, text("room"), text("face"), host)
+    let host = handle_of(&text(key::HOST));
+    (trade, kind, level, text(key::ROOM), text("face"), host)
 }
 
 fn host_made(d: &Drawing, host: Option<Handle>) -> Option<String> {
@@ -431,7 +432,7 @@ fn match_kept(d: &Drawing, batch: &Batch, wanted: &BTreeSet<usize>, gone: &[Hand
     let mut have: HashMap<(String, PieceKey), Vec<(Handle, Option<Vec3>)>> = HashMap::new();
     for e in d.model.iter().filter(|e| is_trade_piece(e) && !gone.contains(&e.handle)).take(MAX_ELEMENTS) {
         let ps = props::read(&e.common.xdata);
-        let Some(host) = ps.get("host").map(|p| p.text().trim().to_string()).filter(|h| hosts.contains(h)) else { continue };
+        let Some(host) = ps.get(key::HOST).map(|p| p.text().trim().to_string()).filter(|h| hosts.contains(h)) else { continue };
         let at = match &e.kind {
             EntityKind::Mesh(m) => mesh_centre(m),
             _ => None,
@@ -466,7 +467,7 @@ fn relink(d: &mut Drawing, gone: &[Handle], added: &HashMap<Handle, Vec<Handle>>
     for e in d.model.iter().filter(|e| is_trade_piece(e)).take(MAX_ELEMENTS) {
         let more = added.get(&e.handle);
         let ps = props::read(&e.common.xdata);
-        let now = ps.get("connects").map(|p| p.text().trim().to_string()).unwrap_or_default();
+        let now = ps.get(key::CONNECTS).map(|p| p.text().trim().to_string()).unwrap_or_default();
         if now.is_empty() && more.is_none() {
             continue;
         }
@@ -487,9 +488,9 @@ fn relink(d: &mut Drawing, gone: &[Handle], added: &HashMap<Handle, Vec<Handle>>
         let _ = d.modify_entity(h, |e| {
             let mut ps = props::read(&e.common.xdata);
             if text.is_empty() {
-                ps.remove("connects");
+                ps.remove(key::CONNECTS);
             } else {
-                ps.set("connects", Prop::new(text.clone(), Source::computed()));
+                ps.set(key::CONNECTS, Prop::new(text.clone(), Source::computed()));
             }
             e.common.xdata = props::write(&e.common.xdata, &ps).into();
         });

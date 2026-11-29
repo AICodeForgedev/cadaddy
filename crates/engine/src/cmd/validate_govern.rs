@@ -26,6 +26,7 @@
 //! What a note names (a kind, an appliance) is read through the rules data (`kind_in`,
 //! `notes.appliance_words`), never a job's words. Every scan is capped; nothing here panics.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::{Drawing, Entity, EntityKind, EntityStore};
@@ -584,7 +585,7 @@ impl Governing {
             for (sheet, title, r) in &views {
                 let Some(vs) = rects.iter().position(|x| x.map(f64::to_bits) == r.map(f64::to_bits)).and_then(|i| read.get(i)) else { continue };
                 let view = format!("{sheet} {title}");
-                let mut info = json!({"room": room.id, "view": view, "symbols": vs.spots.len(), "notes": vs.notes, "notes_untied": vs.untied});
+                let mut info = json!({key::ROOM: room.id, "view": view, "symbols": vs.spots.len(), "notes": vs.notes, "notes_untied": vs.untied});
                 if vs.spots.is_empty() {
                     info["why"] = json!("no device symbol with a height note on it read in the view");
                     push_view(&mut out.views, info);

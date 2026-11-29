@@ -22,6 +22,7 @@
 //!
 //! No prices ship with CADaddy: tests use invented ones.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_walk3d::BuildingSpec;
@@ -883,7 +884,7 @@ fn run_history(_s: &mut Session, p: &Value) -> Result<Value> {
     let amount = num("amount").ok_or_else(|| bad("wholejob.history", "amount required"))?;
     let sf = num("sf").ok_or_else(|| bad("wholejob.history", "sf required (the building's area)"))?;
     let row = json!({
-        "kind": "bid", "trade": trade, "division": division, "building_type": str_param(p, "building_type").unwrap_or(""), "region": str_param(p, "region").unwrap_or(""),
+        key::KIND: "bid", "trade": trade, "division": division, "building_type": str_param(p, "building_type").unwrap_or(""), "region": str_param(p, "region").unwrap_or(""),
         "date": str_param(p, "date").unwrap_or(""), "sf": sf, "amount": amount, "per_sf": r2(amount / sf), "source": str_param(p, "source").unwrap_or(""), "private": private,
     });
     append_to_pack("wholejob.history", &pack, private, &[row])?;
@@ -899,7 +900,7 @@ fn run_outcome(s: &mut Session, p: &Value) -> Result<Value> {
     let num = |k: &str| p.get(k).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0 && *v < 1e12);
     let job = s.state().map(|x| x.title.clone()).unwrap_or_default();
     let row = json!({
-        "kind": "outcome", "trade": trade, "job": job, "award": num("award"), "final_cost": num("final_cost"), "change_orders": num("change_orders"),
+        key::KIND: "outcome", "trade": trade, "job": job, "award": num("award"), "final_cost": num("final_cost"), "change_orders": num("change_orders"),
         "sf": num("sf"), "building_type": str_param(p, "building_type").unwrap_or(""), "date": str_param(p, "date").unwrap_or(""), "private": true,
     });
     append_to_pack("wholejob.outcome", &pack, true, &[row])?;
@@ -926,7 +927,7 @@ fn run_benchmarks(_s: &mut Session, p: &Value) -> Result<Value> {
             .unwrap_or(false);
         for line in text.lines().take(1_000_000) {
             let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-            if v["kind"] != "bid"
+            if v[key::KIND] != "bid"
                 || bt.as_ref().is_some_and(|b| norm(v["building_type"].as_str().unwrap_or("")) != *b)
                 || region.as_ref().is_some_and(|r| norm(v["region"].as_str().unwrap_or("")) != *r)
             {

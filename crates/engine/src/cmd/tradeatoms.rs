@@ -44,6 +44,7 @@
 //! The pieces live on their own layers (`3D-Atoms-<Trade>`), created off: they sit inside their
 //! walls and slabs, and the shell stays the view until a person turns a trade's layer on.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::props::{self, Prop, Props, Source, SourceKind};
@@ -677,7 +678,7 @@ pub(crate) fn emit(d: &mut Drawing, batch: &Batch) -> Emitted {
         let text = cn.iter().map(|h| h.hex()).collect::<Vec<_>>().join(",");
         let _ = d.modify_entity(h, |e| {
             let mut ps = props::read(&e.common.xdata);
-            ps.set("connects", Prop::new(text, Source::computed()));
+            ps.set(key::CONNECTS, Prop::new(text, Source::computed()));
             e.common.xdata = props::write(&e.common.xdata, &ps).into();
         });
     }
@@ -711,12 +712,12 @@ fn piece_props(p: &Piece) -> Props {
         ps.set("qty", Prop::new(num_text(p.qty), c()));
     }
     if !p.room.is_empty() {
-        ps.set("room", Prop::new(p.room.clone(), c()));
+        ps.set(key::ROOM, Prop::new(p.room.clone(), c()));
     }
     if let Some(h) = p.host {
         let mut host = Prop::new(h.hex(), c());
         host.note = Some("the element it is part of".into());
-        ps.set("host", host);
+        ps.set(key::HOST, host);
     }
     if let Some(doc) = p.source.doc.as_deref() {
         ps.set("source_rule", Prop::new(doc, p.source.clone()));
@@ -789,7 +790,7 @@ pub(crate) fn drop_hosted(d: &mut Drawing, gone: &[Handle]) -> usize {
         .model
         .iter()
         .filter(|e| is_trade_piece(e))
-        .filter(|e| props::read(&e.common.xdata).get("host").is_some_and(|h| gone.contains(h.text().trim())))
+        .filter(|e| props::read(&e.common.xdata).get(key::HOST).is_some_and(|h| gone.contains(h.text().trim())))
         .map(|e| e.handle)
         .take(MAX_ELEMENTS)
         .collect();
@@ -902,7 +903,7 @@ fn lay_focused(d: &mut Drawing, sp: &BuildingSpec, rules: &Rules, only: Option<&
 
 /// The property keys a wall's type is set by, first wins: its form's `type` field and that
 /// field's aliases (forms/architectural.json).
-const WALL_TYPE_KEYS: [&str; 3] = ["type", "wall_type", "type_mark"];
+const WALL_TYPE_KEYS: [&str; 3] = ["type", "wall_type", key::TYPE_MARK];
 
 /// A wall's type now: the one set on it as a property (a person's or an agent's retype, kept as
 /// an override through rebuilds), else the one it was built as (its `type:` build tag). Its
@@ -954,7 +955,7 @@ fn stale_walls(d: &Drawing, only: Option<&BTreeSet<Handle>>) -> BTreeMap<Handle,
             continue;
         }
         let ps = props::read(&e.common.xdata);
-        let Some(h) = ps.get("host").and_then(|p| by_hex.get(p.text().trim()).copied()) else { continue };
+        let Some(h) = ps.get(key::HOST).and_then(|p| by_hex.get(p.text().trim()).copied()) else { continue };
         if let Some(t) = ps.get("wall_type").filter(|p| p.has_value()) {
             laid.entry(h).or_default().insert(t.text().trim().to_ascii_lowercase());
         }
@@ -1096,7 +1097,7 @@ fn replace_on(d: &mut Drawing, batch: &Batch, hosts: &HashMap<String, Handle>, t
         if trade.is_some_and(|t| trade_of(e).as_deref() != Some(t)) {
             return None;
         }
-        ps.get("host").and_then(|p| hosts.get(p.text().trim()).copied())
+        ps.get(key::HOST).and_then(|p| hosts.get(p.text().trim()).copied())
     };
     replace_owned(d, batch, &of_piece, &of_element, reindex, inch)
 }
@@ -1634,7 +1635,7 @@ impl Ctx {
             .take(MAX_ELEMENTS)
             .filter_map(|u| {
                 let t = |k: &str| u.get(k).and_then(Value::as_str).map(|v| v.trim().to_ascii_lowercase());
-                Some((t("level")?, t("number").filter(|n| !n.is_empty())?))
+                Some((t(key::LEVEL)?, t("number").filter(|n| !n.is_empty())?))
             })
             .collect();
         for e in d.model.iter().filter(|e| super::wallgen::made_as(e).is_some()).take(MAX_ELEMENTS) {
@@ -1700,7 +1701,7 @@ impl Ctx {
                     let kind = if part == "casework" {
                         "casework".to_string()
                     } else {
-                        ps.get("kind").map(Prop::text).unwrap_or_default().replace(' ', "_").to_ascii_lowercase()
+                        ps.get(key::KIND).map(Prop::text).unwrap_or_default().replace(' ', "_").to_ascii_lowercase()
                     };
                     let c = Vec3::new((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0);
                     devices.push((level, kind, c, e.handle));
@@ -1838,10 +1839,10 @@ pub(crate) fn by_the_piece(r: &Rules, kind: &str) -> bool {
 
 fn run_report(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "bim.atoms.report";
-    let level = str_param(p, "level").map(str::to_string);
+    let level = str_param(p, key::LEVEL).map(str::to_string);
     let trade = str_param(p, "trade").map(str::to_string);
-    let by_item = match str_param(p, "group_by").unwrap_or("kind") {
-        "kind" => false,
+    let by_item = match str_param(p, "group_by").unwrap_or(key::KIND) {
+        key::KIND => false,
         "item" => true,
         other => return Err(bad(CMD, format!("`group_by` must be kind or item, not `{other}`"))),
     };
@@ -1870,13 +1871,13 @@ fn run_report(s: &mut Session, p: &Value) -> Result<Value> {
             let mut ts: Vec<(&String, &BTreeMap<(String, String), super::mepatoms::Tally>)> = trades.iter().collect();
             ts.sort_by_key(|(t, _)| order(t));
             json!({
-                "level": lv,
+                key::LEVEL: lv,
                 "trades": ts.iter().map(|(t, rows)| {
                     let mut tj = json!({
                         "trade": t,
                         "rows": rows.iter().take(400).map(|((kind, item), tally)| {
                             let mut r = super::mepatoms::tally_json(tally);
-                            r["kind"] = json!(kind);
+                            r[key::KIND] = json!(kind);
                             if by_item {
                                 r["item"] = json!(item);
                             }
@@ -1921,9 +1922,9 @@ fn run_report(s: &mut Session, p: &Value) -> Result<Value> {
     // How fast the index answers.
     let mut answer_ms = serde_json::Map::new();
     for (name, q) in [
-        ("studs", json!({"trade": "framing", "kind": "stud"})),
-        ("drywall sheets by type", json!({"trade": "drywall", "kind": "sheet", "group_by": "type"})),
-        ("concrete by level", json!({"trade": "concrete", "kind": "pour", "group_by": "level"})),
+        ("studs", json!({"trade": "framing", key::KIND: "stud"})),
+        ("drywall sheets by type", json!({"trade": "drywall", key::KIND: "sheet", "group_by": "type"})),
+        ("concrete by level", json!({"trade": "concrete", key::KIND: "pour", "group_by": key::LEVEL})),
         ("everything by trade", json!({"group_by": "trade"})),
     ] {
         let t0 = web_time::Instant::now();

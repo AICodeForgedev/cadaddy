@@ -5,6 +5,7 @@
 //! the sheet they came from; `apply` puts them in the building spec (`mep.equipment[].circuits`,
 //! `mep.devices`), where `labels.list` makes the directories and device labels from them.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -215,7 +216,7 @@ fn sheets(s: &Session, p: &Value) -> Result<Vec<Sheet>> {
             Value::Object(o) => Some((
                 o.get("path")?.as_str()?.to_string(),
                 o.get("sheet").and_then(Value::as_str).map(str::to_string),
-                o.get("level").and_then(Value::as_str).unwrap_or_default().to_string(),
+                o.get(key::LEVEL).and_then(Value::as_str).unwrap_or_default().to_string(),
             )),
             _ => None,
         }
@@ -234,7 +235,7 @@ fn sheets(s: &Session, p: &Value) -> Result<Vec<Sheet>> {
     if wanted.is_empty() {
         // The open drawing.
         let name = str_param(p, "sheet").map(str::trim).filter(|v| !v.is_empty()).unwrap_or("current drawing").to_string();
-        let level = str_param(p, "level").unwrap_or_default().to_string();
+        let level = str_param(p, key::LEVEL).unwrap_or_default().to_string();
         return Ok(vec![Sheet { name, level, drawing: s.doc()?.clone() }]);
     }
     let hooks = super::super::file::io().ok_or_else(|| bad(CMD, "file formats are not available in this build"))?;
@@ -343,11 +344,13 @@ pub(super) fn run_read(s: &mut Session, p: &Value) -> Result<Value> {
     let sched: Vec<Value> = schedules
         .iter()
         .map(|(panel, rows)| {
-            json!({"panel": panel, "circuits": rows.iter().map(|r| json!({"number": r.number, "description": r.description, "room": r.room, "breaker": r.breaker, "poles": r.poles, "source": r.source})).collect::<Vec<_>>()})
+            json!({key::PANEL: panel, "circuits": rows.iter().map(|r| json!({"number": r.number, "description": r.description, key::ROOM: r.room, "breaker": r.breaker, "poles": r.poles, "source": r.source})).collect::<Vec<_>>()})
         })
         .collect();
-    let dev: Vec<Value> =
-        devices.iter().map(|d| json!({"tag": d.tag, "panel": d.panel, "circuit": d.circuit, "level": d.level, "source": d.source})).collect();
+    let dev: Vec<Value> = devices
+        .iter()
+        .map(|d| json!({"tag": d.tag, key::PANEL: d.panel, key::CIRCUIT: d.circuit, key::LEVEL: d.level, "source": d.source}))
+        .collect();
     Ok(json!({
         "sheets": names.into_iter().collect::<Vec<_>>(),
         "schedules": sched,

@@ -22,6 +22,7 @@
 //! - [`stored_conflict`]: a stored `level` property that disagrees with the element's level
 //!   (shown by `bim.element` as `level_conflict`).
 
+use cadaddy_mepfix::key;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -182,7 +183,7 @@ pub(crate) fn chosen(e: &Entity) -> bool {
     let Some(level) = super::bspec::made_level(e).filter(|l| !l.trim().is_empty()) else { return false };
     let store = cadaddy_doc::props::read(&e.common.xdata);
     store
-        .get("level")
+        .get(key::LEVEL)
         .filter(|p| p.has_value() && p.source.kind == cadaddy_doc::props::SourceKind::User)
         .is_some_and(|p| p.text().trim().eq_ignore_ascii_case(level.trim()))
 }
@@ -194,10 +195,10 @@ fn with_choice(xdata: &[RawTag], level: Option<&str>) -> Vec<RawTag> {
         Some(l) => {
             let mut p = cadaddy_doc::props::Prop::new(l.chars().take(255).collect::<String>(), cadaddy_doc::props::Source::user());
             p.note = Some(CHOSEN.into());
-            store.set("level", p);
+            store.set(key::LEVEL, p);
         }
         None => {
-            store.remove("level");
+            store.remove(key::LEVEL);
         }
     }
     cadaddy_doc::props::write(xdata, &store)
@@ -333,7 +334,7 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
 
 fn run_move(s: &mut Session, p: &Value) -> Result<Value> {
     let want = p
-        .get("level")
+        .get(key::LEVEL)
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|l| !l.is_empty())
@@ -407,7 +408,7 @@ fn run_move(s: &mut Session, p: &Value) -> Result<Value> {
             moved.push(json!({"handle": h.hex(), "from": from, "raised_ft": (raised * 1000.0).round() / 1000.0}));
         }
     }
-    Ok(json!({"level": to, "moved": moved.len(), "filed": filed, "kept": kept, "elements": moved}))
+    Ok(json!({key::LEVEL: to, "moved": moved.len(), "filed": filed, "kept": kept, "elements": moved}))
 }
 
 // ─── A stored level that disagrees ───────────────────────────────────────────
@@ -417,14 +418,14 @@ fn run_move(s: &mut Session, p: &Value) -> Result<Value> {
 pub(crate) fn stored_conflict(e: &Entity) -> Option<Value> {
     let level = super::bspec::made_level(e).filter(|l| !l.trim().is_empty())?;
     let store = cadaddy_doc::props::read(&e.common.xdata);
-    let stored = store.get("level").filter(|p| p.has_value())?.text();
+    let stored = store.get(key::LEVEL).filter(|p| p.has_value())?.text();
     let stored = stored.trim();
     if stored.is_empty() || stored.eq_ignore_ascii_case(level.trim()) {
         return None;
     }
     Some(json!({
         "stored": stored,
-        "level": level,
+        key::LEVEL: level,
         "why": "its stored level property names another level than the one its place in the building files it under",
         "fix": format!("bim.level.move {{handle: \"{}\", level: \"{stored}\"}} moves it there; or set the property to {level}", e.handle.hex()),
     }))

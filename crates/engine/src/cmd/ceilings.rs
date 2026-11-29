@@ -22,6 +22,7 @@
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Handle, Mesh, MeshFace, MeshKind, RawTag, Space};
 use cadaddy_geom::{Bounds2, Vec2, Vec3};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, CeilingArea, CeilingGrid, CeilingItem, ItemKind, Role, Soffit, level_at};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -74,7 +75,7 @@ fn run_takeoff(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         "spec"
     };
-    if let Some(l) = str_param(p, "level") {
+    if let Some(l) = str_param(p, key::LEVEL) {
         t.rows.retain(|r| r.level.eq_ignore_ascii_case(l));
     }
     let mut totals = serde_json::Map::new();
@@ -85,7 +86,7 @@ fn run_takeoff(s: &mut Session, p: &Value) -> Result<Value> {
     let rows: Vec<Value> = t
         .rows
         .iter()
-        .map(|r| json!({"level": r.level, "part": r.part, "assembly": r.assembly, "material": r.material, "layer": r.layer, "quantity": r.quantity, "unit": r.unit}))
+        .map(|r| json!({key::LEVEL: r.level, "part": r.part, "assembly": r.assembly, "material": r.material, "layer": r.layer, "quantity": r.quantity, "unit": r.unit}))
         .collect();
     let mut out = json!({ "rows": rows, "totals": totals, "csv": t.csv(), "source": source });
     if t.rows.is_empty() {
@@ -406,7 +407,7 @@ pub(crate) fn props_of(e: &Entity) -> Vec<(&'static str, cadaddy_doc::props::Pro
         out.push(("area", Prop::new(a, Source::computed()).with_unit("sf")));
     }
     // The room by its number (a room-keyed filter: `where room = <number>`), else as the plan names it.
-    let room = tag("room_number").or_else(|| tag("room"));
+    let room = tag("room_number").or_else(|| tag(key::ROOM));
     if let Some(r) = room {
         let src = if tag("room_number").is_some() { Source::computed() } else { Source::from_doc(SourceKind::Print, "the plan's room label") };
         out.push(("room", Prop::new(r, src)));
@@ -463,7 +464,7 @@ fn unit_rooms(sp: &BuildingSpec, ty: &str) -> Vec<(String, String)> {
             let it = if t(u, "type").is_empty() { t(u, "unit_type") } else { t(u, "type") };
             ids.iter().any(|i| i.eq_ignore_ascii_case(&it))
         })
-        .map(|u| (t(u, "level"), if t(u, "number").is_empty() { t(u, "room") } else { t(u, "number") }))
+        .map(|u| (t(u, key::LEVEL), if t(u, "number").is_empty() { t(u, key::ROOM) } else { t(u, "number") }))
         .filter(|(_, n)| !n.is_empty())
         .collect()
 }
@@ -490,7 +491,7 @@ fn run_type(s: &mut Session, p: &Value) -> Result<Value> {
     let rooms = text_list(CMD, p, "rooms")?;
     let unit = opt_text(CMD, p, "unit_type")?;
     let basis = opt_text(CMD, p, "basis")?;
-    let level = opt_text(CMD, p, "level")?;
+    let level = opt_text(CMD, p, key::LEVEL)?;
     if rooms.is_empty() && unit.is_none() && basis.is_none() {
         return Err(bad(CMD, "say which rooms: `rooms` (names or numbers), `unit_type` or `basis` (with `level` to keep to one level)"));
     }
@@ -540,10 +541,10 @@ fn run_type(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let was = r.ceiling_type.clone().filter(|w| !w.trim().is_empty());
-        let row = json!({"name": r.name, "number": r.number, "level": r.level, "was": was});
+        let row = json!({"name": r.name, "number": r.number, key::LEVEL: r.level, "was": was});
         match (&was, &ty) {
             (Some(w), Some(t)) if !force && !eq(w, t) => {
-                kept.push(json!({"name": r.name, "number": r.number, "level": r.level, "type": w,
+                kept.push(json!({"name": r.name, "number": r.number, key::LEVEL: r.level, "type": w,
                     "why": format!("given before ({}); force: true replaces it", r.ceiling_type_source.as_deref().unwrap_or("a type of its own"))}));
             }
             _ => {
@@ -565,7 +566,7 @@ fn run_type(s: &mut Session, p: &Value) -> Result<Value> {
         let d = s.doc()?;
         for e in d.model.iter().filter(|e| super::wallgen::made_as(e).as_deref() == Some("ceiling")).take(MAX_ITEMS * 10) {
             let lv = super::bspec::made_level(e).unwrap_or_default();
-            let Some(room_tag) = super::bimlook::made_tag(e, "room").map(str::to_string) else { continue };
+            let Some(room_tag) = super::bimlook::made_tag(e, key::ROOM).map(str::to_string) else { continue };
             let Some(r) =
                 set.iter().filter_map(|i| sp.rooms.get(*i)).find(|r| r.level.as_deref().is_none_or(|l| eq(l, &lv)) && tag_is_room(&room_tag, r))
             else {
@@ -576,7 +577,7 @@ fn run_type(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(h) = had.as_deref().filter(|_| !by_room && !force)
                 && ty.as_deref().is_none_or(|t| !eq(t, h))
             {
-                kept.push(json!({"number": r.number, "name": r.name, "level": lv, "type": h,
+                kept.push(json!({"number": r.number, "name": r.name, key::LEVEL: lv, "type": h,
                     "why": "the reflected ceiling plan types this ceiling; force: true replaces it"}));
                 continue;
             }
@@ -725,7 +726,7 @@ fn spacing(o: &[f64]) -> Option<f64> {
 fn run_read(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut sp, _) = current(s, "rcp.read")?;
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
-    let level = str_param(p, "level").ok_or_else(|| bad("rcp.read", "`level` is required"))?;
+    let level = str_param(p, key::LEVEL).ok_or_else(|| bad("rcp.read", "`level` is required"))?;
     let level = sp.level(level).cloned().ok_or_else(|| bad("rcp.read", format!("there is no level named {level}")))?;
     let r: Vec<f64> = p.get("region").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
     let [x0, y0, x1, y1] = r[..] else { return Err(bad("rcp.read", "`region` must be [x0, y0, x1, y1]")) };
@@ -1005,7 +1006,7 @@ fn run_read(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let apply = bool_or(p, "apply", false);
     let result = json!({
-        "level": level.name,
+        key::LEVEL: level.name,
         "offset": [offset.x, offset.y],
         "ceilings": ceilings.iter().map(|(c, _)| serde_json::to_value(c).unwrap_or(Value::Null)).collect::<Vec<_>>(),
         "soffits": serde_json::to_value(&soffits).unwrap_or(Value::Null),
@@ -1444,7 +1445,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, spaces: &[RoomSpace]) ->
             .find(|c| cadaddy_geom::point_in_polygon(&c.outline.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>(), mid));
         let mut known: Vec<RawTag> = Vec::new();
         if let Some(room) = host.and_then(|c| c.room.as_deref()).map(str::trim).filter(|r| !r.is_empty()) {
-            known.push(tag_of("room", room));
+            known.push(tag_of(key::ROOM, room));
             known.extend(
                 spec_room_of(sp, &level.name, room).map(room_tags).unwrap_or_default().into_iter().filter(|t| !t.value.starts_with("finish")),
             );

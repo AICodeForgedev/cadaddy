@@ -20,6 +20,7 @@
 //! Every field records its source: `plan`, `schedule`, `note`, `rule`, `default`. The result
 //! goes into the building spec ([`spec_patch`]) for review (`tags.list`, `tags.set`).
 
+use crate::key;
 use std::collections::BTreeMap;
 
 use crate::arch_reader::ReadTable;
@@ -233,10 +234,10 @@ pub fn tag(
         }
         if d.kind == "receptacle" {
             let device_gfci = subs.iter().any(|s| s.eq_ignore_ascii_case("GFCI") || s.eq_ignore_ascii_case("GFI"));
-            e.set("device_type", device_type(&subs), if subs.is_empty() { "default" } else { "plan" });
+            e.set(key::DEVICE_TYPE, device_type(&subs), if subs.is_empty() { "default" } else { "plan" });
             let breaker = circuit.as_deref().and_then(split_ref).and_then(|k| schedules.breakers.get(&k).cloned());
             if let Some(c) = &circuit {
-                e.set("circuit", c.clone(), "plan");
+                e.set(key::CIRCUIT, c.clone(), "plan");
             }
             // Protection: name the breaker type (GFCI, AFCI, DF, GFEP) when present.
             let breaker_kind = breaker.as_deref().map(|b| b.to_ascii_uppercase());
@@ -284,11 +285,11 @@ pub fn tag(
             at_ft: h.origin_ft,
             ..ElementTag::default()
         };
-        e.set("circuit", h.label.clone(), "plan");
+        e.set(key::CIRCUIT, h.label.clone(), "plan");
         match h.note.as_deref().and_then(parse_conductors) {
-            Some(c) => e.set("conductors", c, "note"),
+            Some(c) => e.set(key::CONDUCTORS, c, "note"),
             None => {
-                e.set("conductors", "2#12 + 1#12G", "rule");
+                e.set(key::CONDUCTORS, "2#12 + 1#12G", "rule");
                 e.issues.push("no_conductor_note".into());
             }
         }
@@ -371,10 +372,10 @@ pub fn expected(t: &Truth, rules: &ProjectRules) -> Vec<ElementTag> {
         }
         if d.kind == "receptacle" {
             let subs = note.map(|n| n.subscripts.clone()).unwrap_or_default();
-            e.set("device_type", device_type(&subs), "plan");
+            e.set(key::DEVICE_TYPE, device_type(&subs), "plan");
             let c = t.elec_circuits.iter().find(|c| c.id == d.circuit);
             if let Some(c) = c {
-                e.set("circuit", format!("{}-{}", panel_tag(&c.panel), c.number), "plan");
+                e.set(key::CIRCUIT, format!("{}-{}", panel_tag(&c.panel), c.number), "plan");
             }
             let breaker_kind = c.and_then(|c| spec.breaker(&c.panel, &c.number)).map(|b| b.to_ascii_uppercase());
             let bk = breaker_kind.as_deref().unwrap_or_default();
@@ -411,7 +412,7 @@ pub fn expected(t: &Truth, rules: &ProjectRules) -> Vec<ElementTag> {
             ..ElementTag::default()
         };
         if let Some(note) = spec.conductors.iter().find(|(id, _)| *id == c.id).and_then(|(_, n)| parse_conductors(n)) {
-            e.set("conductors", note, "note");
+            e.set(key::CONDUCTORS, note, "note");
         }
         out.push(e);
     }

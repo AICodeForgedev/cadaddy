@@ -18,6 +18,7 @@
 //! what the new model changes per level and part, and why: the engine, switches, spec parts or
 //! drawing that changed, and the steps after the last build it doesn't repeat.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -266,7 +267,7 @@ fn spec_hashes(sp: &BuildingSpec) -> Hashes {
         match v.as_array() {
             Some(items) => {
                 for item in items {
-                    let level = item.get("level").and_then(Value::as_str).unwrap_or_default();
+                    let level = item.get(key::LEVEL).and_then(Value::as_str).unwrap_or_default();
                     out.exterior.entry(format!("{list}|{level}")).or_default().push(hash_value(item));
                 }
             }
@@ -689,8 +690,8 @@ fn part_names(e: &Entity) -> Vec<String> {
     let Some(part) = wallgen::made_as(e) else { return Vec::new() };
     let mut out = vec![part.to_ascii_lowercase()];
     if let Some(kind) = super::elemprops::element_kind(e) {
-        out.push(kind.to_ascii_lowercase());
-        out.push(super::elemprops::reported_kind(e, kind).to_ascii_lowercase());
+        out.push(kind.as_str().to_ascii_lowercase());
+        out.push(super::elemprops::reported_kind(e, kind).as_str().to_ascii_lowercase());
     }
     if part == super::hoistway::PIT || part == super::hoistway::OVERRUN || super::bimlook::made_tag(e, "hoistway").is_some() {
         out.push("hoistway".into());
@@ -743,7 +744,7 @@ pub(crate) fn changes(before: &BTreeMap<String, u64>, after: &BTreeMap<String, u
         .filter_map(|k| {
             let (a, b) = (before.get(k).copied().unwrap_or(0), after.get(k).copied().unwrap_or(0));
             let (level, part) = k.split_once('|').unwrap_or(("", k));
-            (a != b).then(|| json!({"level": level, "part": part, "before": a, "after": b}))
+            (a != b).then(|| json!({key::LEVEL: level, "part": part, "before": a, "after": b}))
         })
         .collect();
     (total, changed)

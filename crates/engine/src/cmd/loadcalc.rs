@@ -24,6 +24,8 @@
 pub(crate) mod arith;
 mod read;
 
+use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_walk3d::{BuildingSpec, EquipmentElectrical, Feeder, LoadSummary, PanelCircuit, PanelSchedule};
@@ -265,7 +267,7 @@ fn model_devices(d: &cadaddy_doc::Drawing, rules: &Rules) -> BTreeMap<(String, S
         }
         let st = props::read(&e.common.xdata);
         let text = |k: &str| st.get(k).filter(|v| v.has_value()).map(|v| v.text().trim().to_string()).unwrap_or_default();
-        let (panel, label) = (text("panel").to_ascii_uppercase(), text("circuit"));
+        let (panel, label) = (text(key::PANEL).to_ascii_uppercase(), text(key::CIRCUIT));
         // The circuits it is on: each one it holds when several (a sign fed by three circuits,
         // Q6321: it is on each, its load by circuit), else its one circuit.
         let held = super::mepatoms::circuit_list(&text("circuits"));
@@ -288,10 +290,10 @@ fn model_devices(d: &cadaddy_doc::Drawing, rules: &Rules) -> BTreeMap<(String, S
             continue;
         }
         let kind = super::elemprops::reported_kind(e, base.clone());
-        let kind_l = kind.to_ascii_lowercase();
+        let kind_l = kind.as_str().to_ascii_lowercase();
         // A piece of equipment by the kind its build made it (`equipment:sign`): the rules name
         // kinds, not `equipment`.
-        let part_kind = (base == "equipment")
+        let part_kind = (base == Kind::Equipment)
             .then(|| super::bimlook::made_tag(e, "part").and_then(|p| p.strip_prefix("equipment:")).map(|k| k.trim().to_ascii_lowercase()))
             .flatten()
             .filter(|k| !k.is_empty());
@@ -307,13 +309,13 @@ fn model_devices(d: &cadaddy_doc::Drawing, rules: &Rules) -> BTreeMap<(String, S
             let v = p.value.as_f64().or_else(|| first_number(&p.text())).filter(|v| v.is_finite() && *v >= 0.0 && *v < 1e9)?;
             Some((v, *k))
         });
-        let cat = if base == "light_fixture" { Cat::Lighting } else { rule.map_or(Cat::Unknown, |r| Cat::of(&r.category)) };
+        let cat = if base == Kind::LightFixture { Cat::Lighting } else { rule.map_or(Cat::Unknown, |r| Cat::of(&r.category)) };
         let dev = match own {
             Some((va, key)) => {
                 let doc = doc_of(key);
                 Dev {
                     kind: kind_l,
-                    room: text("room"),
+                    room: text(key::ROOM),
                     va: Some(va),
                     cat: if cat == Cat::Unknown { Cat::Equipment } else { cat },
                     source: if doc.is_empty() { format!("its {key}") } else { doc },
@@ -321,8 +323,8 @@ fn model_devices(d: &cadaddy_doc::Drawing, rules: &Rules) -> BTreeMap<(String, S
                 }
             }
             None => match rule.and_then(|r| r.va.map(|v| (v, r))) {
-                Some((va, r)) => Dev { kind: kind_l, room: text("room"), va: Some(va), cat, source: r.cite.clone(), documented: false },
-                None => Dev { kind: kind_l, room: text("room"), va: None, cat, source: String::new(), documented: false },
+                Some((va, r)) => Dev { kind: kind_l, room: text(key::ROOM), va: Some(va), cat, source: r.cite.clone(), documented: false },
+                None => Dev { kind: kind_l, room: text(key::ROOM), va: None, cat, source: String::new(), documented: false },
             },
         };
         for key in keys {
@@ -769,7 +771,7 @@ struct Finding {
 
 impl Finding {
     fn json(&self) -> Value {
-        json!({"rule": self.rule, "level": self.level, "panel": self.panel, "circuit": self.circuit, "message": self.message, "likely_wrong": self.likely, "cite": self.cite})
+        json!({"rule": self.rule, key::LEVEL: self.level, key::PANEL: self.panel, key::CIRCUIT: self.circuit, "message": self.message, "likely_wrong": self.likely, "cite": self.cite})
     }
 }
 
@@ -1924,7 +1926,7 @@ fn calculate(c: &Calc, m: &Calc) -> (Value, String, String) {
             cell(&steps.iter().map(|s| format!("{}: {:.0} -> {:.0} VA ({})", s.what, s.connected, s.demand, s.cite)).collect::<Vec<_>>().join("; "))
         ));
         let pj = json!({
-            "panel": p.tag, "typical_of": p.typical_of, "sheet": p.sheet, "system": p.sys_text, "level": level,
+            key::PANEL: p.tag, "typical_of": p.typical_of, "sheet": p.sheet, key::SYSTEM: p.sys_text, key::LEVEL: level,
             "rating_a": p.rating_a, "rating_from": p.rating_from,
             "connected_va": {"calculated": r0(calc_sum), "model": r0(model_sum), "schedule_circuits": r0(sched_sum), "printed": printed("connected_va")},
             "demand_va": r0(dem), "demand_a": r1(dem_a), "printed_demand": {"va": printed("demand_va"), "a": printed("demand_a")},
@@ -2050,7 +2052,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let model = Calc::new(&sp, &devs, rules.clone(), occ.clone(), occ_from.clone(), &unit_rooms, Basis::Model);
     let calc = Calc::new(&sp, &devs, rules, occ, occ_from, &unit_rooms, Basis::Schedules);
     let (mut out, csv, text) = calculate(&calc, &model);
-    if let Some(want) = str_param(p, "panel").map(str::trim).filter(|x| !x.is_empty()) {
+    if let Some(want) = str_param(p, key::PANEL).map(str::trim).filter(|x| !x.is_empty()) {
         let keep: Vec<Value> = out["panels"]
             .as_array()
             .into_iter()

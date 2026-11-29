@@ -27,6 +27,7 @@
 //! `naming/room_label`: `RM {room}`; `naming/circuit_label`: `{panel}-{circuit}`;
 //! `custom/label_tape_mm`, `custom/label_cartridge_m`).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::projrules::RuleDomain;
@@ -362,7 +363,10 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
     let directories: serde_json::Map<String, Value> = dirs
         .iter()
         .map(|(k, rows)| {
-            (k.clone(), Value::Array(rows.iter().map(|r| json!({"circuit": r.circuit, "description": r.description, "room": r.room})).collect()))
+            (
+                k.clone(),
+                Value::Array(rows.iter().map(|r| json!({key::CIRCUIT: r.circuit, "description": r.description, key::ROOM: r.room})).collect()),
+            )
         })
         .collect();
     Ok(json!({"labels": list, "counts": counts, "changed": changed, "directories": directories, "problems": problems_json(&problems)}))

@@ -29,6 +29,7 @@ mod model;
 mod pen;
 mod views;
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::{RawTag, Space, TableStyle};
@@ -267,9 +268,9 @@ fn marks(items: &[&Item], kind: PlanKind) -> Vec<String> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     for it in items.iter().filter(|it| kind.shows(it)) {
         let (mark, what) = match it.kind.as_str() {
-            "wall" => (it.first(&["type", "type_mark"]), it.first(&["description", "assembly", "fire_rating"])),
+            "wall" => (it.first(&["type", key::TYPE_MARK]), it.first(&["description", "assembly", "fire_rating"])),
             "room" | "door" | "ceiling" => continue,
-            _ => (it.p("type_mark"), it.first(&["type", "description", "model"])),
+            _ => (it.p(key::TYPE_MARK), it.first(&["type", "description", "model"])),
         };
         if let Some(m) = mark
             && out.len() < 40
@@ -349,7 +350,7 @@ fn schedules(s: &mut Session, discs: &BTreeSet<Disc>, notes: &mut Vec<String>) -
         if !discs.contains(&disc) {
             continue;
         }
-        let r = match s.execute(super::propuse::SCHEDULE, &json!({ "kind": kind })) {
+        let r = match s.execute(super::propuse::SCHEDULE, &json!({ key::KIND: kind })) {
             Ok(r) => r,
             Err(e) => {
                 notes.push(format!("{title}: {e}"));
@@ -399,7 +400,7 @@ fn takeoff(s: &mut Session, notes: &mut Vec<String>) -> Option<Sched> {
             return None;
         }
     };
-    let columns: Vec<String> = ["trade", "item", "size", "qty", "unit", "level"].iter().map(|c| (*c).to_string()).collect();
+    let columns: Vec<String> = ["trade", "item", "size", "qty", "unit", key::LEVEL].iter().map(|c| (*c).to_string()).collect();
     let rows: Vec<Vec<String>> = r["lines"]
         .as_array()?
         .iter()
@@ -542,7 +543,7 @@ fn ask(p: &Value) -> Result<Ask> {
         for v in list.iter().take(MAX_VIEWS) {
             let r: Vec<f64> = v.get("rect").and_then(Value::as_array).map(|r| r.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
             let ([x0, y0, x1, y1], Some(level)) =
-                (<[f64; 4]>::try_from(r.as_slice()).unwrap_or([f64::NAN; 4]), v.get("level").and_then(Value::as_str))
+                (<[f64; 4]>::try_from(r.as_slice()).unwrap_or([f64::NAN; 4]), v.get(key::LEVEL).and_then(Value::as_str))
             else {
                 return Err(bad(CMD, "each of `enlarged` is {level, rect: [x0,y0,x1,y1], title?}"));
             };
@@ -1065,7 +1066,7 @@ fn place_all(s: &mut Session, p: &Value, sheets: Vec<Sheet>, paper: &Paper, tb: 
         let name = layout_name(&sh.number, &sh.title);
         let layout = place(s, sh, &name, paper, tb, info, &mut notes)?;
         out.push(json!({
-            "number": sh.number, "title": sh.title, "layout": layout, "discipline": sh.disc.map(Disc::code), "level": sh.level,
+            "number": sh.number, "title": sh.title, "layout": layout, "discipline": sh.disc.map(Disc::code), key::LEVEL: sh.level,
             "view": sh.view, "scale": sh.scale.map(views::scale_label), "counts": sh.pen.counts,
         }));
         names.push(layout);

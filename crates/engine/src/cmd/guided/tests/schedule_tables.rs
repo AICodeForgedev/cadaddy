@@ -121,7 +121,7 @@ fn a_fixture_schedule_on_another_trades_sheet_types_the_plans_luminaires() {
     assert_eq!(dt["legend_samples"], json!(1), "{dt:#}");
     assert_eq!(r["devices"]["by_type"], json!({"A": 4, "BE": 3}), "{r:#}");
     let on_e: Vec<_> = job.devices.iter().filter(|d| d.sheet == "E-1").collect();
-    assert!(on_e.iter().all(|d| d.kind == "luminaire" && d.ifc_class == "IfcLightFixture"), "{on_e:?}");
+    assert!(on_e.iter().all(|d| d.kind == "luminaire".into() && d.ifc_class == "IfcLightFixture"), "{on_e:?}");
     let a = on_e.iter().find(|d| d.tag == "A").unwrap_or_else(|| panic!("{on_e:?}"));
     assert_eq!(a.kind_source, "A-1 LIGHT FIXTURE SCHEDULE: A 2X4 LED TROFFER MAKER ONE");
     let be = on_e.iter().find(|d| d.tag == "BE").unwrap_or_else(|| panic!("{on_e:?}"));
@@ -307,10 +307,10 @@ fn a_schedule_on_a_sheet_not_loaded_types_the_plans_luminaires_by_its_first_type
     assert!(legends.iter().all(|(n, l)| n == "X-602" && l.regions.is_empty()), "another page's extents: {legends:?}");
     let census = device_census(&s, &job, &[], &legends);
     let of = |tag: &str| census.placed.iter().filter(|d| d.tag == tag).collect::<Vec<_>>();
-    assert!(before.placed.iter().filter(|d| d.tag == "S").all(|d| d.kind != "luminaire"), "S: a switch by its mark alone");
+    assert!(before.placed.iter().filter(|d| d.tag == "S").all(|d| d.kind != "luminaire".into()), "S: a switch by its mark alone");
     assert_eq!((of("A").len(), of("B").len(), of("S").len()), (4, 3, 2), "{:?}", census.placed);
     assert!(
-        of("A").iter().chain(of("B").iter()).chain(of("S").iter()).all(|d| d.kind == "luminaire" && d.ifc_class == "IfcLightFixture"),
+        of("A").iter().chain(of("B").iter()).chain(of("S").iter()).all(|d| d.kind == "luminaire".into() && d.ifc_class == "IfcLightFixture"),
         "{:?}",
         census.placed
     );
@@ -862,7 +862,7 @@ fn a_fixture_tag_with_two_leaders_is_two_fixtures_at_their_ends() {
     let mut got: Vec<[i64; 2]> = found.iter().map(|f| [f.at[0].round() as i64, f.at[1].round() as i64]).collect();
     got.sort();
     assert_eq!(got, [[264, 262], [350, 262], [600, 300], [800, 300]], "left out: {left:?}");
-    assert!(found.iter().all(|f| f.tag == "ZZ-8" && f.kind == "plumbing fixture"), "{found:?}");
+    assert!(found.iter().all(|f| f.tag == "ZZ-8" && f.kind == "plumbing fixture".into()), "{found:?}");
 }
 
 /// Q6705: a plumbing sheet with a floor plan and a riser diagram beside it, and a keynote
@@ -1302,7 +1302,7 @@ fn a_legend_row_of_no_known_kind_mints_its_kind() {
     assert!(!unresolved_mark(&a), "a minted kind is a kind");
     let mut b = dv("QG");
     resolve_mark(&mut b, Some(("QE-0", &row("SYMBOL LEGEND", "DUPLEX RECEPTACLE"))), false, &[], None);
-    assert_eq!(b.kind, "receptacle");
+    assert_eq!(b.kind, "receptacle".into());
     // Words of no letter mint nothing: still unresolved, a question.
     let mut c = dv("QG");
     resolve_mark(&mut c, Some(("QE-0", &row("SYMBOL LEGEND", "-- 24 --"))), false, &[], None);

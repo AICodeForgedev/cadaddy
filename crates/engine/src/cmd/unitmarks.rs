@@ -26,6 +26,7 @@
 //! holds the reading; the job gives it the views, their lettering and linework, the devices
 //! already read and the legend's rows.
 
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::EntityKind;
@@ -906,7 +907,7 @@ const LINE_DY_H: f64 = 0.5;
 
 /// A read device's kind: the one read, else what its tag says.
 pub(crate) fn kind_of(dv: &ReadDevice) -> String {
-    if dv.kind.is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.clone() }
+    if dv.kind.is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.to_string() }
 }
 
 /// A symbol drawn in a view: where its middle is, its size, the kind and IFC class it is and
@@ -965,7 +966,7 @@ pub(crate) fn read_view(view: &View, symbols: &[Symbol], marks: &Marks) -> Vec<R
         at: [at.x, at.y],
         sheet: view.sheet.to_string(),
         level: view.level.to_string(),
-        kind: kind.to_string(),
+        kind: Kind::parse(kind),
         kind_source: why.to_string(),
         ..ReadDevice::default()
     };
@@ -1619,7 +1620,7 @@ mod tests {
         assert_eq!(found.len(), 2, "both drawings match the legend's: {found:?}");
         let got = read_view(&view, &legend_symbols(&tps, &found), &marks);
         let devices: Vec<(String, String, [i64; 2])> =
-            got.iter().map(|d| (d.kind.clone(), d.circuit.clone(), [d.at[0].round() as i64, d.at[1].round() as i64])).collect();
+            got.iter().map(|d| (d.kind.to_string(), d.circuit.clone(), [d.at[0].round() as i64, d.at[1].round() as i64])).collect();
         assert_eq!(devices, [("luminaire".to_string(), "Q-2".to_string(), [100, 100])], "{got:?}");
     }
 
@@ -1866,7 +1867,7 @@ mod tests {
         let marks = Marks { luminaires: ["D".to_string()].into(), wall_luminaires: BTreeSet::new(), leg_rule: None, sheet_numbers: BTreeSet::new() };
         let got = read_view(&view, &[], &marks);
         let luminaires: Vec<(String, String)> =
-            got.iter().filter(|d| d.kind.contains("luminaire")).map(|d| (d.tag.clone(), d.circuit.clone())).collect();
+            got.iter().filter(|d| d.kind.as_str().contains("luminaire")).map(|d| (d.tag.clone(), d.circuit.clone())).collect();
         assert_eq!(luminaires, [("D".to_string(), "Q-2".to_string())], "{got:?}");
     }
 
@@ -1938,7 +1939,7 @@ mod tests {
             format!(
                 "{} {} {} {}",
                 dv.tag,
-                if dv.kind.is_empty() { "-" } else { &dv.kind },
+                if dv.kind.is_empty() { "-" } else { dv.kind.as_str() },
                 if dv.circuit.is_empty() { "-" } else { &dv.circuit },
                 if dv.leg.is_empty() { "-" } else { &dv.leg }
             )

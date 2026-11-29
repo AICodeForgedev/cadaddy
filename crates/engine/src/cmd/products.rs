@@ -7,6 +7,7 @@
 //! catalog number and which submittal; or that no submittal covers its kind), and what that
 //! resolves to. Kinds no section and no submittal speak for are listed with why.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::Handle;
@@ -972,10 +973,10 @@ fn product_kind(e: &cadaddy_doc::Entity, store: &props::Props) -> Option<Product
     let kind = super::elemprops::reported_kind(e, base.clone());
     let text = |k: &str| store.get(k).filter(|p| p.has_value()).map(|p| p.text().to_ascii_uppercase()).unwrap_or_default();
     let mark = {
-        let m = text("type_mark");
+        let m = text(key::TYPE_MARK);
         if m.is_empty() { text("type") } else { m }
     };
-    let name = format!("{} {} {}", text("description"), text("name"), text("device_type"));
+    let name = format!("{} {} {}", text("description"), text("name"), text(key::DEVICE_TYPE));
     let k = kind.as_str();
     // The code rules' decisions (bim.coderules): GFCI by circuit, tamper-resistant in guest rooms.
     let decided = text("receptacle_type");
@@ -986,8 +987,11 @@ fn product_kind(e: &cadaddy_doc::Entity, store: &props::Props) -> Option<Product
         }
         let mates = text("three_way_with").split(',').filter(|h| !h.trim().is_empty()).count();
         let (config, dimmer, by_mark) = switch_config(&mark, k, &name, mates);
-        let config_from =
-            if by_mark { Some(if text("type_mark").is_empty() { "type" } else { "type_mark" }) } else { (mates > 0).then_some("three_way_with") };
+        let config_from = if by_mark {
+            Some(if text(key::TYPE_MARK).is_empty() { "type" } else { key::TYPE_MARK })
+        } else {
+            (mates > 0).then_some("three_way_with")
+        };
         // A dimmer's product is a dimmer (else its ways' switch: see `run`).
         let kind = if dimmer { "dimmer" } else { "switch" };
         return Some(ProductKind { kind: kind.into(), config: Some(config.to_string()), dimmer, config_from });
@@ -1252,7 +1256,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         // Its own configuration's source (a switch's ways: its mark, else its mates on the plans).
         let own_src = config_from.and_then(|k| store.get(k)).map_or_else(Source::computed, |p| p.source.clone());
         let mark_src =
-            ["type_mark", "type"].iter().find_map(|k| store.get(k).filter(|p| p.has_value())).map_or_else(Source::computed, |p| p.source.clone());
+            [key::TYPE_MARK, "type"].iter().find_map(|k| store.get(k).filter(|p| p.has_value())).map_or_else(Source::computed, |p| p.source.clone());
         let mut set = |key: &str, value: Value, source: Source| {
             let keep = store.get(key).is_some_and(|old| old.source.kind == SourceKind::User);
             if !keep && !value.is_null() {

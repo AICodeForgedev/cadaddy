@@ -27,6 +27,7 @@
 //! laid finishes itself (a build, `bim.atoms.build`) is left as it left them. Nothing here
 //! panics; every scan is capped.
 
+use cadaddy_mepfix::key;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -84,7 +85,7 @@ fn changed(before: &Drawing, now: &Drawing) -> Option<Changed> {
     // on it, Q6806): it was not laid by the command.
     let changed_hosts: HashSet<Handle> = modified.iter().copied().collect();
     let carried = |e: &cadaddy_doc::Entity| {
-        props::read(&e.common.xdata).get("host").and_then(|p| Handle::parse_hex(p.text().trim())).is_some_and(|h| changed_hosts.contains(&h))
+        props::read(&e.common.xdata).get(key::HOST).and_then(|p| Handle::parse_hex(p.text().trim())).is_some_and(|h| changed_hosts.contains(&h))
     };
     let note = |e: &cadaddy_doc::Entity, ch: &mut Changed| -> Option<String> {
         let part = super::super::wallgen::made_as(e)?;

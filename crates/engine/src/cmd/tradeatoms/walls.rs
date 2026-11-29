@@ -11,6 +11,7 @@
 //! openings are read back from them; side 1 is left of its centreline's direction.
 
 use super::*;
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{Assembly, AssemblyLayer, LayerSide};
 
 mod cladding;
@@ -1742,7 +1743,7 @@ impl Tops {
         self.under_sheathing += usize::from(t.why.contains("sheathing"));
         if self.sample.len() < 12 {
             let r2 = |v: f64| (v / k * 100.0).round() / 100.0;
-            self.sample.push(json!({"level": w.level, "type": w.wall_type, "designTopIn": r2(w.zt), "topIn": r2(t.z), "why": t.why}));
+            self.sample.push(json!({key::LEVEL: w.level, "type": w.wall_type, "designTopIn": r2(w.zt), "topIn": r2(t.z), "why": t.why}));
         }
     }
     /// The studs and plates of one wall's pieces that run into a member.

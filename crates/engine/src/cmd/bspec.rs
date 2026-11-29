@@ -12,6 +12,7 @@
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Handle, Mesh, MeshFace, MeshKind, RawTag, Space};
 use cadaddy_geom::{Polyline, Vec2, Vec3};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, Issue, Level, Part, Role, level_at};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -213,7 +214,7 @@ pub(crate) fn skip_bad_made_runs(sp: &mut BuildingSpec, issues: &[Issue]) -> Vec
     for (k, msgs) in bad.iter().rev() {
         if *k < sp.mep.runs.len() {
             let r = sp.mep.runs.remove(*k);
-            rows.push(json!({"run": k, "id": r.id, "system": r.system, "level": r.level, "made": r.made.as_str(), "errors": msgs}));
+            rows.push(json!({"run": k, "id": r.id, key::SYSTEM: r.system, key::LEVEL: r.level, "made": r.made.as_str(), "errors": msgs}));
         }
     }
     rows.reverse();
@@ -968,7 +969,7 @@ fn run_bim_from_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .map(|pg| {
             let sheet = pg.get("sheet").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or("(no number)");
-            match pg.get("level").and_then(Value::as_str).filter(|l| !l.is_empty()) {
+            match pg.get(key::LEVEL).and_then(Value::as_str).filter(|l| !l.is_empty()) {
                 Some(l) => format!("{sheet} (level {l})"),
                 None => sheet.to_string(),
             }
@@ -3132,7 +3133,7 @@ fn add_room_elements(
         let tg = |code: i32, v: String| RawTag { code, value: v };
         let mut xdata = vec![
             tg(1001, wallgen::APP.into()),
-            tg(1000, "room".into()),
+            tg(1000, key::ROOM.into()),
             tg(1000, clip(&level.name)),
             tg(1000, t.tag.hex()),
             tg(1000, format!("type:{}", clip(&name))),
@@ -3201,7 +3202,7 @@ fn unclaimed_unit_numbers(sp: &BuildingSpec, rooms: &[RoomElement]) -> Vec<(Stri
         .filter_map(|u| {
             let t = |k: &str| u.get(k).and_then(Value::as_str).unwrap_or_default().trim().to_string();
             let n = t("number");
-            (!n.is_empty() && !have.contains(&n.to_ascii_uppercase())).then(|| (t("level"), n))
+            (!n.is_empty() && !have.contains(&n.to_ascii_uppercase())).then(|| (t(key::LEVEL), n))
         })
         .collect()
 }

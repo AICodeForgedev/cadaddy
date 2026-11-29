@@ -30,6 +30,7 @@
 //! model.build runs [`seat`] once the ceilings are built and before the MEP is laid out, so every
 //! build seats them in the ceilings as built. Nothing here panics; every scan is capped.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_doc::Drawing;
@@ -135,7 +136,7 @@ impl Seated {
     fn list(&mut self, what: &str, level: &str, at: [f64; 2], from: f64, to: f64) {
         if self.listed.len() < MAX_LISTED {
             let r2 = |v: f64| (v * 100.0).round() / 100.0;
-            self.listed.push(json!({"what": what, "level": level, "at": [r2(at[0]), r2(at[1])], "from_ft": r2(from), "to_ft": r2(to)}));
+            self.listed.push(json!({"what": what, key::LEVEL: level, "at": [r2(at[0]), r2(at[1])], "from_ft": r2(from), "to_ft": r2(to)}));
         }
     }
 }

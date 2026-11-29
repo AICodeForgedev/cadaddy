@@ -12,6 +12,7 @@ use cadaddy_doc::library::models3d;
 use cadaddy_doc::{Drawing, EntityKind, RawTag};
 use cadaddy_geom::Vec2;
 use cadaddy_mepfix::casework_reader::{self, Reading};
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -124,7 +125,7 @@ fn units_per_inch(d: &Drawing) -> f64 {
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "casework.read";
     let place = bool_or(p, "place", false);
-    let kind = str_param(p, "kind").map(str::to_ascii_lowercase).filter(|k| !k.is_empty());
+    let kind = str_param(p, key::KIND).map(str::to_ascii_lowercase).filter(|k| !k.is_empty());
     let offset = p.get("offset").and_then(Value::as_u64).map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let limit = match p.get("limit") {
         None | Some(Value::Null) => PAGE,
@@ -203,7 +204,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         .take(limit)
         .map(|i| {
             let mut v = json!({
-                "id": i.id, "category": i.category, "tag": i.tag, "kind": i.kind, "family": family(&i.kind),
+                "id": i.id, "category": i.category, "tag": i.tag, key::KIND: i.kind, "family": family(&i.kind),
                 "at": [round(i.at.x), round(i.at.y)], "height_in": round(i.height_in),
                 "source": {"sheet": sheet, "schedule": if i.scheduled { Some(casework_reader::SCHEDULE_TITLE) } else { None }},
                 "status": i.status,

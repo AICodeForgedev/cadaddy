@@ -97,6 +97,7 @@ mod import_check;
 mod inputs_checked;
 mod joberrorstop;
 mod jobjunk_doors;
+mod kind_text;
 mod levelsread;
 mod lighting;
 mod liverecord;

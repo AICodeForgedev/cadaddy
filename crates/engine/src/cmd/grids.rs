@@ -34,6 +34,7 @@
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Handle, RawTag, Space};
 use cadaddy_geom::{Polyline, Vec2};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, GridColumn, Role, level_at};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -1558,7 +1559,7 @@ fn grid_json(g: &Grid, k: f64) -> Value {
 
 fn run_detect(s: &mut Session, p: &Value) -> Result<Value> {
     let (sp, _) = current(s, "grids.detect")?;
-    let only = str_param(p, "level");
+    let only = str_param(p, key::LEVEL);
     if let Some(l) = only.filter(|l| sp.level(l).is_none()) {
         return Err(bad("grids.detect", format!("there is no level named {l}")));
     }
@@ -1568,7 +1569,7 @@ fn run_detect(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|l| only.is_none_or(|o| o.eq_ignore_ascii_case(&l.level)))
         .map(|l| {
             let mut row = json!({
-                "level": l.level,
+                key::LEVEL: l.level,
                 "grids": l.grids.iter().map(|g| grid_json(g, l.k)).collect::<Vec<_>>(),
                 "intersections": l.xs.iter().map(|(n, p)| json!({"label": n, "at": pt(*p)})).collect::<Vec<_>>(),
             });
@@ -1729,7 +1730,7 @@ fn run_align(s: &mut Session, p: &Value) -> Result<Value> {
     let mut bases: Vec<(String, [f64; 2])> = Vec::new();
     for LevelGrids { level: l, sheet, xs, note, plan, .. } in &found {
         let pairs: Vec<(Vec2, Vec2)> = xs.iter().filter_map(|(n, pp)| ref_xs.iter().find(|(m, _)| m == n).map(|(_, q)| (*pp, *q))).collect();
-        let mut row = json!({ "level": l, "matched": pairs.len() });
+        let mut row = json!({ key::LEVEL: l, "matched": pairs.len() });
         if let Some(f) = sheet {
             row["sheet"] = json!(f);
         }
@@ -2010,7 +2011,7 @@ pub(crate) fn align_storeys(d: &Drawing, sp: &mut BuildingSpec, max_move: f64) -
 
 fn run_columns(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut sp, _) = current(s, "grids.columns")?;
-    let level = str_param(p, "level").ok_or_else(|| bad("grids.columns", "`level` is required"))?;
+    let level = str_param(p, key::LEVEL).ok_or_else(|| bad("grids.columns", "`level` is required"))?;
     let level = sp.level(level).map(|l| l.name.clone()).ok_or_else(|| bad("grids.columns", format!("there is no level named {level}")))?;
     let to_level = match str_param(p, "to_level") {
         Some(t) => Some(sp.level(t).map(|l| l.name.clone()).ok_or_else(|| bad("grids.columns", format!("there is no level named {t}")))?),
@@ -2135,7 +2136,7 @@ impl BuiltGrid {
             return json!({ "lines": 0 });
         }
         let mut v = json!({
-            "level": self.level,
+            key::LEVEL: self.level,
             "lines": self.lines.len(),
             "labels": self.lines.iter().map(|l| l.0.clone()).collect::<Vec<_>>(),
         });

@@ -240,8 +240,11 @@ fn a_typical_views_keynote_goes_to_its_receptacle_in_every_room() {
     let (markers, set) = typical_keynotes(s.doc().unwrap(), &job, &mut stamped);
     assert_eq!((markers, set), (1, 2), "{stamped:?}");
     for room in ["201", "202"] {
-        let mut notes: Vec<&str> = stamped.iter().filter(|d| d.room == room && d.kind == "receptacle").map(|d| d.keynote.as_str()).collect();
-        assert!(stamped.iter().filter(|d| d.room == room && d.kind == "switch").all(|d| d.keynote.is_empty()), "a switch takes no receptacle's note");
+        let mut notes: Vec<&str> = stamped.iter().filter(|d| d.room == room && d.kind == "receptacle".into()).map(|d| d.keynote.as_str()).collect();
+        assert!(
+            stamped.iter().filter(|d| d.room == room && d.kind == "switch".into()).all(|d| d.keynote.is_empty()),
+            "a switch takes no receptacle's note"
+        );
         notes.sort_unstable();
         assert_eq!(notes.len(), 2, "room {room}: {stamped:?}");
         assert!(notes[0].is_empty(), "room {room}: the other receptacle has no note");
@@ -349,10 +352,10 @@ fn a_typical_views_device_keynotes_go_to_their_devices_in_every_room() {
     let mut keys = BTreeSet::new();
     for room in ["201", "202"] {
         let mine: Vec<&super::super::readers::ReadDevice> = stamped.iter().filter(|d| d.room == room).collect();
-        let notes = |kind: &str| -> Vec<String> { mine.iter().filter(|d| d.kind == kind).flat_map(|d| d.keynotes.clone()).collect() };
+        let notes = |kind: &str| -> Vec<String> { mine.iter().filter(|d| d.kind.as_str() == kind).flat_map(|d| d.keynotes.clone()).collect() };
         assert_eq!(notes("receptacle"), ["Q-9 keynote 6: DESK RECEPTACLE WITH USB AND USB-C PORTS."], "room {room}: one receptacle, its note");
         assert_eq!(notes("data outlet").len(), 1, "room {room}");
-        let sw: Vec<&&super::super::readers::ReadDevice> = mine.iter().filter(|d| d.kind == "switch").collect();
+        let sw: Vec<&&super::super::readers::ReadDevice> = mine.iter().filter(|d| d.kind == "switch".into()).collect();
         assert_eq!(sw.len(), 2);
         assert!(sw.iter().all(|d| !d.gang.is_empty() && d.gang == sw[0].gang), "room {room}: both switches, one key: {sw:?}");
         keys.insert(sw[0].gang.clone());
@@ -362,7 +365,7 @@ fn a_typical_views_device_keynotes_go_to_their_devices_in_every_room() {
     // it was; the moved one keeps where it was drawn.
     assert_eq!(gang_together(&mut stamped, 12.0), 2);
     for room in ["201", "202"] {
-        let sw: Vec<&super::super::readers::ReadDevice> = stamped.iter().filter(|d| d.room == room && d.kind == "switch").collect();
+        let sw: Vec<&super::super::readers::ReadDevice> = stamped.iter().filter(|d| d.room == room && d.kind == "switch".into()).collect();
         let gap = ((sw[0].at[0] - sw[1].at[0]).powi(2) + (sw[0].at[1] - sw[1].at[1]).powi(2)).sqrt();
         assert!((gap - super::super::walllayout::box_per_gang_in()).abs() < 1e-6, "room {room}: {gap}");
         assert_eq!(sw.iter().filter(|d| d.drawn_at.is_some() && d.moved.contains("its keynote gangs them")).count(), 1, "{sw:?}");

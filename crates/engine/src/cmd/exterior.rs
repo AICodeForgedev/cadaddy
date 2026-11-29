@@ -26,6 +26,7 @@
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Handle, Mesh, MeshFace, MeshKind, RawTag, Space};
 use cadaddy_geom::{Bounds2, Polyline, Vec2, Vec3};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::levels::DatumKind;
 use cadaddy_walk3d::{
     Band, BandKind, BuildingSpec, Cricket, Equipment, Exterior, Facade, LevelParapet, Role, Roof, RoofDrain, RoofFraming, RoofSlope, Side,
@@ -251,7 +252,7 @@ fn settle_parapet(r: &mut Roof, elevation_ft: f64, conflicts: &mut Vec<Value>) -
         if let Some(own) = r.parapet_ft.filter(|own| (own - elevation_ft).abs() > 1e-6) {
             conflicts.push(json!({
                 "roof": r.name,
-                "level": r.level,
+                key::LEVEL: r.level,
                 "roof_plan_ft": own,
                 "elevation_ft": elevation_ft,
                 "kept_ft": own,
@@ -567,7 +568,7 @@ fn run_elev(s: &mut Session, p: &Value) -> Result<Value> {
                 sp.exterior.roofs = roofs;
                 sp.exterior.parapets = after;
             }
-            json!({ "level": level, "height_ft": pp, "applied": apply, "roofs": given, "kept": kept })
+            json!({ key::LEVEL: level, "height_ft": pp, "applied": apply, "roofs": given, "kept": kept })
         }
     };
     if apply {
@@ -594,7 +595,7 @@ fn run_elev(s: &mut Session, p: &Value) -> Result<Value> {
 fn run_roof(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut sp, _) = current(s, "roof.read")?;
     let upf = units(&sp);
-    let level = match str_param(p, "level") {
+    let level = match str_param(p, key::LEVEL) {
         Some(n) => sp.level(n).map(|l| l.name.clone()).ok_or_else(|| bad("roof.read", format!("there is no level named {n}")))?,
         None => sp
             .levels
@@ -765,7 +766,7 @@ fn run_roof(s: &mut Session, p: &Value) -> Result<Value> {
     let (scuppers, hatches) = (items.scuppers, items.hatches);
     let apply = bool_or(p, "apply", false);
     let result = json!({
-        "level": level,
+        key::LEVEL: level,
         "roofs": serde_json::to_value(&roofs).unwrap_or(Value::Null),
         "crickets": serde_json::to_value(&crickets).unwrap_or(Value::Null),
         "equipment": serde_json::to_value(&equipment).unwrap_or(Value::Null),
@@ -1754,7 +1755,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
                 let r2 = |v: f64| (v * 100.0).round() / 100.0;
                 tops_report.push(json!({
                     "roof": r.name,
-                    "level": level.name,
+                    key::LEVEL: level.name,
                     "facade": pc.facade.map(|f| f.name().to_ascii_lowercase()),
                     "from_ft": r2(pc.from_ft),
                     "to_ft": r2(pc.to_ft),
@@ -2410,7 +2411,7 @@ fn roof_members(
                 upf,
             );
             check["roof"] = json!(r.name);
-            check["level"] = json!(r.level);
+            check[key::LEVEL] = json!(r.level);
             check["grids_from"] = json!(if grids.is_empty() { String::new() } else { grids_from });
             notes.push(format!(
                 "{}: {} trusses as the truss layout {} draws them ({} designs; quantities off: {}; truss ends on no bearing: {}).",

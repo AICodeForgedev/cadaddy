@@ -22,6 +22,7 @@
 //! else on a rule height. Coordinates are building feet (see [`crate::truth`]); z is the elevation.
 
 use crate::duct_reader;
+use crate::key;
 use crate::score::{self, FoundRun};
 use crate::truth::{Level, Sheet, Truth};
 use cadaddy_doc::{Drawing, EntityKind};
@@ -137,8 +138,8 @@ impl Placed {
     pub fn spec_json(&self, level_elevation_ft: f64) -> serde_json::Value {
         serde_json::json!({
             "tag": self.tag,
-            "kind": self.kind,
-            "level": self.level,
+            key::KIND: self.kind,
+            key::LEVEL: self.level,
             "min": [self.min_ft[0] * 12.0, self.min_ft[1] * 12.0],
             "max": [self.max_ft[0] * 12.0, self.max_ft[1] * 12.0],
             "bottom_ft": self.min_ft[2] - level_elevation_ft,
@@ -148,7 +149,7 @@ impl Placed {
             "title": self.title,
             "properties": self.properties,
             "sources": {"footprint": self.footprint_from, "height": self.height_from, "elevation": self.elevation_from},
-            "confidence": self.confidence,
+            key::CONFIDENCE: self.confidence,
         })
     }
 }
@@ -280,7 +281,7 @@ pub fn spec_equipment(
         }
         names.sort();
         let mut v = p.spec_json(elevation(levels, &p.level));
-        v["level"] = serde_json::json!(name);
+        v[key::LEVEL] = serde_json::json!(name);
         v["systems"] = serde_json::json!(names);
         out.push(v);
     }

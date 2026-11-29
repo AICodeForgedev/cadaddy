@@ -23,6 +23,7 @@
 //!
 //! General: kinds, words, marks, reaches and places are rules data, never a job's.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_doc::props::{self, Prop, Source, SourceKind};
@@ -84,7 +85,7 @@ fn items(r: &Value) -> Vec<Item> {
             a.iter()
                 .take(MAX_WORDS)
                 .map(|i| Item {
-                    kind: i.get("kind").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    kind: i.get(key::KIND).and_then(Value::as_str).unwrap_or_default().to_string(),
                     kinds: words(i, "kinds"),
                     words: words(i, "words"),
                     marks: words(i, "marks"),
@@ -203,7 +204,7 @@ pub(crate) fn side(d: &mut Drawing, upf: f64, apply: bool) -> Sided {
         let get = |k: &str| store.get(k).map(Prop::text).unwrap_or_default();
         let text = ["type", "description", "name", "submittal", "catalog_number"].iter().map(|k| get(k)).collect::<Vec<_>>().join(" ");
         let circuit = get("circuit_description");
-        let Some((item, by_circuit)) = item_of(&list, &not_kinds, &get("kind"), &get("type_mark"), &text, &circuit) else { continue };
+        let Some((item, by_circuit)) = item_of(&list, &not_kinds, &get(key::KIND), &get(key::TYPE_MARK), &text, &circuit) else { continue };
         let Some((lo, hi)) = super::fieldview::mesh_box(e) else { continue };
         let c = Vec2::new((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0);
         if !c.is_finite() {
@@ -299,7 +300,7 @@ pub(crate) fn side(d: &mut Drawing, upf: f64, apply: bool) -> Sided {
             item.basis.chars().take(300).collect::<String>()
         );
         if out.listed.len() < MAX_LISTED {
-            out.listed.push(json!({"handle": e.handle.hex(), "kind": item.kind, "door": door_name(door), "door_handle": door.h.hex(), "moved_ft": ft(shift.len()), "lowered_in": (dz.abs() / inch * 10.0).round() / 10.0, "why": why}));
+            out.listed.push(json!({"handle": e.handle.hex(), key::KIND: item.kind, "door": door_name(door), "door_handle": door.h.hex(), "moved_ft": ft(shift.len()), "lowered_in": (dz.abs() / inch * 10.0).round() / 10.0, "why": why}));
         }
         let mut p = Prop::new(why, Source::from_doc(SourceKind::Rule, RULES_DOC));
         p.note = Some("corrected for the field: the drawn spot is kept here, the device stands at the corrected one".into());

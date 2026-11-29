@@ -30,6 +30,7 @@
 //! `bim.equipment_sizes` resizes the units in place: same elements, same properties. Rebuilding
 //! the model is not needed to resize one unit.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_walk3d::{BuildingSpec, MepEquipment, RunCorrection};
@@ -1712,7 +1713,7 @@ fn resize_built(d: &mut cadaddy_doc::Drawing, sp: &BuildingSpec, changed: &[usiz
         return 0;
     }
     let tag_of = |e: &cadaddy_doc::Entity| -> Option<String> {
-        (super::bimlook::made_tag(e, "kind") == Some("equipment"))
+        (super::bimlook::made_tag(e, key::KIND) == Some("equipment"))
             .then(|| super::bimlook::made_tag(e, "tag").map(|t| t.trim().to_ascii_uppercase()))
             .flatten()
     };

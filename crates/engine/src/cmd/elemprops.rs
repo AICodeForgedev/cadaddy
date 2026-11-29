@@ -22,6 +22,8 @@
 //! plan, so `print`), and a floor's type, assembly and thickness (its build tags, sourced as the
 //! build knew them: a note, a rule, the default). A stored value always wins.
 
+use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::props::{self, Entry, Prop, Props, Source, SourceKind};
@@ -71,15 +73,15 @@ pub fn specs() -> Vec<CommandSpec> {
 /// The kind of model element `e` is (`wall`, `door`, `device`, `duct`…; the build's part name for
 /// one without a standard set, such as `column` or `stair`); `None` for anything that isn't an
 /// element of the model (the sheets' linework).
-pub fn element_kind(e: &Entity) -> Option<String> {
+pub fn element_kind(e: &Entity) -> Option<Kind> {
     if let Some(part) = super::wallgen::made_as(e) {
-        return Some(kind_of_part(e, &part.to_ascii_lowercase()).to_string());
+        return Some(Kind::parse(kind_of_part(e, &part.to_ascii_lowercase())));
     }
     if super::rooms3d::room_of(&e.common).is_some() {
-        return Some("room".into());
+        return Some(Kind::Room);
     }
     if let Some(t) = super::ifcref::tag(e) {
-        return Some(props::kind_of_ifc_class(&t.class).to_string());
+        return Some(Kind::parse(props::kind_of_ifc_class(&t.class)));
     }
     None
 }
@@ -87,11 +89,15 @@ pub fn element_kind(e: &Entity) -> Option<String> {
 /// What an element is, said as a reader would: a device's own kind as the build wrote it
 /// (`receptacle`, `smoke_detector`, `wall_luminaire`, from its legend row or its sheet), else
 /// [`element_kind`]'s.
-pub(crate) fn reported_kind(e: &Entity, kind: String) -> String {
-    if !is_device_kind(&kind) || kind == "fixture" {
+pub(crate) fn reported_kind(e: &Entity, kind: Kind) -> Kind {
+    if !is_device_kind(&kind) || kind == Kind::Fixture {
         return kind;
     }
-    cadaddy_doc::props::read(&e.common.xdata).get("kind").map(|p| p.text()).filter(|k| !k.trim().is_empty() && k != "device").unwrap_or(kind)
+    cadaddy_doc::props::read(&e.common.xdata)
+        .get(key::KIND)
+        .map(|p| Kind::from_text(p.text()))
+        .filter(|k| !k.as_str().trim().is_empty() && *k != Kind::Device)
+        .unwrap_or(kind)
 }
 
 /// The build tag that says what element kind a built device is (`element:light_fixture`), set
@@ -100,8 +106,8 @@ pub(crate) const ELEMENT_TAG: &str = "element";
 
 /// Whether an element kind is one of a built device's: a device, a light fixture, a plumbing
 /// fixture (or a fixture of a trade's layer).
-pub(crate) fn is_device_kind(kind: &str) -> bool {
-    matches!(kind, "device" | "light_fixture" | "plumbing_fixture" | "fixture")
+pub(crate) fn is_device_kind(kind: &Kind) -> bool {
+    kind.is_any(&[Kind::Device, Kind::LightFixture, Kind::PlumbingFixture, Kind::Fixture])
 }
 
 /// The element kind of a built device (Q6315): a luminaire a `light_fixture`, a plumbing fixture
@@ -114,7 +120,7 @@ fn device_kind(e: &Entity, layer: &str) -> &'static str {
         Some("light_fixture") => Some(super::fixturebody::Class::Light),
         Some("plumbing_fixture") => Some(super::fixturebody::Class::Plumbing),
         Some(_) => None,
-        None => props::read(&e.common.xdata).get("kind").and_then(|p| super::fixturebody::class_of_kind(&p.text())),
+        None => props::read(&e.common.xdata).get(key::KIND).and_then(|p| super::fixturebody::class_of_kind(&p.text())),
     };
     if let Some(c) = class {
         return c.element_kind();
@@ -139,16 +145,16 @@ fn kind_of_part<'a>(e: &Entity, part: &'a str) -> &'a str {
         super::grids::GRID_PART => "structural_grid",
         "device" => device_kind(e, &layer),
         "mep" => {
-            let kind = super::bimlook::made_tag(e, "kind").unwrap_or("").to_ascii_lowercase();
+            let kind = super::bimlook::made_tag(e, key::KIND).unwrap_or("").to_ascii_lowercase();
             let mpart = super::bimlook::made_tag(e, "part").unwrap_or("").to_ascii_lowercase();
             if let Some(piece) = super::pipeaccess::accessory_of(e) {
                 // A pipe's or duct's insulation, hanger or riser clamp (Q6915): its own kind,
                 // never a pipe or a duct.
                 piece
-            } else if mpart.starts_with("equipment") || kind == "equipment" {
+            } else if mpart.starts_with("equipment") || Kind::Equipment.is(&kind) {
                 "equipment"
             } else if mpart.starts_with("terminal") {
-                if matches!(kind.as_str(), "duct" | "pipe") { "fixture" } else { "device" }
+                if Kind::text_is_any(kind.as_str(), &[Kind::Duct, Kind::Pipe]) { "fixture" } else { "device" }
             } else {
                 match kind.as_str() {
                     "duct" => "duct",
@@ -192,16 +198,16 @@ pub(crate) fn units_per_foot(d: &Drawing) -> f64 {
 /// An element's properties: its store, and what the model gives (marked `computed`, or `print`
 /// for a room volume's tag) for the keys the store has no value for. The flag is whether the
 /// property is stored.
-pub fn effective(e: &Entity, kind: &str, upf: f64) -> Vec<(String, Prop, bool)> {
+pub fn effective(e: &Entity, kind: &Kind, upf: f64) -> Vec<(String, Prop, bool)> {
     let store = props::read(&e.common.xdata);
     let mut out: Vec<(String, Prop, bool)> = store.iter().map(|(k, p)| (k.to_string(), p.clone(), true)).collect();
     // A type mark a person assigned it in the type catalog (`bim.set_spec`) is theirs: it
     // outranks the mark it was read as, never one a person set on it.
     if let Some(mark) = cadaddy_doc::bimspec::entity_type_mark(&e.common.xdata).map(str::trim).filter(|m| !m.is_empty())
-        && !store.get("type_mark").is_some_and(|p| p.has_value() && p.source.kind == SourceKind::User)
+        && !store.get(key::TYPE_MARK).is_some_and(|p| p.has_value() && p.source.kind == SourceKind::User)
     {
-        out.retain(|(k, _, _)| !k.eq_ignore_ascii_case("type_mark"));
-        out.push(("type_mark".into(), Prop::new(mark.chars().take(200).collect::<String>(), Source::user()), false));
+        out.retain(|(k, _, _)| !k.eq_ignore_ascii_case(key::TYPE_MARK));
+        out.push((key::TYPE_MARK.into(), Prop::new(mark.chars().take(200).collect::<String>(), Source::user()), false));
     }
     let mut derive = |key: &str, p: Prop| {
         if !out.iter().any(|(k, q, _)| k.eq_ignore_ascii_case(key) && q.has_value()) && p.has_value() {
@@ -210,21 +216,21 @@ pub fn effective(e: &Entity, kind: &str, upf: f64) -> Vec<(String, Prop, bool)> 
         }
     };
     if let Some(l) = level_of(e) {
-        derive("level", Prop::new(l, Source::computed()));
+        derive(key::LEVEL, Prop::new(l, Source::computed()));
     }
-    if kind == "floor" {
+    if *kind == Kind::Floor {
         // A floor element of the model: its build-up as the build read it (Q6408).
         for (key, p) in super::floorasm::props_of(e) {
             derive(key, p);
         }
     }
-    if kind == "ceiling" {
+    if *kind == Kind::Ceiling {
         // A ceiling, soffit or ceiling grid of the model: what its build knew of it (Q6595).
         for (key, p) in super::ceilings::props_of(e) {
             derive(key, p);
         }
     }
-    if kind == "room" && super::wallgen::made_as(e).as_deref() == Some("room") {
+    if *kind == Kind::Room && super::wallgen::made_as(e).as_deref() == Some(Kind::Room.as_str()) {
         // A room element of the model (model.build, Q5291): its tag's values.
         let tag = |k: &str| super::bspec::room_tag(e, k).filter(|v| !v.is_empty());
         if let Some(n) = tag("number:") {
@@ -249,7 +255,7 @@ pub fn effective(e: &Entity, kind: &str, upf: f64) -> Vec<(String, Prop, bool)> 
         if let Some(f) = tag("ceiling_finish:") {
             derive("ceiling_finish", Prop::new(f, Source::of(SourceKind::Schedule)));
         }
-    } else if kind == "room" {
+    } else if *kind == Kind::Room {
         if let Some((name, number)) = room_tag(e) {
             derive("number", Prop::new(number, Source::of(SourceKind::Print)));
             derive("name", Prop::new(name, Source::of(SourceKind::Print)));
@@ -276,13 +282,13 @@ fn prop_json(p: &Prop, stored: bool) -> Value {
     v
 }
 
-fn element_json(e: &Entity, kind: &str, upf: f64) -> Value {
+fn element_json(e: &Entity, kind: &Kind, upf: f64) -> Value {
     let eff = effective(e, kind, upf);
-    let standard = props::standard_keys(kind);
+    let standard = props::standard_keys(kind.as_str());
     let missing: Vec<&str> = standard.iter().copied().filter(|k| !eff.iter().any(|(q, p, _)| q.eq_ignore_ascii_case(k) && p.has_value())).collect();
     json!({
         "handle": e.handle.hex(),
-        "kind": kind,
+        key::KIND: kind,
         "props": eff.iter().map(|(k, p, s)| (k.clone(), prop_json(p, *s))).collect::<serde_json::Map<_, _>>(),
         "order": eff.iter().map(|(k, _, _)| k.as_str()).collect::<Vec<_>>(),
         "standard": standard,
@@ -303,7 +309,7 @@ enum Want {
 /// A `{kind?, where?}` filter.
 #[derive(Clone, Debug, Default)]
 struct Filter {
-    kind: Option<String>,
+    kind: Option<Kind>,
     wants: Vec<(String, Want)>,
     /// When `kind` names a family of a trade's pieces bought by their kind (`door_hardware`):
     /// the family, and what an atom must meet to be one of its pieces (`wants` and its family).
@@ -312,7 +318,7 @@ struct Filter {
 
 impl Filter {
     fn parse(cmd: &str, p: &Value) -> Result<Filter> {
-        let kind = p.get("kind").and_then(Value::as_str).map(|k| k.trim().to_ascii_lowercase()).filter(|k| !k.is_empty());
+        let kind = p.get(key::KIND).and_then(Value::as_str).map(|k| k.trim().to_ascii_lowercase()).filter(|k| !k.is_empty()).map(Kind::from_text);
         let mut wants = Vec::new();
         match p.get("where") {
             None | Some(Value::Null) => {}
@@ -336,7 +342,7 @@ impl Filter {
         // either shape: the atoms that say it as their family, laid by the build or placed by
         // hand (Q6835), and the elements of that kind, placed before it was a piece family (a
         // generic element of that name). Never the atoms alone (Q6838).
-        let piece = kind.as_deref().and_then(super::elementadd::kind_family).map(|family| {
+        let piece = kind.as_ref().map(Kind::as_str).and_then(super::elementadd::kind_family).map(|family| {
             let mut of_atom = wants.clone();
             of_atom.push(("family".to_string(), Want::Is(family.clone())));
             (family, of_atom)
@@ -345,14 +351,14 @@ impl Filter {
     }
 
     /// What an element of `kind` must meet to be found (`None`: its kind is not asked for).
-    fn wants_of(&self, kind: &str) -> Option<&[(String, Want)]> {
-        if self.kind.as_deref().is_none_or(|k| k == kind) {
+    fn wants_of(&self, kind: &Kind) -> Option<&[(String, Want)]> {
+        if self.kind.as_ref().is_none_or(|k| k == kind) {
             return Some(&self.wants);
         }
         let (family, of_atom) = self.piece.as_ref()?;
-        if kind.eq_ignore_ascii_case(family) {
+        if kind.as_str().eq_ignore_ascii_case(family) {
             Some(&self.wants)
-        } else if kind == "atom" {
+        } else if *kind == Kind::Atom {
             Some(of_atom)
         } else {
             None
@@ -401,7 +407,7 @@ struct Row {
     /// Where it is in its chunk.
     at: u32,
     handle: Handle,
-    kind: String,
+    kind: Kind,
     level: Option<String>,
     /// A `rooms.build` volume's room (number, or unnumbered its name; upper case): it is that
     /// room's 3D view when the model holds the room as an element.
@@ -458,7 +464,7 @@ fn row_of(at: usize, e: &Entity) -> Option<Row> {
 
 /// Put row `ri`'s property values in `out`: of each key, the first property that has a value, as
 /// [`Filter::matches`] reads them.
-fn add_values(out: &mut Values, ri: u32, e: &Entity, kind: &str, upf: f64) {
+fn add_values(out: &mut Values, ri: u32, e: &Entity, kind: &Kind, upf: f64) {
     let mut held: Option<String> = None;
     for (k, p, _) in effective(e, kind, upf) {
         if !p.has_value() {
@@ -480,7 +486,7 @@ fn add_values(out: &mut Values, ri: u32, e: &Entity, kind: &str, upf: f64) {
     }
     // A piece that holds several circuits (a homerun's, a shared raceway's) is on each of them.
     if let Some(list) = held {
-        let kv = out.entry("circuit".into()).or_default();
+        let kv = out.entry(key::CIRCUIT.into()).or_default();
         if kv.with.last() != Some(&ri) {
             kv.with.push(ri);
         }
@@ -642,15 +648,15 @@ fn each_element<'a>(
 /// The model's elements: (entity, kind). A room counts once: a `rooms.build` volume of a room
 /// the model holds as a room element (same number, or unnumbered the same name) is that room's
 /// 3D view, not a second room.
-pub(crate) fn elements(d: &Drawing) -> impl Iterator<Item = (&std::sync::Arc<Entity>, String)> {
+pub(crate) fn elements(d: &Drawing) -> impl Iterator<Item = (&std::sync::Arc<Entity>, Kind)> {
     let (parts, _) = indexed(d);
     // Draw order: the drawing's own chunks, the index's rows of each.
-    let found: Vec<(usize, u32, String)> = each_element(&parts).map(|(items, _, _, r)| (items.as_ptr() as usize, r.at, r.kind.clone())).collect();
+    let found: Vec<(usize, u32, Kind)> = each_element(&parts).map(|(items, _, _, r)| (items.as_ptr() as usize, r.at, r.kind.clone())).collect();
     let slices: HashMap<usize, &[std::sync::Arc<Entity>]> = d.model.chunk_slices().map(|(_, items)| (items.as_ptr() as usize, items)).collect();
     found.into_iter().filter_map(move |(chunk, at, kind)| slices.get(&chunk).and_then(|items| items.get(at as usize)).map(|e| (e, kind)))
 }
 
-fn found(d: &Drawing, f: &Filter) -> Vec<(Handle, String, Option<String>)> {
+fn found(d: &Drawing, f: &Filter) -> Vec<(Handle, Kind, Option<String>)> {
     let upf = units_per_foot(d);
     let (parts, _) = indexed(d);
     each_element(&parts)
@@ -751,7 +757,7 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     // Which elements.
     let d = s.doc()?;
-    let hs: Vec<(Handle, String)> = match p.get("filter") {
+    let hs: Vec<(Handle, Kind)> = match p.get("filter") {
         Some(f @ Value::Object(_)) => found(d, &Filter::parse(SET, f)?).into_iter().map(|(h, k, _)| (h, k)).collect(),
         Some(Value::Null) | None => {
             let hs = targets(s, p)?;
@@ -785,7 +791,7 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let mut level_note = None;
-    if let Some(en) = entries.iter().find(|en| en.key.eq_ignore_ascii_case("level") && en.prop.has_value()) {
+    if let Some(en) = entries.iter().find(|en| en.key.eq_ignore_ascii_case(key::LEVEL) && en.prop.has_value()) {
         let want = en.prop.text();
         let known = model_levels(d);
         if known.is_empty() {
@@ -808,7 +814,7 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         Vec::new()
     };
-    let (generated, own): (Vec<&(Handle, String)>, Vec<&(Handle, String)>) =
+    let (generated, own): (Vec<&(Handle, Kind)>, Vec<&(Handle, Kind)>) =
         hs.iter().partition(|(h, _)| d.model.get(*h).is_some_and(|e| super::revise3d::tag_key(e).is_some()));
     let batch: Vec<(Handle, Vec<Entry>)> = generated.iter().map(|(h, _)| (*h, entries.clone())).collect();
     let labels = super::overrides::set_props(s, SET, &batch, cadaddy_doc::overrides::Author::User)?;
@@ -853,7 +859,7 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
     let label = |h: Handle| labels.iter().find(|(x, _)| *x == h).map(|(_, l)| l.clone());
     // A wall retyped: its layers are its new type's (Q6782), re-laid on that wall only.
     let retyped: BTreeSet<Handle> = if entries.iter().any(|en| super::tradeatoms::sets_wall_type(&en.key)) {
-        hs.iter().filter(|(h, k)| k == "wall" && (label(*h).is_some() || touched.contains(h))).map(|(h, _)| *h).collect()
+        hs.iter().filter(|(h, k)| *k == Kind::Wall && (label(*h).is_some() || touched.contains(h))).map(|(h, _)| *h).collect()
     } else {
         BTreeSet::new()
     };
@@ -863,7 +869,7 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|(h, _)| label(*h).is_some() || touched.contains(h))
         .take(LIST_DEFAULT)
         .map(|(h, k)| {
-            let mut v = json!({ "handle": h.hex(), "kind": k });
+            let mut v = json!({ "handle": h.hex(), key::KIND: k });
             if let Some(l) = label(*h) {
                 v["override"] = json!(l);
             }
@@ -911,9 +917,9 @@ fn run_find(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .take(limit)
         .map(|(h, k, l)| {
-            let mut v = json!({ "handle": h.hex(), "kind": k });
+            let mut v = json!({ "handle": h.hex(), key::KIND: k });
             if let Some(l) = l {
-                v["level"] = json!(l);
+                v[key::LEVEL] = json!(l);
             }
             v
         })
@@ -1045,11 +1051,11 @@ pub fn summary(d: &Drawing, kind: Option<&str>) -> Value {
     let mut kinds: BTreeMap<String, KindTally> = BTreeMap::new();
     let mut total = 0usize;
     for (e, k) in elements(d) {
-        if kind.is_some_and(|w| !w.eq_ignore_ascii_case(&k)) {
+        if kind.is_some_and(|w| !w.eq_ignore_ascii_case(k.as_str())) {
             continue;
         }
         total += 1;
-        let t = kinds.entry(k.clone()).or_default();
+        let t = kinds.entry(k.to_string()).or_default();
         t.count += 1;
         for (key, p, _) in effective(e, &k, upf) {
             if !p.has_value() {
@@ -1075,7 +1081,7 @@ pub fn summary(d: &Drawing, kind: Option<&str>) -> Value {
 }
 
 fn run_summary(s: &mut Session, p: &Value) -> Result<Value> {
-    let kind = p.get("kind").and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty());
+    let kind = p.get(key::KIND).and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty());
     let r = summary(s.doc()?, kind);
     if r["elements"] == json!(0) {
         let mut r = r;
@@ -1137,7 +1143,7 @@ pub(crate) mod tests {
 
     /// What `bim.props.find` answered before the index (Q6438): every object of the model looked
     /// at again on every call. The index must give the same.
-    fn found_by_scan(d: &Drawing, f: &Filter) -> Vec<(Handle, String, Option<String>)> {
+    fn found_by_scan(d: &Drawing, f: &Filter) -> Vec<(Handle, Kind, Option<String>)> {
         let upf = units_per_foot(d);
         let modelled: BTreeSet<String> = super::super::bspec::room_elements(d)
             .into_iter()
@@ -1289,8 +1295,8 @@ pub(crate) mod tests {
             }
             assert!(answered >= filters.len() - 1, "the filters find something: {answered} of {}", filters.len());
             let d = s.doc().unwrap();
-            let by_index: Vec<(Handle, String)> = elements(d).map(|(e, k)| (e.handle, k)).collect();
-            let by_scan: Vec<(Handle, String)> = found_by_scan(d, &Filter::default()).into_iter().map(|(h, k, _)| (h, k)).collect();
+            let by_index: Vec<(Handle, Kind)> = elements(d).map(|(e, k)| (e.handle, k)).collect();
+            let by_scan: Vec<(Handle, Kind)> = found_by_scan(d, &Filter::default()).into_iter().map(|(h, k, _)| (h, k)).collect();
             assert_eq!(by_index, by_scan);
         };
         check(&s);

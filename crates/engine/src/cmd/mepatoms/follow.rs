@@ -25,6 +25,7 @@
 //! A box the command moved itself (a person moved the box with the device) is left as the
 //! command left it.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -159,7 +160,7 @@ fn hexes(hs: &[Handle]) -> String {
 /// The devices a box holds: its gang's (`devices`), else its own (`box_of`).
 fn held(ps: &Props) -> Vec<Handle> {
     let list = handles(&text(ps, "devices"));
-    if list.is_empty() { handles(&text(ps, "box_of")) } else { list }
+    if list.is_empty() { handles(&text(ps, key::BOX_OF)) } else { list }
 }
 
 fn atom_kind(ps: &Props) -> String {
@@ -520,7 +521,7 @@ fn rule_box(bk: &str, k: usize, on_cable: bool) -> Option<&'static super::BoxRul
 /// The box family of a device (its kind's).
 fn family(e: &Entity) -> &'static str {
     let ps = props::read(&e.common.xdata);
-    super::build::box_kind(&text(&ps, "kind"), &e.common.layer).unwrap_or("device")
+    super::build::box_kind(&text(&ps, key::KIND), &e.common.layer).unwrap_or("device")
 }
 
 /// Props of a box made for `k` devices from rule `br` (its size, item, cubic inches).
@@ -532,7 +533,7 @@ fn sized(ps: &mut Props, br: &super::BoxRule, k: usize, members: &[Handle], main
     ps.set("cubic_in", Prop::new(format!("{}", br.cubic_in), src.clone()));
     ps.set("depth_in", Prop::new(format!("{}", br.depth_in), src.clone()));
     ps.set("material", Prop::new(br.material.clone(), src.clone()));
-    ps.set("box_of", Prop::new(main.hex(), Source::computed()));
+    ps.set(key::BOX_OF, Prop::new(main.hex(), Source::computed()));
     if k > 1 {
         ps.set("gang", Prop::new(k.to_string(), super::rule_source(why)));
         ps.set("devices", Prop::new(hexes(members), Source::computed()));
@@ -588,7 +589,7 @@ fn plan(before: &Drawing, d: &Drawing, moved: &HashMap<Handle, Motion>, touched:
             continue;
         }
         members.retain(|m| d.model.get(*m).is_some());
-        let main = Handle::parse_hex(text(&bps, "box_of").trim()).filter(|h| members.contains(h)).or_else(|| members.first().copied());
+        let main = Handle::parse_hex(text(&bps, key::BOX_OF).trim()).filter(|h| members.contains(h)).or_else(|| members.first().copied());
         let Some(main) = main else { continue };
         let mo = |h: &Handle| moved.get(h).copied().unwrap_or(Motion::still());
         // Where each device stood before the command.
@@ -663,7 +664,7 @@ fn plan(before: &Drawing, d: &Drawing, moved: &HashMap<Handle, Motion>, touched:
             match rule0 {
                 Some(br) => sized(&mut ps0, br, k0, first, keep_main, RULE),
                 None => {
-                    ps0.set("box_of", Prop::new(keep_main.hex(), Source::computed()));
+                    ps0.set(key::BOX_OF, Prop::new(keep_main.hex(), Source::computed()));
                     if k0 > 1 {
                         ps0.set("gang", Prop::new(k0.to_string(), super::rule_source(RULE)));
                         ps0.set("devices", Prop::new(hexes(first), Source::computed()));
@@ -673,9 +674,9 @@ fn plan(before: &Drawing, d: &Drawing, moved: &HashMap<Handle, Motion>, touched:
                     }
                 }
             }
-            let mut cn: Vec<Handle> = handles(&text(&ps0, "connects"));
+            let mut cn: Vec<Handle> = handles(&text(&ps0, key::CONNECTS));
             cn.retain(|h| !members.contains(h) || first.contains(h));
-            ps0.set("connects", Prop::new(hexes(&cn), Source::computed()));
+            ps0.set(key::CONNECTS, Prop::new(hexes(&cn), Source::computed()));
         }
         moved_note(&mut ps0, bf.c, at0, upf, why);
         out.push(Change::Body(bh, moved_mesh(bm, &x0), ps0));
@@ -729,7 +730,7 @@ fn plan(before: &Drawing, d: &Drawing, moved: &HashMap<Handle, Motion>, touched:
             match rule {
                 Some(br) => sized(&mut ps, br, g.len(), g, gmain, RULE),
                 None => {
-                    ps.set("box_of", Prop::new(gmain.hex(), Source::computed()));
+                    ps.set(key::BOX_OF, Prop::new(gmain.hex(), Source::computed()));
                     ps.remove("gang");
                     ps.remove("devices");
                 }
@@ -749,7 +750,7 @@ fn plan(before: &Drawing, d: &Drawing, moved: &HashMap<Handle, Motion>, touched:
                     "size",
                     Prop::new(format!("{size}{}", if deep.is_empty() { String::new() } else { format!(",{deep}") }), super::rule_source(RULE)),
                 );
-                p.set("connects", Prop::new(nb.hex(), Source::computed()));
+                p.set(key::CONNECTS, Prop::new(nb.hex(), Source::computed()));
                 out.push(Change::New(nr, *rh, moved_mesh(rm, &xg), p, format!("{why}: {RULE}")));
                 cn.push(nr);
             }
@@ -775,7 +776,7 @@ fn plan(before: &Drawing, d: &Drawing, moved: &HashMap<Handle, Motion>, touched:
                     Prop::new(format!("{:.4}", len / upf).trim_end_matches('0').trim_end_matches('.').to_string(), Source::computed())
                         .with_unit("ft"),
                 );
-                p.set("connects", Prop::new(hexes(&[bh, nb]), Source::computed()));
+                p.set(key::CONNECTS, Prop::new(hexes(&[bh, nb]), Source::computed()));
                 p.remove("relaid");
                 out.push(Change::New(nj, *rh, tubes(&path, *r, *sides), p, format!("joins the box split off its gang to the box it left: {RULE}")));
                 cn.push(nj);
@@ -789,12 +790,12 @@ fn plan(before: &Drawing, d: &Drawing, moved: &HashMap<Handle, Motion>, touched:
                         Prop::new(format!("{:.4}", len / upf).trim_end_matches('0').trim_end_matches('.').to_string(), Source::computed())
                             .with_unit("ft"),
                     );
-                    p.set("connects", Prop::new(hexes(&[bh, nb]), Source::computed()));
+                    p.set(key::CONNECTS, Prop::new(hexes(&[bh, nb]), Source::computed()));
                     p.remove("relaid");
                     out.push(Change::New(nw, *wh, tubes(&path, *wr, *ws), p, format!("in the run joining the split box: {RULE}")));
                 }
             }
-            ps.set("connects", Prop::new(hexes(&cn), Source::computed()));
+            ps.set(key::CONNECTS, Prop::new(hexes(&cn), Source::computed()));
             out.push(Change::New(nb, bh, body, ps, format!("{why}: {RULE}")));
             // The devices of the group: in their box now.
             for dv in g {
@@ -859,7 +860,7 @@ fn follow_pieces<'a>(
     // The connectors on this box (a piece lands in it at one of them).
     let box_conns: HashMap<Handle, Vec3> = near
         .iter()
-        .filter(|(_, ps, _)| atom_kind(ps) == "connector" && handles(&text(ps, "connects")).contains(&bh))
+        .filter(|(_, ps, _)| atom_kind(ps) == "connector" && handles(&text(ps, key::CONNECTS)).contains(&bh))
         .filter_map(|(h, _, e)| Some((*h, centroid(&mesh_of(e)?.vertices)?)))
         .collect();
     for (h, ps, e) in near {
@@ -874,7 +875,7 @@ fn follow_pieces<'a>(
                 let Some((segs, r, sides)) = segments(m) else { continue };
                 // Where it lands in this box: its connectors on it. Both ends on it (a loop
                 // between its devices): it goes as the box does.
-                let links = handles(&text(ps, "connects"));
+                let links = handles(&text(ps, key::CONNECTS));
                 let mine: Vec<Vec3> = links.iter().filter_map(|c| box_conns.get(c)).copied().collect();
                 // Both its ends in this box and none on another box's connector: a loop too.
                 let geo_in =
@@ -883,7 +884,7 @@ fn follow_pieces<'a>(
                     links.iter().filter(|c| !box_conns.contains_key(c)).filter_map(|c| d.model.get(*c)).any(|c| {
                         let cp = props::read(&c.common.xdata);
                         atom_kind(&cp) == "connector"
-                            && handles(&text(&cp, "connects"))
+                            && handles(&text(&cp, key::CONNECTS))
                                 .iter()
                                 .any(|x| *x != bh && d.model.get(*x).is_some_and(|b| atom_kind(&props::read(&b.common.xdata)) == "box"))
                     })
@@ -917,7 +918,7 @@ fn follow_pieces<'a>(
                         if atom_kind(&cp) != "connector" || centroid(&cm.vertices).is_none_or(|p| outside(bf, p, reach) > 0.0) {
                             continue;
                         }
-                        let nuts: Vec<Handle> = handles(&text(&cp, "connects"));
+                        let nuts: Vec<Handle> = handles(&text(&cp, key::CONNECTS));
                         if seen_pieces.insert(*c) && !touched.contains(c) {
                             out.push(Change::Body(*c, moved_mesh(cm, x0), cp));
                         }
@@ -1026,7 +1027,7 @@ fn near_of<'a>(d: &'a Drawing, be: &Entity, wire_index: &mut Option<HashMap<Stri
                 }
                 let Some(e) = d.model.get(*h) else { continue };
                 let ps = props::read(&e.common.xdata);
-                if handles(&text(&ps, "connects")).iter().any(|c| connectors.contains(c)) {
+                if handles(&text(&ps, key::CONNECTS)).iter().any(|c| connectors.contains(c)) {
                     list.push((*h, ps, e.as_ref()));
                 }
             }
@@ -1037,7 +1038,7 @@ fn near_of<'a>(d: &'a Drawing, be: &Entity, wire_index: &mut Option<HashMap<Stri
 
 /// The run a piece was cut from (its build id before `/`).
 fn run_of(e: &Entity) -> Option<String> {
-    super::super::bimlook::made_tag(e, "mepid").and_then(|id| id.rsplit_once('/')).map(|(r, _)| r.to_string()).filter(|r| !r.is_empty())
+    super::super::bimlook::made_tag(e, key::MEPID).and_then(|id| id.rsplit_once('/')).map(|(r, _)| r.to_string()).filter(|r| !r.is_empty())
 }
 
 /// The model's conductors by the run they were cut with.

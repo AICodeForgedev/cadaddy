@@ -13,6 +13,7 @@
 //! `specialties.unit_walls` and `specialties.curtain_set`), with the fixture it belongs to.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// Most fixtures one room's parts are laid for.
 const MAX_ROOM_FIXTURES: usize = 32;
@@ -307,8 +308,8 @@ fn wall_line(face: &Face, walls: &[Wall], k: f64) -> (f64, f64) {
 /// level where several rooms carry it (the job names a level by its sheets' code, `1`, the
 /// model by its name, `Level 1`).
 fn room_of<'a>(ctx: &'a Ctx, v: &Value) -> Option<&'a RoomEl> {
-    let room = v.get("room").and_then(Value::as_str).unwrap_or_default().trim();
-    let level = v.get("level").and_then(Value::as_str).unwrap_or_default().trim().to_ascii_uppercase();
+    let room = v.get(key::ROOM).and_then(Value::as_str).unwrap_or_default().trim();
+    let level = v.get(key::LEVEL).and_then(Value::as_str).unwrap_or_default().trim().to_ascii_uppercase();
     if room.is_empty() {
         return None;
     }
@@ -354,7 +355,7 @@ pub(in super::super) fn unit_codes(d: &Drawing, sp: &BuildingSpec, ctx: &Ctx, am
     let near_room = |w: &Win, rm: &RoomEl| w.level.eq_ignore_ascii_case(&rm.level) && from_outline(w.centre(), &rm.outline) <= 18.0 * k;
     let mut mark_of: BTreeMap<Handle, (f64, usize)> = BTreeMap::new();
     for (gi, g) in plan.iter().enumerate() {
-        let Some(kr) = g.get("kind").and_then(Value::as_str).and_then(kind).filter(|kr| kr.at == "window") else { continue };
+        let Some(kr) = g.get(key::KIND).and_then(Value::as_str).and_then(kind).filter(|kr| kr.at == "window") else { continue };
         let reach = if kr.reach_in > 0.0 { kr.reach_in } else { 30.0 } * k;
         for rv in g.get("rooms").and_then(Value::as_array).into_iter().flatten().take(2_000) {
             let Some(rm) = room_of(ctx, rv) else { continue };
@@ -414,7 +415,7 @@ pub(in super::super) fn unit_codes(d: &Drawing, sp: &BuildingSpec, ctx: &Ctx, am
     // (window, the entry it is built by, its mark.)
     let mut fill: Vec<(Handle, usize, Option<String>)> = Vec::new();
     for (gi, g) in plan.iter().enumerate() {
-        if g.get("kind").and_then(Value::as_str).and_then(kind).is_none_or(|kr| kr.at != "window") {
+        if g.get(key::KIND).and_then(Value::as_str).and_then(kind).is_none_or(|kr| kr.at != "window") {
             continue;
         }
         for rv in g.get("type_rooms").and_then(Value::as_array).into_iter().flatten().take(2_000) {
@@ -439,7 +440,7 @@ pub(in super::super) fn unit_codes(d: &Drawing, sp: &BuildingSpec, ctx: &Ctx, am
     let walls_of = |level: &str| among.walls.get(&level.to_ascii_lowercase()).cloned().unwrap_or_default();
     for (wh, gi, mark) in fill {
         let (Some(g), Some(w)) = (plan.get(gi), wins.iter().find(|w| w.handle == wh)) else { continue };
-        let Some(kr) = g.get("kind").and_then(Value::as_str).and_then(kind) else { continue };
+        let Some(kr) = g.get(key::KIND).and_then(Value::as_str).and_then(kind) else { continue };
         // Its room: the one whose outline it stands on.
         let Some(rm) = ctx
             .rooms
@@ -506,7 +507,7 @@ pub(in super::super) fn unit_codes(d: &Drawing, sp: &BuildingSpec, ctx: &Ctx, am
     // Backsplashes over each room's counter run.
     let fixtures_of = |rm: &RoomEl| among.in_room(rm);
     for g in codes.get("elevation").and_then(Value::as_array).into_iter().flatten().take(400) {
-        let Some(kr) = g.get("kind").and_then(Value::as_str).and_then(kind).filter(|kr| kr.at == "counter") else { continue };
+        let Some(kr) = g.get(key::KIND).and_then(Value::as_str).and_then(kind).filter(|kr| kr.at == "counter") else { continue };
         let code = g.get("code").and_then(Value::as_str).unwrap_or_default();
         let said = g.get("said").and_then(Value::as_str).unwrap_or_default();
         let band = g.get("band_in").and_then(Value::as_array).and_then(|b| Some((b.first()?.as_f64()?, b.get(1)?.as_f64()?)));
@@ -531,7 +532,7 @@ pub(in super::super) fn unit_codes(d: &Drawing, sp: &BuildingSpec, ctx: &Ctx, am
                 .take(MAX_ELEMENTS)
                 .filter(|e| {
                     let ps = props::read(&e.common.xdata);
-                    let kind = ps.get("kind").map(Prop::text).unwrap_or_default().to_ascii_lowercase();
+                    let kind = ps.get(key::KIND).map(Prop::text).unwrap_or_default().to_ascii_lowercase();
                     kr.counter_kinds.iter().any(|x| x.eq_ignore_ascii_case(&kind))
                         && super::super::super::super::bspec::made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(&rm.level))
                 })
@@ -813,7 +814,7 @@ fn door_codes(
     k: f64,
 ) -> (usize, usize) {
     let kind = |name: &str| rules.kinds.iter().find(|x| x.kind == name && x.at == "door");
-    if !plan.iter().any(|g| g.get("kind").and_then(Value::as_str).and_then(kind).is_some()) {
+    if !plan.iter().any(|g| g.get(key::KIND).and_then(Value::as_str).and_then(kind).is_some()) {
         return (0, 0);
     }
     let ops = openings(d, k);
@@ -823,19 +824,19 @@ fn door_codes(
         .iter()
         .filter(|e| e.common.xdata.iter().any(|t| t.value == "part:atom:threshold") && e.common.xdata.iter().any(|t| t.value == "trade:openings"))
         .take(MAX_ELEMENTS)
-        .filter_map(|e| props::read(&e.common.xdata).get("host").map(|p| p.text().trim().to_ascii_uppercase()))
+        .filter_map(|e| props::read(&e.common.xdata).get(key::HOST).map(|p| p.text().trim().to_ascii_uppercase()))
         .collect();
     let (mut built, mut in_hardware) = (0usize, 0usize);
     let mut done: Vec<(String, Vec2)> = Vec::new();
     // The rooms of every type a door code is read for (a variant with its own is not another's).
     let coded: BTreeSet<Handle> = plan
         .iter()
-        .filter(|g| g.get("kind").and_then(Value::as_str).and_then(kind).is_some())
+        .filter(|g| g.get(key::KIND).and_then(Value::as_str).and_then(kind).is_some())
         .flat_map(|g| g.get("type_rooms").and_then(Value::as_array).into_iter().flatten().take(2_000))
         .filter_map(|rv| room_of(ctx, rv).map(|rm| rm.handle))
         .collect();
     for g in plan {
-        let Some(kr) = g.get("kind").and_then(Value::as_str).and_then(kind) else { continue };
+        let Some(kr) = g.get(key::KIND).and_then(Value::as_str).and_then(kind) else { continue };
         let code = g.get("code").and_then(Value::as_str).unwrap_or_default().to_string();
         let said = g.get("said").and_then(Value::as_str).unwrap_or_default().to_string();
         let view = g.get("view").and_then(Value::as_str).unwrap_or_default();

@@ -22,6 +22,7 @@
 //! A design value once kept is never overwritten. Takeoff and field output read the property (the
 //! corrected value); `bim.provenance` shows each difference.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, HashMap};
 
 use cadaddy_doc::props::{self, Prop, Props, Source, SourceKind};
@@ -267,7 +268,7 @@ pub(crate) fn of_element(e: &Entity) -> Option<(Made, String)> {
     // A piece of a route the router laid (a branch circuit's or a low-voltage pathway's raceway,
     // cable, wire or junction box): the path is the router's.
     if ps.get(super::mepatoms::ATOM_KEY).is_some()
-        && ps.get("system").map(|p| p.text()).is_some_and(|y| y == super::conduitroute::BRANCH_SYSTEM || y == super::conduitroute::lv::LV_SYSTEM)
+        && ps.get(key::SYSTEM).map(|p| p.text()).is_some_and(|y| y == super::conduitroute::BRANCH_SYSTEM || y == super::conduitroute::lv::LV_SYSTEM)
     {
         return Some((Made::Inferred, rule("E-ROUTE").basis_for("")));
     }
@@ -534,7 +535,7 @@ pub(crate) fn summary(d: &Drawing, level: Option<&str>, part: Option<&str>, made
             *bases.entry((m, key)).or_default() += 1;
         }
         if listed.len() < list {
-            listed.push(json!({"handle": e.handle.hex(), "part": p, "level": l, "made": m.as_str(), "basis": b}));
+            listed.push(json!({"handle": e.handle.hex(), "part": p, key::LEVEL: l, "made": m.as_str(), "basis": b}));
         }
         let ps = props::read(&e.common.xdata);
         let cs = corrections_of(&ps);
@@ -605,7 +606,7 @@ fn run_provenance(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let list = p.get("list").and_then(Value::as_u64).map_or(0, |n| (n as usize).min(MAX_LISTED));
     let corrections = p.get("corrections").and_then(Value::as_bool).unwrap_or(false);
-    let mut out = summary(s.doc()?, str_param(p, "level"), str_param(p, "part"), made, list, corrections);
+    let mut out = summary(s.doc()?, str_param(p, key::LEVEL), str_param(p, "part"), made, list, corrections);
     let sp = super::bspec::current(s, CMD).ok().map(|x| x.0);
     if let Some(sp) = &sp {
         out["runs"] = spec_runs(sp);

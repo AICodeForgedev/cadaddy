@@ -6,6 +6,7 @@
 //! the drawing.
 
 use cadaddy_doc::{Drawing, PlotStyle, PlotStyleKind, PlotStyleTable};
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 
 use super::*;
@@ -97,7 +98,7 @@ fn table_summary(d: &Drawing, t: &PlotStyleTable) -> Value {
     json!({
         "name": t.name,
         "description": t.description,
-        "kind": if t.is_color_dependent() { "colorDependent" } else { "named" },
+        key::KIND: if t.is_color_dependent() { "colorDependent" } else { "named" },
         "styles": t.styles.len(),
         "inDrawing": in_drawing,
         "builtin": PlotStyleTable::builtin(&t.name).is_some() && !in_drawing,
@@ -213,7 +214,7 @@ fn run_stylesmanager(s: &mut Session, p: &Value) -> Result<Value> {
             let mut t = match str_param(p, "from") {
                 Some(from) => find_table(cmd, d, from)?,
                 None => {
-                    let named = match str_param(p, "kind").map(str::to_ascii_lowercase).as_deref() {
+                    let named = match str_param(p, key::KIND).map(str::to_ascii_lowercase).as_deref() {
                         None if name.to_ascii_lowercase().ends_with(".stb") => true,
                         None | Some("colordependent" | "ctb") => false,
                         Some("named" | "stb") => true,

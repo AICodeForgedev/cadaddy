@@ -32,6 +32,7 @@
 //! Packets of a level with buried work carry the generated underground sheets as pictures and
 //! the callouts, sheets and stub-ups as `underground` ([`for_packet`]).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::{Drawing, Entity, EntityKind};
@@ -659,7 +660,7 @@ impl UgSheet {
         self.layout.is_some()
     }
     fn json(&self) -> Value {
-        json!({"number": self.number, "title": self.title, "level": self.level, "layout": self.layout, "generated": self.generated(),
+        json!({"number": self.number, "title": self.title, key::LEVEL: self.level, "layout": self.layout, "generated": self.generated(),
                "runs_listed": self.runs.len(), "stubups_listed": self.stubs.len()})
     }
 }
@@ -893,7 +894,7 @@ fn area_for<'a>(areas: &'a [Area], whole_levels: bool, level: &str, at: [f64; 2]
 }
 
 fn run_json(r: &Run, ft: [f64; 2]) -> Value {
-    json!({"id": r.id, "kind": r.kind, "trade": r.trade, "system": r.system, "level": r.level, "from": r.from, "to": r.to,
+    json!({"id": r.id, key::KIND: r.kind, "trade": r.trade, key::SYSTEM: r.system, key::LEVEL: r.level, "from": r.from, "to": r.to,
            "size_in": r2(r.size_in), "conduits": r.conduits, "material": r.material, "depth_in": r2(r.depth_in),
            "length_ft": r2(r.length_ft), "proposed": r.proposed, "basis": r.basis, "at_ft": pt(ft)})
 }
@@ -965,17 +966,17 @@ pub(crate) fn check(cx: &Ctx, r: &Effective) -> Checked {
                 "id": id,
                 "rule": RULE,
                 "handle": handle,
-                "kind": kind,
+                key::KIND: kind,
                 "verdict": verdict,
                 "issue": issue,
                 "expected": expected,
                 "found": found,
                 "measured": measured,
                 "evidence": [],
-                "confidence": if matches!(verdict, "unsure" | "proposed") { 0.5 } else { 1.0 },
+                key::CONFIDENCE: if matches!(verdict, "unsure" | "proposed") { 0.5 } else { 1.0 },
                 "severity": if verdict == "proposed" { "medium" } else { r.rule.severity.as_str() },
                 "area": area.map(|a| a.id.clone()),
-                "level": level,
+                key::LEVEL: level,
                 "at": at.map(pt),
                 "source": "prescreen",
             }),
@@ -1030,7 +1031,7 @@ pub(crate) fn check(cx: &Ctx, r: &Effective) -> Checked {
         }
         let expected = format!("{} below grade or the slab, in the model and on an underground sheet", want.join(" "));
         let calls = json!({"trade": c.calls.trade, "count": c.calls.count, "size_in": c.calls.size_in, "material": c.calls.material,
-                           "min_depth_in": c.calls.min_depth_in, "serves": c.calls.serves});
+                           "min_depth_in": c.calls.min_depth_in, key::SERVES: c.calls.serves});
         let callout = json!({"sheet": c.sheet, "number": c.number, "text": c.text, "calls": calls});
         let key = format!("callout|{}|{}|{}", c.sheet, c.number.clone().unwrap_or_default(), c.text);
         if called.is_empty() {
@@ -1242,7 +1243,7 @@ pub(crate) fn check(cx: &Ctx, r: &Effective) -> Checked {
                 .map(|row| (*s, row))
         });
         let key = format!("stub|{}|{:.1},{:.1}", st.level, at[0], at[1]);
-        let what = json!({"level": st.level, "at_ft": pt(at), "runs": st.runs, "proposed": st.proposed});
+        let what = json!({key::LEVEL: st.level, "at_ft": pt(at), "runs": st.runs, "proposed": st.proposed});
         let label = st.runs.first().map_or("a stub-up".to_string(), |x| format!("the stub-up of {x}"));
         match row {
             Some((s, row)) => {
@@ -1350,7 +1351,7 @@ pub(crate) fn for_packet(d: &Drawing, sp: &BuildingSpec, frame: &super::validate
         json!({
             "about": "the work the documents call for below grade or under the slab (callouts), the underground sheets (the set's own and the ones CADaddy generated: their pictures are the `underground_sheet` prints), and the model's buried runs and stub-ups; G-UNDERGROUND in `prescreen` matched each callout to a run",
             "callouts": callouts.iter().take(60).map(|c| json!({"sheet": c.sheet, "number": c.number, "text": c.text,
-                "calls": {"trade": c.calls.trade, "count": c.calls.count, "size_in": c.calls.size_in, "material": c.calls.material, "min_depth_in": c.calls.min_depth_in, "serves": c.calls.serves}})).collect::<Vec<_>>(),
+                "calls": {"trade": c.calls.trade, "count": c.calls.count, "size_in": c.calls.size_in, "material": c.calls.material, "min_depth_in": c.calls.min_depth_in, key::SERVES: c.calls.serves}})).collect::<Vec<_>>(),
             "sheets": ug.iter().map(UgSheet::json).collect::<Vec<_>>(),
             "runs": runs.iter().take(200).map(|r| run_json(r, ft(halfway(&r.points)))).collect::<Vec<_>>(),
             "stubups": stubs.iter().take(200).map(|s| json!({"at_ft": pt(ft(s.at)), "runs": s.runs, "proposed": s.proposed})).collect::<Vec<_>>(),

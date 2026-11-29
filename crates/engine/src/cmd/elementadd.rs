@@ -27,6 +27,7 @@
 //! How it was placed is kept on it (XDATA `CADADDY_PLACED`), so `element.edit` and
 //! `element.move` lay its body out again from the changed values.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_doc::overrides::{self, Author};
@@ -686,7 +687,7 @@ fn by_param(cmd: &str, s: &Session, p: &Value) -> Result<String> {
 /// The named properties and `properties`: name → value (text, number or bool; null removes one
 /// on an edit).
 fn props_param(cmd: &str, p: &Value, into: &mut BTreeMap<String, Value>) -> Result<()> {
-    for key in ["type_mark", "material", "spec_section", "circuit", "panel"] {
+    for key in [key::TYPE_MARK, "material", "spec_section", "circuit", "panel"] {
         if let Some(v) = text(cmd, p, key)? {
             into.insert(key.to_string(), Value::String(v));
         }
@@ -995,7 +996,7 @@ fn xdata_of(pl: &Placement, sp: &BuildingSpec, old: &[RawTag]) -> Vec<RawTag> {
         if pl.part == "door" {
             tags.push(t(format!("opening:{},{},{},{}", a.x, a.y, b.x, b.y)));
         }
-        let mark = pl.props.get("type_mark").map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_else(|| pl.tag.clone());
+        let mark = pl.props.get(key::TYPE_MARK).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_else(|| pl.tag.clone());
         if !mark.is_empty() {
             tags.push(t(format!("mark:{}", mark.chars().take(40).collect::<String>())));
         }
@@ -1040,7 +1041,7 @@ fn props_of(pl: &Placement, sp: &BuildingSpec, mut ps: Props) -> Props {
             ps.set("type", Prop::new(pl.ty.clone(), given.clone()));
         }
     } else {
-        ps.set("kind", Prop::new(pl.kind.clone(), given.clone()));
+        ps.set(key::KIND, Prop::new(pl.kind.clone(), given.clone()));
         ps.set("type", Prop::new(if pl.ty.is_empty() { title(&pl.family) } else { pl.ty.clone() }, given.clone()));
     }
     ps.set("family", Prop::new(pl.family.clone(), given.clone()));
@@ -1105,11 +1106,11 @@ fn props_of(pl: &Placement, sp: &BuildingSpec, mut ps: Props) -> Props {
     }
     let mut b = Prop::new(round2(pl.bottom_ft * 12.0), src("height")).with_unit("in");
     b.note = Some("its bottom above the floor".into());
-    ps.set("mount_height", b);
+    ps.set(key::MOUNT_HEIGHT, b);
     let mut top = Prop::new(round2(pl.top_ft() * 12.0), src("height")).with_unit("in");
     top.note = Some("its top above the floor".into());
     ps.set("top_height", top);
-    ps.set("level", Prop::new(pl.level.clone(), c()));
+    ps.set(key::LEVEL, Prop::new(pl.level.clone(), c()));
     for (k, v) in &pl.props {
         if k.starts_with('_') {
             continue;
@@ -1245,12 +1246,12 @@ fn resolve(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value, mut pl: Placeme
     }
     let fam = r.family(&pl.family).cloned();
     // Where: the level and the plan points.
-    if let Some(l) = text(cmd, p, "level")?.filter(|x| !x.is_empty()) {
+    if let Some(l) = text(cmd, p, key::LEVEL)?.filter(|x| !x.is_empty()) {
         pl.level = sp.level(&l).map(|x| x.name.clone()).ok_or_else(|| bad(cmd, format!("no level {l:?} in the building spec")))?;
     }
     let mut pts = points_param(cmd, p, f)?;
     let d = s.doc()?;
-    let host = match text(cmd, p, "host")? {
+    let host = match text(cmd, p, key::HOST)? {
         Some(h) if !h.is_empty() => {
             let hh = Handle::parse_hex(&h).ok_or_else(|| bad(cmd, "`host` is a handle (hex)"))?;
             let e = d.model.get(hh).ok_or_else(|| bad(cmd, format!("no element {h} in the model")))?;
@@ -1326,7 +1327,7 @@ fn resolve(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value, mut pl: Placeme
     if let Some(t) = &ty_given {
         pl.ty = t.clone();
     }
-    let kind_given = text(cmd, p, "kind")?.filter(|k| !k.is_empty());
+    let kind_given = text(cmd, p, key::KIND)?.filter(|k| !k.is_empty());
     if let Some(k) = &kind_given {
         pl.kind = norm(k).replace(' ', "_");
     }
@@ -1556,11 +1557,11 @@ fn element_json(d: &Drawing, h: Handle, pl: &Placement, sp: &BuildingSpec) -> Va
     let ov = d.model.get(h).map(|e| overrides::applied_ids(&e.common.xdata)).unwrap_or_default();
     json!({
         "handle": h.hex(), "family": pl.family, "part": if pl.part == "atom" { format!("atom:{}", pl.atom) } else { pl.part.clone() },
-        "kind": if pl.part == "atom" { pl.atom.clone() } else { pl.kind.clone() }, "level": pl.level,
+        key::KIND: if pl.part == "atom" { pl.atom.clone() } else { pl.kind.clone() }, key::LEVEL: pl.level,
         "type": if pl.part == "atom" { item_of(pl) } else if pl.ty.is_empty() { title(&pl.family) } else { pl.ty.clone() },
         "tag": pl.tag, "size_in": pl.size_in, "size": size_label(pl), "points": pl.points, "holes": pl.holes, "rotation_deg": round2(pl.rotation_deg),
         "bottom_ft": round2(pl.bottom_ft), "top_ft": round2(pl.top_ft()), "length_ft": round2(pl.length_units() / upf),
-        "host": if pl.host.is_empty() { Value::Null } else { json!(pl.host) }, "made": pl.made, "basis": pl.basis, "sheet": pl.sheet,
+        key::HOST: if pl.host.is_empty() { Value::Null } else { json!(pl.host) }, "made": pl.made, "basis": pl.basis, "sheet": pl.sheet,
         "unsure": pl.unsure, "by": pl.by, "defaulted": pl.defaulted,
         "override": ov.first().map(|id| overrides::label(*id)),
     })
@@ -1717,7 +1718,7 @@ fn run_move(s: &mut Session, p: &Value) -> Result<Value> {
         let by = by_param(MOVE, s, p)?;
         let r = super::overrides::record(
             s,
-            &json!({"handle": h.hex(), "kind": "move", "delta": [dl[0] * upf, dl[1] * upf, dl[2] * upf], "author": by, "note": "moved by hand (element.move)"}),
+            &json!({"handle": h.hex(), key::KIND: "move", "delta": [dl[0] * upf, dl[1] * upf, dl[2] * upf], "author": by, "note": "moved by hand (element.move)"}),
         )?;
         return Ok(json!({"element": {"handle": h.hex(), "generated": true}, "override": r["override"]}));
     };
@@ -1737,7 +1738,7 @@ fn run_move(s: &mut Session, p: &Value) -> Result<Value> {
         *q = [r.x, r.y];
     }
     pl.rotation_deg = (pl.rotation_deg + turn).rem_euclid(360.0);
-    if let Some(l) = text(MOVE, p, "level")?.filter(|x| !x.is_empty()) {
+    if let Some(l) = text(MOVE, p, key::LEVEL)?.filter(|x| !x.is_empty()) {
         pl.level = sp.level(&l).map(|x| x.name.clone()).ok_or_else(|| bad(MOVE, format!("no level {l:?} in the building spec")))?;
     }
     if !(-MAX_UNDER_FT..=MAX_OVER_FT).contains(&pl.bottom_ft)
@@ -1756,7 +1757,7 @@ fn run_delete(s: &mut Session, p: &Value) -> Result<Value> {
     if placed(DELETE, s, h)?.is_none() {
         let by = by_param(DELETE, s, p)?;
         let note = text(DELETE, p, "note")?.filter(|n| !n.is_empty()).unwrap_or_else(|| "deleted by hand (element.delete)".into());
-        let r = super::overrides::record(s, &json!({"handle": h.hex(), "kind": "delete", "author": by, "note": note}))?;
+        let r = super::overrides::record(s, &json!({"handle": h.hex(), key::KIND: "delete", "author": by, "note": note}))?;
         return Ok(json!({"deleted": h.hex(), "generated": true, "override": r["override"]}));
     }
     let d = s.doc_mut()?;
@@ -1771,7 +1772,7 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
     // A drawing with no spec lists nothing (no element could be placed in it).
     let (sp, _) = super::bspec::current(s, LIST)?;
     let fam = text(LIST, p, "family")?.filter(|x| !x.is_empty()).map(|f| norm(&f));
-    let lvl = text(LIST, p, "level")?.filter(|x| !x.is_empty());
+    let lvl = text(LIST, p, key::LEVEL)?.filter(|x| !x.is_empty());
     let cursor = p.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize;
     let limit = p.get("limit").and_then(Value::as_u64).map_or(100, |n| (n as usize).clamp(1, MAX_PAGE));
     let d = s.doc()?;

@@ -17,6 +17,7 @@
 //!
 //! Electrical results (divisions 26–28) go only to a private pack.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
@@ -96,7 +97,7 @@ fn run_project(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "a result is required: totals per trade, a project total, or hours"));
     }
     let row = json!({
-        "kind": "project", "id": id, "building_type": str_param(p, "building_type").unwrap_or(""), "region": str_param(p, "region").unwrap_or(""),
+        key::KIND: "project", "id": id, "building_type": str_param(p, "building_type").unwrap_or(""), "region": str_param(p, "region").unwrap_or(""),
         "bid_date": str_param(p, "bid_date").unwrap_or(""), "delivery": str_param(p, "delivery").unwrap_or(""),
         "quantities": q, "totals": totals, "total": total, "hours": hours,
     });
@@ -113,7 +114,7 @@ fn put_project(path: &str, id: &str, row: &Value) -> Result<bool> {
         let mut out = String::with_capacity(text.len() + 256);
         let mut replaced = false;
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            let same = serde_json::from_str::<Value>(line).is_ok_and(|v| v["kind"] == "project" && v["id"].as_str().map(str::trim) == Some(id));
+            let same = serde_json::from_str::<Value>(line).is_ok_and(|v| v[key::KIND] == "project" && v["id"].as_str().map(str::trim) == Some(id));
             if same {
                 replaced = true;
             } else {
@@ -181,7 +182,7 @@ fn load_projects(cmd: &str, packs: &[String]) -> Result<(Vec<Project>, BTreeMap<
             crate::readfile::read(path.trim()).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| bad(cmd, format!("{path}: {e}")))?;
         for line in text.lines().take(MAX_ROWS) {
             let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-            if v["kind"] != "project" {
+            if v[key::KIND] != "project" {
                 continue;
             }
             let id = v["id"].as_str().unwrap_or("").trim().to_string();
@@ -468,7 +469,7 @@ fn run_fit(_s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|r| r["rate"].is_number() && (private || r["private"] != true))
             .map(|r| {
                 let mut r = r.clone();
-                r["kind"] = json!("rate");
+                r[key::KIND] = json!("rate");
                 r["unit"] = json!(if hours { "hours" } else { "dollars" });
                 r["base_date"] = json!(str_param(p, "base_date").unwrap_or(""));
                 r["building_type"] = json!(bt.clone().unwrap_or_default());

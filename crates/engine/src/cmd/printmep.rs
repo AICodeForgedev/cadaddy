@@ -8,6 +8,7 @@
 //! (same sheet size: the same title block and plan placement) so a level's trades line up.
 
 use cadaddy_doc::{Drawing, EntityStore, Space};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, Level, Mep, MepKind, MepRun};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -227,7 +228,7 @@ pub(crate) struct SheetRead {
 impl SheetRead {
     pub fn to_json(&self) -> Value {
         let mut out = json!({
-            "sheet": self.sheet, "level": self.level, "trade": self.trade, "runs": self.runs,
+            "sheet": self.sheet, key::LEVEL: self.level, "trade": self.trade, "runs": self.runs,
             "length_ft": r1(self.length_ft), "terminals": self.terminals,
             "equipment": self.equipment, "warnings": self.warnings,
         });
@@ -773,7 +774,7 @@ fn read_sheet_with(
                     }
                     m.runs = super::runtidy::tidy_runs(std::mem::take(&mut m.runs), sheet_upf);
                     // What was read as drainage too small to be one (Q6872).
-                    let small: Vec<&MepRun> = m.runs.iter().filter(|r| r.corrections.iter().any(|c| c.key == "system")).collect();
+                    let small: Vec<&MepRun> = m.runs.iter().filter(|r| r.corrections.iter().any(|c| c.key == key::SYSTEM)).collect();
                     if let Some(c) = small.first().and_then(|r| r.corrections.first()) {
                         let ft: f64 = small.iter().map(|r| path_ft(&r.points, sheet_upf)).sum();
                         read.warnings.push(format!(
