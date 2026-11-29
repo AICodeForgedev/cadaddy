@@ -2153,6 +2153,24 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                         .min_by(|a, b| area(&a.0).total_cmp(&area(&b.0)))
                         .is_some_and(|(_, t)| crate::cmd::sitework::photometric_title(t))
                 };
+                // The plan view of its sheet a plumbing fixture's tag is read in (Q6927): two tags
+                // of one view are two fixtures, however near.
+                let plan_view_of = |dv: &super::readers::ReadDevice| -> String {
+                    let mut titled = titled.borrow_mut();
+                    let views = titled.entry(sheet_key(&dv.sheet)).or_insert_with(|| {
+                        sheet_boxes
+                            .iter()
+                            .find(|b| sheet_key(&b.number) == sheet_key(&dv.sheet))
+                            .map_or_else(TitledViews::default, |b| own_views_titled(&sheet_views, doc_now, &b.rect))
+                    });
+                    let inside = |r: &[f64; 4]| {
+                        dv.at[0] >= r[0].min(r[2]) && dv.at[0] <= r[0].max(r[2]) && dv.at[1] >= r[1].min(r[3]) && dv.at[1] <= r[1].max(r[3])
+                    };
+                    let area = |r: &[f64; 4]| ((r[2] - r[0]) * (r[3] - r[1])).abs();
+                    views.0.iter().filter(|(r, _)| inside(r)).min_by(|a, b| area(&a.0).total_cmp(&area(&b.0))).map_or_else(String::new, |(r, t)| {
+                        format!("{} {} [{:.0}, {:.0}, {:.0}, {:.0}]", sheet_key(&dv.sheet), t.trim(), r[0], r[1], r[2], r[3])
+                    })
+                };
                 let from_photometric = |dv: &super::readers::ReadDevice| {
                     super::devices_marks::read_luminaire(dv) && (photometric_sheets.contains(&sheet_key(&dv.sheet)) || photometric_view(dv))
                 };
@@ -2163,6 +2181,9 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                         let m = placeable(dv)?;
                         photometric_flags.push(from_photometric(dv));
                         let mut dv = dv.clone();
+                        if dv.kind == "plumbing fixture" || dv.kind == "plumbing stack" {
+                            dv.read_in = plan_view_of(&dv);
+                        }
                         dv.at = m.apply(dv.at);
                         Some(dv)
                     })
@@ -2515,51 +2536,37 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                         fate(job, gone, MarkFate::duplicate("equipment connection", kept, &why));
                     }
                 }
-                // A fixture both an enlarged plumbing plan and the floor's plan tag is one fixture.
-                let near = DUPLICATE_FIXTURE_FT * upf_dev;
-                // (And one tag in one unit from two sheets, the enlarged plan's and the floor's,
-                // is one fixture however far apart their registrations put it.)
-                // Two plans' tags of one fixture (the sanitary plan's and the water plan's) on two
-                // sheets register a little apart: within [`CROSS_SHEET_FIXTURE_FT`] they are one.
-                // Of the two, the one in a unit that has no other of its tag stays (the neighbour's
-                // water closet across the wall they share is not this unit's second).
-                let across = CROSS_SHEET_FIXTURE_FT * upf_dev;
+                // A fixture its plans tag more than once is one fixture (Q6927,
+                // [`crate::cmd::fixturecopies`]): an enlarged plumbing plan's and the floor plan's
+                // tags (within [`DUPLICATE_FIXTURE_FT`]); two sheets' (the sanitary plan's and the
+                // water plan's) within [`CROSS_SHEET_FIXTURE_FT`], or in one unit however far apart
+                // their registrations put them, or a few feet apart with nothing else of their tag
+                // near; never two tags one plan view draws. Of two copies in two units, the one in
+                // a unit that has no other of its tag stays (the neighbour's water closet across
+                // the wall they share is not this unit's second).
                 let before_dupes = out.len();
                 let digits = |l: &str| l.chars().filter(char::is_ascii_digit).collect::<String>();
-                let mut kept: Vec<usize> = Vec::new();
+                let copies: Vec<Option<crate::cmd::fixturecopies::FixtureCopy>> = out
+                    .iter()
+                    .map(|dv| {
+                        (dv.kind == "plumbing fixture" || dv.kind == "plumbing stack").then(|| crate::cmd::fixturecopies::FixtureCopy {
+                            tag: dv.tag.clone(),
+                            level: digits(&dv.level),
+                            at: dv.at,
+                            sheet: dv.sheet.clone(),
+                            view: dv.read_in.clone(),
+                            room: dv.room.clone(),
+                        })
+                    })
+                    .collect();
+                let fixture_reach = crate::cmd::fixturecopies::Reach {
+                    same_spot: crate::cmd::fixturecopies::SAME_SPOT_FT * upf_dev,
+                    near: DUPLICATE_FIXTURE_FT * upf_dev,
+                    across: CROSS_SHEET_FIXTURE_FT * upf_dev,
+                    wide: crate::cmd::fixturecopies::WIDE_CROSS_SHEET_FIXTURE_FT * upf_dev,
+                };
                 // Each fixture left out, by the one kept for it.
-                let mut gone: BTreeMap<usize, usize> = BTreeMap::new();
-                for i in 0..out.len() {
-                    let Some(dv) = out.get(i) else { break };
-                    if dv.kind != "plumbing fixture" && dv.kind != "plumbing stack" {
-                        continue;
-                    }
-                    let same = |o: &super::readers::ReadDevice| {
-                        let d = (o.at[0] - dv.at[0]).hypot(o.at[1] - dv.at[1]);
-                        o.tag == dv.tag
-                            && digits(&o.level) == digits(&dv.level)
-                            && (d <= near
-                                || (d <= across && o.sheet != dv.sheet)
-                                || (!dv.room.is_empty() && o.room == dv.room && o.sheet != dv.sheet))
-                    };
-                    let Some(pos) = kept.iter().position(|&k| out.get(k).is_some_and(same)) else {
-                        kept.push(i);
-                        continue;
-                    };
-                    let k = kept.get(pos).copied().unwrap_or(i);
-                    let others = |room: &str, but: usize| {
-                        kept.iter().filter(|&&j| j != but && out.get(j).is_some_and(|o| o.room == room && o.tag == dv.tag)).count()
-                    };
-                    let theirs = out.get(k).map_or_else(String::new, |o| o.room.clone());
-                    if !dv.room.is_empty() && dv.room != theirs && others(&theirs, k) >= 1 && others(&dv.room, k) == 0 {
-                        gone.insert(k, i);
-                        if let Some(slot) = kept.get_mut(pos) {
-                            *slot = i;
-                        }
-                    } else {
-                        gone.insert(i, k);
-                    }
-                }
+                let gone = crate::cmd::fixturecopies::one_per_fixture(&copies, fixture_reach);
                 let mut twice: Vec<(String, MarkFate)> = Vec::new();
                 for (g, k) in &gone {
                     if let (Some(dv), Some(o)) = (out.get(*g), out.get(*k)) {

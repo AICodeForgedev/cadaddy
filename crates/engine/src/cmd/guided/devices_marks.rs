@@ -1072,6 +1072,7 @@ pub(super) fn device_census(
                         circuit_review: String::new(),
                         hoistway: String::new(),
                         hoistway_view: String::new(),
+                        read_in: String::new(),
                     });
                     *c.by_type.entry(mark.to_string()).or_default() += 1;
                 }
