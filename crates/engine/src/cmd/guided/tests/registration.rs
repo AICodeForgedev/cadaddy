@@ -1443,6 +1443,8 @@ fn an_overall_plans_device_of_a_kind_its_enlarged_view_shows_none_of_stays() {
     // Two readers' names of one device are one device; a data outlet is no receptacle.
     assert!(copy_kinds("quad_receptacle", "receptacle") && copy_kinds("disconnect", "device") && copy_kinds("data_outlet", "tv_outlet"));
     assert!(!copy_kinds("data_outlet", "receptacle") && !copy_kinds("receptacle", "tv_outlet"));
+}
+
 /// Q6908: a trade sheet in the architect's title block that draws the floor 20' right on its
 /// page of where the plan sheet does. The floor's long corridor walls run the building's length,
 /// so laid on the plan by the frame, the sheet's corridor walls still lie on the plan's for most

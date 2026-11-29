@@ -6774,6 +6774,8 @@ mod printed_plan_tests {
         let runs = p.read(PlanTitle::default());
         let (ft, _) = feet(&runs, "G");
         assert!((ft - 40.0).abs() < 0.5, "the main only, {ft} ft: {runs:?}");
+    }
+
     /// A 60% screen: the architecture printed in a mid grey under a black trade pen.
     const SCREEN_60: Color = Color::True(Rgb(102, 102, 102));
 
