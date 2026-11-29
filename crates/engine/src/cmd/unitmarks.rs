@@ -424,17 +424,7 @@ fn quarter(v: Vec2, k: u8) -> Vec2 {
         _ => v,
     }
 }
-
-/// The distance from `p` to the straight piece `a`–`b`.
-fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let ab = b - a;
-    let l2 = ab.len2();
-    if l2 <= 0.0 {
-        return p.dist(a);
-    }
-    let u = ((p - a).dot(ab) / l2).clamp(0.0, 1.0);
-    p.dist(a + ab * u)
-}
+use crate::cmd::helpers::seg_dist_or_end as seg_dist;
 
 /// Whether two directions are parallel either way.
 fn parallel(u: Vec2, v: Vec2) -> bool {

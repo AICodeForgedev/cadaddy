@@ -1175,13 +1175,7 @@ fn cut_pieces(run: &mut MepRun, piece: f64) {
 fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
     (b[0] - a[0]).hypot(b[1] - a[1])
 }
-
-fn seg_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    let l2 = dx * dx + dy * dy;
-    let t = if l2 > 1e-18 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    (p[0] - a[0] - dx * t).hypot(p[1] - a[1] - dy * t)
-}
+use crate::cmd::helpers::seg_dist_pts as seg_dist;
 
 /// A run's end on another run's middle (a branch into a main, within `join`): the main gets a
 /// point there, so the branch joins it where it meets it (the main's pieces at most `piece`

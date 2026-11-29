@@ -3378,14 +3378,7 @@ fn join_wall_pieces(walls: &mut Vec<PlanWall>, jambs: &[Vec2], k: f64) -> usize 
     walls.retain(|_| !it.next().copied().unwrap_or(false));
     joined
 }
-
-/// Distance from `p` to the segment `a`–`b`.
-fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let d = b - a;
-    let l2 = d.dot(d);
-    let t = if l2 > 1e-18 { ((p - a).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    p.dist(a + d * t)
-}
+use crate::cmd::helpers::seg_dist;
 
 /// A stretch of a door's gap beside its door shorter than this (inches) is left as it is (the
 /// frame and the gap's jamb a hair apart).

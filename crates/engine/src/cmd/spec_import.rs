@@ -2142,22 +2142,7 @@ fn type_to_json(ty: &BimType) -> Value {
         "fields": fields_to_json(&ty.fields),
     })
 }
-
-fn fields_to_json(fields: &BTreeMap<String, SpecField>) -> Value {
-    let mut obj = serde_json::Map::new();
-    for (key, field) in fields {
-        let mut f = serde_json::Map::new();
-        f.insert("value".into(), json!(field.value));
-        if !field.source.is_empty() {
-            f.insert("source".into(), json!(field.source));
-        }
-        if field.confidence != Confidence::Stated {
-            f.insert("confidence".into(), json!(field.confidence.as_str()));
-        }
-        obj.insert(key.clone(), Value::Object(f));
-    }
-    Value::Object(obj)
-}
+use crate::cmd::helpers::fields_to_json;
 
 fn result_to_json(result: &SpecImportResult) -> Value {
     let proposals: Vec<Value> = result

@@ -2585,13 +2585,7 @@ fn keep_room(kept: &mut Vec<Traced>, t: Traced) {
         o.number = t.number;
     }
 }
-
-fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let d = b - a;
-    let l2 = d.dot(d);
-    let t = if l2 > 1e-18 { ((p - a).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    p.dist(a + d * t)
-}
+use crate::cmd::helpers::seg_dist;
 
 /// The footprints looked up by grid cell (`cell` wide, each footprint in every cell it comes
 /// within `tol` of).

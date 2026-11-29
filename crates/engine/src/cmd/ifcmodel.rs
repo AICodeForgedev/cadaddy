@@ -220,17 +220,7 @@ fn r6(v: f64) -> f64 {
 fn v3(v: Vec3) -> Value {
     json!([r6(v.x), r6(v.y), r6(v.z)])
 }
-
-fn vec3_param(cmd: &str, p: &Value, key: &str) -> Result<Option<Vec3>> {
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
-    let n: Vec<f64> = v.as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
-    match n[..] {
-        [x, y, z] if x.is_finite() && y.is_finite() && z.is_finite() && x.abs() < 1e12 && y.abs() < 1e12 && z.abs() < 1e12 => {
-            Ok(Some(Vec3::new(x, y, z)))
-        }
-        _ => Err(bad(cmd, format!("`{key}` must be [x, y, z]"))),
-    }
-}
+use crate::cmd::helpers::vec3_param;
 
 fn limit(p: &Value) -> usize {
     p.get("limit").and_then(Value::as_u64).map_or(LIST_DEFAULT, |l| usize::try_from(l).unwrap_or(LIST_MAX).min(LIST_MAX))

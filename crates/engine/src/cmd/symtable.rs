@@ -909,16 +909,7 @@ fn piece_box(p: &Piece) -> [f64; 4] {
         Piece::Round(c, r) => [c.x - r, c.y - r, c.x + r, c.y + r],
     }
 }
-
-fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let ab = b - a;
-    let l2 = ab.len2();
-    if l2 <= 0.0 {
-        return p.dist(a);
-    }
-    let u = ((p - a).dot(ab) / l2).clamp(0.0, 1.0);
-    p.dist(a + ab * u)
-}
+use crate::cmd::helpers::seg_dist_or_end as seg_dist;
 
 /// The middle of a text's lettering (its point is the start of its baseline).
 pub(crate) fn text_middle(t: &TextItem) -> Vec2 {

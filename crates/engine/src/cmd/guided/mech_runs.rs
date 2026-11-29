@@ -942,6 +942,104 @@ pub(super) fn seat_on_sub_bases<'a>(
     n
 }
 
+/// A sheet kind that is a plan (a floor plan or an enlarged one), for the dampers step.
+fn damper_plan_kind(k: &str) -> bool {
+    matches!(k, "plan" | "enlarged_plan")
+}
+
+/// A damper's size as its label prints it: width by height, or a round one's diameter.
+fn damper_size_label(s: [f64; 2]) -> String {
+    let ft_in = |v: f64| {
+        let t = format!("{v:.1}");
+        t.trim_end_matches('0').trim_end_matches('.').to_string()
+    };
+    if s[1] > 0.0 { format!("{}x{}", ft_in(s[0]), ft_in(s[1])) } else { format!("{}\u{d8}", ft_in(s[0])) }
+}
+
+/// What the dampers step's parts hand one another (Q6212): the spec they build into, the dampers
+/// read and placed, the ducts and walls, the circuits, for the checks, the findings and the result.
+#[derive(Default)]
+struct Dampers {
+    /// The building spec the dampers go into.
+    sp: cadaddy_walk3d::BuildingSpec,
+    /// Drawing units per foot.
+    upf: f64,
+    /// The legend rows read, for the result.
+    legend_read: Vec<Value>,
+    /// The sheets read, for the result.
+    sheets_read: Vec<Value>,
+    /// The sheets whose legends were read.
+    legend_sheets: Vec<String>,
+    /// Marks read that are no damper, by why.
+    not_dampers: BTreeMap<String, (usize, String)>,
+    /// The dampers found on the sheets.
+    found: Vec<super::dampers::Found>,
+    /// Sheets no registration places, by dampers.
+    unregistered: BTreeMap<String, usize>,
+    /// The dampers keynotes give.
+    keynote_dampers: Vec<Value>,
+    /// Dampers read, by sheet.
+    read_on: BTreeMap<String, usize>,
+    /// The codes each sheet cites.
+    codes_by_sheet: Vec<Value>,
+    /// The ducts the dampers sit on.
+    ducts: Vec<super::dampers::Duct>,
+    /// The walls the dampers sit in.
+    walls: Vec<super::dampers::Wall>,
+    /// Damper tags read.
+    tags_read: usize,
+    /// The dampers placed.
+    placed: Vec<super::dampers::Placed>,
+    /// The dampers not placed, with why.
+    unplaced: Vec<(super::dampers::Found, String)>,
+    /// Every crossing of a duct and a rated wall.
+    all_crossings: Vec<super::dampers::Crossing>,
+    /// The wall type tags read.
+    wall_tags: Vec<super::dampers::WallTypeTag>,
+    /// The rated walls along the ducts.
+    wall_model: Vec<(usize, super::dampers::WallModelFinding)>,
+    /// The electrical notes naming the dampers' circuits.
+    circuit_notes: Vec<super::dampers::CircuitNote>,
+    /// The panel schedules' circuits that name dampers.
+    schedule_circuits: Vec<super::dampers::ScheduleCircuit>,
+    /// Where each panel is.
+    panel_places: Vec<super::dampers::PanelPlace>,
+    /// The fire alarm actions on the dampers.
+    fa: Vec<super::dampers::FaAction>,
+    /// Whose work the dampers are.
+    scope: &'static str,
+    /// Equipment new to the spec.
+    new_equipment: BTreeSet<String>,
+    /// The runs made.
+    runs: Vec<cadaddy_walk3d::MepRun>,
+    /// The dampers listed for the result.
+    listed: Vec<Value>,
+    /// Dampers with no power, by why.
+    unpowered: BTreeMap<String, Vec<String>>,
+    /// Dampers tied to a circuit.
+    tied: BTreeMap<(String, String), (Vec<String>, String)>,
+    /// Tied dampers' choices.
+    chose_tied: BTreeMap<(String, String, String), Vec<String>>,
+    /// The boxes on each circuit.
+    on_circuit: BTreeMap<(String, String, String), Vec<(String, cadaddy_geom::Vec2, f64)>>,
+    /// Boxes made.
+    boxes: usize,
+    /// Fire alarm control modules.
+    control_modules: u32,
+    /// Fire alarm monitor modules.
+    monitor_modules: u32,
+    /// Conduit laid, in feet.
+    conduit_ft: f64,
+    /// The circuits' home runs.
+    home_runs: Vec<String>,
+    /// The code checks' findings.
+    code_findings: Vec<Value>,
+    /// Runs made.
+    n_runs: usize,
+    /// RFIs added.
+    rfis_added: Vec<String>,
+}
+
 pub(super) fn dampers_step(
     s: &mut Session,
     job: &mut GuidedJob,
@@ -949,11 +1047,36 @@ pub(super) fn dampers_step(
     place: Option<&dyn Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::Sim>>,
     result: &mut Value,
 ) -> crate::Result<()> {
-    use super::dampers::{self, Duct, Found, Wall};
+    use super::dampers::{self};
+
+    let Ok((sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
+    let r = dampers::rules();
+    let started = web_time::Instant::now();
+    let mut st = Dampers { sp, ..Default::default() };
+    dampers_read(s, job, pages, place, r, &mut st)?;
+    dampers_onto_walls(s, job, r, &mut st)?;
+    dampers_built(s, job, pages, result, r, &mut st)?;
+    dampers_circuits_and_checks(s, job, r, &mut st)?;
+    dampers_findings(s, job, result, r, started, &mut st)?;
+    Ok(())
+}
+
+/// The mechanical sheets' legends and each sheet's dampers read (by its symbols, tags and
+/// keynotes) (a step of [`dampers_step`]).
+fn dampers_read(
+    s: &mut Session,
+    job: &mut GuidedJob,
+    pages: &[(String, cadaddy_doc::Drawing)],
+    place: Option<&dyn Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::Sim>>,
+    r: &'static super::dampers::Rules,
+    st: &mut Dampers,
+) -> Result<()> {
+    use super::dampers::{self, Found};
     use cadaddy_geom::Vec2;
     use cadaddy_mepfix::sheet_facts::TextItem;
-    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
-    let r = dampers::rules();
+    let Dampers {
+        sp, upf, legend_read, sheets_read, legend_sheets, not_dampers, found, unregistered, keynote_dampers, read_on, codes_by_sheet, ..
+    } = st;
     // A build run again: this step's own elements of the last run go first.
     let mine = |k: &str| k.ends_with("_damper") || k == r.power.device || k == r.fire_alarm.control || k == r.fire_alarm.monitor;
     sp.mep.equipment.retain(|e| {
@@ -963,9 +1086,8 @@ pub(super) fn dampers_step(
     });
     sp.mep.runs.retain(|r| !r.id.starts_with(dampers::RUN_PREFIX));
     sp.mep.devices.retain(|d| d.kind != "damper_power");
-    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
-    let started = web_time::Instant::now();
-    let is_plan = |k: &str| matches!(k, "plan" | "enlarged_plan");
+    *upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let is_plan = damper_plan_kind;
     let refs: Vec<super::printmep::SheetRef> = job_sheet_refs(job)
         .into_iter()
         .filter(|r| r.discipline.eq_ignore_ascii_case("M") && is_plan(&r.kind) && super::printmep::building_level(&r.level))
@@ -1031,22 +1153,21 @@ pub(super) fn dampers_step(
         rows.extend(dampers::legend(&cadaddy_mepfix::sheet_facts::texts(sub), number));
     }
     rows.truncate(20_000);
-    let legend_read: Vec<Value> = rows
+    *legend_read = rows
         .iter()
         .filter(|e| dampers::kind_of_words(&e.meaning).is_some() || dampers::rules().codes.iter().any(|c| c.code.eq_ignore_ascii_case(&e.code)))
         .take(100)
         .map(|e| json!({"sheet": e.sheet, "code": e.code, "meaning": e.meaning}))
         .collect();
-    let sheets_read: Vec<Value> =
-        sheets.iter().map(|sh| json!({"sheet": sh.r.number, "kind": sh.r.kind, "level": sh.r.level, "texts": sh.texts.len()})).collect();
-    let legend_sheets: Vec<&String> = m_legends.iter().map(|(n, _)| n).collect();
-    let mut not_dampers: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    *sheets_read = sheets.iter().map(|sh| json!({"sheet": sh.r.number, "kind": sh.r.kind, "level": sh.r.level, "texts": sh.texts.len()})).collect();
+    *legend_sheets = m_legends.iter().map(|(n, _)| n.clone()).collect();
+    *not_dampers = BTreeMap::new();
     // The tags, onto their levels' plans.
-    let mut found: Vec<Found> = Vec::new();
-    let mut unregistered: BTreeMap<String, usize> = BTreeMap::new();
-    let mut keynote_dampers: Vec<Value> = Vec::new();
-    let mut read_on: BTreeMap<String, usize> = BTreeMap::new();
-    let mut codes_by_sheet: Vec<Value> = Vec::new();
+    *found = Vec::new();
+    *unregistered = BTreeMap::new();
+    *keynote_dampers = Vec::new();
+    *read_on = BTreeMap::new();
+    *codes_by_sheet = Vec::new();
     for sh in &sheets {
         let known = |c: &str| dampers::meaning_in(c, &sh.r.number, &rows, &sp.mep.air_device_schedule).is_some();
         let tags = dampers::tags(&sh.texts, &sh.segs, &sh.rounds, &rows, &known);
@@ -1137,6 +1258,17 @@ pub(super) fn dampers_step(
             }
         }
     }
+    Ok(())
+}
+
+/// The ducts and walls, the dampers placed on them, the wall type tags, the rated walls along the
+/// ducts (a step of [`dampers_step`]).
+fn dampers_onto_walls(s: &mut Session, job: &mut GuidedJob, r: &'static super::dampers::Rules, st: &mut Dampers) -> Result<()> {
+    use super::dampers::{self, Duct, Found, Wall};
+    use cadaddy_geom::Vec2;
+
+    let Dampers { sp, upf, not_dampers, found, ducts, walls, tags_read, placed, unplaced, all_crossings, wall_tags, wall_model, .. } = st;
+    let upf = *upf;
     let duct_systems: BTreeSet<String> = sp.mep.systems.iter().filter(|y| y.kind == cadaddy_walk3d::MepKind::Duct).map(|y| y.name.clone()).collect();
     // The drawn ducts first: a tagged damper is set only in a duct a plan draws, never in one the
     // build filled in (Q6216); the code's check walks them all.
@@ -1148,7 +1280,7 @@ pub(super) fn dampers_step(
             duct_systems.contains(&r.system) && r.points.len() >= 2 && r.top_ft.is_none() && super::provenance::made_of_run(r).is_drawn()
         })
         .count();
-    let ducts: Vec<Duct> = by_made
+    *ducts = by_made
         .into_iter()
         .filter(|(_, r)| duct_systems.contains(&r.system) && r.points.len() >= 2 && r.top_ft.is_none())
         .map(|(i, r)| Duct {
@@ -1169,7 +1301,7 @@ pub(super) fn dampers_step(
         })
     };
     // The built walls on their levels' plans, with their types' ratings.
-    let walls: Vec<Wall> = {
+    *walls = {
         let d = s.doc()?;
         d.model
             .iter()
@@ -1191,8 +1323,8 @@ pub(super) fn dampers_step(
             .take(100_000)
             .collect()
     };
-    let tags_read = found.len();
-    let (mut placed, mut unplaced) = dampers::place(found, ducts.get(..n_drawn).unwrap_or(&ducts), &walls, upf);
+    *tags_read = found.len();
+    (*placed, *unplaced) = dampers::place(std::mem::take(found), ducts.get(..n_drawn).unwrap_or(ducts), walls, upf);
     // A code the trades also mark air devices with (`SD`), read by the rules data alone: a damper
     // only in a duct at a rated wall; elsewhere the air device the plans tag (Q6698).
     {
@@ -1216,11 +1348,11 @@ pub(super) fn dampers_step(
             keep
         });
     }
-    let all_crossings = dampers::crossings(&ducts, &walls);
+    *all_crossings = dampers::crossings(ducts, walls);
     // A rated damper with no wall in reach: the rated wall along its duct, else the architectural
     // plans' rated wall type tag there that the model has without its rating (or not at all).
     let lonely = placed.iter().any(|p| p.wall.is_none() && dampers::kind_rule(&p.found.kind).is_some_and(|k| k.rated));
-    let wall_tags: Vec<dampers::WallTypeTag> = if lonely {
+    *wall_tags = if lonely {
         let d = s.doc()?;
         let marks: BTreeSet<String> = sp.wall_types.iter().map(|w| w.name.to_ascii_uppercase()).collect();
         let texts = cadaddy_mepfix::sheet_facts::texts(d);
@@ -1259,8 +1391,52 @@ pub(super) fn dampers_step(
     } else {
         Vec::new()
     };
-    let wall_model = dampers::walls_along_ducts(&mut placed, &ducts, &walls, &all_crossings, &wall_tags, upf);
-    let open = dampers::unprotected(&ducts, &walls, &placed, upf, &all_crossings);
+    *wall_model = dampers::walls_along_ducts(placed, ducts, walls, all_crossings, wall_tags, upf);
+    Ok(())
+}
+
+/// The rooms, the circuits the notes and schedules give, the panels' places, and each damper built
+/// (a step of [`dampers_step`]).
+fn dampers_built(
+    s: &mut Session,
+    job: &mut GuidedJob,
+    pages: &[(String, cadaddy_doc::Drawing)],
+    result: &mut Value,
+    r: &'static super::dampers::Rules,
+    st: &mut Dampers,
+) -> Result<()> {
+    use super::dampers::{self};
+    use cadaddy_geom::Vec2;
+    use cadaddy_mepfix::sheet_facts::TextItem;
+    let is_plan = damper_plan_kind;
+    let Dampers {
+        sp,
+        upf,
+        ducts,
+        walls,
+        placed,
+        all_crossings,
+        wall_tags,
+        wall_model,
+        circuit_notes,
+        schedule_circuits,
+        panel_places,
+        fa,
+        scope,
+        new_equipment,
+        runs,
+        listed,
+        unpowered,
+        tied,
+        chose_tied,
+        on_circuit,
+        boxes,
+        control_modules,
+        monitor_modules,
+        conduit_ft,
+        ..
+    } = st;
+    let upf = *upf;
     // A rated damper still at no wall: what lies farther along its duct and the rated wall type
     // tags near it (to three times the reach), for the reviewer.
     let still_lonely = |p: &dampers::Placed| -> Value {
@@ -1268,7 +1444,7 @@ pub(super) fn dampers_step(
             return Value::Null;
         }
         let far = 3.0 * r.along_duct_reach_ft * upf;
-        let met: Vec<Value> = dampers::crossings_along(&ducts, &all_crossings, p, far, upf)
+        let met: Vec<Value> = dampers::crossings_along(ducts, all_crossings, p, far, upf)
             .into_iter()
             .take(8)
             .filter_map(|(ci, d)| {
@@ -1354,8 +1530,8 @@ pub(super) fn dampers_step(
             }
         }
     }
-    let circuit_notes = dampers::circuit_notes(&notes, &panels);
-    let schedule_circuits: Vec<dampers::ScheduleCircuit> = sp
+    *circuit_notes = dampers::circuit_notes(&notes, &panels);
+    *schedule_circuits = sp
         .mep
         .panel_schedules
         .iter()
@@ -1375,7 +1551,7 @@ pub(super) fn dampers_step(
     // Where the panels with damper circuits are and what they serve: the schedule's location and
     // served-area facts; the level of the panel's element (placed from the plans or its
     // location), else of the room its location names, else a level its texts name.
-    let panel_places: Vec<dampers::PanelPlace> = sp
+    *panel_places = sp
         .mep
         .panel_schedules
         .iter()
@@ -1427,7 +1603,7 @@ pub(super) fn dampers_step(
     for (number, sub) in non_plan_pages(job, "FA").iter().chain(pages.iter()) {
         fa_pages.push((number.clone(), cadaddy_mepfix::sheet_facts::texts(sub)));
     }
-    let fa = dampers::fa_actions(&fa_pages);
+    *fa = dampers::fa_actions(&fa_pages);
     // Every output the sequence calls for (Q6647): measured against the model's devices once the
     // build has set them (`fa_outputs_step`, the requirements).
     sp.mep.fa_outputs = super::famatrix::outputs(&fa_pages);
@@ -1438,371 +1614,104 @@ pub(super) fn dampers_step(
         .into_iter()
         .flatten()
         .any(|dcs| dcs["class"].as_str().is_some_and(|c| c.to_ascii_lowercase().contains("damper")) && dcs["by_others"].as_bool() == Some(false));
-    let scope = if ours { "ours (the scope split)" } else { "by others: mechanical (no scope split says ours)" };
+    *scope = if ours { "ours (the scope split)" } else { "by others: mechanical (no scope split says ours)" };
     // The elements.
     let used: BTreeSet<String> = sp.mep.equipment.iter().map(|e| e.tag.to_ascii_uppercase()).collect();
-    let mut new_equipment: BTreeSet<String> = BTreeSet::new();
-    let mut runs: Vec<cadaddy_walk3d::MepRun> = Vec::new();
+    *new_equipment = BTreeSet::new();
+    *runs = Vec::new();
     let mut seq: BTreeMap<String, usize> = BTreeMap::new();
-    let mut listed: Vec<Value> = Vec::new();
-    let mut unpowered: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    *listed = Vec::new();
+    *unpowered = BTreeMap::new();
     // (kind name, the candidate circuits) → the dampers, and what was weighed.
-    let mut tied: BTreeMap<(String, String), (Vec<String>, String)> = BTreeMap::new();
+    *tied = BTreeMap::new();
     // Dampers two schedule circuits could feed, put on the first (the usual choice, Q6216): by
     // kind, the circuit chosen and the candidates.
-    let mut chose_tied: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
+    *chose_tied = BTreeMap::new();
     // (panel, circuit, level) → the boxes on it.
-    let mut on_circuit: BTreeMap<(String, String, String), Vec<(String, Vec2, f64)>> = BTreeMap::new();
-    let (mut boxes, mut control_modules, mut monitor_modules) = (0usize, 0u32, 0u32);
-    let ft_in = |v: f64| {
-        let t = format!("{v:.1}");
-        t.trim_end_matches('0').trim_end_matches('.').to_string()
-    };
-    let size_label = |s: [f64; 2]| if s[1] > 0.0 { format!("{}x{}", ft_in(s[0]), ft_in(s[1])) } else { format!("{}\u{d8}", ft_in(s[0])) };
+    *on_circuit = BTreeMap::new();
+    (*boxes, *control_modules, *monitor_modules) = (0usize, 0u32, 0u32);
+    let size_label = damper_size_label;
     let bounds = |pts: &[Vec2]| {
         pts.iter()
             .fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), p| ([lo[0].min(p.x), lo[1].min(p.y)], [hi[0].max(p.x), hi[1].max(p.y)]))
     };
     for (pi, p) in placed.iter().enumerate() {
-        let Some(kind) = dampers::kind_rule(&p.found.kind) else { continue };
-        let tag = loop {
-            let n = seq.entry(p.found.code.clone()).or_insert(0);
-            *n += 1;
-            let t = format!("{}-{}", p.found.code, n);
-            if !used.contains(&t.to_ascii_uppercase()) && !new_equipment.contains(&t.to_ascii_uppercase()) {
-                break t;
-            }
-            if *n > 100_000 {
-                break format!("{}-X{}", p.found.code, listed.len() + 1);
-            }
-        };
-        let across = Vec2::new(-p.along.y, p.along.x);
-        let (half_len, half_w) = (r.body_in / 24.0 * upf, p.size_in[0] / 24.0 * upf);
-        let height_ft = if p.size_in[1] > 0.0 { p.size_in[1] } else { p.size_in[0] } / 12.0;
-        let corners = [
-            p.at + p.along * half_len + across * half_w,
-            p.at + p.along * half_len - across * half_w,
-            p.at - p.along * half_len + across * half_w,
-            p.at - p.along * half_len - across * half_w,
-        ];
-        let (lo, hi) = bounds(&corners);
-        let duct = ducts.get(p.duct);
-        let wall = p.wall.and_then(|i| walls.get(i));
-        // Its room; one set in a wall is between the rooms on the duct's two sides.
-        let room = match room_at(&p.found.level, p.at) {
-            r if !r.is_empty() => r,
-            _ => {
-                let (a, b) = (room_at(&p.found.level, p.at + p.along * (2.0 * upf)), room_at(&p.found.level, p.at - p.along * (2.0 * upf)));
-                match (a.is_empty(), b.is_empty()) {
-                    (false, false) if a != b => format!("{a} / {b}"),
-                    (false, _) => a,
-                    _ => b,
-                }
-            }
-        };
-        let mut props: BTreeMap<String, String> = BTreeMap::new();
-        props.insert("CODE".into(), p.found.code.clone());
-        props.insert("NAME".into(), kind.name.clone());
-        props.insert("DUCT_SIZE".into(), size_label(p.size_in));
-        props.insert("SIZE".into(), size_label(p.size_in));
-        props.insert("SCOPE".into(), scope.into());
-        if let Some(d) = duct {
-            props.insert("DUCT_SYSTEM".into(), d.system.clone());
-        }
-        if let Some(w) = wall {
-            props.insert("WALL_TYPE".into(), w.wall_type.clone());
-            props.insert("WALL_RATING".into(), w.rating.clone().unwrap_or_else(|| "not rated in the documents".into()));
-            if !w.rating_source.is_empty() {
-                props.insert("WALL_RATING_SOURCE".into(), w.rating_source.clone());
-            }
-        }
-        if !room.is_empty() {
-            props.insert("ROOM".into(), room.clone());
-        }
-        let tag_text = if p.found.number.is_empty() { p.found.code.clone() } else { format!("{}-{}", p.found.code, p.found.number) };
-        props.insert("TAG_SHEET".into(), p.found.sheet.clone());
-        props.insert("TAG_TEXT".into(), tag_text.clone());
-        if !p.also.is_empty() {
-            props.insert("ALSO_ON".into(), p.also.join(", "));
-        }
-        // The tags the dedupe merged into it: both readings and how far apart.
-        let at_ft = |v: Vec2| [(v.x / upf * 10.0).round() / 10.0, (v.y / upf * 10.0).round() / 10.0];
-        let merged: Vec<Value> = p
-            .merged
-            .iter()
-            .map(|m| {
-                json!({"kept": {"sheet": p.found.sheet, "tag": p.found.tag_text(), "read_as": p.found.read_as, "tag_at_ft": at_ft(p.found.tag_at), "kind_source": p.found.kind_source},
-                    "merged": {"sheet": m.found.sheet, "tag": m.found.tag_text(), "read_as": m.found.read_as, "tag_at_ft": at_ft(m.found.tag_at), "kind_source": m.found.kind_source},
-                    "apart_in_duct_ft": (m.apart / upf * 10.0).round() / 10.0, "tags_apart_ft": (m.tags_apart / upf * 10.0).round() / 10.0,
-                    "reading": m.reading(&p.found, upf)})
-            })
-            .collect();
-        if !p.merged.is_empty() {
-            let text: Vec<String> = p
-                .merged
-                .iter()
-                .map(|m| {
-                    format!(
-                        "{} {} ({}) at {:?} ft and {} {} ({}) at {:?} ft, tags {:.1} ft apart, {:.1} ft apart in the duct: {}",
-                        p.found.sheet,
-                        p.found.tag_text(),
-                        p.found.read_as,
-                        at_ft(p.found.tag_at),
-                        m.found.sheet,
-                        m.found.tag_text(),
-                        m.found.read_as,
-                        at_ft(m.found.tag_at),
-                        m.tags_apart / upf,
-                        m.apart / upf,
-                        m.reading(&p.found, upf)
-                    )
-                })
-                .collect();
-            props.insert("MERGED".into(), text.join("; ").chars().take(600).collect());
-        }
-        let wall_finding = wall_model.iter().find(|(i, _)| *i == pi).map(|(_, f)| f);
-        if let Some(f) = wall_finding {
-            props.insert(
-                "WALL_MODEL".into(),
-                format!(
-                    "{} tags {} ({}) here ({}): {}",
-                    f.tag.sheet,
-                    f.tag.mark,
-                    f.tag.rating.clone().unwrap_or_default(),
-                    f.tag.rating_source,
-                    f.model
-                ),
-            );
-        }
-        if let Some((n, t)) = &p.found.keynote {
-            props.insert("KEYNOTE".into(), format!("{} keynote {n}: {t}", p.found.sheet));
-        }
-        let mut sources = BTreeMap::new();
-        sources.insert("kind".to_string(), p.found.kind_source.clone());
-        sources.insert(
-            "position".to_string(),
-            match wall {
-                Some(w) if p.moved_along.is_none() => {
-                    format!("{} tag {tag_text}, in its duct where it crosses wall {} (within {} ft)", p.found.sheet, w.wall_type, r.wall_reach_ft)
-                }
-                Some(w) => format!("{} tag {tag_text}, in its duct at wall {}: {}", p.found.sheet, w.wall_type, p.why),
-                None => format!("{} tag {tag_text}: {}", p.found.sheet, p.why),
-            },
-        );
-        sources.insert("size".to_string(), format!("its duct ({})", duct.map(|d| d.sheet.clone()).unwrap_or_default()));
-        sources.insert("elevation".to_string(), "its duct's bottom".to_string());
-        // Power: the box at the actuator, on its circuit.
-        let mut power: Value = Value::Null;
-        if kind.powered {
-            let note = circuit_notes
-                .iter()
-                .filter(|n| dampers::same_duty(&n.kind, &kind.kind))
-                .min_by_key(|n| if same_level_name(&n.level, &p.found.level) { 0 } else { 1 })
-                .map(|n| (n.panel.clone(), n.circuit.clone(), n.source.clone()));
-            // No note: the panel schedules' damper circuits, by the panel serving the damper's
-            // room or level (never the first match).
-            let mut tie: Option<(Vec<String>, String)> = None;
-            let note = note.or_else(|| {
-                let mut keys: Vec<String> = Vec::new();
-                for q in [p.at, p.at + p.along * (2.0 * upf), p.at - p.along * (2.0 * upf)] {
-                    for k in keys_at(&p.found.level, q) {
-                        if !keys.contains(&k) {
-                            keys.push(k);
-                        }
-                    }
-                }
-                match dampers::pick_circuit(&kind.kind, &p.found.level, &keys, &schedule_circuits, &panel_places) {
-                    dampers::CircuitPick::One { circuit, why } => {
-                        schedule_circuits.get(circuit).map(|c| (c.panel.clone(), c.circuit.clone(), format!("{} (chosen: {why})", c.source)))
-                    }
-                    dampers::CircuitPick::Tied { candidates, why } => {
-                        let names: Vec<String> =
-                            candidates.iter().filter_map(|i| schedule_circuits.get(*i)).map(|c| format!("{}-{}", c.panel, c.circuit)).collect();
-                        // The usual choice (Q6216): the first the schedules list, the others kept
-                        // as the alternative, never left unpowered.
-                        let chosen = candidates.first().and_then(|i| schedule_circuits.get(*i)).map(|c| {
-                            (
-                                c.panel.clone(),
-                                c.circuit.clone(),
-                                format!(
-                                    "{} (chosen of {}: the first the panel schedules list, the others the alternative; {why})",
-                                    c.source,
-                                    names.join(", ")
-                                ),
-                            )
-                        });
-                        tie = Some((names, why));
-                        chosen
-                    }
-                    dampers::CircuitPick::NoneNamed => None,
-                }
-            });
-            let bx = r.power.box_in;
-            let at = p.at + across * (half_w + 0.5 * upf);
-            let hw = bx[0] / 24.0 * upf;
-            let btag = format!("{tag}-PWR");
-            let mut bprops: BTreeMap<String, String> = BTreeMap::new();
-            bprops.insert("FEEDS".into(), tag.clone());
-            bprops.insert("SIZE".into(), format!("{}\"x{}\"x{}\"", bx[0], bx[1], bx[2]));
-            bprops.insert("WHIP".into(), format!("{} ({} ft)", r.power.whip, r.power.whip_ft));
-            bprops.insert("RULE".into(), r.power.source.clone());
-            let mut bsrc = BTreeMap::new();
-            bsrc.insert("position".to_string(), format!("at damper {tag}'s actuator (rules data)"));
-            match &note {
-                Some((panel, circuit, src)) => {
-                    if let Some((names, _)) = &tie {
-                        bprops.insert(
-                            "CIRCUIT_ALTERNATIVES".into(),
-                            names.iter().filter(|n| **n != format!("{panel}-{circuit}")).cloned().collect::<Vec<_>>().join(", "),
-                        );
-                        chose_tied
-                            .entry((kind.name.clone(), format!("{panel}-{circuit}"), names.join(", ")))
-                            .or_default()
-                            .push(format!("{tag} ({} {})", p.found.level, p.found.sheet));
-                    }
-                    bprops.insert("PANEL".into(), panel.clone());
-                    bprops.insert("CIRCUIT".into(), circuit.clone());
-                    bsrc.insert("circuit".to_string(), src.clone());
-                    let in_schedule = sp.mep.panel_schedules.iter().any(|ps| {
-                        ps.panel.eq_ignore_ascii_case(panel)
-                            && ps.circuits.iter().any(|c| circuit.split(',').next().is_some_and(|n| c.number.trim() == n.trim()))
-                    });
-                    bprops.insert("IN_PANEL_SCHEDULE".into(), if in_schedule { "yes" } else { "no" }.into());
-                    props.insert("POWER".into(), format!("panel {panel}, circuit {circuit}"));
-                    on_circuit.entry((panel.clone(), circuit.clone(), p.found.level.clone())).or_default().push((
-                        btag.clone(),
-                        at,
-                        p.bottom_ft + height_ft,
-                    ));
-                    sp.mep.devices.push(cadaddy_walk3d::ElecDevice {
-                        tag: btag.clone(),
-                        kind: "damper_power".into(),
-                        level: p.found.level.clone(),
-                        room: room.clone(),
-                        panel: panel.clone(),
-                        circuit: circuit.clone(),
-                        source: src.chars().take(200).collect(),
-                        ..Default::default()
-                    });
-                    power = json!({"panel": panel, "circuit": circuit, "source": src, "in_panel_schedule": in_schedule});
-                }
-                None => match &tie {
-                    Some((names, why)) => {
-                        bprops.insert("CIRCUIT".into(), "tied: RFI".into());
-                        bprops.insert("CANDIDATE_CIRCUITS".into(), names.join(", "));
-                        bsrc.insert("circuit".to_string(), format!("no note names the circuit; the schedules' circuits can't be told apart: {why}"));
-                        props.insert("POWER".into(), format!("one of {} (RFI)", names.join(", ")));
-                        let e = tied.entry((kind.name.clone(), names.join(", "))).or_insert_with(|| (Vec::new(), why.clone()));
-                        e.0.push(format!("{tag} ({} {})", p.found.level, p.found.sheet));
-                        power = json!({"circuit": null, "candidates": names, "why": why});
-                    }
-                    None => {
-                        bprops.insert("CIRCUIT".into(), "none named: RFI".into());
-                        unpowered.entry(kind.name.clone()).or_default().push(format!("{tag} ({} {})", p.found.level, p.found.sheet));
-                        power = json!({"circuit": null, "why": "no electrical note or panel schedule names the circuit"});
-                    }
-                },
-            }
-            sp.mep.equipment.push(cadaddy_walk3d::MepEquipment {
-                tag: btag.clone(),
-                kind: r.power.device.clone(),
-                level: p.found.level.clone(),
-                min: [at.x - hw, at.y - hw],
-                max: [at.x + hw, at.y + hw],
-                bottom_ft: p.bottom_ft,
-                height_ft: (bx[2] / 12.0).max(0.05),
-                systems: vec!["E-DAMPER".into()],
-                title: r.power.name.clone(),
-                properties: bprops,
-                sources: bsrc,
-                confidence: 0.6,
-                ..Default::default()
-            });
-            new_equipment.insert(btag.to_ascii_uppercase());
-            boxes += 1;
-        }
-        // Fire alarm modules.
-        let (control, monitor, why) = dampers::fa_modules(&kind.kind, &fa);
-        for (i, (n, kind_m, name)) in
-            [(control, &r.fire_alarm.control, &r.fire_alarm.control_name), (monitor, &r.fire_alarm.monitor, &r.fire_alarm.monitor_name)]
-                .into_iter()
-                .enumerate()
-        {
-            if n == 0 {
-                continue;
-            }
-            let bx = r.fire_alarm.box_in;
-            let hw = bx[0] / 24.0 * upf;
-            let at = p.at - across * (half_w + (0.5 + 0.5 * i as f64) * upf);
-            let mtag = format!("{tag}-{}", if i == 0 { "CM" } else { "MM" });
-            let mut mp = BTreeMap::new();
-            mp.insert("FOR".to_string(), tag.clone());
-            mp.insert("SEQUENCE".to_string(), why.join("; ").chars().take(240).collect());
-            mp.insert("RULE".to_string(), r.fire_alarm.source.clone());
-            mp.insert("MODULE_KIND".to_string(), kind_m.clone());
-            let mut ms = BTreeMap::new();
-            ms.insert("count".to_string(), format!("{} (rules data, one per damper)", why.join("; ").chars().take(200).collect::<String>()));
-            sp.mep.equipment.push(cadaddy_walk3d::MepEquipment {
-                tag: mtag.clone(),
-                kind: kind_m.clone(),
-                level: p.found.level.clone(),
-                min: [at.x - hw, at.y - hw],
-                max: [at.x + hw, at.y + hw],
-                bottom_ft: p.bottom_ft,
-                height_ft: (bx[2] / 12.0).max(0.05),
-                systems: vec!["FA".into()],
-                title: name.clone(),
-                properties: mp,
-                sources: ms,
-                confidence: 0.6,
-                ..Default::default()
-            });
-            new_equipment.insert(mtag.to_ascii_uppercase());
-        }
-        control_modules += control;
-        monitor_modules += monitor;
-        if control + monitor > 0 {
-            props.insert("FA_MODULES".into(), format!("{control} control, {monitor} monitor ({})", why.join("; ")));
-        }
-        sp.mep.equipment.push(cadaddy_walk3d::MepEquipment {
-            tag: tag.clone(),
-            kind: format!("{}_damper", kind.kind),
-            level: p.found.level.clone(),
-            min: lo,
-            max: hi,
-            bottom_ft: p.bottom_ft,
-            height_ft: height_ft.max(0.1),
-            systems: duct.map(|d| vec![d.system.clone()]).unwrap_or_default(),
-            title: format!("{} ({})", kind.name, p.found.code),
-            properties: props,
-            sources,
-            confidence: if p.wall.is_some() { 0.8 } else { 0.6 },
-            ..Default::default()
-        });
-        new_equipment.insert(tag.to_ascii_uppercase());
-        listed.push(json!({
-            "tag": tag, "read": tag_text, "kind": kind.kind, "level": p.found.level, "sheet": p.found.sheet, "also_on": p.also,
-            "room": room, "wall": wall.map(|w| json!({"type": w.wall_type, "rating": w.rating, "source": w.rating_source})),
-            "duct": duct.map(|d| json!({"system": d.system, "size": size_label(p.size_in), "sheet": d.sheet, "run": d.run, "segment": p.segment})), "tag_enclosed": p.found.enclosed, "bottom_ft": (p.bottom_ft * 100.0).round() / 100.0,
-            "at_ft": [(p.at.x / upf * 10.0).round() / 10.0, (p.at.y / upf * 10.0).round() / 10.0], "kind_source": p.found.kind_source,
-            "keynote": p.found.keynote.as_ref().map(|(n, t)| json!({"number": n, "text": t})), "power": power,
-            "fa_modules": {"control": control, "monitor": monitor}, "why": p.why,
-            "read_as": p.found.read_as, "merged": merged, "no_wall_diagnostics": still_lonely(p),
-            "moved_along_duct_ft": p.moved_along.map(|a| (a / upf * 10.0).round() / 10.0),
-            "wall_model": wall_finding.map(|f| json!({"tag": f.tag.mark, "rating": f.tag.rating, "rating_source": f.tag.rating_source, "sheet": f.tag.sheet,
-                "tag_at_ft": at_ft(f.tag.at), "model": f.model, "model_wall": f.wall.and_then(|i| walls.get(i)).map(|w| w.wall_type.clone())})),
-        }));
+        damper_placed(
+            pi,
+            p,
+            r,
+            sp,
+            upf,
+            scope,
+            boxes,
+            control_modules,
+            monitor_modules,
+            chose_tied,
+            circuit_notes,
+            ducts,
+            fa,
+            listed,
+            new_equipment,
+            on_circuit,
+            panel_places,
+            schedule_circuits,
+            &mut seq,
+            tied,
+            unpowered,
+            &used,
+            wall_model,
+            walls,
+            &bounds,
+            &keys_at,
+            &room_at,
+            &size_label,
+            &still_lonely,
+        )?;
     }
     // The branch circuit conduit: box to box along each circuit on each level (nearest first),
     // from the panel when it stands on that level; above the dampers' ducts.
-    let mut conduit_ft = 0.0f64;
-    let mut home_runs: Vec<String> = Vec::new();
-    for ((panel, circuit, level), mut list) in on_circuit {
+    *conduit_ft = 0.0f64;
+    Ok(())
+}
+
+/// Each circuit's home run, the unprotected crossings and the code checks (a step of
+/// [`dampers_step`]).
+fn dampers_circuits_and_checks(s: &mut Session, job: &mut GuidedJob, r: &'static super::dampers::Rules, st: &mut Dampers) -> Result<()> {
+    use super::dampers::{self};
+    use cadaddy_geom::Vec2;
+
+    let size_label = damper_size_label;
+    let Dampers {
+        sp,
+        upf,
+        keynote_dampers,
+        ducts,
+        walls,
+        placed,
+        unplaced,
+        all_crossings,
+        wall_model,
+        new_equipment,
+        runs,
+        listed,
+        chose_tied,
+        on_circuit,
+        conduit_ft,
+        home_runs,
+        code_findings,
+        n_runs,
+        rfis_added,
+        ..
+    } = st;
+    let upf = *upf;
+    *home_runs = Vec::new();
+    let open = dampers::unprotected(ducts, walls, placed, upf, all_crossings);
+    for ((panel, circuit, level), list) in on_circuit {
         let gear = sp
             .mep
             .equipment
             .iter()
-            .find(|e| e.tag.eq_ignore_ascii_case(&panel) && same_level_name(&e.level, &level))
+            .find(|e| e.tag.eq_ignore_ascii_case(panel) && same_level_name(&e.level, level))
             .map(|e| Vec2::new((e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0));
         let mut from = gear.or_else(|| list.first().map(|b| b.1));
         if gear.is_none() {
@@ -1815,14 +1724,14 @@ pub(super) fn dampers_step(
             let b = list.remove(i);
             if (b.1 - f).len() > 1e-6 {
                 let pts = vec![[f.x, f.y], [b.1.x, f.y], [b.1.x, b.1.y]];
-                let mut run = super::printcond::run("E-DAMPER", &level, "", pts, r.power.conduit_in, b.2 + 0.5);
+                let mut run = super::printcond::run("E-DAMPER", level, "", pts, r.power.conduit_in, b.2 + 0.5);
                 run.id = format!("{}{panel}-{circuit}:{level}:{k}", super::dampers::RUN_PREFIX);
                 run.size_source = format!("rules data: {}", r.power.source);
                 run.height_source = "rule: above the dampers' ducts".into();
                 // Laid by rule to the boxes it powers (Q6216): inferred, never drawn.
                 let basis = format!("{}; {}", run.size_source, run.height_source);
                 super::provenance::set_run(&mut run, cadaddy_walk3d::Made::Inferred, basis);
-                conduit_ft += ((b.1.x - f.x).abs() + (b.1.y - f.y).abs()) / upf;
+                *conduit_ft += ((b.1.x - f.x).abs() + (b.1.y - f.y).abs()) / upf;
                 runs.push(run);
                 k += 1;
             }
@@ -1845,7 +1754,7 @@ pub(super) fn dampers_step(
         })
         .collect();
     let book = cadaddy_walk3d::codebook::starter_book();
-    let code_findings: Vec<Value> = checks
+    *code_findings = checks
         .iter()
         .flat_map(|c| book.check_mechanical(std::slice::from_ref(c)).into_iter().filter(|f| f.rule_id.contains("fire_damper")).map(move |f| (c, f)))
         .map(|(c, f)| json!({"duct": c.id, "level": c.level, "wall": c.location, "rule": f.rule_id, "cite": f.cite}))
@@ -1895,8 +1804,8 @@ pub(super) fn dampers_step(
         dampers_inferred += 1;
     }
     // The model's new elements.
-    let n_runs = runs.len();
-    let made = build_new_mep(s, sp.clone(), runs, &new_equipment)?;
+    *n_runs = runs.len();
+    let made = build_new_mep(s, sp.clone(), std::mem::take(runs), new_equipment)?;
     let _ = made;
     // Findings, RFIs.
     if !unplaced.is_empty() {
@@ -1913,7 +1822,7 @@ pub(super) fn dampers_step(
     }
     if !code_findings.is_empty() {
         let mut groups: BTreeMap<(String, String), usize> = BTreeMap::new();
-        for f in &code_findings {
+        for f in code_findings.iter() {
             *groups.entry((f["level"].as_str().unwrap_or_default().to_string(), f["wall"].as_str().unwrap_or_default().to_string())).or_default() +=
                 1;
         }
@@ -1971,7 +1880,7 @@ pub(super) fn dampers_step(
             false,
         );
     }
-    for ((name, chosen, candidates), tags) in &chose_tied {
+    for ((name, chosen, candidates), tags) in chose_tied.iter() {
         job.add_finding(
             StageName::BimBuild,
             &format!("{name}s: {candidates} both could feed them: put on {chosen}, the others the alternative"),
@@ -1985,10 +1894,65 @@ pub(super) fn dampers_step(
             false,
         );
     }
-    let mut rfis_added: Vec<String> = Vec::new();
+    *rfis_added = Vec::new();
+    Ok(())
+}
+
+/// The dampers' findings (unplaced, code, wall model, ties, unpowered) and the step's result (a step
+/// of [`dampers_step`]).
+fn dampers_findings(
+    s: &mut Session,
+    job: &mut GuidedJob,
+    result: &mut Value,
+    r: &'static super::dampers::Rules,
+    started: web_time::Instant,
+    st: &mut Dampers,
+) -> Result<()> {
+    use super::dampers::{self};
+
+    let Dampers {
+        upf,
+        legend_read,
+        sheets_read,
+        legend_sheets,
+        not_dampers,
+        unregistered,
+        keynote_dampers,
+        read_on,
+        codes_by_sheet,
+        walls,
+        tags_read,
+        placed,
+        unplaced,
+        wall_model,
+        circuit_notes,
+        schedule_circuits,
+        panel_places,
+        fa,
+        scope,
+        listed,
+        unpowered,
+        tied,
+        boxes,
+        control_modules,
+        monitor_modules,
+        conduit_ft,
+        home_runs,
+        code_findings,
+        n_runs,
+        rfis_added,
+        ..
+    } = st;
+    let upf = *upf;
+    let tags_read = *tags_read;
+    let boxes = *boxes;
+    let control_modules = *control_modules;
+    let monitor_modules = *monitor_modules;
+    let conduit_ft = *conduit_ft;
+    let n_runs = *n_runs;
     if !unpowered.is_empty() || !tied.is_empty() {
         let Ok((mut sp2, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
-        for ((name, candidates), (tags, why)) in &tied {
+        for ((name, candidates), (tags, why)) in tied.iter() {
             let issue = format!(
                 "{} {name}(s) need power for their actuators; no electrical note names their circuit and the panel schedules list {candidates} for this kind of damper, which the documents don't tell apart ({why}): {}.",
                 tags.len(),
@@ -2023,7 +1987,7 @@ pub(super) fn dampers_step(
                 false,
             );
         }
-        for (name, tags) in &unpowered {
+        for (name, tags) in unpowered.iter() {
             let issue = format!(
                 "{} {name}(s) need power for their actuators ({}), but no electrical note or panel schedule names their circuit: {}.",
                 tags.len(),
@@ -2064,7 +2028,7 @@ pub(super) fn dampers_step(
     s.touch();
     // The takeoff: the dampers by kind and size (whose work), our electrical lines apart.
     let mut by_kind_size: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for v in &listed {
+    for v in listed.iter() {
         let k = v["kind"].as_str().unwrap_or_default().to_string();
         let size = v["duct"]["size"].as_str().unwrap_or_default().to_string();
         *by_kind_size.entry((k, size)).or_default() += 1;
@@ -2075,7 +2039,7 @@ pub(super) fn dampers_step(
         .collect();
     let whips = boxes as f64 * r.power.whip_ft;
     let wire_ft = (conduit_ft + whips) * f64::from(r.power.conductors);
-    let counts = dampers::by_level_kind(&placed);
+    let counts = dampers::by_level_kind(placed);
     let line = format!(
         "  dampers: {} tags read ({} on registered sheets), {} dampers in their ducts ({} at a wall, {} rated), {} not in a duct; by level {:?}; {} power boxes ({} with no circuit named, {} on tied circuits), {:.0} ft branch conduit; fire alarm modules {} control, {} monitor; {} ducts through rated walls with no damper; {} moved along their ducts to a rated wall, {} wall-model findings, {} tags merged ({:.1} s)",
         read_on.values().sum::<usize>(),
@@ -2103,7 +2067,7 @@ pub(super) fn dampers_step(
         "read_on": read_on, "tags_placed_on_plans": tags_read, "count": placed.len(), "by_level_kind": counts, "dampers": listed,
         "not_in_a_duct": unplaced.iter().take(200).map(|(f, why)| json!({"sheet": f.sheet, "code": f.code, "level": f.level, "kind": f.kind, "at_ft": [(f.tag_at.x / upf * 10.0).round() / 10.0, (f.tag_at.y / upf * 10.0).round() / 10.0], "why": why})).collect::<Vec<_>>(),
         "not_registered": unregistered, "not_dampers": not_dampers.iter().map(|(c, (n, src))| json!({"code": c, "tags": n, "source": src})).collect::<Vec<_>>(),
-        "keynotes_naming_dampers": keynote_dampers.into_iter().take(100).collect::<Vec<_>>(),
+        "keynotes_naming_dampers": keynote_dampers.iter_mut().take(100).collect::<Vec<_>>(),
         "wall_model": wall_model.len(), "tied_circuits": tied.iter().map(|((k, c), (t, w))| json!({"kind": k, "candidates": c, "dampers": t, "why": w})).collect::<Vec<_>>(),
         "panel_places": panel_places.iter().map(|p| json!({"panel": p.panel, "level": p.level, "level_source": p.level_source, "area": p.area})).collect::<Vec<_>>(),
         "circuit_notes": circuit_notes.iter().map(|n| json!({"kind": n.kind, "panel": n.panel, "circuit": n.circuit, "sheet": n.sheet, "level": n.level, "text": n.text})).collect::<Vec<_>>(),
@@ -2119,5 +2083,418 @@ pub(super) fn dampers_step(
             "fire_alarm": {"control_modules": control_modules, "monitor_modules": monitor_modules, "source": r.fire_alarm.source},
         },
     });
+    Ok(())
+}
+
+/// One placed damper built: its wall or duct, its size, actuator and power, its fire alarm
+/// module, its circuit and record (a step of [`dampers_step`]).
+fn damper_placed(
+    pi: usize,
+    p: &dampers::Placed,
+    r: &'static dampers::Rules,
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    upf: f64,
+    scope: &str,
+    boxes: &mut usize,
+    control_modules: &mut u32,
+    monitor_modules: &mut u32,
+    chose_tied: &mut BTreeMap<(String, String, String), Vec<String>>,
+    circuit_notes: &[dampers::CircuitNote],
+    ducts: &[dampers::Duct],
+    fa: &[dampers::FaAction],
+    listed: &mut Vec<Value>,
+    new_equipment: &mut BTreeSet<String>,
+    on_circuit: &mut BTreeMap<(String, String, String), Vec<(String, cadaddy_geom::Vec2, f64)>>,
+    panel_places: &[dampers::PanelPlace],
+    schedule_circuits: &[dampers::ScheduleCircuit],
+    seq: &mut BTreeMap<String, usize>,
+    tied: &mut BTreeMap<(String, String), (Vec<String>, String)>,
+    unpowered: &mut BTreeMap<String, Vec<String>>,
+    used: &BTreeSet<String>,
+    wall_model: &[(usize, dampers::WallModelFinding)],
+    walls: &[dampers::Wall],
+    bounds: &dyn Fn(&[cadaddy_geom::Vec2]) -> ([f64; 2], [f64; 2]),
+    keys_at: &dyn Fn(&str, cadaddy_geom::Vec2) -> Vec<String>,
+    room_at: &dyn Fn(&str, cadaddy_geom::Vec2) -> String,
+    size_label: &dyn Fn([f64; 2]) -> String,
+    still_lonely: &dyn Fn(&dampers::Placed) -> Value,
+) -> Result<()> {
+    use super::dampers;
+    use cadaddy_geom::Vec2;
+    let Some(kind) = dampers::kind_rule(&p.found.kind) else { return Ok(()) };
+    let tag = loop {
+        let n = seq.entry(p.found.code.clone()).or_insert(0);
+        *n += 1;
+        let t = format!("{}-{}", p.found.code, n);
+        if !used.contains(&t.to_ascii_uppercase()) && !new_equipment.contains(&t.to_ascii_uppercase()) {
+            break t;
+        }
+        if *n > 100_000 {
+            break format!("{}-X{}", p.found.code, listed.len() + 1);
+        }
+    };
+    let across = Vec2::new(-p.along.y, p.along.x);
+    let (half_len, half_w) = (r.body_in / 24.0 * upf, p.size_in[0] / 24.0 * upf);
+    let height_ft = if p.size_in[1] > 0.0 { p.size_in[1] } else { p.size_in[0] } / 12.0;
+    let corners = [
+        p.at + p.along * half_len + across * half_w,
+        p.at + p.along * half_len - across * half_w,
+        p.at - p.along * half_len + across * half_w,
+        p.at - p.along * half_len - across * half_w,
+    ];
+    let (lo, hi) = bounds(&corners);
+    let duct = ducts.get(p.duct);
+    let wall = p.wall.and_then(|i| walls.get(i));
+    // Its room; one set in a wall is between the rooms on the duct's two sides.
+    let room = match room_at(&p.found.level, p.at) {
+        r if !r.is_empty() => r,
+        _ => {
+            let (a, b) = (room_at(&p.found.level, p.at + p.along * (2.0 * upf)), room_at(&p.found.level, p.at - p.along * (2.0 * upf)));
+            match (a.is_empty(), b.is_empty()) {
+                (false, false) if a != b => format!("{a} / {b}"),
+                (false, _) => a,
+                _ => b,
+            }
+        }
+    };
+    let mut props: BTreeMap<String, String> = BTreeMap::new();
+    props.insert("CODE".into(), p.found.code.clone());
+    props.insert("NAME".into(), kind.name.clone());
+    props.insert("DUCT_SIZE".into(), size_label(p.size_in));
+    props.insert("SIZE".into(), size_label(p.size_in));
+    props.insert("SCOPE".into(), scope.into());
+    if let Some(d) = duct {
+        props.insert("DUCT_SYSTEM".into(), d.system.clone());
+    }
+    if let Some(w) = wall {
+        props.insert("WALL_TYPE".into(), w.wall_type.clone());
+        props.insert("WALL_RATING".into(), w.rating.clone().unwrap_or_else(|| "not rated in the documents".into()));
+        if !w.rating_source.is_empty() {
+            props.insert("WALL_RATING_SOURCE".into(), w.rating_source.clone());
+        }
+    }
+    if !room.is_empty() {
+        props.insert("ROOM".into(), room.clone());
+    }
+    let tag_text = if p.found.number.is_empty() { p.found.code.clone() } else { format!("{}-{}", p.found.code, p.found.number) };
+    props.insert("TAG_SHEET".into(), p.found.sheet.clone());
+    props.insert("TAG_TEXT".into(), tag_text.clone());
+    if !p.also.is_empty() {
+        props.insert("ALSO_ON".into(), p.also.join(", "));
+    }
+    // The tags the dedupe merged into it: both readings and how far apart.
+    let at_ft = |v: Vec2| [(v.x / upf * 10.0).round() / 10.0, (v.y / upf * 10.0).round() / 10.0];
+    let merged: Vec<Value> = p
+        .merged
+        .iter()
+        .map(|m| {
+            json!({"kept": {"sheet": p.found.sheet, "tag": p.found.tag_text(), "read_as": p.found.read_as, "tag_at_ft": at_ft(p.found.tag_at), "kind_source": p.found.kind_source},
+                "merged": {"sheet": m.found.sheet, "tag": m.found.tag_text(), "read_as": m.found.read_as, "tag_at_ft": at_ft(m.found.tag_at), "kind_source": m.found.kind_source},
+                "apart_in_duct_ft": (m.apart / upf * 10.0).round() / 10.0, "tags_apart_ft": (m.tags_apart / upf * 10.0).round() / 10.0,
+                "reading": m.reading(&p.found, upf)})
+        })
+        .collect();
+    if !p.merged.is_empty() {
+        let text: Vec<String> = p
+            .merged
+            .iter()
+            .map(|m| {
+                format!(
+                    "{} {} ({}) at {:?} ft and {} {} ({}) at {:?} ft, tags {:.1} ft apart, {:.1} ft apart in the duct: {}",
+                    p.found.sheet,
+                    p.found.tag_text(),
+                    p.found.read_as,
+                    at_ft(p.found.tag_at),
+                    m.found.sheet,
+                    m.found.tag_text(),
+                    m.found.read_as,
+                    at_ft(m.found.tag_at),
+                    m.tags_apart / upf,
+                    m.apart / upf,
+                    m.reading(&p.found, upf)
+                )
+            })
+            .collect();
+        props.insert("MERGED".into(), text.join("; ").chars().take(600).collect());
+    }
+    let wall_finding = wall_model.iter().find(|(i, _)| *i == pi).map(|(_, f)| f);
+    if let Some(f) = wall_finding {
+        props.insert(
+            "WALL_MODEL".into(),
+            format!("{} tags {} ({}) here ({}): {}", f.tag.sheet, f.tag.mark, f.tag.rating.clone().unwrap_or_default(), f.tag.rating_source, f.model),
+        );
+    }
+    if let Some((n, t)) = &p.found.keynote {
+        props.insert("KEYNOTE".into(), format!("{} keynote {n}: {t}", p.found.sheet));
+    }
+    let mut sources = BTreeMap::new();
+    sources.insert("kind".to_string(), p.found.kind_source.clone());
+    sources.insert(
+        "position".to_string(),
+        match wall {
+            Some(w) if p.moved_along.is_none() => {
+                format!("{} tag {tag_text}, in its duct where it crosses wall {} (within {} ft)", p.found.sheet, w.wall_type, r.wall_reach_ft)
+            }
+            Some(w) => format!("{} tag {tag_text}, in its duct at wall {}: {}", p.found.sheet, w.wall_type, p.why),
+            None => format!("{} tag {tag_text}: {}", p.found.sheet, p.why),
+        },
+    );
+    sources.insert("size".to_string(), format!("its duct ({})", duct.map(|d| d.sheet.clone()).unwrap_or_default()));
+    sources.insert("elevation".to_string(), "its duct's bottom".to_string());
+    // Power: the box at the actuator, on its circuit.
+    let mut power: Value = Value::Null;
+    damper_power(
+        p,
+        r,
+        sp,
+        upf,
+        kind,
+        &tag,
+        &room,
+        across,
+        half_w,
+        height_ft,
+        &mut power,
+        &mut props,
+        boxes,
+        chose_tied,
+        circuit_notes,
+        new_equipment,
+        on_circuit,
+        panel_places,
+        schedule_circuits,
+        tied,
+        unpowered,
+        keys_at,
+    )?;
+    // Fire alarm modules.
+    let (control, monitor, why) = dampers::fa_modules(&kind.kind, fa);
+    for (i, (n, kind_m, name)) in
+        [(control, &r.fire_alarm.control, &r.fire_alarm.control_name), (monitor, &r.fire_alarm.monitor, &r.fire_alarm.monitor_name)]
+            .into_iter()
+            .enumerate()
+    {
+        if n == 0 {
+            continue;
+        }
+        let bx = r.fire_alarm.box_in;
+        let hw = bx[0] / 24.0 * upf;
+        let at = p.at - across * (half_w + (0.5 + 0.5 * i as f64) * upf);
+        let mtag = format!("{tag}-{}", if i == 0 { "CM" } else { "MM" });
+        let mut mp = BTreeMap::new();
+        mp.insert("FOR".to_string(), tag.clone());
+        mp.insert("SEQUENCE".to_string(), why.join("; ").chars().take(240).collect());
+        mp.insert("RULE".to_string(), r.fire_alarm.source.clone());
+        mp.insert("MODULE_KIND".to_string(), kind_m.clone());
+        let mut ms = BTreeMap::new();
+        ms.insert("count".to_string(), format!("{} (rules data, one per damper)", why.join("; ").chars().take(200).collect::<String>()));
+        sp.mep.equipment.push(cadaddy_walk3d::MepEquipment {
+            tag: mtag.clone(),
+            kind: kind_m.clone(),
+            level: p.found.level.clone(),
+            min: [at.x - hw, at.y - hw],
+            max: [at.x + hw, at.y + hw],
+            bottom_ft: p.bottom_ft,
+            height_ft: (bx[2] / 12.0).max(0.05),
+            systems: vec!["FA".into()],
+            title: name.clone(),
+            properties: mp,
+            sources: ms,
+            confidence: 0.6,
+            ..Default::default()
+        });
+        new_equipment.insert(mtag.to_ascii_uppercase());
+    }
+    *control_modules += control;
+    *monitor_modules += monitor;
+    if control + monitor > 0 {
+        props.insert("FA_MODULES".into(), format!("{control} control, {monitor} monitor ({})", why.join("; ")));
+    }
+    sp.mep.equipment.push(cadaddy_walk3d::MepEquipment {
+        tag: tag.clone(),
+        kind: format!("{}_damper", kind.kind),
+        level: p.found.level.clone(),
+        min: lo,
+        max: hi,
+        bottom_ft: p.bottom_ft,
+        height_ft: height_ft.max(0.1),
+        systems: duct.map(|d| vec![d.system.clone()]).unwrap_or_default(),
+        title: format!("{} ({})", kind.name, p.found.code),
+        properties: props,
+        sources,
+        confidence: if p.wall.is_some() { 0.8 } else { 0.6 },
+        ..Default::default()
+    });
+    new_equipment.insert(tag.to_ascii_uppercase());
+    listed.push(json!({
+        "tag": tag, "read": tag_text, "kind": kind.kind, "level": p.found.level, "sheet": p.found.sheet, "also_on": p.also,
+        "room": room, "wall": wall.map(|w| json!({"type": w.wall_type, "rating": w.rating, "source": w.rating_source})),
+        "duct": duct.map(|d| json!({"system": d.system, "size": size_label(p.size_in), "sheet": d.sheet, "run": d.run, "segment": p.segment})), "tag_enclosed": p.found.enclosed, "bottom_ft": (p.bottom_ft * 100.0).round() / 100.0,
+        "at_ft": [(p.at.x / upf * 10.0).round() / 10.0, (p.at.y / upf * 10.0).round() / 10.0], "kind_source": p.found.kind_source,
+        "keynote": p.found.keynote.as_ref().map(|(n, t)| json!({"number": n, "text": t})), "power": power,
+        "fa_modules": {"control": control, "monitor": monitor}, "why": p.why,
+        "read_as": p.found.read_as, "merged": merged, "no_wall_diagnostics": still_lonely(p),
+        "moved_along_duct_ft": p.moved_along.map(|a| (a / upf * 10.0).round() / 10.0),
+        "wall_model": wall_finding.map(|f| json!({"tag": f.tag.mark, "rating": f.tag.rating, "rating_source": f.tag.rating_source, "sheet": f.tag.sheet,
+            "tag_at_ft": at_ft(f.tag.at), "model": f.model, "model_wall": f.wall.and_then(|i| walls.get(i)).map(|w| w.wall_type.clone())})),
+    }));
+    Ok(())
+}
+
+/// A powered damper's power: its circuit from the notes or the schedules, the box at the
+/// nearest wall, or unpowered with why (a step of [`damper_placed`]).
+fn damper_power(
+    p: &dampers::Placed,
+    r: &'static dampers::Rules,
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    upf: f64,
+    kind: &dampers::KindRule,
+    tag: &str,
+    room: &str,
+    across: cadaddy_geom::Vec2,
+    half_w: f64,
+    height_ft: f64,
+    power: &mut Value,
+    props: &mut BTreeMap<String, String>,
+    boxes: &mut usize,
+    chose_tied: &mut BTreeMap<(String, String, String), Vec<String>>,
+    circuit_notes: &[dampers::CircuitNote],
+    new_equipment: &mut BTreeSet<String>,
+    on_circuit: &mut BTreeMap<(String, String, String), Vec<(String, cadaddy_geom::Vec2, f64)>>,
+    panel_places: &[dampers::PanelPlace],
+    schedule_circuits: &[dampers::ScheduleCircuit],
+    tied: &mut BTreeMap<(String, String), (Vec<String>, String)>,
+    unpowered: &mut BTreeMap<String, Vec<String>>,
+    keys_at: &dyn Fn(&str, cadaddy_geom::Vec2) -> Vec<String>,
+) -> Result<()> {
+    use super::dampers;
+    if kind.powered {
+        let note = circuit_notes
+            .iter()
+            .filter(|n| dampers::same_duty(&n.kind, &kind.kind))
+            .min_by_key(|n| if same_level_name(&n.level, &p.found.level) { 0 } else { 1 })
+            .map(|n| (n.panel.clone(), n.circuit.clone(), n.source.clone()));
+        // No note: the panel schedules' damper circuits, by the panel serving the damper's
+        // room or level (never the first match).
+        let mut tie: Option<(Vec<String>, String)> = None;
+        let note = note.or_else(|| {
+            let mut keys: Vec<String> = Vec::new();
+            for q in [p.at, p.at + p.along * (2.0 * upf), p.at - p.along * (2.0 * upf)] {
+                for k in keys_at(&p.found.level, q) {
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+            }
+            match dampers::pick_circuit(&kind.kind, &p.found.level, &keys, schedule_circuits, panel_places) {
+                dampers::CircuitPick::One { circuit, why } => {
+                    schedule_circuits.get(circuit).map(|c| (c.panel.clone(), c.circuit.clone(), format!("{} (chosen: {why})", c.source)))
+                }
+                dampers::CircuitPick::Tied { candidates, why } => {
+                    let names: Vec<String> =
+                        candidates.iter().filter_map(|i| schedule_circuits.get(*i)).map(|c| format!("{}-{}", c.panel, c.circuit)).collect();
+                    // The usual choice (Q6216): the first the schedules list, the others kept
+                    // as the alternative, never left unpowered.
+                    let chosen = candidates.first().and_then(|i| schedule_circuits.get(*i)).map(|c| {
+                        (
+                            c.panel.clone(),
+                            c.circuit.clone(),
+                            format!(
+                                "{} (chosen of {}: the first the panel schedules list, the others the alternative; {why})",
+                                c.source,
+                                names.join(", ")
+                            ),
+                        )
+                    });
+                    tie = Some((names, why));
+                    chosen
+                }
+                dampers::CircuitPick::NoneNamed => None,
+            }
+        });
+        let bx = r.power.box_in;
+        let at = p.at + across * (half_w + 0.5 * upf);
+        let hw = bx[0] / 24.0 * upf;
+        let btag = format!("{tag}-PWR");
+        let mut bprops: BTreeMap<String, String> = BTreeMap::new();
+        bprops.insert("FEEDS".into(), tag.to_string());
+        bprops.insert("SIZE".into(), format!("{}\"x{}\"x{}\"", bx[0], bx[1], bx[2]));
+        bprops.insert("WHIP".into(), format!("{} ({} ft)", r.power.whip, r.power.whip_ft));
+        bprops.insert("RULE".into(), r.power.source.clone());
+        let mut bsrc = BTreeMap::new();
+        bsrc.insert("position".to_string(), format!("at damper {tag}'s actuator (rules data)"));
+        match &note {
+            Some((panel, circuit, src)) => {
+                if let Some((names, _)) = &tie {
+                    bprops.insert(
+                        "CIRCUIT_ALTERNATIVES".into(),
+                        names.iter().filter(|n| **n != format!("{panel}-{circuit}")).cloned().collect::<Vec<_>>().join(", "),
+                    );
+                    chose_tied
+                        .entry((kind.name.clone(), format!("{panel}-{circuit}"), names.join(", ")))
+                        .or_default()
+                        .push(format!("{tag} ({} {})", p.found.level, p.found.sheet));
+                }
+                bprops.insert("PANEL".into(), panel.clone());
+                bprops.insert("CIRCUIT".into(), circuit.clone());
+                bsrc.insert("circuit".to_string(), src.clone());
+                let in_schedule = sp.mep.panel_schedules.iter().any(|ps| {
+                    ps.panel.eq_ignore_ascii_case(panel)
+                        && ps.circuits.iter().any(|c| circuit.split(',').next().is_some_and(|n| c.number.trim() == n.trim()))
+                });
+                bprops.insert("IN_PANEL_SCHEDULE".into(), if in_schedule { "yes" } else { "no" }.into());
+                props.insert("POWER".into(), format!("panel {panel}, circuit {circuit}"));
+                on_circuit.entry((panel.clone(), circuit.clone(), p.found.level.clone())).or_default().push((
+                    btag.clone(),
+                    at,
+                    p.bottom_ft + height_ft,
+                ));
+                sp.mep.devices.push(cadaddy_walk3d::ElecDevice {
+                    tag: btag.clone(),
+                    kind: "damper_power".into(),
+                    level: p.found.level.clone(),
+                    room: room.to_string(),
+                    panel: panel.clone(),
+                    circuit: circuit.clone(),
+                    source: src.chars().take(200).collect(),
+                    ..Default::default()
+                });
+                *power = json!({"panel": panel, "circuit": circuit, "source": src, "in_panel_schedule": in_schedule});
+            }
+            None => match &tie {
+                Some((names, why)) => {
+                    bprops.insert("CIRCUIT".into(), "tied: RFI".into());
+                    bprops.insert("CANDIDATE_CIRCUITS".into(), names.join(", "));
+                    bsrc.insert("circuit".to_string(), format!("no note names the circuit; the schedules' circuits can't be told apart: {why}"));
+                    props.insert("POWER".into(), format!("one of {} (RFI)", names.join(", ")));
+                    let e = tied.entry((kind.name.clone(), names.join(", "))).or_insert_with(|| (Vec::new(), why.clone()));
+                    e.0.push(format!("{tag} ({} {})", p.found.level, p.found.sheet));
+                    *power = json!({"circuit": null, "candidates": names, "why": why});
+                }
+                None => {
+                    bprops.insert("CIRCUIT".into(), "none named: RFI".into());
+                    unpowered.entry(kind.name.clone()).or_default().push(format!("{tag} ({} {})", p.found.level, p.found.sheet));
+                    *power = json!({"circuit": null, "why": "no electrical note or panel schedule names the circuit"});
+                }
+            },
+        }
+        sp.mep.equipment.push(cadaddy_walk3d::MepEquipment {
+            tag: btag.clone(),
+            kind: r.power.device.clone(),
+            level: p.found.level.clone(),
+            min: [at.x - hw, at.y - hw],
+            max: [at.x + hw, at.y + hw],
+            bottom_ft: p.bottom_ft,
+            height_ft: (bx[2] / 12.0).max(0.05),
+            systems: vec!["E-DAMPER".into()],
+            title: r.power.name.clone(),
+            properties: bprops,
+            sources: bsrc,
+            confidence: 0.6,
+            ..Default::default()
+        });
+        new_equipment.insert(btag.to_ascii_uppercase());
+        *boxes += 1;
+    }
     Ok(())
 }

@@ -373,13 +373,7 @@ fn heights_text(b: &[f64]) -> String {
     v.dedup();
     v.join(", ")
 }
-
-fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let d = b - a;
-    let l2 = d.dot(d);
-    let t = if l2 > 1e-18 { ((p - a).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    p.dist(a + d * t)
-}
+use crate::cmd::helpers::seg_dist;
 
 /// How far apart two runs' paths are: the farthest any point of one is from the other.
 fn apart(a: &MepRun, b: &MepRun) -> f64 {
