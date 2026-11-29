@@ -208,6 +208,44 @@ pub fn spec_system_name(code: &str, kind: &str, systems: &[(&str, &str)]) -> Opt
         .map(|(n, _)| n.to_string())
 }
 
+/// The trade of a printed system code (`HW` → `pipe`, `EA` → `duct`); none for a code
+/// [`SYSTEM_WORDS`] doesn't have.
+pub fn system_code_trade(code: &str) -> Option<&'static str> {
+    SYSTEM_WORDS.iter().find(|(c, ..)| c.eq_ignore_ascii_case(code.trim())).map(|(_, k, ..)| *k)
+}
+
+/// The printed system code a building spec's system name is (`SA`, `M-DUCT-SUPP`, `P-DOMW-HW`
+/// → `SA`, `SA`, `HW`), its `kind` the system's trade: the code it is by name, else the one its
+/// name has the words of ([`spec_system_name`]'s match the other way round).
+pub fn system_code_of_name(name: &str, kind: &str) -> Option<&'static str> {
+    let n = name.trim();
+    if let Some((c, ..)) = SYSTEM_WORDS.iter().find(|(c, k, ..)| c.eq_ignore_ascii_case(n) && k.eq_ignore_ascii_case(kind)) {
+        return Some(c);
+    }
+    let up = n.to_ascii_uppercase();
+    let parts: Vec<&str> = up.split(['-', '_', ' ', '.', '/']).filter(|w| !w.is_empty()).collect();
+    SYSTEM_WORDS
+        .iter()
+        .filter(|(_, k, ..)| k.eq_ignore_ascii_case(kind))
+        .find(|(_, _, words, not)| parts.iter().any(|w| words.contains(w)) && !parts.iter().any(|w| not.contains(w)))
+        .map(|(c, ..)| *c)
+}
+
+/// The one system code a schedule's words name (`DHW` → `HW`, `TOILET EXHAUST` → `EA`): the code
+/// one of whose words is a word of the text, none of its ruled-out words being one; none when
+/// no code or more than one is named (`HOT WATER SUPPLY` names both hot water and supply air:
+/// the words alone don't tell).
+pub fn system_code_named(text: &str) -> Option<&'static str> {
+    let up = text.to_ascii_uppercase();
+    let words: Vec<&str> = up.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).take(MAX_ITEMS).collect();
+    let mut found = SYSTEM_WORDS
+        .iter()
+        .filter(|(_, _, has, not)| words.iter().any(|w| has.contains(w)) && !words.iter().any(|w| not.contains(w)))
+        .map(|(c, ..)| *c);
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
 /// The placed equipment in the building spec's form (`mep.equipment[]` for `bspec.set`, drawing
 /// inches = building feet × 12), with level codes turned into the spec's level names
 /// (`level_names`: code → name) and the systems it joins into the spec's system names
@@ -2106,4 +2144,25 @@ fn reaches_plan_run(t: &Truth, s: &crate::truth::Segment) -> bool {
         .iter()
         .filter_map(|n| t.node(n))
         .any(|n| n.segments.iter().filter(|id| **id != s.id).filter_map(|id| t.segment(id)).any(|o| !o.vertical && !o.below_floor))
+}
+
+#[cfg(test)]
+mod system_code_tests {
+    use super::*;
+
+    #[test]
+    fn a_system_code_is_named_by_one_systems_words_only() {
+        assert_eq!(system_code_named("DHW"), Some("HW"));
+        assert_eq!(system_code_named("Toilet exhaust"), Some("EA"));
+        assert_eq!(system_code_named("DHW RECIRC"), Some("HWR"));
+        // Hot water and supply air both: the words alone don't tell.
+        assert_eq!(system_code_named("HOT WATER SUPPLY"), None);
+        assert_eq!(system_code_named("KITCHEN"), None);
+        assert_eq!(system_code_trade("HW"), Some("pipe"));
+        assert_eq!(system_code_trade("EA"), Some("duct"));
+        assert_eq!(system_code_of_name("P-DOMW-HW", "pipe"), Some("HW"));
+        assert_eq!(system_code_of_name("M-DUCT-SUPP", "duct"), Some("SA"));
+        assert_eq!(system_code_of_name("M-DUCT", "duct"), None);
+        assert_eq!(system_code_of_name("SAN", "pipe"), Some("SAN"));
+    }
 }
