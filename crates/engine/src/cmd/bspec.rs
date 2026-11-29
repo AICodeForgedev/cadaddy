@@ -3970,6 +3970,36 @@ pub(crate) fn prism(poly: &[Vec2], z0: f64, z1: f64) -> Option<Mesh> {
     Some(seamless(Mesh { vertices, faces, kind: MeshKind::Polyface }))
 }
 
+/// A prism over plan loops from `z0` up to `z1` (even-odd: an outline with openings, outer loops
+/// counter-clockwise and holes clockwise): both caps, and sides round every loop, faces outward.
+pub(crate) fn prism_loops(loops: &[Vec<Vec2>], z0: f64, z1: f64) -> Option<Mesh> {
+    let loops: Vec<Vec<Vec2>> = loops.iter().filter(|l| l.len() >= 3).cloned().collect();
+    let tris = cadaddy_doc::triangulate(&loops);
+    if tris.is_empty() || z1 <= z0 {
+        return None;
+    }
+    let n = u32::try_from(loops.iter().map(Vec::len).sum::<usize>()).ok()?;
+    let mut vertices: Vec<Vec3> = loops.iter().flatten().map(|q| Vec3::new(q.x, q.y, z0)).collect();
+    vertices.extend(loops.iter().flatten().map(|q| Vec3::new(q.x, q.y, z1)));
+    let id = |i: usize| u32::try_from(i).unwrap_or(0);
+    let mut faces: Vec<MeshFace> = Vec::new();
+    for t in &tris {
+        faces.push(MeshFace { v: vec![id(t[0]), id(t[2]), id(t[1])], hidden: 0 });
+        faces.push(MeshFace { v: vec![id(t[0]) + n, id(t[1]) + n, id(t[2]) + n], hidden: 0 });
+    }
+    // A hole's loop runs clockwise, so its sides face into the opening: out of the solid.
+    let mut base = 0u32;
+    for l in &loops {
+        let m = u32::try_from(l.len()).ok()?;
+        for i in 0..m {
+            let j = (i + 1) % m;
+            faces.push(MeshFace { v: vec![base + i, base + j, base + j + n, base + i + n], hidden: 0 });
+        }
+        base += m;
+    }
+    Some(seamless(Mesh { vertices, faces, kind: MeshKind::Polyface }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

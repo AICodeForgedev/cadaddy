@@ -1146,7 +1146,7 @@ const ROOM_PART: (f64, f64) = (1.0, 0.5);
 const LEFTOVER: (f64, f64) = (16.0, 1.5);
 
 /// `a` op `b` (each even-odd loops of straight sides), as loops; None when too complex to do.
-fn boolean_loops(a: &[Vec<Vec2>], b: &[Vec<Vec2>], op: cadaddy_geom::boolean::BoolOp, tol: f64) -> Option<Vec<Vec<Vec2>>> {
+pub(crate) fn boolean_loops(a: &[Vec<Vec2>], b: &[Vec<Vec2>], op: cadaddy_geom::boolean::BoolOp, tol: f64) -> Option<Vec<Vec<Vec2>>> {
     let pv = |q: &Vec<Vec2>| q.iter().map(|p| cadaddy_geom::PolyVertex { p: *p, bulge: 0.0, start_width: 0.0, end_width: 0.0 }).collect::<Vec<_>>();
     let (a, b): (Vec<_>, Vec<_>) = (a.iter().map(pv).collect(), b.iter().map(pv).collect());
     let out = cadaddy_geom::boolean::boolean(&a, &b, op, tol).ok()?;
