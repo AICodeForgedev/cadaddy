@@ -2670,15 +2670,20 @@ pub(super) fn relay_room(
 }
 
 /// Removes the room elements whose middle is outside their level's shell (the levels stacked:
-/// back to the level's own plan first); how many.
+/// back to the level's own plan first), but a room outside the building by design (a patio
+/// traced to its slab edge, [`super::bspec::outdoor_room`]); how many.
 pub(super) fn drop_rooms_outside_shell(s: &mut Session, shells: &[(String, Vec<[cadaddy_geom::Vec2; 2]>)]) -> Result<usize> {
     if shells.is_empty() {
         return Ok(0);
     }
     let d = s.doc()?;
     let offsets = super::bimlook::stack_offsets(d);
+    // A room outside the building by design (a patio traced to its slab edge) stays.
+    let outdoor: std::collections::HashSet<cadaddy_doc::Handle> =
+        d.model.iter().filter(|e| super::bspec::outdoor_room(e)).map(|e| e.handle).collect();
     let gone: Vec<cadaddy_doc::Handle> = super::bspec::room_elements(d)
         .iter()
+        .filter(|r| !outdoor.contains(&r.handle))
         .filter(|r| {
             let Some((_, rects)) = shells.iter().find(|(l, _)| l.eq_ignore_ascii_case(&r.level)) else { return false };
             let b = cadaddy_geom::Bounds2::from_points(r.outline.iter().copied());

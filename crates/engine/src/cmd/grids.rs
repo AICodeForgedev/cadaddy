@@ -1507,6 +1507,38 @@ pub(crate) fn level_grid_lines(d: &Drawing, sp: &BuildingSpec, level: &str) -> V
     grids(d, &mine, k).into_iter().take(MAX_ITEMS).map(|g| (g.label, g.a, g.b)).collect()
 }
 
+/// The grid lines drawn on a plan or a part of a sheet, for putting a partial plan onto its
+/// level's plan by them ([`partial_plan_shift`], Q6855).
+#[derive(Default)]
+pub(crate) struct DrawnGrids(Vec<Grid>);
+
+impl DrawnGrids {
+    /// The grid lines drawn inside a rectangle `[x0, y0, x1, y1]` of `d` (by the objects' middles).
+    pub(crate) fn inside(d: &Drawing, r: &[f64; 4]) -> Self {
+        let mine: Vec<&Arc<Entity>> = plan_objects(d)
+            .into_iter()
+            .filter(|e| {
+                let b = cadaddy_doc::entity_bounds(d, e, 0);
+                !b.is_empty() && holds(r, b.center())
+            })
+            .collect();
+        DrawnGrids(grids(d, &mine, units_per_inch(d)).into_iter().take(MAX_ITEMS).collect())
+    }
+
+    /// Their lines' ends (what a partial plan's edges are read without).
+    pub(crate) fn lines(&self) -> Vec<(Vec2, Vec2)> {
+        self.0.iter().map(|g| (g.a, g.b)).collect()
+    }
+}
+
+/// The shift putting a partial plan's grid lines `mine` onto its level's plan's `plan` (`q = p +
+/// t`; the sheets of a print set are drawn in building units, so no scale), as storeys are lined up
+/// on each other ([`grid_line_shift`]): two directions with two lines each agreeing within
+/// 1/8", the one nearer `guess` where the plan repeats its grids (another view of it).
+pub(crate) fn partial_plan_shift(d: &Drawing, mine: &DrawnGrids, plan: &DrawnGrids, guess: Vec2) -> Option<Vec2> {
+    grid_line_shift(&mine.0, &plan.0, guess, units_per_inch(d)).ok().map(|s| s.t)
+}
+
 fn pt(p: Vec2) -> Value {
     json!([(p.x * 1e6).round() / 1e6, (p.y * 1e6).round() / 1e6])
 }
