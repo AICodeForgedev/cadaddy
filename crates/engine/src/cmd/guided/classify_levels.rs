@@ -1,6 +1,7 @@
 //! Import, classify and levels stages: their drivers (run_import, run_classify, run_levels) and their questions.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 // ─── Stage runners ──────────────────────────────────────────────────────────
 //
@@ -375,8 +376,8 @@ pub(super) fn sheet_index_question(job: &mut GuidedJob, summary: &Value) -> Ques
         .filter_map(|l| {
             Some(format!(
                 "{} ({} sure): {}",
-                l.get("sheet").and_then(Value::as_str).filter(|s| !s.is_empty()).or_else(|| l.get("level").and_then(Value::as_str))?,
-                l.get("confidence")?,
+                l.get("sheet").and_then(Value::as_str).filter(|s| !s.is_empty()).or_else(|| l.get(key::LEVEL).and_then(Value::as_str))?,
+                l.get(key::CONFIDENCE)?,
                 l.get("says")?.as_str()?
             ))
         })
@@ -446,7 +447,7 @@ pub(super) fn sheet_index_question(job: &mut GuidedJob, summary: &Value) -> Ques
 pub(super) fn plan_level_question(job: &mut GuidedJob, sheet: &Value, level_codes: &[String]) -> Question {
     let number = sheet.get("number").and_then(Value::as_str).unwrap_or("?");
     let title = sheet.get("title").and_then(Value::as_str).unwrap_or("");
-    let level = sheet.get("level").and_then(Value::as_str).unwrap_or("");
+    let level = sheet.get(key::LEVEL).and_then(Value::as_str).unwrap_or("");
     let (question, choices, default) = if level.is_empty() {
         let mut choices: Vec<String> = level_codes.iter().take(20).map(|c| level_name(c)).collect();
         choices.push("Not a level plan".into());
@@ -468,7 +469,7 @@ pub(super) fn plan_level_question(job: &mut GuidedJob, sheet: &Value, level_code
             crop_png_path: None,
             sheet: Some(number.to_string()),
             at: None,
-            values: Some(json!({"number": number, "title": title, "level": level, "levels": level_codes, "sources": sheet.get("sources")})),
+            values: Some(json!({"number": number, "title": title, key::LEVEL: level, "levels": level_codes, "sources": sheet.get("sources")})),
             handles: Vec::new(),
             tiled_crops: None,
             leftovers: Vec::new(),
@@ -496,7 +497,7 @@ pub(super) fn floor_plan_filed_question(job: &mut GuidedJob, f: &Value) -> Quest
     let number = f.get("sheet").and_then(Value::as_str).unwrap_or("?");
     let title = f.get("title").and_then(Value::as_str).unwrap_or("");
     let kind = f.get("type").and_then(Value::as_str).unwrap_or("other");
-    let level = f.get("level").and_then(Value::as_str).unwrap_or("");
+    let level = f.get(key::LEVEL).and_then(Value::as_str).unwrap_or("");
     let floor = if level.is_empty() { "the building".to_string() } else { level_name(level) };
     let keep = format!("Keep it as {kind}");
     Question {
@@ -511,7 +512,7 @@ pub(super) fn floor_plan_filed_question(job: &mut GuidedJob, f: &Value) -> Quest
             crop_png_path: None,
             sheet: Some(number.to_string()),
             at: None,
-            values: Some(json!({"number": number, "title": title, "type": kind, "level": level})),
+            values: Some(json!({"number": number, "title": title, "type": kind, key::LEVEL: level})),
             handles: Vec::new(),
             tiled_crops: None,
             leftovers: Vec::new(),
@@ -536,7 +537,7 @@ pub(super) fn check_missing_trade_plans(sheets: &[Value], job: &mut GuidedJob) {
         let mut out: Vec<String> =
             sh.get("levels").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
         if out.is_empty()
-            && let Some(l) = sh.get("level").and_then(Value::as_str).filter(|l| !l.is_empty())
+            && let Some(l) = sh.get(key::LEVEL).and_then(Value::as_str).filter(|l| !l.is_empty())
         {
             out.push(l.to_string());
         }
@@ -886,7 +887,7 @@ pub(super) fn levels_questions(effective_levels: &[Value], job: &mut GuidedJob) 
                     crop_png_path: None,
                     sheet: Some(sheet.to_string()),
                     at: None,
-                    values: Some(json!({"level": name, "source": "title"})),
+                    values: Some(json!({key::LEVEL: name, "source": "title"})),
                     handles: Vec::new(),
                     tiled_crops: None,
                     leftovers: Vec::new(),
@@ -907,7 +908,7 @@ pub(super) fn levels_questions(effective_levels: &[Value], job: &mut GuidedJob) 
         // Check for low confidence scale matches.
         if let Some(matches) = level.get("matches").and_then(Value::as_array) {
             for m in matches {
-                let confidence = m.get("confidence").and_then(Value::as_f64).unwrap_or(1.0);
+                let confidence = m.get(key::CONFIDENCE).and_then(Value::as_f64).unwrap_or(1.0);
                 if confidence < 0.85 {
                     let scale_text = m.get("scale").and_then(Value::as_str).unwrap_or("unknown");
                     let sheet = m.get("sheet").and_then(Value::as_str).unwrap_or("?");
@@ -925,7 +926,7 @@ pub(super) fn levels_questions(effective_levels: &[Value], job: &mut GuidedJob) 
                                 let arr = a.as_array()?;
                                 Some([arr.first()?.as_f64()?, arr.get(1)?.as_f64()?])
                             }),
-                            values: Some(json!({"scale": scale_text, "confidence": confidence})),
+                            values: Some(json!({"scale": scale_text, key::CONFIDENCE: confidence})),
                             handles: Vec::new(),
                             tiled_crops: None,
                             leftovers: Vec::new(),
@@ -957,7 +958,7 @@ pub(super) fn levels_questions(effective_levels: &[Value], job: &mut GuidedJob) 
                     crop_png_path: None,
                     sheet: None,
                     at: None,
-                    values: Some(json!({"level": name, "elevation_ft": elevation})),
+                    values: Some(json!({key::LEVEL: name, "elevation_ft": elevation})),
                     handles: Vec::new(),
                     tiled_crops: None,
                     leftovers: Vec::new(),

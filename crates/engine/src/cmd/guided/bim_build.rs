@@ -1,6 +1,7 @@
 //! BIM build: the stage's driver (run_bim_build), its build context and its steps, one per progress line.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// One working set of the build, named among those held ([`build_held`]) until it is dropped.
 pub(super) struct Held(pub(super) &'static str);
@@ -932,7 +933,7 @@ pub(super) fn step_circuits_and_model_rooms(
             db["no_wall"],
             db["spread_off_one_spot"],
             db["hung_from_ceiling"],
-            db["misplaced"]
+            db[key::MISPLACED]
         );
         progress_line(&line);
         // Devices read outside the building with no circuit: not built, each a review item.
@@ -1155,7 +1156,7 @@ pub(super) fn step_panel_schedules(
         if !noted.is_empty() || !scheduled.is_empty() {
             let all: Vec<String> = scheduled.iter().cloned().chain(noted.iter().map(|(t, (sh, note))| format!("{t} ({sh}: \"{note}\")"))).collect();
             progress_line(&format!("  panels kept as bid alternates (not built as base bid): {}", all.join("; ")));
-            result["alternate_panels"] = json!({"scheduled": scheduled, "noted": noted.iter().map(|(t, (sh, note))| json!({"panel": t, "sheet": sh, "note": note})).collect::<Vec<_>>()});
+            result["alternate_panels"] = json!({"scheduled": scheduled, "noted": noted.iter().map(|(t, (sh, note))| json!({key::PANEL: t, "sheet": sh, "note": note})).collect::<Vec<_>>()});
         }
     }
     if schedules.is_empty() {
@@ -1636,7 +1637,7 @@ pub(super) fn step_code_rules(s: &mut Session, job: &mut GuidedJob, cx: &mut Bui
                 v.get("receptacles").and_then(Value::as_u64).unwrap_or(0),
                 v.get("tamper_resistant").and_then(Value::as_u64).unwrap_or(0),
                 v.pointer("/tr_documented/stated").and_then(Value::as_u64).unwrap_or(0),
-                v.get("gfci").map(Value::to_string).unwrap_or_default(),
+                v.get(key::GFCI).map(Value::to_string).unwrap_or_default(),
                 gfci_places(&v).join("; ")
             );
             report_progress(s, json!({"step": "code rules"}), &line);
@@ -1819,7 +1820,7 @@ pub(super) fn step_conduit_routes_final(s: &mut Session, job: &mut GuidedJob, cx
                     let n = c.get("elements").and_then(Value::as_u64).unwrap_or(0);
                     progress_line(&format!(
                         "  code rules again on the final routes: {n} receptacles changed; GFCI by circuit {}",
-                        c.get("gfci").map(Value::to_string).unwrap_or_default()
+                        c.get(key::GFCI).map(Value::to_string).unwrap_or_default()
                     ));
                     // A receptacle whose decision changed takes its product again (GFCI or standard).
                     let specs = job_specs(job);
@@ -2034,7 +2035,7 @@ pub(super) fn step_print_inventory(s: &mut Session, job: &mut GuidedJob, cx: &mu
                     at_ft: [0.0, 0.0],
                     fields: {
                         let mut f = std::collections::BTreeMap::new();
-                        f.insert("device_type".into(), cadaddy_walk3d::tags::Field { value: tag.to_string(), source: "plan".into() });
+                        f.insert(key::DEVICE_TYPE.into(), cadaddy_walk3d::tags::Field { value: tag.to_string(), source: "plan".into() });
                         f
                     },
                     ..Default::default()

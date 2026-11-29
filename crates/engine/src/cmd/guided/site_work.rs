@@ -1,6 +1,7 @@
 //! BIM build: the site work step (site sheets and civil utilities read, built, said) and the finished grade.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// A spare circuit of the nearest electrical panel on `level` to `at` (sheet units): the panel,
 /// the circuit (the schedule's spares, then its spaces, else a new breaker `X1`…) and what the
@@ -50,7 +51,7 @@ pub(super) fn entry_pull_boxes(s: &mut Session, report: &Value) -> usize {
     // By panel, level and side: the raceways that don't fit and the most the window holds.
     let mut by: BTreeMap<(String, String, String), (usize, usize, usize)> = BTreeMap::new();
     for c in report["conflicts"].as_array().into_iter().flatten().take(10_000) {
-        let (Some(gear), Some(level)) = (c["gear"].as_str(), c["level"].as_str()) else { continue };
+        let (Some(gear), Some(level)) = (c["gear"].as_str(), c[key::LEVEL].as_str()) else { continue };
         let Some(raceways) = c["raceways"].as_u64() else { continue };
         let e = by.entry((gear.to_string(), level.to_string(), c["side"].as_str().unwrap_or("top").to_string())).or_default();
         e.0 += 1;
@@ -1161,7 +1162,7 @@ pub(crate) fn grade_step(s: &mut Session, job: &mut GuidedJob, result: &mut Valu
             .model
             .iter()
             .filter(|e| super::bspec::made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(&slab)))
-            .filter(|e| super::bimlook::made_tag(e, "mepid").is_some_and(of_run))
+            .filter(|e| super::bimlook::made_tag(e, key::MEPID).is_some_and(of_run))
             .map(|e| e.handle)
             .collect();
         for h in old {

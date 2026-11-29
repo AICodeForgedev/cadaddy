@@ -1,6 +1,8 @@
 //! Devices stage: the device census, sheet by sheet: each sheet's symbols by its legends, schedules and trade (census_sheet and its parts).
 
 use super::*;
+use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 
 /// What the device census reads off the drawing before it goes sheet by sheet (Q6212): the
 /// sheets' texts, objects and symbols, the legends and schedules, the job's learned and
@@ -1238,7 +1240,7 @@ pub(super) fn census_symbol<'b>(
             level: job.level_at([at.x, at.y]).map_or_else(String::new, |r| r.level.clone()),
             circuit: tag.clone(),
             handle: h.hex(),
-            kind: lum,
+            kind: lum.into(),
             kind_source: source,
             connection,
             ..super::readers::ReadDevice::default()
@@ -1591,7 +1593,7 @@ pub(super) fn census_device<'b>(
         level: job.level_at([at.x, at.y]).map_or_else(String::new, |r| r.level.clone()),
         circuit: super::readers::circuit_of(sheet_texts, circuits, tag, *tag_at, *at),
         handle: h.hex(),
-        kind: kind_of_tag(&t),
+        kind: kind_of_tag(&t).into(),
         ..super::readers::ReadDevice::default()
     };
     let own = legend.rows.get(&t).map(|row| (sheet.as_str(), row));
@@ -1649,7 +1651,7 @@ pub(super) fn census_device<'b>(
     // the equipment, not its electrical connection (Q6880): a connection only
     // where an electrical sheet lists its mark, and there the electrical
     // plan's own copy, where one draws it on this level, is the connection.
-    if dv.kind == "equipment connection"
+    if dv.kind == Kind::EquipmentConnectionWords
         && !electrical(sheet)
         && dv.equipment.is_empty()
         && let Some((row_sheet, r)) = own.or(other).filter(|(_, r)| unpowered_equipment_row(r))
@@ -1672,7 +1674,7 @@ pub(super) fn census_device<'b>(
     // switch leg) is that luminaire's connection: a luminaire built into
     // casework or millwork, which the plan draws only as its box. Built as
     // that luminaire there, on that circuit (Q6354).
-    let junction = super::readers::device_kind(&t).contains("junction") || dv.kind.contains("junction");
+    let junction = super::readers::device_kind(&t).contains("junction") || dv.kind.as_str().contains("junction");
     if junction && electrical(sheet) && kind.is_empty() {
         let others: Vec<cadaddy_geom::Vec2> = syms.iter().filter(|(_, _, oh, _)| oh != h).map(|(_, o, _, _)| *o).collect();
         let label_h = tag_at.map_or(DEFAULT_MARK_HEIGHT, |(_, lh)| lh);
@@ -1683,13 +1685,13 @@ pub(super) fn census_device<'b>(
             }
             dv.connection = junction_connection(sheet, &t, &m, &dv.circuit);
             dv.tag = m;
-            dv.kind = lum;
+            dv.kind = lum.into();
             dv.kind_source = source;
             dv.ifc_class = "IfcLightFixture".into();
         }
     }
     let t = dv.tag.clone();
-    let k = if dv.kind.is_empty() { super::readers::device_kind(&t).to_string() } else { dv.kind.clone() };
+    let k = if dv.kind.is_empty() { super::readers::device_kind(&t).to_string() } else { dv.kind.to_string() };
     // A low-voltage outlet carries no branch circuit: a circuit label read by
     // it is a power device's drawn with it (the import may make one symbol of
     // a TV outlet, the receptacle beside it and the furniture round them). The
@@ -1800,7 +1802,7 @@ pub(super) fn census_adopted_marks(
         for (tag, at, h, tag_at) in syms {
             let Some(extent) = extent_of(*h) else { continue };
             let read = placed_here.get(&h.hex()).and_then(|i| c.placed.get(*i));
-            let luminaire = read.is_some_and(|dv| dv.kind.contains("luminaire") || dv.ifc_class == "IfcLightFixture");
+            let luminaire = read.is_some_and(|dv| dv.kind.as_str().contains("luminaire") || dv.ifc_class == "IfcLightFixture");
             let bare = cadaddy_walk3d::marks::bare_mark(tag).trim().to_ascii_uppercase();
             let sized = tag_at.filter(|(_, th)| th.is_finite() && *th > 0.0);
             if let Some((p, th)) = sized
@@ -1853,7 +1855,7 @@ pub(super) fn census_adopted_marks(
                         *n = n.saturating_sub(1);
                     }
                     dv.tag = mark.value.clone();
-                    dv.kind = lum.clone();
+                    dv.kind = lum.clone().into();
                     dv.kind_source = source.clone();
                     dv.ifc_class = "IfcLightFixture".into();
                     dv.notes.extend(notes);
@@ -1873,7 +1875,7 @@ pub(super) fn census_adopted_marks(
                         level: job.level_at([at.x, at.y]).map_or_else(String::new, |r| r.level.clone()),
                         circuit: super::readers::circuit_of(page_texts, circuits, &cand.label, tag_at, at),
                         handle: hex.clone(),
-                        kind: lum.clone(),
+                        kind: lum.clone().into(),
                         kind_source: source.clone(),
                         ifc_class: "IfcLightFixture".into(),
                         notes: notes.to_vec(),
@@ -2083,7 +2085,7 @@ pub(super) fn census_lone_luminaire<'b, 'l>(
         // (A fixture read anywhere along a strip is that strip: its middle is far from
         // where the other reading put it.)
         let read = |dv: &super::readers::ReadDevice| {
-            let fixture = dv.kind.is_empty() || dv.kind.contains("luminaire");
+            let fixture = dv.kind.is_empty() || dv.kind.as_str().contains("luminaire");
             let p = cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]);
             let on_strip = strip.is_some_and(|o| {
                 let m = STRIP_TAKEN_H * h;
@@ -2111,12 +2113,12 @@ pub(super) fn census_lone_luminaire<'b, 'l>(
             at: [at.x, at.y],
             sheet: sheet.clone(),
             level: job.level_at([t.at.x, t.at.y]).map_or_else(String::new, |r| r.level.clone()),
-            kind: lum,
+            kind: lum.into(),
             kind_source: source,
             leg,
             label_at: Some([t.at.x, t.at.y]),
             spot: format!("{how}: its type mark {} on {sheet} (no circuit label under it)", t.value.trim()),
-            notes: if sure { Vec::new() } else { vec![("confidence".to_string(), "unsure".to_string())] },
+            notes: if sure { Vec::new() } else { vec![(key::CONFIDENCE.to_string(), "unsure".to_string())] },
             ..super::readers::ReadDevice::default()
         };
         if sure {
@@ -2134,8 +2136,8 @@ pub(super) fn census_lone_luminaire<'b, 'l>(
     let spot = cadaddy_geom::Vec2::new((t.at.x + label.at.x) / 2.0, (t.at.y + label.at.y) / 2.0);
     let read = |dv: &super::readers::ReadDevice| {
         let p = cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]);
-        let fixture = dv.kind.is_empty() || dv.kind.contains("luminaire");
-        (dv.kind.contains("luminaire") && p.dist(t.at) <= reach) || (fixture && p.dist(spot) <= LONE_SYMBOL_H * t.height)
+        let fixture = dv.kind.is_empty() || dv.kind.as_str().contains("luminaire");
+        (dv.kind.as_str().contains("luminaire") && p.dist(t.at) <= reach) || (fixture && p.dist(spot) <= LONE_SYMBOL_H * t.height)
     };
     if c.placed.iter().filter(|dv| dv.sheet == *sheet).any(read) || lone.iter().any(read) {
         return;
@@ -2185,7 +2187,7 @@ pub(super) fn census_lone_luminaire<'b, 'l>(
         sheet: sheet.clone(),
         level: job.level_at([t.at.x, t.at.y]).map_or_else(String::new, |r| r.level.clone()),
         circuit,
-        kind: lum,
+        kind: lum.into(),
         kind_source: source,
         connection,
         label_at: Some([label.at.x, label.at.y]),
@@ -2277,7 +2279,7 @@ pub(super) fn census_symbol_lettering<'b>(
                 level: level.map_or_else(String::new, |r| r.level.clone()),
                 leg,
                 handle: if text_handle == 0 { String::new() } else { cadaddy_doc::Handle(text_handle).hex() },
-                kind,
+                kind: kind.into(),
                 kind_source,
                 label_at: Some([t.at.x, t.at.y]),
                 spot: spot.basis(&t.value, sheet),

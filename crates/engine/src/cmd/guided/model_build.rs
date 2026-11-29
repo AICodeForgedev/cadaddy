@@ -3,6 +3,7 @@
 //! (the driver and its steps are in bim_build*.rs).
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// The requirements pass on the built model (Q6619): each object kind's requirements over its
 /// objects, the objects the documents leave open completed by the build's proposals (marked
@@ -722,7 +723,7 @@ pub(super) fn drop_photometric_copies(
 }
 
 pub(crate) fn device_kind_of(dv: &super::readers::ReadDevice) -> &str {
-    if dv.kind.is_empty() { super::readers::device_kind(&dv.tag) } else { &dv.kind }
+    if dv.kind.is_empty() { super::readers::device_kind(&dv.tag) } else { dv.kind.as_str() }
 }
 
 /// What the readers decided about each mark (by handle): the device census again (each symbol's
@@ -1114,7 +1115,7 @@ pub(super) fn unregistered_views_finding(job: &mut GuidedJob, what: &str, views:
         .take(20)
         .map(|v| {
             let sheet = v["sheet"].as_str().filter(|x| !x.is_empty()).unwrap_or("a sheet with no number");
-            format!("{sheet} for {}: {} {what}, {}-{} ft out", v["level"].as_str().unwrap_or("?"), v[what], v["nearest_ft"], v["farthest_ft"])
+            format!("{sheet} for {}: {} {what}, {}-{} ft out", v[key::LEVEL].as_str().unwrap_or("?"), v[what], v["nearest_ft"], v["farthest_ft"])
         })
         .collect();
     progress_line(&format!("  views that did not register onto their level's plan, their {what} not built: {n} ({})", named.join("; ")));
@@ -1210,7 +1211,7 @@ pub(super) fn misplaced_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
     let dropped: Vec<Value> = views
         .into_iter()
         .map(|((sheet, level), (n, near, far_ft, parts))| {
-            json!({"sheet": sheet, "level": level, "elements": n, "parts": parts, "nearest_ft": (near * 10.0).round() / 10.0, "farthest_ft": (far_ft * 10.0).round() / 10.0})
+            json!({"sheet": sheet, key::LEVEL: level, "elements": n, "parts": parts, "nearest_ft": (near * 10.0).round() / 10.0, "farthest_ft": (far_ft * 10.0).round() / 10.0})
         })
         .collect();
     if !dropped.is_empty() {
@@ -1228,7 +1229,7 @@ pub(super) fn misplaced_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
             );
             let _ = d.modify_entity(o.handle, |e| {
                 let mut store = cadaddy_doc::props::read(&e.common.xdata);
-                store.set("misplaced", cadaddy_doc::props::Prop::new(why.clone(), cadaddy_doc::props::Source::computed()));
+                store.set(key::MISPLACED, cadaddy_doc::props::Prop::new(why.clone(), cadaddy_doc::props::Source::computed()));
                 e.common.xdata = cadaddy_doc::props::write(&e.common.xdata, &store).into();
             });
         }
@@ -1249,7 +1250,7 @@ pub(super) fn misplaced_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
             false,
         );
     }
-    result["misplaced"] = json!({
+    result[key::MISPLACED] = json!({
         "count": found.len(),
         "unregistered_views": dropped,
         "unregistered_dropped": far.len(),
@@ -1285,7 +1286,7 @@ pub(super) fn submittals_step(s: &mut Session, job: &mut GuidedJob, result: &mut
         v.get("files").and_then(Value::as_array).map_or(0, Vec::len),
         applied.len(),
         applied.keys().cloned().collect::<Vec<_>>().join(", "),
-        v.get("dimming").map(Value::to_string).unwrap_or_default()
+        v.get(key::DIMMING).map(Value::to_string).unwrap_or_default()
     );
     report_progress(s, json!({"step": "submittals", "elements": elements, "types": applied.len()}), &line);
     s.echo(line);
@@ -1354,7 +1355,7 @@ pub(super) fn submittals_step(s: &mut Session, job: &mut GuidedJob, result: &mut
                 dv.pointer("/pairs/feet").and_then(Value::as_f64).unwrap_or(0.0),
                 dv.get("dimmers").map(Value::to_string).unwrap_or_default()
             );
-            report_progress(s, json!({"step": "dimming", "mixed": dv.get("mixed")}), &line);
+            report_progress(s, json!({"step": key::DIMMING, "mixed": dv.get("mixed")}), &line);
             s.echo(line);
             for f in dv.get("findings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                 // What the check found: a leg mixing phase and 0-10V fixtures; a dimmer on a
@@ -1388,7 +1389,7 @@ pub(super) fn submittals_step(s: &mut Session, job: &mut GuidedJob, result: &mut
                 };
                 job.add_finding(StageName::BimBuild, f, why, severity, vec![todo.into()], None, false);
             }
-            result["dimming"] = dv;
+            result[key::DIMMING] = dv;
         }
         Err(e) => result["dimming_error"] = json!(e.to_string()),
     }
@@ -1458,7 +1459,7 @@ pub(super) fn identity_step(s: &mut Session, job: &mut GuidedJob, result: &mut V
     let findings: Vec<Value> = run.answer.get("findings").and_then(Value::as_array).cloned().unwrap_or_default();
     for f in findings.iter().take(MAX_QUESTIONS_PER_STAGE) {
         let msg = f.get("message").and_then(Value::as_str).unwrap_or("element identity finding");
-        let kind = f.get("kind").and_then(Value::as_str).unwrap_or("");
+        let kind = f.get(key::KIND).and_then(Value::as_str).unwrap_or("");
         job.add_finding(
             StageName::BimBuild,
             msg,
@@ -1818,7 +1819,7 @@ fn architect_objects_built(
                 // (A device read off the architect's sheet is built already.)
                 let (Some(x), Some(Some(_))) = (objs.get(i), origin.get(i)) else { continue };
                 let mut notes = vec![
-                    ("confidence".to_string(), "unsure".to_string()),
+                    (key::CONFIDENCE.to_string(), "unsure".to_string()),
                     ("not_on_electrical".to_string(), format!("from architectural sheet {}; no {needs} on any electrical sheet", x.sheet)),
                     ("rfi".to_string(), rfi.id.clone()),
                 ];
@@ -1842,7 +1843,7 @@ fn architect_objects_built(
                     at: x.at,
                     sheet: x.sheet.clone(),
                     level: x.level.clone(),
-                    kind: build.kind.clone(),
+                    kind: build.kind.clone().into(),
                     kind_source: format!("{} legend: {}", x.sheet, x.what),
                     ifc_class: build.ifc.clone(),
                     derived: format!(

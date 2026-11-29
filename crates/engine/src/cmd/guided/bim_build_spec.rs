@@ -1,6 +1,7 @@
 //! BIM build: the spec step's parts (the draft's guesses, the M/P runs and opening schedules, the rooms and level regions, the MEP onto the plans).
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// A question for each guess the spec draft flags (a step of [`step_spec_drafted`]).
 pub(super) fn spec_guesses(job: &mut GuidedJob, spec: &Value) {
@@ -105,7 +106,7 @@ pub(super) fn spec_rooms_and_regions(s: &mut Session, job: &mut GuidedJob) -> Re
     // outline was traced round give it too).
     let mut named_traced: BTreeMap<(String, String), usize> = BTreeMap::new();
     for r in &read {
-        let level = r.get("level").and_then(Value::as_str).unwrap_or("").to_string();
+        let level = r.get(key::LEVEL).and_then(Value::as_str).unwrap_or("").to_string();
         let name = r.get("name").and_then(Value::as_str).unwrap_or("").trim().to_ascii_uppercase();
         if !super::rooms_stage::untraced_tag(r) {
             *named_traced.entry((level.clone(), name.clone())).or_default() += 1;
@@ -120,7 +121,7 @@ pub(super) fn spec_rooms_and_regions(s: &mut Session, job: &mut GuidedJob) -> Re
             // A numbered room with a unit type for a name goes by its number alone: a type
             // label would claim the first room so named. The traced room takes its name
             // from the labels in its outline.
-            let level = r.get("level").and_then(Value::as_str).unwrap_or("").to_string();
+            let level = r.get(key::LEVEL).and_then(Value::as_str).unwrap_or("").to_string();
             let key = (level, name.to_ascii_uppercase());
             let type_name = named.get(&key).is_some_and(|n| *n > 1);
             // A room tag no outline was traced round on the plan: traced on its storey's

@@ -1,6 +1,7 @@
 //! The legends' tables: their rows, keyed lines, page templates and glyphs, and the kinds they give the devices.
 
 use super::*;
+use cadaddy_mepfix::kind::Kind;
 
 /// One SYMBOL | DESCRIPTION table of a legend: its SYMBOL header, where its descriptions start,
 /// how far down it reaches, and its description lines.
@@ -510,7 +511,7 @@ pub(super) fn kinds_from_legend(
     let mut n = 0usize;
     let mut shapes: BTreeMap<String, Option<Shape>> = BTreeMap::new();
     for dv in devices.iter_mut() {
-        if !(dv.kind.is_empty() || dv.kind == "device") {
+        if !(dv.kind.is_empty() || dv.kind == Kind::Device) {
             continue;
         }
         let Some(cadaddy_doc::EntityKind::Insert(ins)) = cadaddy_doc::Handle::parse_hex(&dv.handle).and_then(|h| d.model.get(h)).map(|e| &e.kind)

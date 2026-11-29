@@ -1,6 +1,7 @@
 //! BIM build: the underground step: the plumbing and underground pages, the under-slab proposals and the underground sheets.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 pub(super) fn underground_step(
     s: &mut Session,
@@ -67,7 +68,7 @@ pub(super) fn underground_step(
     // (c) The called work CADaddy can locate. A keynote's buried conduit is the keynotes step's.
     let keynote_built = |c: &Callout| {
         super::sitework::built_callout(&sp, c)
-            || c.from == "keynote"
+            || c.from == key::KEYNOTE
                 && c.mark.as_ref().is_some_and(|m| {
                     let key = format!("{} keynote {m} ", c.sheet);
                     // Or a floor box's circuit took it on as its own buried raceway (its routing).
@@ -249,7 +250,7 @@ pub(super) fn underground_step(
         "stack_bases": n_bases,
         "proposed_runs": n_proposed_runs,
         "proposals": proposals.iter().map(ugplan::Proposal::json).collect::<Vec<_>>(),
-        "framing_above": framing.as_ref().map(|f| json!({"kind": f.kind, "item": f.item, "members": f.members, "source": f.source})),
+        "framing_above": framing.as_ref().map(|f| json!({key::KIND: f.kind, "item": f.item, "members": f.members, "source": f.source})),
         "below_slab_method": method,
         "scale": scale,
         "scale_sheet": scale_sheet,
@@ -415,7 +416,7 @@ pub(super) fn underground_sheets_read(
         };
         let mut sheet = Value::Null;
         if plan.is_none() {
-            let mut params = json!({"trade": trade, "number": number, "title": title, "level": slab, "sources": sources, "line_types": line_types, "alternatives": alternatives});
+            let mut params = json!({"trade": trade, "number": number, "title": title, key::LEVEL: slab, "sources": sources, "line_types": line_types, "alternatives": alternatives});
             if let Some(sc) = &scale {
                 params["scale"] = json!(sc);
             }

@@ -1,6 +1,7 @@
 //! Devices stage: the stage's driver (run_devices), the census's questions, the schedules and readers, the class checks.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 pub(super) fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     // Load sheets so the drawing has PDF-SYM block inserts from pdfnative symbol detection.
@@ -381,7 +382,7 @@ pub(super) fn device_class_checks(job: &mut GuidedJob, results: &mut Value, cens
     // MUST 9: Completeness checkpoints per device class.
     let device_classes = [
         ("duplex_receptacle", "duplex receptacles"),
-        ("gfci", "GFCI receptacles"),
+        (key::GFCI, "GFCI receptacles"),
         ("ef", "exhaust fans"),
         ("light", "light fixtures"),
         ("switch", "switches"),
@@ -528,7 +529,7 @@ pub(super) fn device_class_checks(job: &mut GuidedJob, results: &mut Value, cens
                     }),
                     default: Some("skip".into()),
                     answer_schema: Some(
-                        json!({"type": "object", "properties": {"device_type": {"type": "string"}, "symbol_name": {"type": "string"}}}),
+                        json!({"type": "object", "properties": {key::DEVICE_TYPE: {"type": "string"}, "symbol_name": {"type": "string"}}}),
                     ),
                     answer: None,
                     answered_by: None,

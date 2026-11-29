@@ -1,6 +1,7 @@
 //! BIM build: the documented objects step (doc_objects_step) as phases over its DocObjects state.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// A sheet the documented objects are read off: its reference, texts, segments and rounds.
 pub(super) struct DocObjectSheet {
@@ -409,7 +410,7 @@ pub(super) fn doc_objects_sheets_read(
             *by_class.entry(format!("{} {}", m.1.label(), m.7.kind)).or_default() += 1;
         }
         if !by_class.is_empty() {
-            read_by_sheet.push(json!({"sheet": sh.r.number, "level": sh.r.level, "marks": by_class}));
+            read_by_sheet.push(json!({"sheet": sh.r.number, key::LEVEL: sh.r.level, "marks": by_class}));
         }
         let placed_level = super::printmep::building_level(&sh.r.level);
         for (at, how, code, number, meaning, source, keynote, class) in marks {
@@ -551,7 +552,7 @@ pub(super) fn doc_objects_placed_once(
                     .flatten()
                     .flat_map(|x| {
                         let tag = super::bimlook::made_tag(x, "tag").map(str::to_string).unwrap_or_default();
-                        [tag, text_of(x, "type_mark"), text_of(x, "type"), text_of(x, "mark")]
+                        [tag, text_of(x, key::TYPE_MARK), text_of(x, "type"), text_of(x, "mark")]
                     })
                     .map(|t| t.trim().to_ascii_uppercase())
                     .filter(|t| !t.is_empty())
@@ -560,7 +561,7 @@ pub(super) fn doc_objects_placed_once(
                 if let Some(row) = scheduled.as_ref().and_then(|m| schedule.get(m)) {
                     ty = format!("{ty} {row}");
                 }
-                if !r.classes.iter().any(|c| dob::is_class(c, &kind, &ty)) {
+                if !r.classes.iter().any(|c| dob::is_class(c, kind.as_str(), &ty)) {
                     return None;
                 }
                 let level = super::elemprops::level_of(e)?;
@@ -569,14 +570,14 @@ pub(super) fn doc_objects_placed_once(
                     return None;
                 }
                 let mark = scheduled.unwrap_or_else(|| {
-                    ["type_mark", "type"]
+                    [key::TYPE_MARK, "type"]
                         .iter()
                         .flat_map(|k| std::iter::once(text_of(e, k)).chain(source.map(|x| text_of(x, k))))
                         .map(|t| t.trim().to_string())
                         .find(|t| !t.is_empty() && t.len() <= r.legend_code_chars.max(1) + 2 && !t.contains(' '))
                         .unwrap_or_default()
                 });
-                Some((kind, ty, level, b.center() - super::bspec::stacked_by(e), mark))
+                Some((kind.to_string(), ty, level, b.center() - super::bspec::stacked_by(e), mark))
             })
             .take(200_000)
             .collect()
@@ -873,7 +874,7 @@ pub(super) fn doc_objects_counts_against_notes(r: &'static super::doc_objects::R
                 && note_counts_differ.len() < MAX_NOTE_COUNT_RFIS
             {
                 note_counts_differ.push(json!({
-                    "kind": kind, "name": class.name, "note_count": g, "drawn": drawn, "level": level, "sheet": number, "note": cite,
+                    key::KIND: kind, "name": class.name, "note_count": g, "drawn": drawn, key::LEVEL: level, "sheet": number, "note": cite,
                 }));
             }
             continue;
@@ -902,7 +903,7 @@ pub(super) fn doc_objects_counts_against_notes(r: &'static super::doc_objects::R
             }
             let Some(mid) = cadaddy_geom::polygon_centroid(outline).filter(|c| held(*c)) else { continue };
             found.push(Found {
-                kind: kind.clone(),
+                kind: kind.to_string(),
                 how: How::Note,
                 sheet: number.clone(),
                 level: room_level.clone(),
@@ -932,7 +933,7 @@ pub(super) fn doc_objects_counts_against_notes(r: &'static super::doc_objects::R
                 )
             };
             proposed_not_placed.push(json!({
-                "kind": kind, "name": class.name, "count": *n - placed, "level": if level.is_empty() { lowest.clone() } else { level.clone() }, "sheet": number, "note": cite,
+                key::KIND: kind, "name": class.name, "count": *n - placed, key::LEVEL: if level.is_empty() { lowest.clone() } else { level.clone() }, "sheet": number, "note": cite,
                 "why": why,
             }));
         }
@@ -944,7 +945,7 @@ pub(super) fn doc_objects_counts_against_notes(r: &'static super::doc_objects::R
         let (name, note, sheet) = (text("name"), text("note"), text("sheet"));
         let (said, drawn) = (v["note_count"].as_u64().unwrap_or(0), v["drawn"].as_u64().unwrap_or(0));
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in format!("{}|{note}", text("kind")).bytes() {
+        for b in format!("{}|{note}", text(key::KIND)).bytes() {
             h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
         }
         let id = format!("RFI-N{:08x}", h as u32);
@@ -953,7 +954,7 @@ pub(super) fn doc_objects_counts_against_notes(r: &'static super::doc_objects::R
             id: id.clone(),
             kind: Some(kind),
             severity: kind.severity(),
-            level: text("level"),
+            level: text(key::LEVEL),
             sheets: if sheet.is_empty() { Vec::new() } else { vec![sheet.clone()] },
             about: format!("{name}: how many"),
             issue: format!("A note calls for {said} {name}(s); the plans draw {drawn}."),
@@ -998,7 +999,7 @@ pub(super) fn doc_objects_counts_against_notes(r: &'static super::doc_objects::R
             let Some(mid) = cadaddy_geom::polygon_centroid(outline).filter(|c| held(*c)).or_else(|| outline.first().copied()) else { continue };
             for k in 0..*n {
                 found.push(Found {
-                    kind: kind.clone(),
+                    kind: kind.to_string(),
                     how: How::Rooms,
                     sheet: number.clone(),
                     level: level.clone(),
@@ -1013,7 +1014,7 @@ pub(super) fn doc_objects_counts_against_notes(r: &'static super::doc_objects::R
             placed += 1;
         }
         if rooms_called.len() < 50 {
-            rooms_called.push(json!({"kind": kind, "room_type": type_words, "rooms": hits.len(), "placed_in": placed, "each": n, "note": cite}));
+            rooms_called.push(json!({key::KIND: kind, "room_type": type_words, "rooms": hits.len(), "placed_in": placed, "each": n, "note": cite}));
         }
     }
     for f in found.iter_mut().filter(|f| f.via.is_empty()) {
@@ -1140,7 +1141,7 @@ pub(super) fn doc_objects_built(s: &mut Session, result: &mut Value, r: &'static
             .take(2_000_000)
             .filter_map(|e| {
                 let kind = super::elemprops::element_kind(e)?;
-                if !super::elemprops::reported_kind(e, kind).to_ascii_lowercase().contains("receptacle") {
+                if !super::elemprops::reported_kind(e, kind).as_str().to_ascii_lowercase().contains("receptacle") {
                     return None;
                 }
                 let level = super::elemprops::level_of(e)?;
@@ -1150,7 +1151,7 @@ pub(super) fn doc_objects_built(s: &mut Session, result: &mut Value, r: &'static
                 }
                 let ps = cadaddy_doc::props::read(&e.common.xdata);
                 let text = |k: &str| ps.get(k).map(|p| p.text()).unwrap_or_default();
-                Some((e.handle, level, b.center() - super::bspec::stacked_by(e), text("circuit"), text("room")))
+                Some((e.handle, level, b.center() - super::bspec::stacked_by(e), text(key::CIRCUIT), text(key::ROOM)))
             })
             .take(200_000)
             .collect()
@@ -1416,7 +1417,7 @@ pub(super) fn doc_object_built(
         props.insert("SITE_WORK".into(), why);
         site_tags.insert(tag.to_ascii_uppercase());
     }
-    sources.insert("kind".to_string(), format!("{} ({})", f.source, class.source));
+    sources.insert(key::KIND.to_string(), format!("{} ({})", f.source, class.source));
     sources.insert("position".to_string(), position.clone());
     sources.insert("size".to_string(), format!("rules data: {}", class.source));
     sources.insert(
@@ -1454,7 +1455,7 @@ pub(super) fn doc_object_built(
             props.insert("POWER".into(), format!("circuit {circuit} (the receptacle drawn at its marker)"));
         }
         receptacle_fixes.push((*h, tag.clone(), class.name.clone(), rating.clone(), mounting.clone(), note_cite.clone()));
-        conn = json!({"via": "power", "receptacle": h.hex(), "drawn": true, "circuit": circuit, "rating": rating, "source": note_cite});
+        conn = json!({"via": "power", "receptacle": h.hex(), "drawn": true, key::CIRCUIT: circuit, "rating": rating, "source": note_cite});
     }
     // (A note's receptacle at the object's marker; another connection box beside it.)
     let side = if asked.is_some() { Vec2::ZERO } else { Vec2::new(hw + 0.5 * upf, 0.0) };
@@ -1600,7 +1601,7 @@ pub(super) fn doc_object_connected(
         // Set over the outlet that is its connection (a wireless access point over its data
         // outlet): no box of its own.
         "data" if f.host_connects => {
-            conn = json!({"via": "data", "host": f.host, "source": f.source});
+            conn = json!({"via": "data", key::HOST: f.host, "source": f.source});
         }
         "power" => {
             let pc = circuit_of(&f.via_source, panels);
@@ -1645,7 +1646,7 @@ pub(super) fn doc_object_connected(
                 &r.power_box
             };
             let b = add_box(sp, rule_box, 0, extra, why.clone());
-            conn = json!({"via": "power", "box": b, "panel": pc.as_ref().map(|x| x.0.clone()), "circuit": pc.as_ref().map(|x| x.1.clone()), "source": why});
+            conn = json!({"via": "power", "box": b, key::PANEL: pc.as_ref().map(|x| x.0.clone()), key::CIRCUIT: pc.as_ref().map(|x| x.1.clone()), "source": why});
         }
         "data" => {
             let why = f.via_source.clone();
@@ -1701,10 +1702,10 @@ pub(super) fn doc_object_connected(
     *by_kind.entry(class.kind.clone()).or_default().entry(f.level.clone()).or_default() += 1;
     if listed.len() < 300 {
         listed.push(json!({
-            "tag": tag, "kind": class.kind, "read_as": f.how.label(), "sheet": f.sheet, "also_on": f.also, "level": f.level, "room": room,
+            "tag": tag, key::KIND: class.kind, "read_as": f.how.label(), "sheet": f.sheet, "also_on": f.also, key::LEVEL: f.level, key::ROOM: room,
             "code": f.code, "documents_call_it": f.meaning.chars().take(120).collect::<String>(), "source": f.source,
             "at_ft": [(at.x / upf * 10.0).round() / 10.0, (at.y / upf * 10.0).round() / 10.0], "bottom_ft": (bottom * 100.0).round() / 100.0,
-            "scope": scope, "connection": conn, "fa_modules": modules, "remote_test_station": rts, "proposed": f.how == How::Note, "unsure": f.how == How::Note, "type_mark": f.type_mark,
+            "scope": scope, "connection": conn, "fa_modules": modules, "remote_test_station": rts, "proposed": f.how == How::Note, "unsure": f.how == How::Note, key::TYPE_MARK: f.type_mark,
         }));
     }
     Ok(())
@@ -1760,7 +1761,7 @@ pub(super) fn doc_objects_typical_and_hosts(
             );
         }
         if load_checks.len() < 50 {
-            load_checks.push(json!({"kind": kind, "built": n, "load_calculation": counted, "agrees": agrees, "lines": lines}));
+            load_checks.push(json!({key::KIND: kind, "built": n, "load_calculation": counted, "agrees": agrees, "lines": lines}));
         }
     }
     let made = build_new_mep(s, std::mem::take(sp), Vec::new(), new_equipment)?;
@@ -1792,8 +1793,8 @@ pub(super) fn doc_objects_typical_and_hosts(
                 let mut store = cadaddy_doc::props::read(&e.common.xdata);
                 let note = Source::from_doc(SourceKind::Note, cite);
                 store.set("receptacle_for", Prop::new(tag.clone(), note.clone()));
-                if store.get("keynote").is_none_or(|p| !p.has_value()) {
-                    store.set("keynote", Prop::new(cite.clone(), note.clone()));
+                if store.get(key::KEYNOTE).is_none_or(|p| !p.has_value()) {
+                    store.set(key::KEYNOTE, Prop::new(cite.clone(), note.clone()));
                 }
                 if !mounting.is_empty() {
                     store.set("placement", Prop::new(mounting.clone(), note));
@@ -1836,9 +1837,9 @@ pub(super) fn doc_objects_typical_and_hosts(
                     .take(8)
                     .map(|v| format!(
                         "{} {} {} x{} ({})",
-                        v["kind"].as_str().unwrap_or(""),
+                        v[key::KIND].as_str().unwrap_or(""),
                         v["relation"].as_str().unwrap_or("").to_ascii_lowercase(),
-                        v["host"].as_str().unwrap_or("").to_ascii_lowercase(),
+                        v[key::HOST].as_str().unwrap_or("").to_ascii_lowercase(),
                         v["placed"],
                         v["note"].as_str().unwrap_or("")
                     ))
@@ -1863,7 +1864,7 @@ pub(super) fn doc_objects_typical_and_hosts(
                     .map(|v| format!(
                         "{} ({}: {})",
                         v["note"].as_str().unwrap_or(""),
-                        v["kind"].as_str().unwrap_or(""),
+                        v[key::KIND].as_str().unwrap_or(""),
                         v["why_none"].as_str().unwrap_or("")
                     ))
                     .collect::<Vec<_>>()
@@ -2032,16 +2033,16 @@ pub(super) fn doc_objects_findings(job: &mut GuidedJob, result: &mut Value, st: 
             unfound.len(),
             load_checks
                 .iter()
-                .map(|c| format!("{} {} vs {}", c["kind"].as_str().unwrap_or(""), c["built"], c["load_calculation"]))
+                .map(|c| format!("{} {} vs {}", c[key::KIND].as_str().unwrap_or(""), c["built"], c["load_calculation"]))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
     }
     result["doc_objects"] = json!({
         "built": total, "by_kind": by_kind, "connection_boxes": boxes, "marks_read": marks_read, "already_in_model": already,
-        "proposed": proposed, "proposed_not_placed": proposed_not_placed, "proposed_by_rule": rule_only.len(), "rooms_called": rooms_called, "host_calls": host_calls, "notes_matching_no_host": no_host, "keynote_objects_at_hosts": keynote_hosted, "unpowered": unpowered, "notes_over_all": rules_over_all, "notes_calling_for_none": not_calls, "keynotes_describing_a_tagged_object": tagged_by_keynote, "marks_on_unplaced_plans": unplaced.iter().map(|(k, (n, sh, _))| json!({"kind": k, "marks": n, "sheet": sh})).collect::<Vec<_>>(), "remote_test_stations_shown": remote_tests, "elements": listed,
+        "proposed": proposed, "proposed_not_placed": proposed_not_placed, "proposed_by_rule": rule_only.len(), "rooms_called": rooms_called, "host_calls": host_calls, "notes_matching_no_host": no_host, "keynote_objects_at_hosts": keynote_hosted, "unpowered": unpowered, "notes_over_all": rules_over_all, "notes_calling_for_none": not_calls, "keynotes_describing_a_tagged_object": tagged_by_keynote, "marks_on_unplaced_plans": unplaced.iter().map(|(k, (n, sh, _))| json!({key::KIND: k, "marks": n, "sheet": sh})).collect::<Vec<_>>(), "remote_test_stations_shown": remote_tests, "elements": listed,
         "sheets": read_by_sheet, "legend_rows": legend_used, "unregistered": unregistered, "tags_of_other_schedules": of_other_schedules,
-        "notes_naming": named.iter().map(|(k, (n, via, sh, _, cite, given))| json!({"kind": k, "count": n, "count_given": given, "via": via, "sheet": sh, "note": cite})).collect::<Vec<_>>(),
+        "notes_naming": named.iter().map(|(k, (n, via, sh, _, cite, given))| json!({key::KIND: k, "count": n, "count_given": given, "via": via, "sheet": sh, "note": cite})).collect::<Vec<_>>(),
         "note_counts_differ": note_counts_differ,
         "typical_room_keynotes": {
             "read": typical_read, "built": typical_built, "receptacles_drawn": receptacle_fixes.len(), "receptacles_built": receptacles_built,

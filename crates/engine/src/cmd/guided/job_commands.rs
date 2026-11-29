@@ -1,6 +1,7 @@
 //! The job.* commands: job.start (and its resume), job.next, job.answer, job.mode, job.sheets, job.questions, job.worklist, job.undo.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 // ─── Command implementations ────────────────────────────────────────────────
 
@@ -837,7 +838,7 @@ pub(super) fn cmd_worklist(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|w| {
             json!({
                 "id": w.id,
-                "kind": w.kind,
+                key::KIND: w.kind,
                 "stage": w.stage.label(),
                 "summary": w.summary,
                 "status": w.status,

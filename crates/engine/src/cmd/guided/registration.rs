@@ -1,6 +1,8 @@
 //! Registration and placement of trade sheets and enlarged views onto the floor plans.
 
 use super::*;
+use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 
 /// A view of a typical room or of one room (stamped into its rooms, not placed as a part of the
 /// floor): its title names one of the job's room types (the words of a name several rooms carry:
@@ -174,7 +176,7 @@ impl EnlargedLevels {
             .into_iter()
             .filter(|e| !room_view(e.get("title").and_then(Value::as_str).unwrap_or(""), &types, &vocabulary))
             .filter_map(|e| {
-                let level = e.get("level").and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty())?.to_string();
+                let level = e.get(key::LEVEL).and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty())?.to_string();
                 let sheet = cadaddy_mepfix::printlinks::norm_sheet(e.get("on_sheet").and_then(Value::as_str)?);
                 let inner = e.get("inner").and_then(Value::as_array).map(|v| v.iter().filter_map(rect).collect()).unwrap_or_default();
                 Some((sheet, rect(e.get("reach")?)?, inner, level))
@@ -331,7 +333,7 @@ pub(super) fn unregistered_enlarged(job: &mut GuidedJob, links: &cadaddy_mepfix:
         .iter()
         .filter(|e| !e.registered && e.devices > 0 && !room_view(&e.title, &types, &vocabulary))
         .take(MAX_UNREGISTERED_LISTED)
-        .map(|e| json!({"sheet": e.sheet, "detail": e.detail, "title": e.title, "level": e.level, "devices": e.devices}))
+        .map(|e| json!({"sheet": e.sheet, "detail": e.detail, "title": e.title, key::LEVEL: e.level, "devices": e.devices}))
         .collect();
     if views.is_empty() {
         return views;
@@ -1182,7 +1184,7 @@ pub(super) fn job_room_tag(job: &GuidedJob, level: &str, number: &str, name: &st
         .iter()
         .find(|r| {
             let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").trim();
-            s("level") == level.trim()
+            s(key::LEVEL) == level.trim()
                 && if number.trim().is_empty() {
                     s("name").eq_ignore_ascii_case(name.trim())
                 } else {
@@ -1264,7 +1266,7 @@ pub(super) fn symbol_insert(d: &cadaddy_doc::Drawing, h: cadaddy_doc::Handle) ->
 /// Whether a read "receptacle" is a circuit or panel name in a keynote's box (its number drawn in
 /// it): its symbol block is a plain box ([`plain_box`]; `shapes` caches each block's answer).
 pub(super) fn keynote_receptacle(d: &cadaddy_doc::Drawing, dv: &super::readers::ReadDevice, shapes: &mut BTreeMap<String, bool>) -> bool {
-    if dv.kind != "receptacle" {
+    if dv.kind != Kind::Receptacle {
         return false;
     }
     let Some(cadaddy_doc::EntityKind::Insert(ins)) = cadaddy_doc::Handle::parse_hex(&dv.handle).and_then(|h| d.model.get(h)).map(|e| &e.kind) else {

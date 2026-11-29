@@ -1,6 +1,8 @@
 //! BIM build: the plumbing stacks the plans letter, as risers through the storeys.
 
 use super::*;
+use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 
 /// The fixtures read from tags [`rows_by_tag_prefix`] named a piece of equipment (a water heater:
 /// `plumbing.equipment_fixture_words`), one per tag and level: a numbered equipment mark names one
@@ -289,7 +291,7 @@ pub(super) fn numbered_marks_off_fixtures(
     devices
         .iter()
         .enumerate()
-        .filter(|(_, dv)| dv.kind == "plumbing fixture" && cadaddy_mepfix::fixture_schedule::is_numbered_tag(&dv.tag))
+        .filter(|(_, dv)| dv.kind == Kind::PlumbingFixtureWords && cadaddy_mepfix::fixture_schedule::is_numbered_tag(&dv.tag))
         .filter_map(|(i, dv)| {
             let fit = fits.iter().find(|f| f.handle.eq_ignore_ascii_case(&dv.handle) && near(&f.at, &dv.at))?;
             (fit.provenance != "drawn" && drawn_levels.contains(fit.level.as_str())).then(|| {
@@ -613,7 +615,7 @@ pub(super) fn stacks_as_risers(sp: &mut cadaddy_walk3d::BuildingSpec, stacks: &[
     if stacks.iter().any(|st| st.leg == "SAN")
         && !sp.mep.systems.iter().any(|y| y.name == "SAN")
         && let Ok(sys) = serde_json::from_value(
-            json!({"name": "SAN", "kind": "pipe", "layer": "P-SAN", "size_in": [3.0, 0.0], "bottom_ft": 0.0, "color_index": 30, "show": true}),
+            json!({"name": "SAN", key::KIND: "pipe", "layer": "P-SAN", "size_in": [3.0, 0.0], "bottom_ft": 0.0, "color_index": 30, "show": true}),
         )
     {
         sp.mep.systems.push(sys);
@@ -756,7 +758,7 @@ pub(super) fn stacks_as_risers(sp: &mut cadaddy_walk3d::BuildingSpec, stacks: &[
             continue;
         }
         let Ok(run) = serde_json::from_value::<cadaddy_walk3d::MepRun>(json!({
-            "system": st.leg, "level": name, "points": [at], "size_in": [size, 0.0], "bottoms_ft": [bottom], "top_ft": top,
+            key::SYSTEM: st.leg, key::LEVEL: name, "points": [at], "size_in": [size, 0.0], "bottoms_ft": [bottom], "top_ft": top,
             "height_source": how, "size_source": "tag", "source_sheet": st.sheet,
         })) else {
             continue;

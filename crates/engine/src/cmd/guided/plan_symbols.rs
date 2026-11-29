@@ -1,6 +1,7 @@
 //! BIM build: the plans searched for the set's symbol table, each sheet and each hit (Q6484).
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// What [`plan_symbols`] did (Q6484): the devices it found on the plans, the table's counts per
 /// row and per sheet, the plans it searched, the plain outlines left out for want of a second
@@ -405,7 +406,7 @@ pub(super) fn answered_symbols(job: &GuidedJob) -> Vec<super::symtable::Entry> {
         .filter_map(|r| {
             let sig = r.key.strip_prefix(SYMBOL_RULE)?;
             let v: Value = serde_json::from_str(&r.value).ok()?;
-            let kind = v.get("kind").and_then(Value::as_str)?.trim().to_string();
+            let kind = v.get(key::KIND).and_then(Value::as_str)?.trim().to_string();
             let strokes: Vec<super::symtable::Stroke> = serde_json::from_value(v.get("strokes")?.clone()).ok()?;
             let num = |k: &str| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0);
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -516,7 +517,8 @@ pub(super) fn plan_symbols(
     let mut read_marks: BTreeMap<String, Vec<ReadMark>> = BTreeMap::new();
     for dv in job.devices.iter().chain(typical.added.iter()) {
         read.entry(sheet_key(&dv.sheet)).or_default().push(dv.at);
-        let kind = if dv.kind.trim().is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.trim().to_string() };
+        let kind =
+            if dv.kind.as_str().trim().is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.as_str().trim().to_string() };
         read_marks.entry(sheet_key(&dv.sheet)).or_default().push(ReadMark {
             at: dv.at,
             tag: dv.tag.trim().to_ascii_uppercase(),
@@ -589,7 +591,7 @@ pub(super) fn plan_symbols(
     for (i, (at, name, mark)) in onto_drawing {
         if let Some(dv) = job.devices.get_mut(i) {
             dv.at = at;
-            dv.notes.retain(|(k, v)| !(k == "confidence" && v == "unsure"));
+            dv.notes.retain(|(k, v)| !(k == key::CONFIDENCE && v == "unsure"));
             dv.spot = format!("at the {name} drawing the symbol table found on {} typed by its mark {mark} printed by it", dv.sheet);
         }
     }
@@ -659,7 +661,7 @@ pub(super) fn plan_symbols(
                 leftovers: Vec::new(),
             }),
             default: Some("skip".into()),
-            answer_schema: Some(json!({"type": "object", "properties": {"kind": {"type": "string"}, "name": {"type": "string"}}})),
+            answer_schema: Some(json!({"type": "object", "properties": {key::KIND: {"type": "string"}, "name": {"type": "string"}}})),
             answer: None,
             answered_by: None,
             answered_at: None,
@@ -1090,7 +1092,7 @@ pub(super) fn plan_symbols_hit<'a>(
         level,
         circuit: circuit.unwrap_or_default(),
         handle,
-        kind,
+        kind: kind.into(),
         kind_source,
         ifc_class: ifc,
         derived: derived.unwrap_or_default(),
@@ -1152,7 +1154,7 @@ pub(super) fn learn_symbol_answer(job: &mut GuidedJob, q: &Question) {
     let (kind, name) = match answer {
         Value::String(t) => (t.trim().to_string(), String::new()),
         Value::Object(o) => (
-            o.get("kind").and_then(Value::as_str).unwrap_or("").trim().to_string(),
+            o.get(key::KIND).and_then(Value::as_str).unwrap_or("").trim().to_string(),
             o.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string(),
         ),
         _ => return,
@@ -1165,7 +1167,7 @@ pub(super) fn learn_symbol_answer(job: &mut GuidedJob, q: &Question) {
     let Some(v) = q.evidence.as_ref().and_then(|e| e.values.as_ref()) else { return };
     let Some(sig) = v.get("signature").and_then(Value::as_str) else { return };
     let rule = json!({
-        "kind": kind,
+        key::KIND: kind,
         "name": name,
         "strokes": v.get("strokes").cloned().unwrap_or(Value::Null),
         "text_h": v.get("text_h").cloned().unwrap_or(Value::Null),

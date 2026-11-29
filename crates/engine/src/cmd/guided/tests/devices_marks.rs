@@ -129,7 +129,7 @@ fn a_circuit_label_by_an_equipment_drawing_is_its_circuit_not_a_receptacle() {
     job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
     job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 1000.0, 1000.0], ..region("E-1", "1", "E", "plan", 0.0) });
     let census = device_census(&s, &job, &[], &[]);
-    let mut receptacles: Vec<&str> = census.placed.iter().filter(|d| d.kind == "receptacle").map(|d| d.circuit.as_str()).collect();
+    let mut receptacles: Vec<&str> = census.placed.iter().filter(|d| d.kind == "receptacle".into()).map(|d| d.circuit.as_str()).collect();
     receptacles.sort_unstable();
     assert_eq!(receptacles, ["Q-1", "Q-2"], "only the legend's receptacle drawings: {:#?}", census.placed);
     // Each label left out says why: the fan's legend row, the range's other drawing.
@@ -197,7 +197,7 @@ fn a_mark_is_a_device_type_by_the_legends_that_speak_for_its_sheet() {
     let a: Vec<_> = on("Q-1").into_iter().filter(|d| d.tag == "A").collect();
     assert_eq!(a.len(), 6, "the two plan As, the one a wall passes, the corridor's two, the stacked one: {:?}", job.devices);
     assert!(!a.iter().any(|d| d.at == [100.0, 600.0]), "the grid bubble: {a:?}");
-    assert!(a.iter().all(|d| d.kind == "luminaire" && d.ifc_class == "IfcLightFixture"), "{a:?}");
+    assert!(a.iter().all(|d| d.kind == "luminaire".into() && d.ifc_class == "IfcLightFixture"), "{a:?}");
     assert_eq!(a.first().map(|d| d.kind_source.as_str()), Some("Q-1 LIGHTING FIXTURE SCHEDULE: A 2X4 LED TROFFER"));
     assert_eq!(r["device_types"]["not_devices"]["a grid bubble"], json!(2), "the A and B bubbles: {:#}", r["device_types"]);
     let hp = on("Q-1").into_iter().find(|d| d.tag == "HP").unwrap_or_else(|| panic!("the heat pump's connection: {:?}", job.devices));
@@ -518,13 +518,13 @@ fn another_trades_legend_types_no_device_mark() {
     job.sheet_regions.push(SheetRegion { rect: [6000.0, 0.0, 7000.0, 1000.0], ..region("QG-0", "", "G", "schedule", 6000.0) });
     let census = device_census(&s, &job, &[], &[]);
     let of = |tag: &str| census.placed.iter().filter(|d| d.tag == tag).collect::<Vec<_>>();
-    let kinds: Vec<(String, String, String)> = census.placed.iter().map(|d| (d.tag.clone(), d.kind.clone(), d.kind_source.clone())).collect();
+    let kinds: Vec<(String, String, String)> = census.placed.iter().map(|d| (d.tag.clone(), d.kind.to_string(), d.kind_source.clone())).collect();
     assert!(of("A").is_empty() && of("C").is_empty(), "marks typed by another trade's legend: {kinds:?} ({:?})", census.not_device);
     assert!(census.placed.iter().all(|d| !d.kind_source.starts_with("QA-0 SYMBOLS LEGEND: A") && !d.kind_source.starts_with("QS-0")), "{kinds:?}");
     // Unlisted: `A`, printed three times, a question; `C`, printed twice, stray lettering.
     assert!(census.unlisted.contains_key("A") && census.stray.contains("C"), "{:?} {:?} ({:?})", census.unlisted, census.stray, census.not_device);
-    assert!(of("D").len() == 2 && of("D").iter().all(|d| d.kind == "receptacle"), "a row naming a device: {kinds:?}");
-    assert!(of("Q").len() == 2 && of("Q").iter().all(|d| d.kind == "legend:night glow marker 24v"), "an electrical legend: {kinds:?}");
+    assert!(of("D").len() == 2 && of("D").iter().all(|d| d.kind == "receptacle".into()), "a row naming a device: {kinds:?}");
+    assert!(of("Q").len() == 2 && of("Q").iter().all(|d| d.kind == "legend:night glow marker 24v".into()), "an electrical legend: {kinds:?}");
     assert!(of("J").len() == 2 && of("J").iter().all(|d| d.kind_source.is_empty() || d.kind_source.contains("JUNCTION")), "{kinds:?}");
 }
 
@@ -1155,7 +1155,7 @@ fn a_keyed_mark_on_a_power_plan_survives_the_second_count() {
         assert_eq!(ac.len(), 1, "{count} count keeps the air curtain's receptacle: {:?} unlisted {:?}", c.placed, c.unlisted.keys());
         if count == "second" {
             let Some(dv) = ac.first() else { panic!("no AC") };
-            assert_eq!(dv.kind, "receptacle", "{dv:?}");
+            assert_eq!(dv.kind, "receptacle".into(), "{dv:?}");
             assert!(dv.kind_source.starts_with("E-1 keynote 2: AIR CURTAIN RECEPTACLE"), "{dv:?}");
             assert!(dv.keynotes.iter().any(|k| k.contains("keynote 2")), "{dv:?}");
             assert_eq!(dv.equipment, "AC-1", "{dv:?}");
@@ -1231,7 +1231,7 @@ fn a_bare_fixture_mark_is_a_luminaire_at_its_outline() {
     let mut got: Vec<(String, String, [i64; 2])> = job
         .devices
         .iter()
-        .filter(|d| d.kind.contains("luminaire"))
+        .filter(|d| d.kind.as_str().contains("luminaire"))
         .map(|d| (d.tag.clone(), d.leg.clone(), [d.at[0].round() as i64, d.at[1].round() as i64]))
         .collect();
     got.sort();
@@ -1241,7 +1241,7 @@ fn a_bare_fixture_mark_is_a_luminaire_at_its_outline() {
         .collect();
     assert_eq!(got, want, "{r:#}");
     assert_eq!(r["luminaires_by_bare_mark"], json!(3), "{r:#}");
-    assert!(job.devices.iter().all(|d| d.kind.contains("luminaire") || d.tag != "D"), "{:?}", job.devices);
+    assert!(job.devices.iter().all(|d| d.kind.as_str().contains("luminaire") || d.tag != "D"), "{:?}", job.devices);
 }
 
 /// fix-tagged-luminaires-dropped-ex1-regression (Q6906): every luminaire-schedule mark a lighting
@@ -1325,10 +1325,10 @@ fn every_tagged_schedule_mark_is_a_luminaire_whatever_its_drawing() {
     let mut got: Vec<(String, String, [i64; 2], bool)> = c
         .placed
         .iter()
-        .filter(|d| d.kind.contains("luminaire") && !second_strip(d))
+        .filter(|d| d.kind.as_str().contains("luminaire") && !second_strip(d))
         .map(|d| {
             let unsure = d.notes.iter().any(|(k, v)| k == "confidence" && v == "unsure");
-            (d.tag.clone(), d.kind.clone(), [d.at[0].round() as i64, d.at[1].round() as i64], unsure)
+            (d.tag.clone(), d.kind.to_string(), [d.at[0].round() as i64, d.at[1].round() as i64], unsure)
         })
         .collect();
     got.sort();
@@ -1388,7 +1388,7 @@ fn a_photometric_plans_reading_leaves_the_lighting_plans_tags_standing() {
     let on = |sheet: &str| -> Vec<[i64; 2]> {
         c.placed
             .iter()
-            .filter(|d| d.sheet == sheet && d.tag == "QZ-5" && d.kind.contains("luminaire"))
+            .filter(|d| d.sheet == sheet && d.tag == "QZ-5" && d.kind.as_str().contains("luminaire"))
             .map(|d| [d.at[0].round() as i64, d.at[1].round() as i64])
             .collect()
     };
@@ -1499,7 +1499,7 @@ fn a_tag_on_a_leader_names_the_symbol_at_the_leaders_far_end() {
         view: None,
     });
     let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    let lums: Vec<&super::super::readers::ReadDevice> = job.devices.iter().filter(|d| d.kind.contains("luminaire")).collect();
+    let lums: Vec<&super::super::readers::ReadDevice> = job.devices.iter().filter(|d| d.kind.as_str().contains("luminaire")).collect();
     let at = |dv: &super::super::readers::ReadDevice| cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]);
     // Each arc drawn (four on the corridor face, the twin on the other face) has its luminaire.
     let arcs: Vec<cadaddy_geom::Vec2> =
@@ -1817,16 +1817,16 @@ fn a_junction_box_tagged_with_a_luminaire_type_is_that_luminaire_built_into_case
     // At their boxes, one object each: no junction box beside, no receptacle on the label.
     let xs: Vec<f64> = x3.iter().map(|(x, _)| *x).collect();
     assert_eq!(xs, [3300.0, 3700.0, 4100.0], "{on_e1:#?}");
-    assert!(!on_e1.iter().any(|d| d.tag == "J" || d.kind.contains("junction")), "{on_e1:#?}");
-    let recs: Vec<&str> = on_e1.iter().filter(|d| d.kind == "receptacle").map(|d| d.circuit.as_str()).collect();
+    assert!(!on_e1.iter().any(|d| d.tag == "J" || d.kind.as_str().contains("junction")), "{on_e1:#?}");
+    let recs: Vec<&str> = on_e1.iter().filter(|d| d.kind == "receptacle".into()).map(|d| d.circuit.as_str()).collect();
     assert_eq!(recs, ["K-8"], "{on_e1:#?}");
     for d in on_e1.iter().filter(|d| d.tag == "X3") {
-        assert_eq!(d.kind, "luminaire", "{d:?}");
+        assert_eq!(d.kind, "luminaire".into(), "{d:?}");
         assert!(d.kind_source.contains("LIGHT FIXTURE SCHEDULE") && d.kind_source.contains("MILLWORK"), "{d:?}");
         assert!(d.connection.contains("junction box") && d.connection.contains("X3") && d.connection.contains("E-1"), "{d:?}");
     }
     let h = on_e1.iter().find(|d| d.tag == "H").unwrap_or_else(|| panic!("{on_e1:#?}"));
-    assert!(h.connection.is_empty() && h.kind == "luminaire", "{h:?}");
+    assert!(h.connection.is_empty() && h.kind == "luminaire".into(), "{h:?}");
     // In the model: mounted in the casework (not at the ceiling), the connection and where it
     // stands said.
     super::super::readers::place_devices(&mut s, &job.devices, "test").unwrap_or_else(|e| panic!("{e}"));
@@ -1957,7 +1957,7 @@ fn a_circuit_label_under_a_luminaires_type_mark_is_no_receptacle() {
     });
     let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
     let mut receptacles: Vec<(String, String)> =
-        job.devices.iter().filter(|d| d.kind == "receptacle").map(|d| (d.tag.clone(), d.circuit.clone())).collect();
+        job.devices.iter().filter(|d| d.kind == "receptacle".into()).map(|d| (d.tag.clone(), d.circuit.clone())).collect();
     receptacles.sort();
     assert_eq!(receptacles, [("GFCI".to_string(), "Q-7".to_string()), ("REC".to_string(), "Q-5".to_string())], "{r:#}");
 }
@@ -1993,10 +1993,10 @@ fn a_scheduled_type_shaped_like_a_circuit_is_that_luminaire() {
         view: None,
     });
     let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    let mut luminaires: Vec<String> = job.devices.iter().filter(|d| d.kind.contains("luminaire")).map(|d| d.tag.clone()).collect();
+    let mut luminaires: Vec<String> = job.devices.iter().filter(|d| d.kind.as_str().contains("luminaire")).map(|d| d.tag.clone()).collect();
     luminaires.sort();
     assert_eq!(luminaires, ["W7-3", "W7-5", "W7-5"], "{r:#}");
-    let mut receptacles: Vec<String> = job.devices.iter().filter(|d| d.kind == "receptacle").map(|d| d.circuit.clone()).collect();
+    let mut receptacles: Vec<String> = job.devices.iter().filter(|d| d.kind == "receptacle".into()).map(|d| d.circuit.clone()).collect();
     receptacles.sort();
     assert_eq!(receptacles, ["Q-4", "Q-5"], "{r:#}");
 }
@@ -2038,10 +2038,10 @@ fn a_scheduled_mark_shaped_like_a_circuit_over_its_label_is_that_luminaire() {
     job.sheet_regions.push(plan_region("E-1", 0.0, 2000.0));
     let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
     let mut luminaires: Vec<(String, String)> =
-        job.devices.iter().filter(|d| d.kind.contains("luminaire")).map(|d| (d.tag.clone(), d.circuit.clone())).collect();
+        job.devices.iter().filter(|d| d.kind.as_str().contains("luminaire")).map(|d| (d.tag.clone(), d.circuit.clone())).collect();
     luminaires.sort();
     assert_eq!(luminaires, [("EM-2".to_string(), "L2-8".to_string()), ("XT-3".to_string(), "L2-8".to_string())], "{r:#}");
-    let receptacles: Vec<String> = job.devices.iter().filter(|d| d.kind == "receptacle").map(|d| d.circuit.clone()).collect();
+    let receptacles: Vec<String> = job.devices.iter().filter(|d| d.kind == "receptacle".into()).map(|d| d.circuit.clone()).collect();
     assert_eq!(receptacles, ["L2-9"], "{r:#}");
 }
 
@@ -2074,7 +2074,7 @@ fn a_circuit_label_on_a_lighting_plan_is_no_receptacle() {
     }
     let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
     let mut receptacles: Vec<(String, String, String)> =
-        job.devices.iter().filter(|d| d.kind == "receptacle").map(|d| (d.sheet.clone(), d.tag.clone(), d.circuit.clone())).collect();
+        job.devices.iter().filter(|d| d.kind == "receptacle".into()).map(|d| (d.sheet.clone(), d.tag.clone(), d.circuit.clone())).collect();
     receptacles.sort();
     let want: Vec<(String, String, String)> = [("E-2", "GFCI", "L2-3"), ("E-3", "REC", "L2-5"), ("E-4", "REC", "L2-11")]
         .iter()

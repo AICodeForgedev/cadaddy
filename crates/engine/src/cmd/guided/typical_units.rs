@@ -1,6 +1,8 @@
 //! Typical rooms and units: stamping a typical view's contents into every room it applies to.
 
 use super::*;
+use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 
 /// The devices of the typical-room plans (UNIT ELECTRICAL PLAN - DOUBLE QUEEN, ENLARGED ACC.
 /// QUEEN) that no plan registration placed: each put into every room of the type its view's
@@ -582,8 +584,8 @@ pub(super) fn ask_view_fits(job: &mut GuidedJob, fits: &[ViewFit]) {
             .take(MAX_ASKED_LISTED)
             .map(|f| {
                 json!({
-                    "room": f.room,
-                    "level": f.level,
+                    key::ROOM: f.room,
+                    key::LEVEL: f.level,
                     "turn": f.fit.k,
                     "other_turns": tied_turns(f.fit.ties).collect::<Vec<u8>>(),
                     "residual_in": f.fit.fine.map(|q| (q.residual_in * 100.0).round() / 100.0),
@@ -1006,7 +1008,7 @@ pub(super) fn typical_view_marks(d: &cadaddy_doc::Drawing, job: &GuidedJob, page
                         super::unitmarks::Symbol {
                             at: b.center(),
                             size: b.width().max(b.height()),
-                            kind: kind.clone(),
+                            kind: kind.to_string(),
                             ifc: String::new(),
                             source: source.clone(),
                             mark: Some(mark.clone()),
@@ -1229,7 +1231,7 @@ pub(super) fn device_note(text: &str) -> Option<super::keynotes::DeviceReq> {
 
 /// A read device's kind: its read kind, else its mark's.
 pub(super) fn read_kind(dv: &super::readers::ReadDevice) -> String {
-    if dv.kind.trim().is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.clone() }
+    if dv.kind.as_str().trim().is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.to_string() }
 }
 
 /// Whether a keynote's requirement is one a device of this kind takes: a gang note any device
@@ -1404,7 +1406,7 @@ pub(super) const KEYNOTE_DEVICE_FT: f64 = 3.0;
 
 /// Whether a read device is a receptacle (its read kind, else its mark's).
 pub(super) fn receptacle_read(dv: &super::readers::ReadDevice) -> bool {
-    let k = if dv.kind.trim().is_empty() { super::readers::device_kind(&dv.tag) } else { dv.kind.as_str() };
+    let k = if dv.kind.as_str().trim().is_empty() { super::readers::device_kind(&dv.tag) } else { dv.kind.as_str() };
     k.contains("receptacle")
 }
 
@@ -1561,7 +1563,7 @@ pub(super) fn apply_typical_heights(sp: &mut cadaddy_walk3d::BuildingSpec, typic
         .collect();
     let mut n = 0;
     for t in sp.tags.iter_mut().filter(|t| t.id.starts_with("device:")).take(MAX_STAMPED * 4) {
-        if t.fields.get("mount_height_in").is_some_and(|f| !f.value.trim().is_empty()) {
+        if t.fields.get(key::MOUNT_HEIGHT_IN).is_some_and(|f| !f.value.trim().is_empty()) {
             continue;
         }
         let mark = t.fields.get("type").map(|f| f.value.trim().to_ascii_uppercase()).unwrap_or_default();
@@ -1570,8 +1572,8 @@ pub(super) fn apply_typical_heights(sp: &mut cadaddy_walk3d::BuildingSpec, typic
         // As written when its words say what it is measured to (`4'-0" AFF TO TOP`: 48, its top),
         // else its middle: the build reads the datum off the note.
         let inches = super::mountlist::as_written(&h.doc).map_or(h.inches, |(given, _)| given);
-        t.set("mount_height_in", format!("{}", (inches * 100.0).round() / 100.0), "note");
-        t.set("mount_height_note", h.doc.clone(), "note");
+        t.set(key::MOUNT_HEIGHT_IN, format!("{}", (inches * 100.0).round() / 100.0), "note");
+        t.set(key::MOUNT_HEIGHT_NOTE, h.doc.clone(), "note");
         n += 1;
     }
     n
@@ -1656,7 +1658,7 @@ pub(super) fn copy_room_fixtures(
     let rooms = job_rooms(job);
     let (types, vocabulary) = room_types(&rooms);
     let fixtures: Vec<&super::readers::ReadDevice> =
-        placed.iter().filter(|dv| dv.kind == "plumbing fixture" || dv.kind == "plumbing stack").collect();
+        placed.iter().filter(|dv| dv.kind == Kind::PlumbingFixtureWords || dv.kind == Kind::PlumbingStackWords).collect();
     if types.is_empty() || fixtures.is_empty() {
         return (out, report);
     }
@@ -1688,7 +1690,7 @@ pub(super) fn copy_room_fixtures(
     let views = typical_views(d, job, &types, &vocabulary, upf);
     let room_boxes: Vec<[f64; 4]> = rooms.iter().map(|(_, _, o, _)| bbox(o)).collect();
     let fill = super::waterfill::rules();
-    let plumbing = |dv: &&super::readers::ReadDevice| dv.kind == "plumbing fixture" || dv.kind == "plumbing stack";
+    let plumbing = |dv: &&super::readers::ReadDevice| dv.kind == Kind::PlumbingFixtureWords || dv.kind == Kind::PlumbingStackWords;
     let present: Vec<&super::readers::ReadDevice> = fixtures.iter().copied().chain(already.iter().filter(plumbing)).collect();
     let held = RoomFixtures::new(&rooms, &room_boxes, &present, names, fill.room_own_reach_ft.max(0.0) * upf);
     let clear = fill.stack_clear_ft.max(0.0) * upf;
@@ -2178,7 +2180,7 @@ pub(super) fn job_unit_types(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> (Vec<
             });
             let mut inst = json!({
                 "number": if number.trim().is_empty() { printed(outline).unwrap_or_else(|| stamped_room(rname, number, i)) } else { number.trim().to_string() },
-                "level": level, "type": id_of(words), "unit_type": id_of(words),
+                key::LEVEL: level, "type": id_of(words), "unit_type": id_of(words),
                 "hand": if fit.is_some_and(|f| f.k >= 4) { "mirrored" } else { "normal" },
                 "source": "guided job",
             });

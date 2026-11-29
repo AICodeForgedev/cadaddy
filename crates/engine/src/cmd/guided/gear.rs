@@ -1,6 +1,7 @@
 //! BIM build: the electrical gear step: the gear the documents give, built with its pads and feeders, and its findings.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// The utility's transformer a one-line among `pages` names ([`super::utilityxfmr`]): placed, on
 /// its pad, with its service feeder, into `sp`. `Err(None)`: no one-line names it; `Err(Some)`:
@@ -591,7 +592,7 @@ pub(super) fn gear_built(
     let stale: Vec<cadaddy_doc::Handle> = d
         .model
         .iter()
-        .filter(|e| super::bimlook::made_tag(e, "kind") == Some("equipment"))
+        .filter(|e| super::bimlook::made_tag(e, key::KIND) == Some("equipment"))
         .filter(|e| {
             super::bimlook::made_tag(e, "tag").is_some_and(|t| {
                 let t = t.trim().to_ascii_uppercase();
@@ -777,7 +778,7 @@ pub(super) fn gear_findings(
                 }
             ));
             result["utility_transformer"] = json!({
-                "tag": e.tag, "level": e.level, "kva": e.properties.get("KVA"), "service_ft": p.service_ft,
+                "tag": e.tag, key::LEVEL: e.level, "kva": e.properties.get("KVA"), "service_ft": p.service_ft,
                 "feeder": p.feeder.as_ref().map(|f| json!({"tag": f.tag, "conduits": f.conduits, "conduit_in": f.conduit_in, "size": f.size, "material": f.material})),
                 "no_feeder": p.no_feeder,
             });

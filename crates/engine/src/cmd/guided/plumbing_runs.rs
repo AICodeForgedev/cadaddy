@@ -1,6 +1,8 @@
 //! Plumbing: fixtures, water and drain, stacks, risers and fixture legs.
 
 use super::*;
+use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 
 /// One unit type's plumbing set (Q6317): its rooms and the bath fixtures by kind most of them hold.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -72,7 +74,7 @@ pub(super) fn unit_plumbing_check(
     let (types, _) = room_types(&rooms);
     let fixtures: Vec<(&super::readers::ReadDevice, String)> = devices
         .iter()
-        .filter(|dv| dv.kind == "plumbing fixture")
+        .filter(|dv| dv.kind == Kind::PlumbingFixtureWords)
         .filter_map(|dv| {
             let name = names.get(dv.tag.trim())?;
             Some((dv, super::fixturefit::family_of(rules, name)?.1.fixture.clone()))
@@ -628,7 +630,7 @@ pub(super) fn water_feed_question(job: &mut GuidedJob, level: &str, from: Option
             crop_png_path: None,
             sheet: None,
             at: None,
-            values: Some(json!({"level": level, "storey": storey_key(level), "from": from, "from_storey": from.map(storey_key)})),
+            values: Some(json!({key::LEVEL: level, "storey": storey_key(level), "from": from, "from_storey": from.map(storey_key)})),
             handles: Vec::new(),
             tiled_crops: None,
             leftovers: Vec::new(),
@@ -739,7 +741,7 @@ const MAX_FAR_NAMED: usize = 30;
 pub(super) fn far_from_run_rfis(sp: &mut cadaddy_walk3d::BuildingSpec, far: &[Value], arm_max_ft: f64, basis: &str) -> Vec<String> {
     let mut by: BTreeMap<(String, String), Vec<&Value>> = BTreeMap::new();
     for v in far.iter().take(super::plumbing::MAX_FAR_LISTED) {
-        let (Some(level), Some(sys)) = (v["level"].as_str(), v["system"].as_str()) else { continue };
+        let (Some(level), Some(sys)) = (v[key::LEVEL].as_str(), v[key::SYSTEM].as_str()) else { continue };
         // The level as the building names it (a fixture's may be its storey's number alone).
         let level = sp.levels.iter().find(|l| same_storey(&l.name, level)).map_or(level, |l| l.name.as_str());
         by.entry((level.to_string(), sys.to_string())).or_default().push(v);
@@ -832,7 +834,7 @@ pub(super) fn infer_missing_water(
     // Each floor with fixtures, by its storey, named as its runs name it where it has no water
     // plan, else as the building's levels do (else its runs, else its fixtures).
     let mut floors: BTreeMap<String, (String, bool)> = BTreeMap::new();
-    for d in devices.iter().filter(|d| d.kind == "plumbing fixture") {
+    for d in devices.iter().filter(|d| d.kind == Kind::PlumbingFixtureWords) {
         let key = storey_key(&d.level);
         if floors.contains_key(&key) {
             continue;
@@ -858,7 +860,7 @@ pub(super) fn infer_missing_water(
         let mut drain_points: Vec<[f64; 2]> = Vec::new();
         let fixtures: Vec<super::waterfill::Fixture> = devices
             .iter()
-            .filter(|d| d.kind == "plumbing fixture" && storey_key(&d.level) == *key)
+            .filter(|d| d.kind == Kind::PlumbingFixtureWords && storey_key(&d.level) == *key)
             .filter(|d| match fp.outside_ft(&d.level, d.at) {
                 Some(ft) => {
                     if outside.len() < MAX_OUTSIDE_LISTED {
@@ -1004,7 +1006,7 @@ pub(super) fn infer_missing_water(
         );
         out.insert(
             level.clone(),
-            json!({"needs": n_needs, "served": inf.served, "runs": inf.runs.len(), "ft": ft, "unserved": inf.unserved, "no_water_plan": planless, "fed_from": fed_from.map(|f| &f.0), "fed_lines": fed_lines, "drawn_left_to_legs": to_legs, "outside": outside}),
+            json!({"needs": n_needs, "served": inf.served, "runs": inf.runs.len(), "ft": ft, "unserved": inf.unserved, "no_water_plan": planless, key::FED_FROM: fed_from.map(|f| &f.0), "fed_lines": fed_lines, "drawn_left_to_legs": to_legs, "outside": outside}),
         );
         sp.mep.runs.extend(inf.runs);
     }

@@ -1,6 +1,7 @@
 //! BIM build: the checks of the model as built (doors against the schedule, rooms and floors, walls over- and under-built, openings and window tags, gear space).
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// A built door's mark: its door schedule mark, else its number.
 pub(super) fn door_mark(e: &cadaddy_doc::Entity) -> Option<String> {
@@ -111,7 +112,7 @@ pub(super) fn under_roomed_check(s: &Session, job: &mut GuidedJob, result: &mut 
             None,
             false,
         );
-        said.push(json!({"level": u.level, "rooms_sq_ft": u.rooms_sq_ft.round(), "floor_sq_ft": u.floor_sq_ft.round()}));
+        said.push(json!({key::LEVEL: u.level, "rooms_sq_ft": u.rooms_sq_ft.round(), "floor_sq_ft": u.floor_sq_ft.round()}));
     }
     if !said.is_empty() {
         result["levels_under_roomed"] = json!(said);
@@ -148,7 +149,7 @@ pub(super) fn under_roomed_check(s: &Session, job: &mut GuidedJob, result: &mut 
         result["rooms_off_printed_area"] = json!(
             off.iter()
                 .take(MAX_QUESTIONS_PER_STAGE)
-                .map(|o| json!({"level": o.level, "room": o.room, "traced_sq_ft": o.traced_sq_ft.round(), "printed_sq_ft": o.printed_sq_ft.round()}))
+                .map(|o| json!({key::LEVEL: o.level, key::ROOM: o.room, "traced_sq_ft": o.traced_sq_ft.round(), "printed_sq_ft": o.printed_sq_ft.round()}))
                 .collect::<Vec<_>>()
         );
     }
@@ -234,11 +235,11 @@ pub(super) fn floor_check(s: &Session, job: &mut GuidedJob, result: &mut Value) 
                     p.label,
                     100.0 * (sq_ft - p.sq_ft) / p.sq_ft
                 ));
-                said.push(json!({"level": level, "floor_sq_ft": sq_ft.round(), "printed_sq_ft": p.sq_ft.round(), "printed_as": p.label}));
+                said.push(json!({key::LEVEL: level, "floor_sq_ft": sq_ft.round(), "printed_sq_ft": p.sq_ft.round(), "printed_as": p.label}));
             }
             None => {
                 each.push(format!("{level} {sq_ft:.0} sq ft"));
-                said.push(json!({"level": level, "floor_sq_ft": sq_ft.round()}));
+                said.push(json!({key::LEVEL: level, "floor_sq_ft": sq_ft.round()}));
             }
         }
     }
@@ -312,9 +313,9 @@ pub(super) fn overbuilt_walls_check(s: &Session, job: &mut GuidedJob, result: &m
             "Checked after the build against the rules data (wallcheck.json): the most walls a storey's outline and floor can hold".into(),
             &sheet,
             vec![wc::KEEP.into(), wc::RECHECK.into()],
-            json!({"level": o.level, "walls_ft": o.walls_ft.round(), "can_hold_ft": o.can_hold_ft.round(), "perimeter_ft": o.perimeter_ft.round(), "area_sq_ft": o.area_sq_ft.round()}),
+            json!({key::LEVEL: o.level, "walls_ft": o.walls_ft.round(), "can_hold_ft": o.can_hold_ft.round(), "perimeter_ft": o.perimeter_ft.round(), "area_sq_ft": o.area_sq_ft.round()}),
         );
-        said.push(json!({"level": o.level, "walls_ft": o.walls_ft.round(), "can_hold_ft": o.can_hold_ft.round(), "sheet": sheet}));
+        said.push(json!({key::LEVEL: o.level, "walls_ft": o.walls_ft.round(), "can_hold_ft": o.can_hold_ft.round(), "sheet": sheet}));
     }
     if !said.is_empty() {
         result["levels_overbuilt"] = json!(said);
@@ -368,9 +369,9 @@ pub(super) fn short_walls_check(s: &Session, job: &mut GuidedJob, result: &mut V
             "Checked after the build against the rules data's smallest building: give the floor plan's scale as printed, or keep it if the building really is that small".into(),
             &sheet,
             choices,
-            json!({"level": level, "walls_ft": (ft * 100.0).round() / 100.0, "min_walls_ft": min_ft, "printed_in_set": printed}),
+            json!({key::LEVEL: level, "walls_ft": (ft * 100.0).round() / 100.0, "min_walls_ft": min_ft, "printed_in_set": printed}),
         );
-        said.push(json!({"level": level, "walls_ft": (ft * 100.0).round() / 100.0, "sheet": sheet}));
+        said.push(json!({key::LEVEL: level, "walls_ft": (ft * 100.0).round() / 100.0, "sheet": sheet}));
     }
     if !said.is_empty() {
         result["levels_too_small"] = json!(said);
@@ -398,7 +399,7 @@ pub(super) fn gear_space_after_layout(
         let stale: Vec<cadaddy_doc::Handle> = d
             .model
             .iter()
-            .filter(|e| super::bimlook::made_tag(e, "mepid").is_some_and(|id| olds.iter().any(|b| id.starts_with(b.as_str()))))
+            .filter(|e| super::bimlook::made_tag(e, key::MEPID).is_some_and(|id| olds.iter().any(|b| id.starts_with(b.as_str()))))
             .map(|e| e.handle)
             .collect();
         for h in &stale {
@@ -459,7 +460,7 @@ pub(super) fn window_tag_findings(job: &mut GuidedJob, rows: &Value) {
     let Some(rows) = rows.as_array() else { return };
     let mut unscheduled: BTreeSet<String> = BTreeSet::new();
     for r in rows.iter().take(MAX_LEVELS_REPORTED) {
-        let level = r["level"].as_str().unwrap_or("?");
+        let level = r[key::LEVEL].as_str().unwrap_or("?");
         unscheduled.extend(r["marks_without_schedule_row"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
         open_hole_finding(job, level, r);
         let n = r["no_host_count"].as_u64().unwrap_or(0);
@@ -575,7 +576,7 @@ pub(super) fn few_openings_findings(job: &mut GuidedJob, built: &Value) {
         .map_or(0, |a| a.iter().filter(|sh| sh.get("type").or_else(|| sh.get("sheet_type")).and_then(Value::as_str) == Some("unknown")).count());
     let mut found: Vec<(String, u64, u64, u64, bool)> = Vec::new();
     for l in levels.iter().take(MAX_QUESTIONS_PER_STAGE) {
-        let name = l.get("level").and_then(Value::as_str).unwrap_or("?").to_string();
+        let name = l.get(key::LEVEL).and_then(Value::as_str).unwrap_or("?").to_string();
         let n = |k: &str| l.get(k).and_then(Value::as_u64).unwrap_or(0);
         let (walls, doors, windows) = (n("walls"), n("doors"), n("windows"));
         if walls < FEW_OPENINGS_MIN_WALLS || (doors + windows).saturating_mul(WALLS_PER_OPENING) >= walls {

@@ -2,6 +2,7 @@
 //! new MEP built (the gear, site work, underground and equipment steps have files of their own).
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// The line-type codes the set's plumbing legends give (Q6872: `—— D —— CONDENSATE LINE (D)`,
 /// [`crate::cmd::linelegend`]): read off its plumbing sheets, the plans in the job's drawing and the
@@ -29,7 +30,9 @@ pub(super) fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result
     let read = super::printmep::read_sheets_with(s.doc()?, &refs, upf, None, &legend, None);
     // The plans' drainage read too small to be drainage, built as what it is (Q6872): the log
     // says so, each run keeping what was read beside it.
-    for w in read.warnings.iter().filter(|w| read.mep.runs.iter().any(|r| r.corrections.iter().any(|c| c.key == "system" && w.contains(&c.design)))) {
+    for w in
+        read.warnings.iter().filter(|w| read.mep.runs.iter().any(|r| r.corrections.iter().any(|c| c.key == key::SYSTEM && w.contains(&c.design))))
+    {
         progress_line(&format!("  {w}"));
     }
     // Each plumbing plan's self-check (pipe on its pipe pen over a screened background).
@@ -315,7 +318,7 @@ pub(super) fn load_step(s: &mut Session, job: &mut GuidedJob, result: &mut Value
         svc["model"]["demand_a"]
     ));
     result["load_calc"] = json!({
-        "occupancy": v["occupancy"], "service": {"panel": svc["panel"], "demand_va": svc["demand_va"], "demand_a": svc["demand_a"], "rating_a": svc["rating_a"],
+        "occupancy": v["occupancy"], "service": {key::PANEL: svc["panel"], "demand_va": svc["demand_va"], "demand_a": svc["demand_a"], "rating_a": svc["rating_a"],
                                                  "model": {"demand_va": svc["model"]["demand_va"], "demand_a": svc["model"]["demand_a"]}},
         "panels": v["panels"].as_array().map_or(0, Vec::len), "findings": v["findings_total"], "by_rule": v["by_rule"], "csv": v["csv"], "text": v["text"],
     });
@@ -363,7 +366,7 @@ pub(super) fn value_step(s: &mut Session, job: &mut GuidedJob, result: &mut Valu
         let tier = sc["tier"].as_str().unwrap_or_default();
         let name = sc["name"].as_str().unwrap_or_default();
         let q = &sc["quantity"];
-        let over = if sc["kind"] == "feeder" {
+        let over = if sc[key::KIND] == "feeder" {
             format!("{} feeders, {:.0} ft", q["feeders"], q["feet"].as_f64().unwrap_or(0.0))
         } else {
             format!("{} circuits and {} homeruns, {:.0} ft", q["circuits"], q["homeruns"], q["feet"].as_f64().unwrap_or(0.0))
@@ -735,7 +738,7 @@ pub(super) fn route_report_step(s: &mut Session, job: &mut GuidedJob, result: &m
         let p = std::path::Path::new(&ck);
         let stem = p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "job".into());
         let file = p.with_file_name(format!("{stem}-conduit-takeoff.csv")).to_string_lossy().to_string();
-        match s.execute("conduit.takeoff", &json!({"group_by": ["level", "area", "circuit"], "file": file, "force": true})) {
+        match s.execute("conduit.takeoff", &json!({"group_by": [key::LEVEL, "area", "circuit"], "file": file, "force": true})) {
             Ok(v) => {
                 progress_line(&format!("  conduit takeoff: {} lines, {} firestop; written to {}", v["line_count"], v["firestop"], file));
                 result["conduit_takeoff"] = json!({"file": file, "lines": v["line_count"], "totals": v["totals"]});

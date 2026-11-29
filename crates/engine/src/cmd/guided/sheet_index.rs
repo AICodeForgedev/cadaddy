@@ -1,6 +1,7 @@
 //! Sheet index, sheet types and levels: what each sheet of the set is.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// A level as an answer gave it: the elevation and name the user typed, or "Correct".
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -190,7 +191,7 @@ pub(super) fn no_plan_views(job: &GuidedJob) -> Option<String> {
         loaded_as_plan(sh)
             || title.is_empty()
             || cadaddy_mepfix::sheet_facts::names_a_plan(&title)
-            || !text(sh, "level").is_empty()
+            || !text(sh, key::LEVEL).is_empty()
             || sh.get("plan_view").is_some_and(|v| !v.is_null())
             || views_name_a_plan(sh)
     };
@@ -304,7 +305,7 @@ pub(super) fn ensure_sheets_loaded(s: &mut Session, job: &mut GuidedJob) -> Resu
     let level_of = |sh: &Value| -> String {
         let number = sh.get("number").and_then(Value::as_str).unwrap_or("");
         let base = number.split('/').next().unwrap_or(number);
-        let own = sh.get("level").and_then(Value::as_str).unwrap_or("");
+        let own = sh.get(key::LEVEL).and_then(Value::as_str).unwrap_or("");
         if !own.is_empty() && number.contains('/') {
             return own.to_string();
         }
@@ -313,7 +314,7 @@ pub(super) fn ensure_sheets_loaded(s: &mut Session, job: &mut GuidedJob) -> Resu
             .and_then(|i| i.get("sheets"))
             .and_then(Value::as_array)
             .and_then(|a| a.iter().find(|x| x.get("number").and_then(Value::as_str) == Some(base)))
-            .and_then(|x| x.get("level"))
+            .and_then(|x| x.get(key::LEVEL))
             .and_then(Value::as_str)
             .filter(|l| !l.is_empty())
             .unwrap_or(own)
@@ -892,7 +893,7 @@ pub(super) fn job_link_pages(
             title: text(v, "title"),
             discipline: text(v, "discipline"),
             sheet_type: text(v, "type"),
-            level: text(v, "level"),
+            level: text(v, key::LEVEL),
         })
         .collect();
     let mut spans = job.sheet_spans.clone();
@@ -1162,7 +1163,7 @@ pub(crate) fn apply_spec_sheets(pointers: &[super::products::DivisionSheet], ind
         if let Some(o) = sh.as_object_mut() {
             o.insert("type".into(), json!(SPEC_SHEET));
             o.insert("spec_division".into(), json!(format!("{} {}", d.division, d.title).trim()));
-            o.insert("level".into(), json!(""));
+            o.insert(key::LEVEL.into(), json!(""));
             o.remove("levels");
             o.remove("level_source");
         }
@@ -1821,6 +1822,6 @@ pub(crate) fn revision_currency(s: &mut Session, job: &GuidedJob) -> Result<Valu
 /// The plan sheets the job built from, `{sheet, level, discipline, type}` each (`bim.from_pdf`).
 pub(crate) fn job_plan_pages(s: &Session) -> Vec<Value> {
     load_job(s).ok().flatten().map_or_else(Vec::new, |job| {
-        job.sheet_regions.iter().map(|r| json!({"sheet": r.number, "level": r.level, "discipline": r.discipline, "type": r.kind})).collect()
+        job.sheet_regions.iter().map(|r| json!({"sheet": r.number, key::LEVEL: r.level, "discipline": r.discipline, "type": r.kind})).collect()
     })
 }

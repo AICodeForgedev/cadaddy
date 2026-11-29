@@ -1,6 +1,7 @@
 //! BIM build: the equipment step: its keynotes, its connection rows and loads onto their elements, the conflicts asked.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// The loads the one-line feeds (not panels) against their submittals ([`super::equipsub`]):
 /// each one's data from its latest submittal's text, else an agent's reading (a job answer), else
@@ -692,7 +693,7 @@ pub(super) fn gear_question(job: &mut GuidedJob, tag: &str, pages: Vec<String>, 
             crop_png_path: None,
             sheet: None,
             at: None,
-            values: Some(json!({"panel": tag, "pages": pages, "files": files})),
+            values: Some(json!({key::PANEL: tag, "pages": pages, "files": files})),
             handles: Vec::new(),
             tiled_crops: None,
             leftovers: Vec::new(),

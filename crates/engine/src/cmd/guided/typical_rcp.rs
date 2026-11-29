@@ -1,6 +1,7 @@
 //! BIM build: the typical rooms' reflected ceiling plans: ceiling candidates, areas, lights at their RCP spots, elevation heights.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// Every source's ceiling height for each spec room (Q6512, [`super::ceilheight`]): its own area
 /// of the reflected ceiling plans (`room_rcp`), its area of its type's unit RCP (`unit_rcp`), its
@@ -431,10 +432,11 @@ pub(super) fn rcp_light_step(s: &mut Session, job: &GuidedJob) -> crate::Result<
             .filter_map(|e| {
                 let ps = props::read(&e.common.xdata);
                 let text = |k: &str| ps.get(k).map(|p| p.text().to_ascii_lowercase()).unwrap_or_default();
-                let luminaire = (text("kind").contains("luminaire") && !text("kind").contains("wall")) || text("ifc_class") == "ifclightfixture";
-                (luminaire && text("mounting") == "ceiling").then_some(())?;
+                let luminaire =
+                    (text(key::KIND).contains("luminaire") && !text(key::KIND).contains("wall")) || text(key::IFC_CLASS) == "ifclightfixture";
+                (luminaire && text(key::MOUNTING) == "ceiling").then_some(())?;
                 let (b, _, _) = super::propfill::extent(d, e)?;
-                Some((e.handle, b.center() - super::bspec::stacked_by(e), super::bspec::made_level(e)?, text("room").trim().to_ascii_uppercase()))
+                Some((e.handle, b.center() - super::bspec::stacked_by(e), super::bspec::made_level(e)?, text(key::ROOM).trim().to_ascii_uppercase()))
             })
             .take(MAX_RCP_LUMINAIRES)
             .collect()
@@ -508,7 +510,7 @@ pub(super) fn rcp_light_step(s: &mut Session, job: &GuidedJob) -> crate::Result<
             .map(|f| (f * 10.0).round() / 10.0)
             .collect();
         if !far.is_empty() && unmatched.len() < MAX_RCP_REVIEW {
-            unmatched.push(json!({"room": room_name(*ri), "nearest_luminaire_ft": far}));
+            unmatched.push(json!({key::ROOM: room_name(*ri), "nearest_luminaire_ft": far}));
         }
     }
     let d = s.doc_mut()?;

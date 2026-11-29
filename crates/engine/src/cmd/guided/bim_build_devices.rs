@@ -1,6 +1,8 @@
 //! BIM build: the devices step's parts (the plumbing fixtures from the schedule, the symbol table, the devices onto the plans and into the model).
 
 use super::*;
+use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 
 /// Every plan searched for the set's symbol table (Q6484), its devices added to the job's (a step
 /// of [`step_devices_placed`]).
@@ -157,13 +159,13 @@ pub(super) fn plumbing_fixtures_from_schedule(
         let plain_rows: BTreeSet<&str> = sch.rows.iter().filter(|r| r.electrical.is_empty()).map(|r| r.tag.trim()).collect();
         let on_plumbing = plumbing_sheets(job);
         let others_mark = |dv: &super::readers::ReadDevice| {
-            !dv.kind.starts_with("plumbing")
-                && !dv.kind.contains("equipment")
+            !dv.kind.as_str().starts_with("plumbing")
+                && !dv.kind.as_str().contains("equipment")
                 && (fixture_handles.contains(&dv.handle.to_ascii_uppercase())
                     || (plain_rows.contains(dv.tag.trim()) && on_plumbing.contains(&sheet_key(&dv.sheet))))
         };
         let taken: Vec<(String, String, String)> =
-            all_devices.iter().filter(|dv| others_mark(dv)).map(|dv| (dv.handle.clone(), dv.tag.clone(), dv.kind.clone())).collect();
+            all_devices.iter().filter(|dv| others_mark(dv)).map(|dv| (dv.handle.clone(), dv.tag.clone(), dv.kind.to_string())).collect();
         if !taken.is_empty() {
             all_devices.retain(|dv| !others_mark(dv));
             job.devices.retain(|dv| !others_mark(dv));
@@ -450,7 +452,7 @@ pub(super) fn placed_devices_reviewed(
     // Per mark: the tags the plumbing plans print, and the fixtures that came of them (Q6893).
     if !tags_by_mark.is_empty() {
         let mut placed: BTreeMap<String, usize> = BTreeMap::new();
-        for dv in devices.iter().filter(|dv| dv.kind == "plumbing fixture") {
+        for dv in devices.iter().filter(|dv| dv.kind == Kind::PlumbingFixtureWords) {
             *placed.entry(dv.tag.clone()).or_default() += 1;
         }
         let mut marks: Vec<&String> = tags_by_mark.keys().chain(placed.keys()).collect();
@@ -524,7 +526,7 @@ pub(super) fn placed_devices_reviewed(
         let n = kinds_from_legend(s.doc()?, &legend, &mut devices);
         let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
         for dv in &devices {
-            *kinds.entry(if dv.kind.is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.clone() }).or_default() += 1;
+            *kinds.entry(if dv.kind.is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.to_string() }).or_default() += 1;
         }
         progress_line(&format!(
             "  device kinds from the legends: {} symbols in {} rows; {n} devices took theirs; by kind {kinds:?}",
@@ -614,7 +616,7 @@ pub(super) fn devices_stacks_and_drains(
 ) -> Result<Vec<super::readers::ReadDevice>> {
     // The stacks are pipes through the storey, not devices.
     let (stacks, devices): (Vec<super::readers::ReadDevice>, Vec<super::readers::ReadDevice>) =
-        devices.into_iter().partition(|dv| dv.kind == "plumbing stack");
+        devices.into_iter().partition(|dv| dv.kind == Kind::PlumbingStackWords);
     if !stacks.is_empty()
         && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
     {
@@ -1020,13 +1022,13 @@ pub(super) fn devices_placement_result(
                         let digits = |l: &str| l.chars().filter(char::is_ascii_digit).collect::<String>();
                         let mut instances = instances;
                         for inst in &mut instances {
-                            let code = inst["level"].as_str().unwrap_or_default().to_string();
+                            let code = inst[key::LEVEL].as_str().unwrap_or_default().to_string();
                             let name = sp
                                 .level(&code)
                                 .or_else(|| sp.levels.iter().find(|l| !digits(&code).is_empty() && digits(&l.name) == digits(&code)))
                                 .map(|l| l.name.clone());
                             if let Some(n) = name {
-                                inst["level"] = json!(n);
+                                inst[key::LEVEL] = json!(n);
                             }
                         }
                         sp.unit_types = Value::Array(types);
@@ -1294,7 +1296,7 @@ pub(super) fn devices_placed_by_registration<'d>(
     let out: Vec<_> = out
         .into_iter()
         .filter(|dv| {
-            if dv.kind != "plumbing fixture" || !outside_shell(shells.as_deref().unwrap_or(&[]), &dv.level, dv.at, upf_dev) {
+            if dv.kind != Kind::PlumbingFixtureWords || !outside_shell(shells.as_deref().unwrap_or(&[]), &dv.level, dv.at, upf_dev) {
                 return true;
             }
             let why = format!(
@@ -1589,7 +1591,7 @@ pub(super) fn devices_once_each(
     let mut gone: BTreeMap<usize, usize> = BTreeMap::new();
     for i in 0..out.len() {
         let Some(dv) = out.get(i) else { break };
-        if dv.kind != "plumbing fixture" && dv.kind != "plumbing stack" {
+        if dv.kind != Kind::PlumbingFixtureWords && dv.kind != Kind::PlumbingStackWords {
             continue;
         }
         let same = |o: &super::readers::ReadDevice| {

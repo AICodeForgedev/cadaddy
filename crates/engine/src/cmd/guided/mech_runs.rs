@@ -1,6 +1,7 @@
 //! Mechanical: typical-unit mechanical items, ducts and dampers.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// A typical room's mechanical equipment as its view draws it (view coordinates).
 #[derive(Clone, Debug, PartialEq)]
@@ -674,7 +675,7 @@ pub(super) fn stamp_typical_mech(d: &cadaddy_doc::Drawing, sp: &cadaddy_walk3d::
                     sources.insert("outline".to_string(), it.how.clone());
                     sources.insert("height".to_string(), if fan { format!("in the room's ceiling ({ceiling:.2} ft)") } else { unit_height });
                     let mut properties = BTreeMap::new();
-                    properties.insert("room".to_string(), room.clone());
+                    properties.insert(key::ROOM.to_string(), room.clone());
                     // No plan draws it in this room: the typical room's, laid in (Q6216).
                     properties.insert("STATUS".to_string(), "derived".to_string());
                     properties.insert("BASIS".to_string(), typical_basis(&sh.number, title, &room));
@@ -704,7 +705,7 @@ pub(super) fn stamp_typical_mech(d: &cadaddy_doc::Drawing, sp: &cadaddy_walk3d::
                         let bottoms = vec![ceiling + 0.25; points.len().saturating_sub(1)];
                         let (size, size_source) = it.size_in.unwrap_or((4.0, "rule"));
                         if let Ok(mut run) = serde_json::from_value::<cadaddy_walk3d::MepRun>(json!({
-                            "system": "EA", "level": lv.name, "points": points, "size_in": [size, 0.0], "bottoms_ft": bottoms,
+                            key::SYSTEM: "EA", key::LEVEL: lv.name, "points": points, "size_in": [size, 0.0], "bottoms_ft": bottoms,
                             "height_source": "typical room view: over the ceiling", "size_source": size_source, "source_sheet": sh.number,
                         })) {
                             // Followed on the view: copied from the typical room's drawing
@@ -824,7 +825,7 @@ pub(super) fn connect_to_equipment(equipment: &[cadaddy_walk3d::MepEquipment], d
         let found = if dv.room.is_empty() {
             equipment.iter().filter(same).filter(|e| d2(e) <= reach).min_by(|a, b| d2(a).total_cmp(&d2(b)))
         } else {
-            equipment.iter().filter(same).find(|e| e.properties.get("room").is_some_and(|r| *r == dv.room))
+            equipment.iter().filter(same).find(|e| e.properties.get(key::ROOM).is_some_and(|r| *r == dv.room))
         };
         let Some(e) = found else { continue };
         let sheet = e.sources.get("sheet").cloned().unwrap_or_default();
@@ -917,7 +918,7 @@ pub(super) fn seat_on_sub_bases<'a>(
         let level = |e: &cadaddy_walk3d::MepEquipment| e.level == dv.level || (!digits(&e.level).is_empty() && digits(&e.level) == digits(&dv.level));
         let Some(e) = equipment
             .iter_mut()
-            .filter(|e| level(e) && e.tag == dv.equipment && (e.properties.get("room").is_none_or(|r| dv.room.is_empty() || *r == dv.room)))
+            .filter(|e| level(e) && e.tag == dv.equipment && (e.properties.get(key::ROOM).is_none_or(|r| dv.room.is_empty() || *r == dv.room)))
             .map(|e| (gap(e), e))
             .filter(|(g, e)| *g <= (e.max[0] - e.min[0]).abs().max((e.max[1] - e.min[1]).abs()))
             .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -1159,7 +1160,8 @@ fn dampers_read(
         .take(100)
         .map(|e| json!({"sheet": e.sheet, "code": e.code, "meaning": e.meaning}))
         .collect();
-    *sheets_read = sheets.iter().map(|sh| json!({"sheet": sh.r.number, "kind": sh.r.kind, "level": sh.r.level, "texts": sh.texts.len()})).collect();
+    *sheets_read =
+        sheets.iter().map(|sh| json!({"sheet": sh.r.number, key::KIND: sh.r.kind, key::LEVEL: sh.r.level, "texts": sh.texts.len()})).collect();
     *legend_sheets = m_legends.iter().map(|(n, _)| n.clone()).collect();
     *not_dampers = BTreeMap::new();
     // The tags, onto their levels' plans.
@@ -1175,7 +1177,7 @@ fn dampers_read(
         for tg in &tags {
             *codes.entry(tg.code.clone()).or_default() += 1;
         }
-        codes_by_sheet.push(json!({"sheet": sh.r.number, "level": sh.r.level, "view": sh.r.view, "codes": codes}));
+        codes_by_sheet.push(json!({"sheet": sh.r.number, key::LEVEL: sh.r.level, "view": sh.r.view, "codes": codes}));
         if tags.is_empty() {
             continue;
         }
@@ -1193,7 +1195,7 @@ fn dampers_read(
             for n in list.notes.iter().filter(|n| dampers::kind_of_words(&n.text).is_some()) {
                 keynote_dampers
                     .push(json!({"sheet": sh.r.number, "number": n.number, "text": n.text.chars().take(KEYNOTE_TEXT_CHARS).collect::<String>(),
-                    "kind": dampers::kind_of_words(&n.text).map(|k| k.kind.clone())}));
+                    key::KIND: dampers::kind_of_words(&n.text).map(|k| k.kind.clone())}));
             }
         }
         let mut levels = vec![sh.r.level.clone()];
@@ -1757,7 +1759,7 @@ fn dampers_circuits_and_checks(s: &mut Session, job: &mut GuidedJob, r: &'static
     *code_findings = checks
         .iter()
         .flat_map(|c| book.check_mechanical(std::slice::from_ref(c)).into_iter().filter(|f| f.rule_id.contains("fire_damper")).map(move |f| (c, f)))
-        .map(|(c, f)| json!({"duct": c.id, "level": c.level, "wall": c.location, "rule": f.rule_id, "cite": f.cite}))
+        .map(|(c, f)| json!({"duct": c.id, key::LEVEL: c.level, "wall": c.location, "rule": f.rule_id, "cite": f.cite}))
         .collect();
     // Each crossing the code wants a damper at and the documents tag none: the field installs
     // one (Q6216, `M-FIRE-DAMPER`), built inferred at the crossing in the duct with its basis,
@@ -1823,13 +1825,14 @@ fn dampers_circuits_and_checks(s: &mut Session, job: &mut GuidedJob, r: &'static
     if !code_findings.is_empty() {
         let mut groups: BTreeMap<(String, String), usize> = BTreeMap::new();
         for f in code_findings.iter() {
-            *groups.entry((f["level"].as_str().unwrap_or_default().to_string(), f["wall"].as_str().unwrap_or_default().to_string())).or_default() +=
-                1;
+            *groups
+                .entry((f[key::LEVEL].as_str().unwrap_or_default().to_string(), f["wall"].as_str().unwrap_or_default().to_string()))
+                .or_default() += 1;
         }
         let what: Vec<String> = groups.iter().take(24).map(|((l, w), n)| format!("{l}, {w}: {n}")).collect();
         let typical: Vec<String> = keynote_dampers
             .iter()
-            .filter(|k| k["kind"].as_str().and_then(dampers::kind_rule).is_some_and(|x| x.rated))
+            .filter(|k| k[key::KIND].as_str().and_then(dampers::kind_rule).is_some_and(|x| x.rated))
             .map(|k| format!("{} keynote {}", k["sheet"].as_str().unwrap_or_default(), k["number"].as_str().unwrap_or_default()))
             .collect();
         job.add_conflict(
@@ -1859,7 +1862,7 @@ fn dampers_circuits_and_checks(s: &mut Session, job: &mut GuidedJob, r: &'static
                     "{} {} on {}: {} tags {} ({}, {}) at ({:.1}, {:.1}) ft; {}",
                     v["tag"].as_str().unwrap_or_default(),
                     v["read"].as_str().unwrap_or_default(),
-                    v["level"].as_str().unwrap_or_default(),
+                    v[key::LEVEL].as_str().unwrap_or_default(),
                     f.tag.sheet,
                     f.tag.mark,
                     f.tag.rating.clone().unwrap_or_default(),
@@ -2029,7 +2032,7 @@ fn dampers_findings(
     // The takeoff: the dampers by kind and size (whose work), our electrical lines apart.
     let mut by_kind_size: BTreeMap<(String, String), usize> = BTreeMap::new();
     for v in listed.iter() {
-        let k = v["kind"].as_str().unwrap_or_default().to_string();
+        let k = v[key::KIND].as_str().unwrap_or_default().to_string();
         let size = v["duct"]["size"].as_str().unwrap_or_default().to_string();
         *by_kind_size.entry((k, size)).or_default() += 1;
     }
@@ -2065,14 +2068,14 @@ fn dampers_findings(
     result["dampers"] = json!({
         "sheets_read": sheets_read, "codes_by_sheet": codes_by_sheet, "legend_sheets": legend_sheets, "legend": legend_read,
         "read_on": read_on, "tags_placed_on_plans": tags_read, "count": placed.len(), "by_level_kind": counts, "dampers": listed,
-        "not_in_a_duct": unplaced.iter().take(200).map(|(f, why)| json!({"sheet": f.sheet, "code": f.code, "level": f.level, "kind": f.kind, "at_ft": [(f.tag_at.x / upf * 10.0).round() / 10.0, (f.tag_at.y / upf * 10.0).round() / 10.0], "why": why})).collect::<Vec<_>>(),
+        "not_in_a_duct": unplaced.iter().take(200).map(|(f, why)| json!({"sheet": f.sheet, "code": f.code, key::LEVEL: f.level, key::KIND: f.kind, "at_ft": [(f.tag_at.x / upf * 10.0).round() / 10.0, (f.tag_at.y / upf * 10.0).round() / 10.0], "why": why})).collect::<Vec<_>>(),
         "not_registered": unregistered, "not_dampers": not_dampers.iter().map(|(c, (n, src))| json!({"code": c, "tags": n, "source": src})).collect::<Vec<_>>(),
         "keynotes_naming_dampers": keynote_dampers.iter_mut().take(100).collect::<Vec<_>>(),
-        "wall_model": wall_model.len(), "tied_circuits": tied.iter().map(|((k, c), (t, w))| json!({"kind": k, "candidates": c, "dampers": t, "why": w})).collect::<Vec<_>>(),
-        "panel_places": panel_places.iter().map(|p| json!({"panel": p.panel, "level": p.level, "level_source": p.level_source, "area": p.area})).collect::<Vec<_>>(),
-        "circuit_notes": circuit_notes.iter().map(|n| json!({"kind": n.kind, "panel": n.panel, "circuit": n.circuit, "sheet": n.sheet, "level": n.level, "text": n.text})).collect::<Vec<_>>(),
-        "schedule_circuits": schedule_circuits.iter().map(|c| json!({"kind": c.kind, "panel": c.panel, "circuit": c.circuit, "room": c.room, "source": c.source})).collect::<Vec<_>>(),
-        "fire_alarm": {"sequence": fa.iter().map(|a| json!({"sheet": a.sheet, "text": a.text, "release": a.release, "monitor": a.monitor, "kind": a.kind})).collect::<Vec<_>>(),
+        "wall_model": wall_model.len(), "tied_circuits": tied.iter().map(|((k, c), (t, w))| json!({key::KIND: k, "candidates": c, "dampers": t, "why": w})).collect::<Vec<_>>(),
+        "panel_places": panel_places.iter().map(|p| json!({key::PANEL: p.panel, key::LEVEL: p.level, "level_source": p.level_source, "area": p.area})).collect::<Vec<_>>(),
+        "circuit_notes": circuit_notes.iter().map(|n| json!({key::KIND: n.kind, key::PANEL: n.panel, key::CIRCUIT: n.circuit, "sheet": n.sheet, key::LEVEL: n.level, "text": n.text})).collect::<Vec<_>>(),
+        "schedule_circuits": schedule_circuits.iter().map(|c| json!({key::KIND: c.kind, key::PANEL: c.panel, key::CIRCUIT: c.circuit, key::ROOM: c.room, "source": c.source})).collect::<Vec<_>>(),
+        "fire_alarm": {"sequence": fa.iter().map(|a| json!({"sheet": a.sheet, "text": a.text, "release": a.release, "monitor": a.monitor, key::KIND: a.kind})).collect::<Vec<_>>(),
             "control_modules": control_modules, "monitor_modules": monitor_modules, "count_from": "rules data (one per damper); the shop drawings' own module count not read"},
         "code_check": code_findings.iter().take(500).cloned().collect::<Vec<_>>(), "code_check_count": code_findings.len(),
         "rfis": rfis_added, "home_runs": home_runs, "conduit_runs": n_runs,
@@ -2188,8 +2191,8 @@ fn damper_placed(
         .merged
         .iter()
         .map(|m| {
-            json!({"kept": {"sheet": p.found.sheet, "tag": p.found.tag_text(), "read_as": p.found.read_as, "tag_at_ft": at_ft(p.found.tag_at), "kind_source": p.found.kind_source},
-                "merged": {"sheet": m.found.sheet, "tag": m.found.tag_text(), "read_as": m.found.read_as, "tag_at_ft": at_ft(m.found.tag_at), "kind_source": m.found.kind_source},
+            json!({"kept": {"sheet": p.found.sheet, "tag": p.found.tag_text(), "read_as": p.found.read_as, "tag_at_ft": at_ft(p.found.tag_at), key::KIND_SOURCE: p.found.kind_source},
+                "merged": {"sheet": m.found.sheet, "tag": m.found.tag_text(), "read_as": m.found.read_as, "tag_at_ft": at_ft(m.found.tag_at), key::KIND_SOURCE: m.found.kind_source},
                 "apart_in_duct_ft": (m.apart / upf * 10.0).round() / 10.0, "tags_apart_ft": (m.tags_apart / upf * 10.0).round() / 10.0,
                 "reading": m.reading(&p.found, upf)})
         })
@@ -2228,7 +2231,7 @@ fn damper_placed(
         props.insert("KEYNOTE".into(), format!("{} keynote {n}: {t}", p.found.sheet));
     }
     let mut sources = BTreeMap::new();
-    sources.insert("kind".to_string(), p.found.kind_source.clone());
+    sources.insert(key::KIND.to_string(), p.found.kind_source.clone());
     sources.insert(
         "position".to_string(),
         match wall {
@@ -2327,11 +2330,11 @@ fn damper_placed(
     });
     new_equipment.insert(tag.to_ascii_uppercase());
     listed.push(json!({
-        "tag": tag, "read": tag_text, "kind": kind.kind, "level": p.found.level, "sheet": p.found.sheet, "also_on": p.also,
-        "room": room, "wall": wall.map(|w| json!({"type": w.wall_type, "rating": w.rating, "source": w.rating_source})),
-        "duct": duct.map(|d| json!({"system": d.system, "size": size_label(p.size_in), "sheet": d.sheet, "run": d.run, "segment": p.segment})), "tag_enclosed": p.found.enclosed, "bottom_ft": (p.bottom_ft * 100.0).round() / 100.0,
-        "at_ft": [(p.at.x / upf * 10.0).round() / 10.0, (p.at.y / upf * 10.0).round() / 10.0], "kind_source": p.found.kind_source,
-        "keynote": p.found.keynote.as_ref().map(|(n, t)| json!({"number": n, "text": t})), "power": power,
+        "tag": tag, "read": tag_text, key::KIND: kind.kind, key::LEVEL: p.found.level, "sheet": p.found.sheet, "also_on": p.also,
+        key::ROOM: room, "wall": wall.map(|w| json!({"type": w.wall_type, "rating": w.rating, "source": w.rating_source})),
+        "duct": duct.map(|d| json!({key::SYSTEM: d.system, "size": size_label(p.size_in), "sheet": d.sheet, "run": d.run, "segment": p.segment})), "tag_enclosed": p.found.enclosed, "bottom_ft": (p.bottom_ft * 100.0).round() / 100.0,
+        "at_ft": [(p.at.x / upf * 10.0).round() / 10.0, (p.at.y / upf * 10.0).round() / 10.0], key::KIND_SOURCE: p.found.kind_source,
+        key::KEYNOTE: p.found.keynote.as_ref().map(|(n, t)| json!({"number": n, "text": t})), "power": power,
         "fa_modules": {"control": control, "monitor": monitor}, "why": p.why,
         "read_as": p.found.read_as, "merged": merged, "no_wall_diagnostics": still_lonely(p),
         "moved_along_duct_ft": p.moved_along.map(|a| (a / upf * 10.0).round() / 10.0),
@@ -2437,7 +2440,7 @@ fn damper_power(
                 }
                 bprops.insert("PANEL".into(), panel.clone());
                 bprops.insert("CIRCUIT".into(), circuit.clone());
-                bsrc.insert("circuit".to_string(), src.clone());
+                bsrc.insert(key::CIRCUIT.to_string(), src.clone());
                 let in_schedule = sp.mep.panel_schedules.iter().any(|ps| {
                     ps.panel.eq_ignore_ascii_case(panel)
                         && ps.circuits.iter().any(|c| circuit.split(',').next().is_some_and(|n| c.number.trim() == n.trim()))
@@ -2459,22 +2462,22 @@ fn damper_power(
                     source: src.chars().take(200).collect(),
                     ..Default::default()
                 });
-                *power = json!({"panel": panel, "circuit": circuit, "source": src, "in_panel_schedule": in_schedule});
+                *power = json!({key::PANEL: panel, key::CIRCUIT: circuit, "source": src, "in_panel_schedule": in_schedule});
             }
             None => match &tie {
                 Some((names, why)) => {
                     bprops.insert("CIRCUIT".into(), "tied: RFI".into());
                     bprops.insert("CANDIDATE_CIRCUITS".into(), names.join(", "));
-                    bsrc.insert("circuit".to_string(), format!("no note names the circuit; the schedules' circuits can't be told apart: {why}"));
+                    bsrc.insert(key::CIRCUIT.to_string(), format!("no note names the circuit; the schedules' circuits can't be told apart: {why}"));
                     props.insert("POWER".into(), format!("one of {} (RFI)", names.join(", ")));
                     let e = tied.entry((kind.name.clone(), names.join(", "))).or_insert_with(|| (Vec::new(), why.clone()));
                     e.0.push(format!("{tag} ({} {})", p.found.level, p.found.sheet));
-                    *power = json!({"circuit": null, "candidates": names, "why": why});
+                    *power = json!({key::CIRCUIT: null, "candidates": names, "why": why});
                 }
                 None => {
                     bprops.insert("CIRCUIT".into(), "none named: RFI".into());
                     unpowered.entry(kind.name.clone()).or_default().push(format!("{tag} ({} {})", p.found.level, p.found.sheet));
-                    *power = json!({"circuit": null, "why": "no electrical note or panel schedule names the circuit"});
+                    *power = json!({key::CIRCUIT: null, "why": "no electrical note or panel schedule names the circuit"});
                 }
             },
         }

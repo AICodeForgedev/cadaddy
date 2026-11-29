@@ -2,6 +2,7 @@
 //! documents (headers, shear, corners, roof and floor framing).
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// The visible attributes of the blocks inserted on a drawing, as texts where they are printed.
 /// The objects the documents define and mark that no other step makes (Q6192,
@@ -190,7 +191,7 @@ pub(super) fn place_at_hosts(
         _ => String::new(),
     };
     json!({
-        "kind": class.kind, "relation": h.relation, "place": h.place, "host": h.said(), "room_type": h.rooms.join(" "),
+        key::KIND: class.kind, "relation": h.relation, "place": h.place, key::HOST: h.said(), "room_type": h.rooms.join(" "),
         "rooms": scope.as_ref().map(Vec::len), "hosts_named": matched, "hosts_matched": chosen.len(), "placed": placed + in_rooms,
         "at_hosts": placed, "already_there": already, "in_rooms_without_host": in_rooms, "offset_in": h.offset_in,
         "note": call.cite, "sheet": call.number, "why_none": why,
@@ -345,7 +346,7 @@ pub(super) fn model_hosts(
             continue;
         }
         let Some(kind) = super::elemprops::element_kind(e) else { continue };
-        let kind = super::elemprops::reported_kind(e, kind).to_ascii_lowercase();
+        let kind = super::elemprops::reported_kind(e, kind).as_str().to_ascii_lowercase();
         if dob::is_run_kind(&kind) || r.host_not_kinds.iter().any(|k| k.eq_ignore_ascii_case(&kind)) {
             continue;
         }
@@ -356,14 +357,14 @@ pub(super) fn model_hosts(
         }
         let ps = cadaddy_doc::props::read(&e.common.xdata);
         let text = |k: &str| ps.get(k).map(|p| p.text()).unwrap_or_default();
-        let ty: Vec<String> = ["type", "device_type", "description", "fixture_description", "legend", "name", "type_mark"]
+        let ty: Vec<String> = ["type", key::DEVICE_TYPE, "description", "fixture_description", "legend", "name", key::TYPE_MARK]
             .iter()
             .map(|k| text(k))
             .filter(|t| !t.trim().is_empty())
             .collect();
         let said = format!("{} {}", kind.replace('_', " "), ty.join(" "));
         // Its height: the model's mounting height (a device's centre), a door's head; else its body's.
-        let mut centre_in = number(text("mount_height")).or_else(|| number(text("height_aff")));
+        let mut centre_in = number(text(key::MOUNT_HEIGHT)).or_else(|| number(text("height_aff")));
         let mut top_in = match kind.as_str() {
             "door" => number(text("height")),
             _ => centre_in.map(|c| c + number(text("faceplate_h")).unwrap_or(4.5) / 2.0),
@@ -386,7 +387,7 @@ pub(super) fn model_hosts(
             (v.is_finite() && v.len() > 0.5).then_some(v)
         });
         let at = b.center() - super::bspec::stacked_by(e);
-        let room_at = host_room(&level, at, &text("room"), rooms, r.host_room_margin_ft.max(0.0) * upf);
+        let room_at = host_room(&level, at, &text(key::ROOM), rooms, r.host_room_margin_ft.max(0.0) * upf);
         out.push(HostEl {
             have: dob::words(&said),
             label: format!("{} ({})", said.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase(), e.handle.hex()),
@@ -1185,7 +1186,7 @@ pub(super) fn roof_documents(s: &mut Session, job: &GuidedJob) -> Result<Value> 
             });
         }
         if framing.is_some() || !parapet.is_null() {
-            out.push(json!({"level": roof, "framing": framing, "parapet": parapet}));
+            out.push(json!({key::LEVEL: roof, "framing": framing, "parapet": parapet}));
         }
     }
     if out.is_empty() {
@@ -1317,7 +1318,7 @@ pub(super) fn floor_documents(s: &mut Session, job: &GuidedJob) -> Result<Value>
         }
         if let Some(f) = found {
             sp.floor_framing.retain(|x| !x.level.eq_ignore_ascii_case(floor));
-            out.push(json!({"level": floor, "framing": f}));
+            out.push(json!({key::LEVEL: floor, "framing": f}));
             sp.floor_framing.push(f);
         }
     }
@@ -1411,7 +1412,7 @@ pub(super) fn floor_documents(s: &mut Session, job: &GuidedJob) -> Result<Value>
             sp.floor_notes.retain(|x| !x.level.eq_ignore_ascii_case(floor));
             let shown: Vec<String> = all.iter().take(8).map(|n| format!("{} ({})", n.text.chars().take(80).collect::<String>(), n.source)).collect();
             progress_line(&format!("  floor notes: {floor}: {} read: {}", all.len(), shown.join("; ")));
-            out.push(json!({"level": floor, "floor_notes": all.iter().map(|n| json!({"text": n.text, "sheet": n.source})).collect::<Vec<_>>()}));
+            out.push(json!({key::LEVEL: floor, "floor_notes": all.iter().map(|n| json!({"text": n.text, "sheet": n.source})).collect::<Vec<_>>()}));
             sp.floor_notes.extend(all);
         }
     }

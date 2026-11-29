@@ -38,7 +38,7 @@ fn a_lone_leg_letter_over_a_circuit_is_no_luminaire() {
     });
     let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
     let luminaires: Vec<(String, String)> =
-        job.devices.iter().filter(|d| d.kind.contains("luminaire")).map(|d| (d.tag.clone(), d.circuit.clone())).collect();
+        job.devices.iter().filter(|d| d.kind.as_str().contains("luminaire")).map(|d| (d.tag.clone(), d.circuit.clone())).collect();
     assert_eq!(luminaires, [("D".to_string(), "Q-2".to_string())], "{r:#}");
 }
 
@@ -371,8 +371,8 @@ fn no_switch_is_built_where_a_keynote_says_sensors_only_no_manual_control() {
     assert_eq!(devices.iter().filter(|dv| is_switch(dv) && corridor(dv)).count(), 0, "{devices:?}");
     assert_eq!(devices.iter().filter(|dv| is_switch(dv)).count(), 1, "{devices:?}");
     assert_eq!(devices.iter().filter(|dv| read_kind(dv) == "occupancy sensor").count(), 1, "{devices:?}");
-    assert_eq!(devices.iter().filter(|dv| dv.kind == "luminaire").count(), 4, "{devices:?}");
-    let recs: Vec<_> = devices.iter().filter(|dv| dv.kind == "receptacle").map(|dv| dv.at).collect();
+    assert_eq!(devices.iter().filter(|dv| dv.kind == "luminaire".into()).count(), 4, "{devices:?}");
+    let recs: Vec<_> = devices.iter().filter(|dv| dv.kind == "receptacle".into()).map(|dv| dv.at).collect();
     assert_eq!(recs, vec![[450.0, 302.0]], "{devices:?}");
     assert_eq!((report["left_out"].clone(), report["drawn_left_out"].clone()), (json!(5), json!(2)), "{report:#}");
     assert_eq!(
@@ -716,7 +716,9 @@ fn a_fire_alarm_plans_symbols_with_no_mark_are_their_legend_rows() {
     at.sort_by(f64::total_cmp);
     assert_eq!(at, [99.0, 199.0], "the plan's two copies, not the legend's sample: {found:?}");
     assert!(
-        found.iter().all(|d| d.tag == "STROBE" && d.kind == "fire alarm device" && d.kind_source == "E-313 legend: WALL STROBE" && d.level == "6"),
+        found
+            .iter()
+            .all(|d| d.tag == "STROBE" && d.kind == "fire alarm device".into() && d.kind_source == "E-313 legend: WALL STROBE" && d.level == "6"),
         "{found:?}"
     );
     // One read there with no mark is not read twice; a device another mark names there is
@@ -813,7 +815,7 @@ fn a_fire_alarm_plans_marks_are_fire_alarm_devices() {
     });
     run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(job.devices.len(), 3, "{:?}", job.devices);
-    assert!(job.devices.iter().all(|d| d.tag == "S" && d.kind == "fire alarm device" && d.leg.is_empty()), "{:?}", job.devices);
+    assert!(job.devices.iter().all(|d| d.tag == "S" && d.kind == "fire alarm device".into() && d.leg.is_empty()), "{:?}", job.devices);
 }
 
 /// A fire alarm plan's resident room detector (`S` with a subscript `R` at its lower right) is
@@ -902,14 +904,18 @@ fn devices_read_reach_the_model_and_the_bom() {
     let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(r["devices"]["count"], json!(n), "{r:#}");
     assert_eq!(r["devices"]["by_type"], json!({"A": 9, "B": 5, "REC": 2, "S": 2}));
-    assert_eq!(job.devices.iter().filter(|d| d.kind == "receptacle" && d.circuit == "D-1").count(), 2, "a receptacle on D-1 a sheet");
+    assert_eq!(job.devices.iter().filter(|d| d.kind == "receptacle".into() && d.circuit == "D-1").count(), 2, "a receptacle on D-1 a sheet");
     assert_eq!(job.devices.iter().filter(|d| d.tag == "S" && d.leg == "s").count(), 2, "a switch on leg s a sheet");
     // No building model yet: the bim_build stage puts them in.
     assert_eq!(r["model"]["pending"], json!(n), "{:#}", r["model"]);
     assert_eq!(job.devices.len(), n as usize);
     let first = job.devices.iter().find(|d| d.sheet == "Q-1" && d.at == [100.0, 300.0]).unwrap_or_else(|| panic!("{:?}", job.devices));
     assert_eq!((first.level.as_str(), first.circuit.as_str()), ("1", "D-7"));
-    assert_eq!(job.devices.iter().filter(|d| !d.circuit.is_empty() && d.kind != "receptacle").count(), 2, "one circuit is printed by an A a sheet");
+    assert_eq!(
+        job.devices.iter().filter(|d| !d.circuit.is_empty() && d.kind != "receptacle".into()).count(),
+        2,
+        "one circuit is printed by an A a sheet"
+    );
 
     let built = run_bim_build(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(built["devices"]["inserted"], json!(n), "{:#}", built["devices"]);
@@ -1663,7 +1669,7 @@ fn a_low_voltage_set_numbered_in_the_landscape_series_reads_its_devices_on_each_
     let census = build(true);
     let mut by: BTreeMap<(String, String, String), usize> = BTreeMap::new();
     for dv in &census.placed {
-        *by.entry((dv.level.clone(), dv.tag.clone(), dv.kind.clone())).or_default() += 1;
+        *by.entry((dv.level.clone(), dv.tag.clone(), dv.kind.to_string())).or_default() += 1;
     }
     let want: BTreeMap<(String, String, String), usize> = ["1", "2"]
         .iter()
@@ -1753,22 +1759,24 @@ fn an_equipment_rows_mark_is_a_connection_only_with_electrical_data_or_an_electr
     job.sheet_regions.push(SheetRegion { rect: [4000.0, 0.0, 5000.0, 1000.0], ..region("QE-2", "", "E", "schedule", 4000.0) });
     let census = device_census(&s, &job, &[], &[]);
     let of = |tag: &str, sheet: &str| census.placed.iter().filter(|d| d.tag == tag && d.sheet == sheet).collect::<Vec<_>>();
-    let kinds: Vec<(String, String, String)> = census.placed.iter().map(|d| (d.tag.clone(), d.sheet.clone(), d.kind.clone())).collect();
+    let kinds: Vec<(String, String, String)> = census.placed.iter().map(|d| (d.tag.clone(), d.sheet.clone(), d.kind.to_string())).collect();
     assert!(of("K20", "QA-1").is_empty(), "a work table's mark on no electrical sheet is no connection: {kinds:?}");
     assert!(of("K10", "QA-1").is_empty(), "the electrical plan's copy is the connection: {kinds:?}");
-    assert!(of("K10", "QE-1").len() == 1 && of("K10", "QE-1").iter().all(|d| d.kind == "equipment connection"), "{kinds:?}");
+    assert!(of("K10", "QE-1").len() == 1 && of("K10", "QE-1").iter().all(|d| d.kind == "equipment connection".into()), "{kinds:?}");
     assert!(
-        of("K40", "QA-1").len() == 1 && of("K40", "QA-1").iter().all(|d| d.kind == "equipment connection"),
+        of("K40", "QA-1").len() == 1 && of("K40", "QA-1").iter().all(|d| d.kind == "equipment connection".into()),
         "listed on an electrical sheet: {kinds:?}"
     );
     assert!(
-        of("K30", "QA-1").len() == 1 && of("K30", "QA-1").iter().all(|d| d.kind == "equipment connection"),
+        of("K30", "QA-1").len() == 1 && of("K30", "QA-1").iter().all(|d| d.kind == "equipment connection".into()),
         "its row's electrical data: {kinds:?}"
     );
     for m in ["K51", "K52", "K53"] {
         assert!(
             of(m, "QE-1").len() == 1
-                && of(m, "QE-1").iter().all(|d| d.kind == "equipment connection" && d.kind_source.starts_with("QE-2 KITCHEN ELECTRICAL SCHEDULE")),
+                && of(m, "QE-1")
+                    .iter()
+                    .all(|d| d.kind == "equipment connection".into() && d.kind_source.starts_with("QE-2 KITCHEN ELECTRICAL SCHEDULE")),
             "an item of the electrical schedule by its number: {kinds:?}"
         );
     }
@@ -1955,7 +1963,7 @@ fn a_luminaires_type_is_the_schedule_mark_by_it_not_the_lettering_inside_it() {
         assert_eq!((tag_at(100.0), tag_at(200.0), tag_at(300.0)), (Some("E"), Some("E"), Some("E2")), "listed {listed}: {:#?}", census.placed);
         for x in [100.0, 200.0, 300.0] {
             let Some(dv) = at(x) else { panic!("no fixture at {x}") };
-            assert!(dv.kind.contains("luminaire") && dv.ifc_class == "IfcLightFixture", "{dv:#?}");
+            assert!(dv.kind.as_str().contains("luminaire") && dv.ifc_class == "IfcLightFixture", "{dv:#?}");
             assert!(dv.notes.contains(&("symbol_label".to_string(), "EB".to_string())), "the lettering kept as an attribute: {dv:#?}");
             let basis = dv.notes.iter().find(|(k, _)| k == "symbol_label_basis").map_or("", |(_, v)| v.as_str());
             assert!(basis.contains("an attribute, not its type") && basis.contains(&format!("mark {}", dv.tag)), "{basis}");

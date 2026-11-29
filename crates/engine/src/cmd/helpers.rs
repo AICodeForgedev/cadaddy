@@ -8,6 +8,7 @@ use cadaddy_doc::bimspec::{Confidence, SpecField};
 use cadaddy_doc::library::models3d::Model;
 use cadaddy_doc::{Drawing, Entity, EntityKind, Line};
 use cadaddy_geom::{Bounds2, PolyVertex, Vec2, Vec3};
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -228,7 +229,7 @@ pub(crate) fn fields_to_json(fields: &std::collections::BTreeMap<String, SpecFie
             f.insert("source".into(), json!(field.source));
         }
         if field.confidence != Confidence::Stated {
-            f.insert("confidence".into(), json!(field.confidence.as_str()));
+            f.insert(key::CONFIDENCE.into(), json!(field.confidence.as_str()));
         }
         obj.insert(key.clone(), Value::Object(f));
     }

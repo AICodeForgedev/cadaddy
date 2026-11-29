@@ -1,6 +1,8 @@
 //! BIM build: the lighting step: the luminaires' and controls' fields from the documents, the controls' links, the counts against the plans.
 
 use super::*;
+use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 
 /// The lighting step ([`super::lighting`]): each luminaire's product fields from its submittal,
 /// else its fixture schedule row, else the specification's luminaire section, each with its
@@ -328,42 +330,42 @@ pub(super) fn lighting_fields_onto_elements(
         let is_lum = matches!(kind.as_str(), "luminaire" | "wall_luminaire" | "light_fixture");
         let is_ctl = matches!(kind.as_str(), "switch" | "3way_switch" | "dimmer" | "occupancy_sensor");
         let way_out = matches!(kind.as_str(), "exit_sign" | "emergency_light");
-        if !is_lum && !is_ctl && !way_out && !super::elemprops::is_device_kind(&base) && base != "equipment" {
+        if !is_lum && !is_ctl && !way_out && !super::elemprops::is_device_kind(&base) && base != Kind::Equipment {
             continue;
         }
         let mut store = props::read(&e.common.xdata);
         let text = |st: &props::Props, k: &str| st.get(k).filter(|p| p.has_value()).map(|p| p.text().trim().to_string()).unwrap_or_default();
         let mark = {
-            let m = text(&store, "type_mark");
+            let m = text(&store, key::TYPE_MARK);
             lt_type(if m.is_empty() { text(&store, "type") } else { m })
         };
         // An exit sign or emergency unit built by its own kind whose mark the fixture schedule
         // lists is one of the schedule's luminaires (Q6906): in the count, unswitched by its row,
         // never a scheduled type on no plan.
         let is_lum = is_lum || (way_out && !mark.is_empty() && types.iter().any(|t| t.tag == mark));
-        let circuit = text(&store, "circuit");
+        let circuit = text(&store, key::CIRCUIT);
         let number = circuit.rsplit_once(['-', '/', '.']).map_or(String::new(), |(_, n)| n.trim().to_string());
         let hex = e.handle.hex();
         let dv = Dev {
             h: hex.clone(),
-            room: text(&store, "room").to_ascii_uppercase(),
-            leg: text(&store, "switch_leg").to_ascii_lowercase(),
+            room: text(&store, key::ROOM).to_ascii_uppercase(),
+            leg: text(&store, key::SWITCH_LEG).to_ascii_lowercase(),
             mark: mark.clone(),
-            kind: kind.clone(),
-            dimming: text(&store, "dimming"),
+            kind: kind.to_string(),
+            dimming: text(&store, key::DIMMING),
             product: format!(
                 "{} {} {} {} {}",
                 text(&store, "product"),
                 text(&store, "configuration"),
                 text(&store, "required_features"),
-                text(&store, "device_type"),
+                text(&store, key::DEVICE_TYPE),
                 text(&store, "catalog_number")
             )
             .to_ascii_uppercase(),
-            circuit: (text(&store, "panel").to_ascii_uppercase(), number),
+            circuit: (text(&store, key::PANEL).to_ascii_uppercase(), number),
             // Its level (a built device's is the level it was made on).
             level: level_key(&{
-                let l = text(&store, "level");
+                let l = text(&store, key::LEVEL);
                 if l.is_empty() { super::bspec::made_level(e).unwrap_or_default() } else { l }
             }),
             at: {
@@ -639,7 +641,7 @@ pub(super) fn gfci_places(v: &Value) -> Vec<String> {
         .flatten()
         .map(|c| {
             let g = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default();
-            format!("{}-{} {} ({})", g("panel"), g("circuit"), g("description"), g("rule"))
+            format!("{}-{} {} ({})", g(key::PANEL), g(key::CIRCUIT), g("description"), g("rule"))
         })
         .collect()
 }
