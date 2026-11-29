@@ -357,11 +357,6 @@ impl SheetLines {
         blocks.into_iter().filter(|(n, _)| *n >= MIN_POINTS && *n as f64 >= VIEW_BLOCK_SHARE * most as f64).map(|(_, r)| r).collect()
     }
 
-    /// The side of the cells a sheet's blocks of linework are grouped by (4'): [`Self::view_blocks`].
-    pub(crate) fn block_cell(&self) -> f64 {
-        48.0 * self.k_in
-    }
-
     /// [`Self::fit_why`] of the points `src` (a sheet's, or one view's).
     fn fit_points_why(&self, src: &[Vec2], tgt: &[Vec2], ratio: f64, stats: &mut super::grids::FitStats) -> Result<LineworkFit, String> {
         if src.len() < MIN_POINTS || tgt.len() < MIN_POINTS {
