@@ -305,8 +305,18 @@ pub(crate) fn split_view_regions(d: &cadaddy_doc::Drawing, regions: Vec<SheetReg
             continue;
         }
         if own_storey {
-            let view = found.into_iter().next().map(|v| SheetView { title: v.title, rect: v.rect });
-            out.push(SheetRegion { view, ..r });
+            let mut found = found.into_iter();
+            let view = found.next().map(|v| SheetView { title: v.title, rect: v.rect });
+            out.push(SheetRegion { view, ..r.clone() });
+            // A trade sheet's plans titled as a level of their own (a mechanical roof plan beside
+            // the mechanical plan, Q6892): each a region of that level, never the sheet's floor.
+            // An architectural sheet's stay out of it: a level's plan is its own sheet's, and a
+            // roof plan beside the floor plan is no more than the floor plan's neighbour.
+            let trade = !r.discipline.eq_ignore_ascii_case("A");
+            for v in found.filter(|v| trade && !v.level.is_empty()) {
+                let view = Some(SheetView { title: v.title, rect: v.rect });
+                out.push(SheetRegion { level: v.level, levels: v.levels, view, ..r.clone() });
+            }
             continue;
         }
         for v in found {
@@ -992,6 +1002,96 @@ pub(super) fn own_views_titled(views: &SheetViews, d: &cadaddy_doc::Drawing, rec
 /// A sheet's plan views with their titles, and its other views ([`own_views_titled`]).
 pub(super) type TitledViews = (Vec<([f64; 4], String)>, Vec<[f64; 4]>);
 
+/// The ruled tables (schedules with a tag column: [`cadaddy_mepfix::equip_reader::read_tables_placed`])
+/// and the blocks of linework ([`cadaddy_mepfix::sheet_facts::view_regions`], what a view title's
+/// region is one of) each of the sheets `rects` draws, each sheet read on its own in one walk of
+/// the model. A view is bounded by the tables (Q6892): a mechanical plan under its air device and
+/// equipment schedules is the plan, never the plan and the schedules; and grown by the blocks
+/// beside its title's ([`grown_views`]).
+pub(super) fn sheet_tables(d: &cadaddy_doc::Drawing, rects: &[[f64; 4]]) -> Vec<(Vec<[f64; 4]>, Vec<[f64; 4]>)> {
+    let inside = |r: &[f64; 4], x: f64, y: f64| x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3];
+    let mut on: Vec<Vec<std::sync::Arc<cadaddy_doc::Entity>>> = vec![Vec::new(); rects.len()];
+    if rects.is_empty() {
+        return Vec::new();
+    }
+    for e in d.model.iter() {
+        let b = cadaddy_doc::entity_bounds(d, e, 0);
+        if b.is_empty() {
+            continue;
+        }
+        let c = b.center();
+        if let Some(k) = rects.iter().position(|r| inside(r, c.x, c.y))
+            && let Some(mine) = on.get_mut(k)
+        {
+            mine.push(e.clone());
+        }
+    }
+    let mut bare = d.clone();
+    bare.model = cadaddy_doc::EntityStore::new();
+    on.into_iter()
+        .map(|mine| {
+            if mine.is_empty() {
+                return (Vec::new(), Vec::new());
+            }
+            let mut sub = bare.clone();
+            let mut store = cadaddy_doc::EntityStore::new();
+            for e in mine {
+                store.push_shared(e);
+            }
+            sub.model = store;
+            let ok = |r: &[f64; 4]| r.iter().all(|v| v.is_finite()) && r[2] > r[0] && r[3] > r[1];
+            let tables =
+                cadaddy_mepfix::equip_reader::read_tables_placed(&sub, "").into_iter().map(|(_, r)| r).filter(ok).take(MAX_SHEET_TABLES).collect();
+            let blocks = cadaddy_mepfix::sheet_facts::view_regions(&sub).into_iter().map(|(r, _)| r).filter(ok).take(MAX_SHEET_BLOCKS).collect();
+            (tables, blocks)
+        })
+        .collect()
+}
+
+/// Blocks of linework a sheet's views are grown by, at most (a guard on hostile sheets).
+pub(super) const MAX_SHEET_BLOCKS: usize = 2_000;
+
+/// Each titled plan view's region of `plans` grown by the sheet's blocks of linework (`blocks`)
+/// standing within `reach` of it (Q6892, Q6640: a title's region can be a row of rooms the
+/// corridor parts from the next row), as long as the grown region takes in no other view's or
+/// table's (`others`): the notes, legends and schedules beyond stay out.
+pub(super) fn grown_views(plans: &mut [([f64; 4], String)], others: &[[f64; 4]], blocks: &[[f64; 4]], reach: f64) {
+    let overlap = |a: &[f64; 4], b: &[f64; 4]| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+    let gap = |a: &[f64; 4], b: &[f64; 4]| (a[0] - b[2]).max(b[0] - a[2]).max(0.0).hypot((a[1] - b[3]).max(b[1] - a[3]).max(0.0));
+    let seeds: Vec<[f64; 4]> = plans.iter().map(|(r, _)| *r).collect();
+    for (k, (rect, _)) in plans.iter_mut().enumerate() {
+        let claimed: Vec<[f64; 4]> = seeds.iter().enumerate().filter(|(j, _)| *j != k).map(|(_, r)| *r).chain(others.iter().copied()).collect();
+        for _ in 0..blocks.len().min(MAX_SHEET_BLOCKS) {
+            let mut grew = false;
+            for b in blocks {
+                let joined = [rect[0].min(b[0]), rect[1].min(b[1]), rect[2].max(b[2]), rect[3].max(b[3])];
+                if joined != *rect && gap(b, rect) <= reach && !claimed.iter().any(|c| overlap(c, &joined)) {
+                    *rect = joined;
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
+}
+
+/// Tables a sheet's views are bounded by, at most (a guard on hostile sheets).
+pub(super) const MAX_SHEET_TABLES: usize = 64;
+
+/// The tables of `tables` that bound a sheet's views (Q6892): those whose rectangle lies mostly
+/// off every plan view's region (`plans`). A table drawn inside a plan's region (a room's
+/// equipment list in a corner of the plan) is the plan's, its lines left to it.
+pub(super) fn bounding_tables(plans: &[([f64; 4], String)], tables: &[[f64; 4]]) -> Vec<[f64; 4]> {
+    let area = |r: &[f64; 4]| (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
+    let common = |a: &[f64; 4], b: &[f64; 4]| area(&[a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]);
+    tables.iter().filter(|t| area(t) > 0.0 && plans.iter().all(|(p, _)| common(t, p) < TABLE_IN_VIEW_SHARE * area(t))).copied().collect()
+}
+
+/// A table with at least this share of its area in a plan view's region is the view's own.
+pub(super) const TABLE_IN_VIEW_SHARE: f64 = 0.5;
+
 /// One view of a trade sheet cut into its views for fitting view by view (Q6640): the region it
 /// grew from (its title's, or its block of linework), its title, whether it is a plan view, the
 /// sheet's linework it holds, and whether that is most of the sheet's.
@@ -1024,10 +1124,16 @@ pub(super) fn sheet_cut(lines: &super::sheetreg::SheetLines, i: usize, views: &T
         seeds = lines.view_blocks(i).into_iter().take(MAX_SHEET_CUT_VIEWS).map(|r| (r, None, true)).collect();
     }
     let far = |r: &[f64; 4], p: &cadaddy_geom::Vec2| (r[0] - p.x).max(p.x - r[2]).max(0.0).hypot((r[1] - p.y).max(p.y - r[3]).max(0.0));
+    // A titled view's region is the linework its title's region holds (Q6892), and what stands
+    // a little past it (a wing of rooms the corridor parts from the rest, its dimension
+    // strings): never the notes, legends or schedules a sheet prints beyond, though they touch.
+    let titled = seeds.iter().any(|s| s.1.is_some());
+    let reach = VIEW_REACH_CELLS * lines.block_cell();
     let mut pts: Vec<Vec<cadaddy_geom::Vec2>> = vec![Vec::new(); seeds.len()];
     for p in &all {
         if let Some(k) = (0..seeds.len()).min_by(|a, b| far(&seeds[*a].0, p).total_cmp(&far(&seeds[*b].0, p)))
             && let Some(v) = pts.get_mut(k)
+            && (!titled || seeds.get(k).is_some_and(|s| far(&s.0, p) <= reach))
         {
             v.push(*p);
         }
@@ -1178,6 +1284,9 @@ pub(super) fn view_level(cut: &[SheetCut], at: Option<usize>, codes: &BTreeSet<S
         (true, _) => ViewLevel::Never,
     }
 }
+/// A titled view takes in the linework this many 4' cells past its region at most (8'): its
+/// wings and dimension strings, never the sheet's notes and schedules beyond (Q6892).
+pub(super) const VIEW_REACH_CELLS: f64 = 2.0;
 
 /// The regions of the plan views (not elevations, sections, details, risers, diagrams,
 /// schedules) on each of the sheets `rects`, each sheet read on its own ([`SheetViews`]); a sheet
