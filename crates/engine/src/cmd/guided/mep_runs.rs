@@ -31,6 +31,10 @@ pub(super) fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result
     for w in read.warnings.iter().filter(|w| read.mep.runs.iter().any(|r| r.corrections.iter().any(|c| c.key == "system" && w.contains(&c.design)))) {
         progress_line(&format!("  {w}"));
     }
+    // Each plumbing plan's self-check (pipe on its pipe pen over a screened background).
+    for c in read.sheets.iter().filter_map(|r| r.pen_check.as_deref()) {
+        progress_line(&format!("  {c}"));
+    }
     // The electrical plans: drawn conduit, homeruns, panels, and an estimated route for each
     // circuit the devices print (Q6007).
     let cond = super::printcond::read_sheets(s.doc()?, &refs, upf, &job.devices);
