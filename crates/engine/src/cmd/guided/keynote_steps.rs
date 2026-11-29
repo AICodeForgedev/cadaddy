@@ -153,10 +153,10 @@ pub(super) fn keynote_penetrations(
 /// What a sheet's keynote markers are told by ([`super::keynotes::tags`]): its straight pieces,
 /// the keynote boxes the import made blocks, and its circles and other symbols (radius -1: a
 /// number right over one's middle is its own, a callout bubble the import made a block).
-pub(super) type MarkerShapes = (Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2)>, Vec<[f64; 4]>, Vec<(cadaddy_geom::Vec2, f64)>);
+pub(crate) type MarkerShapes = (Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2)>, Vec<[f64; 4]>, Vec<(cadaddy_geom::Vec2, f64)>);
 
 /// A sheet's [`MarkerShapes`].
-pub(super) fn keynote_marker_shapes(sub: &cadaddy_doc::Drawing, texts: &[cadaddy_mepfix::sheet_facts::TextItem]) -> MarkerShapes {
+pub(crate) fn keynote_marker_shapes(sub: &cadaddy_doc::Drawing, texts: &[cadaddy_mepfix::sheet_facts::TextItem]) -> MarkerShapes {
     let rect = texts.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |r, t| {
         [r[0].min(t.at.x), r[1].min(t.at.y), r[2].max(t.at.x), r[3].max(t.at.y)]
     });

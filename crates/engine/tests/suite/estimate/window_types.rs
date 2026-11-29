@@ -116,7 +116,8 @@ fn window_types_drawn_as_elevations_give_their_marks_sizes() {
     turned(&mut s, [671.0, 10.0], "2'-0\"", 4.0);
     text(&mut s, [705.0, 4.0], "T.O. SLAB", 4.0);
     text(&mut s, [712.0, -6.0], "W-3", 6.0);
-    let r = s.execute("schedules.read", &json!({"elevations": true})).unwrap();
+    // The sheet is titled for window types (Q6910: elsewhere only a region titled so is read).
+    let r = s.execute("schedules.read", &json!({"elevations": true, "title": "WINDOW TYPES"})).unwrap();
     let rows = window_rows(&r);
     assert_eq!(rows.len(), 3, "{r:#}");
     let w3 = row(&rows, "W-3");
@@ -148,4 +149,131 @@ fn a_storefront_elevation_sheet_types_by_its_tags_not_its_callouts() {
     assert_eq!(rows.iter().map(|r| r["mark"].as_str().unwrap_or("")).collect::<Vec<_>>(), ["01"], "{r:#}");
     let t = row(&rows, "01");
     assert_eq!((t["width_in"].clone(), t["height_in"].clone(), t["frame"].clone()), (json!(180.0), json!(124.0), json!("STOREFRONT")), "{t}");
+}
+
+fn pline(s: &mut Session, pts: &[[f64; 2]]) {
+    s.execute("pline", &json!({"vertices": pts, "closed": true})).unwrap();
+}
+
+/// A hexagon tag round a mark lettered at `at`, `h` high.
+fn hex_tag(s: &mut Session, at: [f64; 2], mark: &str, h: f64) {
+    text(s, at, mark, h);
+    let (cx, cy, r) = (at[0] + 0.35 * h * mark.len() as f64, at[1] + 0.5 * h, 1.2 * h);
+    let pts: Vec<[f64; 2]> = (0..6)
+        .map(|i| {
+            let a = std::f64::consts::FRAC_PI_3 * i as f64 + std::f64::consts::FRAC_PI_6;
+            [cx + r * a.cos(), cy + r * a.sin()]
+        })
+        .collect();
+    pline(s, &pts);
+}
+
+/// An across dimension over `x0`..`x1` at height `y`, its extension lines down to `from`.
+fn across_dim(s: &mut Session, x0: f64, x1: f64, y: f64, from: f64, figure: &str) {
+    line(s, [x0 - 3.0, y], [x1 + 3.0, y]);
+    for x in [x0, x1] {
+        line(s, [x, from + 2.0], [x, y + 4.0]);
+    }
+    text(s, [x0 + 0.3 * (x1 - x0), y + 2.0], figure, 4.0);
+}
+
+/// An up dimension over `y0`..`y1` at `x`, right of the object it measures (its extension lines
+/// run back to `from`).
+fn up_dim(s: &mut Session, x: f64, y0: f64, y1: f64, from: f64, figure: &str) {
+    line(s, [x, y0 - 3.0], [x, y1 + 3.0]);
+    for y in [y0, y1] {
+        line(s, [from + 2.0, y], [x + 4.0, y]);
+    }
+    turned(s, [x - 4.0, y0 + 0.3 * (y1 - y0)], figure, 4.0);
+}
+
+/// Q6910: a sheet of interior elevations and finishes prints no window types. Its elevations'
+/// bubble numbers (`04`), its finish codes (`PT-4`) and a letter of the title block's spaced-out
+/// lettering (`J`) are tagged in outlines and dimensioned like a window type's, yet none is one:
+/// only a region titled for window types is read. Before, each came back as a window type and
+/// typed windows across the plans.
+#[test]
+fn interior_elevations_and_finish_codes_are_no_window_types() {
+    let mut s = Session::new();
+    elevation(&mut s, 0.0, 0.0, 28.0, 58.0, "2'-4\"", "4'-10\"");
+    s.execute("circle", &json!({"center": [14.0, 29.0], "radius": 6.0})).unwrap();
+    text(&mut s, [11.2, 27.0], "04", 4.0);
+    elevation(&mut s, 200.0, 0.0, 267.0, 58.0, "5'-7\"", "4'-10\"");
+    s.execute("circle", &json!({"center": [233.0, 29.0], "radius": 8.0})).unwrap();
+    text(&mut s, [226.0, 27.0], "PT-4", 4.0);
+    // A word spaced out letter by letter, its J boxed, under a 4'-0" x 5'-0" outline.
+    elevation(&mut s, 400.0, 0.0, 448.0, 60.0, "4'-0\"", "5'-0\"");
+    for (i, c) in ["P", "R", "O", "J", "E", "C", "T"].iter().enumerate() {
+        text(&mut s, [400.0 + 8.0 * i as f64, -20.0], c, 4.0);
+    }
+    rect(&mut s, [422.0, -23.0], [430.0, -14.0]);
+    let r = s.execute("schedules.read", &json!({"elevations": true, "title": "INTERIOR ELEVATIONS, FINISH SCHEDULE, AND DETAILS"})).unwrap();
+    assert!(window_rows(&r).is_empty(), "{r:#}");
+    // Read as a sheet titled for window types, the finish code and the spaced-out letter still
+    // name no type (a number in a circle with no view title by it is a type's tag there: sets
+    // number their storefront types so).
+    let r = s.execute("schedules.read", &json!({"elevations": true, "title": "WINDOW TYPES"})).unwrap();
+    let marks: Vec<String> = window_rows(&r).iter().map(|r| r["mark"].as_str().unwrap_or("").to_string()).collect();
+    assert_eq!(marks, ["04"], "{r:#}");
+}
+
+/// Q6910: a floor plan sheet that draws its window schedule as elevations in a panel titled
+/// `WINDOW SCHEDULE`. Each type's height is its own dimension, with its sill dimensioned under
+/// it and an overall floor-to-head dimension beside both (the overall is no window's height);
+/// its mark is in a hexagon under it, the same letters the plan's tags print again and again.
+/// A storefront frame drawn down to the floor keeps its overall height. Only the panel is read:
+/// the plan's dimensioned outline and its finish tag are no types.
+/// Before, the plan's tags made every mark "repeated" (none read), the heights were the
+/// floor-to-head figures and the plan's tag gave a type.
+#[test]
+fn a_window_schedule_panel_on_a_plan_sheet_gives_its_types() {
+    let mut s = Session::new();
+    // The panel: its border, its title.
+    pline(&mut s, &[[0.0, 0.0], [600.0, 0.0], [600.0, 300.0], [0.0, 300.0]]);
+    text(&mut s, [200.0, 270.0], "WINDOW SCHEDULE", 10.0);
+    // A: 4'-0" x 6'-0" over a 2'-10" sill, 8'-10" to its head.
+    rect(&mut s, [40.0, 60.0], [88.0, 132.0]);
+    across_dim(&mut s, 40.0, 88.0, 158.0, 132.0, "4'-0\"");
+    up_dim(&mut s, 100.0, 60.0, 132.0, 88.0, "6'-0\"");
+    up_dim(&mut s, 100.0, 26.0, 60.0, 88.0, "2'-10\"");
+    up_dim(&mut s, 112.0, 26.0, 132.0, 88.0, "8'-10\"");
+    line(&mut s, [30.0, 26.0], [98.0, 26.0]);
+    hex_tag(&mut s, [60.0, 8.0], "A", 6.0);
+    // B: 10'-0" x 5'-8" over a 3'-2" sill, 8'-10" to its head.
+    rect(&mut s, [200.0, 64.0], [320.0, 132.0]);
+    across_dim(&mut s, 200.0, 320.0, 158.0, 132.0, "10'-0\"");
+    up_dim(&mut s, 332.0, 64.0, 132.0, 320.0, "5'-8\"");
+    up_dim(&mut s, 332.0, 26.0, 64.0, 320.0, "3'-2\"");
+    up_dim(&mut s, 344.0, 26.0, 132.0, 320.0, "8'-10\"");
+    line(&mut s, [190.0, 26.0], [330.0, 26.0]);
+    hex_tag(&mut s, [258.0, 8.0], "B", 6.0);
+    // C: a storefront frame drawn from the floor, a transom over its lower lites: its lower
+    // lites' and transom's figures add up to its overall too, yet its height is the overall.
+    rect(&mut s, [420.0, 26.0], [500.0, 132.0]);
+    line(&mut s, [420.0, 90.0], [500.0, 90.0]);
+    across_dim(&mut s, 420.0, 500.0, 158.0, 132.0, "6'-8\"");
+    up_dim(&mut s, 512.0, 90.0, 132.0, 500.0, "3'-6\"");
+    up_dim(&mut s, 512.0, 26.0, 90.0, 500.0, "5'-4\"");
+    up_dim(&mut s, 524.0, 26.0, 132.0, 500.0, "8'-10\"");
+    hex_tag(&mut s, [458.0, 8.0], "C", 6.0);
+    // The floor plan beside the panel: tags A and B again and again, a dimensioned outline
+    // with a finish tag in it.
+    rect(&mut s, [800.0, 400.0], [1400.0, 900.0]);
+    for (i, m) in ["A", "A", "A", "B", "B"].iter().enumerate() {
+        hex_tag(&mut s, [820.0 + 110.0 * i as f64, 380.0], m, 6.0);
+    }
+    elevation(&mut s, 1000.0, 500.0, 1300.0, 800.0, "25'-0\"", "25'-0\"");
+    s.execute("circle", &json!({"center": [1150.0, 650.0], "radius": 7.0})).unwrap();
+    text(&mut s, [1147.0, 648.0], "CG", 4.0);
+    line(&mut s, [1990.0, 1190.0], [2000.0, 1200.0]);
+    let r = s.execute("schedules.read", &json!({"elevations": true, "title": "FLOOR PLAN / DETAILS / SCHEDULES"})).unwrap();
+    let rows = window_rows(&r);
+    let got: Vec<(String, f64, f64, f64)> = rows
+        .iter()
+        .map(|r| {
+            let f = |k: &str| r[k].as_f64().unwrap_or(-1.0);
+            (r["mark"].as_str().unwrap_or("").to_string(), f("width_in"), f("height_in"), (f("sill_ft") * 12.0).round())
+        })
+        .collect();
+    assert_eq!(got, [("A".into(), 48.0, 72.0, 34.0), ("B".into(), 120.0, 68.0, 38.0), ("C".into(), 80.0, 106.0, -12.0)], "{r:#}");
 }

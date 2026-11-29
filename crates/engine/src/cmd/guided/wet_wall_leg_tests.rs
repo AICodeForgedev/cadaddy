@@ -67,7 +67,17 @@ fn a_lavatorys_legs_stand_in_the_partition_its_plan_draws_not_at_its_middle() {
     let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
     let d = s.doc().unwrap_or_else(|e| panic!("{e}"));
     let n0 = sp.mep.runs.len();
-    let out = fixture_legs_step(&mut job, Some(d), &mut sp, &devices, &[], Some(&sch), &[], &crate::cmd::plumbing::DrainSlopes::default());
+    let out = fixture_legs_step(
+        &mut job,
+        Some(d),
+        &mut sp,
+        &BuildingFootprint::none(),
+        &devices,
+        &[],
+        Some(&sch),
+        &[],
+        &crate::cmd::plumbing::DrainSlopes::default(),
+    );
     let legs: Vec<&MepRun> = sp.mep.runs.iter().skip(n0).filter(|r| r.top_ft.is_some() && r.points.len() == 1).collect();
     assert_eq!(legs.len(), 4, "{out} {legs:?}");
     // CHECK: every vertical leg stands in the south partition (its middle line at y -2.25),
@@ -111,4 +121,66 @@ fn a_pipe_the_build_inferred_passes_no_panels_dedicated_space() {
     let paths: Vec<usize> = low.get("level 2").into_iter().flatten().map(|(_, p)| p.len()).collect();
     // The drawn pipe and the duct count; the inferred leg moves for a panel, never the panel.
     assert_eq!(paths, [2, 2], "{low:?}");
+}
+
+/// A fixture's legs are the services its schedule row fills (Q6877): a lavatory whose row leaves
+/// its hot water blank (`—`) gets none; a floor sink whose row fills only a 1/2" cold water (its
+/// trap primer) gets that and its waste (kept by the code where the row leaves it blank), no vent
+/// and no hot water; a row that fills no connection column takes its kind's lines.
+#[test]
+fn a_fixtures_legs_are_the_services_its_schedule_row_fills() {
+    let (s, mut sp, _, _) = lavatory_room();
+    let device = |tag: &str, x: f64, handle: &str| ReadDevice {
+        tag: tag.into(),
+        at: [x, 10.0],
+        kind: "plumbing fixture".into(),
+        level: "Level 2".into(),
+        handle: handle.into(),
+        ..ReadDevice::default()
+    };
+    let devices = vec![device("L-1", 40.0, "7B"), device("FS-4", 100.0, "7C"), device("X-2", 160.0, "7D")];
+    let row = |tag: &str, fixture: &str, cells: &[(&str, &str)]| ScheduledFixture {
+        tag: tag.into(),
+        fixture: fixture.into(),
+        connections: cells.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect(),
+        ..ScheduledFixture::default()
+    };
+    let sch = FixtureSchedule {
+        rows: vec![
+            row("L-1", "LAVATORY", &[("waste", "1-1/2\""), ("vent", "1-1/4\""), ("cw", "1/2\""), ("hw", "—")]),
+            row("FS-4", "FLOOR SINK", &[("waste", "-"), ("vent", "-"), ("cw", "1/2\""), ("hw", "N/A")]),
+            row("X-2", "SERVICE BASIN", &[]),
+        ],
+        headers: vec!["MARK".into(), "FIXTURE".into(), "W".into(), "V".into(), "CW".into(), "HW".into()],
+        ..FixtureSchedule::default()
+    };
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
+    let d = s.doc().unwrap_or_else(|e| panic!("{e}"));
+    let n0 = sp.mep.runs.len();
+    let out = fixture_legs_step(
+        &mut job,
+        Some(d),
+        &mut sp,
+        &BuildingFootprint::none(),
+        &devices,
+        &[],
+        Some(&sch),
+        &[],
+        &crate::cmd::plumbing::DrainSlopes::default(),
+    );
+    let mut by_system: BTreeMap<String, usize> = BTreeMap::new();
+    for r in sp.mep.runs.iter().skip(n0).filter(|r| r.top_ft.is_some() && r.points.len() == 1) {
+        *by_system.entry(r.system.clone()).or_default() += 1;
+    }
+    let want: BTreeMap<String, usize> = [("CW", 3), ("HW", 1), ("SAN", 3), ("V", 2)].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    // (Before: the lavatory's hot water leg, the floor sink's cold water missed: CW 2, HW 2.)
+    assert_eq!(by_system, want, "{out}");
+    // The log names which fixtures took their row's services and which their kind's, and why.
+    let sv = &out["services"];
+    assert_eq!(sv["by_schedule_row"]["tags"], json!(["FS-4", "L-1"]), "{out}");
+    assert_eq!(sv["by_kind_no_row_connections"]["tags"], json!(["X-2"]), "{out}");
+    assert_eq!(sv["no_connection_blank_cell"], json!(["L-1 HW"]), "{out}");
+    assert_eq!(sv["added_by_row"], json!(["FS-4 CW"]), "{out}");
+    assert_eq!(sv["kept_by_code_blank_cell"], json!(["FS-4 SAN"]), "{out}");
+    assert!(sv["kept_basis"].as_str().is_some_and(|b| b.contains("IPC 301.3")), "{out}");
 }

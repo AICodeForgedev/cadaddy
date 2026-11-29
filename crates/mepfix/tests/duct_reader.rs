@@ -711,3 +711,87 @@ fn a_sheet_with_no_tagged_duct_gives_its_units_rails_no_duct() {
     let net = roof(true);
     assert!(net.runs.iter().any(|r| (r.width_in - 24.0).abs() < 0.5), "{:?}", runs_said(&net));
 }
+
+// ---- Branches drawn with no size label (fix-inferred-duct-over-drawn-trunk, Q6882) ------------
+//
+// A restroom plan draws its exhaust trunk labelled and its branches to the grilles as double lines
+// with no label (the `10x10` printed by each grille is the grille's tag). The branches are drawn
+// ductwork: before the fix the reader dropped them (they meet the trunk at its side, not its end,
+// and are shorter than a wall piece), so the build inferred a duct along the drawn trunk instead.
+
+/// An exhaust grille: its 10x10 box crossed corner to corner, its tag stacked beside it.
+fn grille(d: &mut cadaddy_doc::Drawing, lo: [f64; 2], tag_at: [f64; 2]) {
+    let hi = [lo[0] + 10.0, lo[1] + 10.0];
+    one_pen::boxed(d, lo, hi);
+    one_pen::line(d, [lo[0] + 1.0, lo[1] + 1.0], [hi[0] - 1.0, hi[1] - 1.0]);
+    one_pen::line(d, [lo[0] + 1.0, hi[1] - 1.0], [hi[0] - 1.0, lo[1] + 1.0]);
+    one_pen::text(d, [tag_at[0], tag_at[1] + 16.0], "EG-7");
+    one_pen::text(d, [tag_at[0], tag_at[1] + 8.0], "10x10");
+    one_pen::text(d, tag_at, "300 CFM");
+}
+
+#[test]
+fn an_unlabelled_branch_drawn_off_a_labelled_duct_to_a_grille_is_read_as_drawn_duct() {
+    let mut d = cadaddy_doc::Drawing::new_imperial();
+    // The trunk: 12" wide along y = 0 from x 0 to 480, labelled.
+    one_pen::duct(&mut d, 0.0, 0.0, 480.0, 12.0);
+    one_pen::text(&mut d, [60.0, 10.0], "12x10 EXH");
+    // A straight branch north off its side (its lines stop 6" short of it, at the shoe), 2 ft
+    // long, to a grille.
+    one_pen::line(&mut d, [195.0, 12.0], [195.0, 36.0]);
+    one_pen::line(&mut d, [205.0, 12.0], [205.0, 36.0]);
+    grille(&mut d, [195.0, 36.0], [215.0, 40.0]);
+    // A branch south with an elbow: down 3 ft, then east 6 ft 3 in to a grille.
+    one_pen::line(&mut d, [335.0, -12.0], [335.0, -58.0]);
+    one_pen::line(&mut d, [345.0, -12.0], [345.0, -48.0]);
+    one_pen::line(&mut d, [345.0, -48.0], [420.0, -48.0]);
+    one_pen::line(&mut d, [335.0, -58.0], [420.0, -58.0]);
+    grille(&mut d, [420.0, -58.0], [440.0, -70.0]);
+    // Not branches: an 8" pair off the trunk's side to nowhere, and a 10" pair to a grille that
+    // meets no duct.
+    one_pen::line(&mut d, [96.0, -12.0], [96.0, -72.0]);
+    one_pen::line(&mut d, [104.0, -12.0], [104.0, -72.0]);
+    one_pen::line(&mut d, [195.0, 300.0], [195.0, 340.0]);
+    one_pen::line(&mut d, [205.0, 300.0], [205.0, 340.0]);
+    grille(&mut d, [195.0, 340.0], [215.0, 344.0]);
+    // Nor a tag's box by the trunk, split down its middle (its lines pair up 10" apart), with its
+    // lettering inside, a grille just past it.
+    one_pen::boxed(&mut d, [250.0, -50.0], [270.0, -12.0]);
+    one_pen::line(&mut d, [260.0, -50.0], [260.0, -12.0]);
+    one_pen::text(&mut d, [251.0, -30.0], "R9");
+    one_pen::text(&mut d, [261.0, -30.0], "120");
+    grille(&mut d, [255.0, -64.0], [275.0, -80.0]);
+    let net = duct_reader::read_ducts_any_layer_at(&d, Some(12.0));
+    let runs: Vec<String> = net
+        .runs
+        .iter()
+        .map(|r| {
+            format!(
+                "{:.0}x{:.0} {:?} {:?} [{}]",
+                r.width_in,
+                r.depth_in,
+                r.system,
+                r.points.iter().map(|p| (p.x.round(), p.y.round())).collect::<Vec<_>>(),
+                r.size_basis
+            )
+        })
+        .collect();
+    let terms: Vec<String> = net.terminals.iter().map(|t| format!("{} {} at {:?}", t.kind, t.mark, t.at)).collect();
+    let branches: Vec<&duct_reader::DuctRun> = net.runs.iter().filter(|r| !r.has_tag).collect();
+    // The straight branch, from the trunk's side to its grille, at the grille's 10x10.
+    let north =
+        branches.iter().find(|r| r.points.iter().all(|p| (p.x - 200.0).abs() < 0.5 && p.y > 0.0)).unwrap_or_else(|| panic!("{runs:?} {terms:?}"));
+    let ys: Vec<f64> = north.points.iter().map(|p| p.y).collect();
+    assert!(ys.iter().any(|y| (y - 6.0).abs() < 0.5) && ys.iter().any(|y| *y >= 35.5), "carried to the trunk's side: {runs:?}");
+    assert!((north.width_in - 10.0).abs() < 0.5 && (north.depth_in - 10.0).abs() < 0.5, "{runs:?}");
+    assert!(north.size_basis.contains("EG-7") && north.size_basis.contains("no size label"), "{runs:?}");
+    // The elbowed branch: its two pieces meet at the elbow's corner, the first from the trunk's side.
+    let down = branches.iter().find(|r| r.points.iter().all(|p| (p.x - 340.0).abs() < 0.5)).unwrap_or_else(|| panic!("{runs:?} {terms:?}"));
+    let east = branches.iter().find(|r| r.points.iter().all(|p| (p.y + 53.0).abs() < 0.5)).unwrap_or_else(|| panic!("{runs:?} {terms:?}"));
+    assert!(down.points.iter().any(|p| (p.y + 6.0).abs() < 0.5) && down.points.iter().any(|p| (p.y + 53.0).abs() < 0.5), "{runs:?}");
+    assert!(east.points.iter().any(|p| (p.x - 340.0).abs() < 0.5) && east.points.iter().any(|p| p.x >= 419.5), "{runs:?}");
+    // Nothing else: no stub to nowhere, no branch that meets no duct, no tag's box.
+    assert_eq!(branches.len(), 3, "{runs:?}");
+    // Each piece of the network carries the grilles' exhaust, the trunk too.
+    assert!(net.runs.iter().all(|r| r.system.as_deref() == Some("EA")), "{runs:?}");
+}

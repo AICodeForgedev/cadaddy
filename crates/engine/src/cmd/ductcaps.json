@@ -1,0 +1,60 @@
+{
+  "about": "Duct terminations at the outside (Q6918, fix-duct-termination-at-wall-not-built): an exhaust, dryer or outside-air duct that ends at an outside wall ends in the termination the field sets on the wall's outside face (a wall cap, a dryer vent hood, an intake hood), centred on the duct, its product as a note at the duct's end or the fan schedule names it, else the usual one for what the duct carries, marked inferred with its basis.",
+  "kinds": [
+    {
+      "kind": "dryer_vent_hood",
+      "code": "DVH",
+      "name": "dryer vent hood",
+      "duty_words": ["DRYER", "DRYERS", "CLOTHES DRYER", "DRYER EXHAUST"],
+      "duty_kinds": ["dryer", "clothes_dryer"],
+      "duty_types": [],
+      "depth_in": 4.0,
+      "flange_in": 2.0,
+      "basis": "IMC 504.4 and IRC M1502.2-M1502.3: a clothes dryer's exhaust duct ends outside the building in a hood with a backdraft damper and no screen; the hood is an object at the outside face of the wall, centred on the duct (company default where the documents name none)"
+    },
+    {
+      "kind": "intake_hood",
+      "code": "IH",
+      "name": "intake hood",
+      "duty_words": ["INTAKE", "AIR INTAKE", "OUTSIDE AIR", "OUTDOOR AIR", "FRESH AIR", "MAKE UP AIR", "MAKEUP AIR", "MAKE-UP AIR", "COMBUSTION AIR"],
+      "duty_kinds": [],
+      "duty_types": ["outside_air"],
+      "depth_in": 6.0,
+      "flange_in": 2.0,
+      "basis": "IMC 401.4-401.5: an outdoor air intake opening is screened and protected from the weather: an intake hood with its bird screen at the outside face of the wall, centred on the duct (company default where the documents name none)"
+    },
+    {
+      "kind": "wall_cap",
+      "code": "WC",
+      "name": "exhaust wall cap",
+      "duty_words": ["EXHAUST", "EXH"],
+      "duty_kinds": ["exhaust_fan", "fan", "inline_fan", "bath_fan"],
+      "duty_types": ["exhaust"],
+      "depth_in": 4.0,
+      "flange_in": 2.0,
+      "basis": "IMC 501.3 and 501.3.1: exhaust air is discharged outdoors, its duct ending at the outside wall in a wall cap with a backdraft damper (the makers' usual termination) at the outside face of the wall, centred on the duct (company default where the documents name none)"
+    }
+  ],
+  "named_kind": "wall_cap",
+  "named_basis": "drafting convention: a note at a duct's end naming a cap, hood or louver names the termination the field sets there; what the duct carries (the note's words, else its system) says which kind",
+  "termination_words": ["WALL CAP", "WALL HOOD", "WALL VENT", "VENT HOOD", "VENT CAP", "EXHAUST CAP", "EXHAUST HOOD", "DRYER CAP", "DRYER HOOD", "DRYER VENT", "DRYER BOX", "WALL JACK", "INTAKE HOOD", "LOUVER", "LOUVERED CAP", "GOOSENECK"],
+  "not_words": ["FILTER DRYER", "FILTER-DRYER", "CONCENTRIC", "SIGHT GLASS", "KITCHEN HOOD", "RANGE HOOD", "FUME HOOD"],
+  "typical_words": ["TYP", "TYPICAL"],
+  "typical_basis": "drafting convention: a note saying TYP (of n) names the like ends of its plan too: the same system and size, pointing the same way, nearest it first",
+  "terminated_kinds": ["wall_cap", "dryer_vent_hood", "intake_hood", "louver", "intake_louver", "exhaust_louver", "relief_hood", "roof_cap", "roof_hood", "gooseneck", "vent_termination", "concentric_vent_termination"],
+  "pass_kinds": ["fire_damper", "smoke_damper", "fire_smoke_damper", "rated_damper", "motorized_damper", "backdraft_damper", "damper", "damper_power_box"],
+  "no_termination_types": ["supply", "return"],
+  "no_termination_basis": "drafting convention: a supply or return duct drawn to an outside wall serves a register or grille in the room, never an opening to the outside",
+  "reach_ft": 2.5,
+  "reach_basis": "trade practice: a duct drawn to an outside wall stops at the wall or within it (an outside wall is up to about 1 ft 6 in thick, the duct drawn a little short of its face): an end within 2 ft 6 in of the storey's outside face, pointing at it, goes through the wall (company default)",
+  "facing_cos": 0.7,
+  "joint_ft": 1.0,
+  "note_reach_ft": 5.0,
+  "leader_reach_ft": 1.0,
+  "equipment_reach_ft": 1.5,
+  "riser_share": 0.67,
+  "riser_basis": "trade practice: the like fans of one type (one schedule mark) are ducted alike: where two thirds or more of their ducts rise in a riser to the roof, one the plans leave stopping at an outside wall is the riser's, not a wall cap's: it is reported, not capped",
+  "note_extend_ft": 6.0,
+  "note_extend_basis": "trade practice: a duct a note keys to its termination runs on straight to the outside wall it points at (within 6 ft, company default: a plan drawn or read a little short of the wall); a keyed termination no outside wall is that near is reported, never built inside the building",
+  "through_wall_basis": "trade practice: a duct drawn to the outside wall runs on through it, sleeved and sealed, to its termination on the outside face"
+}

@@ -27,7 +27,7 @@ fn source(p: &Path) -> String {
         return String::new();
     }
     let s = std::fs::read_to_string(p).unwrap_or_default();
-    match s.find("#[cfg(test)]\nmod ").or_else(|| s.find("#[cfg(test)]\npub mod ")) {
+    match s.find("#[cfg(test)]\nmod ").or_else(|| s.find("#[cfg(test)]\npub mod ")).or_else(|| s.find("#[cfg(test)]\npub(crate) mod ")) {
         Some(i) => s[..i].to_string(),
         None => s,
     }
@@ -823,6 +823,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "crates/mepfix/src/casework_reader.rs",
         "sink | lavatory",
         "model kinds and property values: our own names (Q6211 kindenum owns them), not words read off a document",
+    ),
+    (
+        "crates/mepfix/src/equip_reader.rs",
+        "thermostat | space_sensor",
+        "model kinds and property values: our own names (the control kinds of equipment.control_kinds, Q6897), not words read off a document",
     ),
     (
         "crates/mepfix/src/equip_reader.rs",

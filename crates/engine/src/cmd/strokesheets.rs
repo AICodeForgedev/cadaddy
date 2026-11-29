@@ -315,7 +315,9 @@ fn sheet_texts(d: &Drawing) -> Vec<SheetText> {
                 value: t.value.trim().to_string(),
                 at: t.insert.xy(),
                 height: t.height,
-                unsure: t.style.eq_ignore_ascii_case(cadaddy_io::pdf_read::OCR_UNSURE_STYLE),
+                // (a reading off a picture, Q6895, as one of lettering drawn in strokes)
+                unsure: t.style.eq_ignore_ascii_case(cadaddy_io::pdf_read::OCR_UNSURE_STYLE)
+                    || t.style.eq_ignore_ascii_case(cadaddy_io::pdf_pictures::PICTURE_UNSURE_STYLE),
             }),
             _ => None,
         })

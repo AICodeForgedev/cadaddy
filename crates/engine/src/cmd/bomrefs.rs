@@ -78,6 +78,11 @@ impl Refs {
         r
     }
 
+    /// The spec device a device element was built from (`devid:`), by its handle.
+    pub(crate) fn devid_of(&self, handle: &str) -> Option<&str> {
+        self.devid_of.get(handle.trim()).map(String::as_str)
+    }
+
     /// The objects `id` names: itself when it is an object of `d`, the elements built from the
     /// spec device or run it names, else those its build named or tagged so; none when the model
     /// has none.

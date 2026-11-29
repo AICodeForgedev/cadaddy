@@ -1520,6 +1520,7 @@ pub(super) fn restart_import(s: &mut Session, job: &mut GuidedJob) -> Result<()>
     job.unread_sheets.clear();
     job.links = None;
     job.devices.clear();
+    job.enlarged_left_out.clear();
     job.mep = None;
     job.circuits.clear();
     job.mark_fates.clear();

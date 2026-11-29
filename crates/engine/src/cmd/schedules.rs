@@ -17,6 +17,7 @@ use cadaddy_doc::{Drawing, Entity, EntityKind, Handle};
 use cadaddy_geom::Vec2;
 use cadaddy_walk3d::{FamilyKind, OpeningTag, ScheduleRow};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::bspec::{current, plan_objects};
@@ -77,8 +78,12 @@ fn column(h: &str) -> Option<Col> {
     let has = |w: &str| u.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| x == w);
     // A sill's or head's height (`SILL HEIGHT`, `HEAD HT`) is that column, not the opening's
     // height (Q6711).
+    // A detail's column (`FRAME DETAIL` over `HEAD`, `JAMB`, `SILL`) holds callouts to detail
+    // drawings (`13/A501`), never the opening's frame or heights (Q6874).
     Some(if mark_heading(&u) {
         Col::Mark
+    } else if has("DETAIL") || has("DETAILS") {
+        return None;
     } else if has("SILL") {
         Col::Sill
     } else if has("HEAD") {
@@ -316,7 +321,7 @@ fn text_grids(ents: &[&Arc<Entity>], sheets: &[Frame]) -> Vec<Found> {
         }
         used_headers.extend(band.iter().map(|b| b.0));
         let bottom = band.iter().map(|b| b.2.y).fold(at.y, f64::min);
-        let (x0, x1) = (header.first().map_or(at.x, |c| c.0) - 2.0 * ht, header.last().map_or(at.x, |c| c.0) + 20.0 * ht);
+        let (x0, x1) = (first_cell_left(&header, ht).unwrap_or(at.x - 2.0 * ht), header.last().map_or(at.x, |c| c.0) + 20.0 * ht);
         // The rows below, line by line, until a gap of more than three lines.
         let mut below: Vec<&(Handle, String, Vec2, f64)> = all.iter().filter(|(_, _, p, _)| p.y < bottom - tol && p.x >= x0 && p.x <= x1).collect();
         below.sort_by(|a, b| b.2.y.total_cmp(&a.2.y));
@@ -408,6 +413,22 @@ const HEADER_REACH: f64 = 20.0;
 /// A text's width per character, in text heights (a print's capitals).
 const CHAR_WIDTH: f64 = 0.6;
 
+/// Where a schedule's first cells may start, along its header's baseline: the first heading's
+/// cell reaches as far before the heading's middle as it reaches after it, up to halfway to the
+/// next heading (a heading is centred over its cell, Q6874: `DOOR #` centred over a wide mark
+/// cell whose marks start at its left edge), and at least two text heights before the heading
+/// (a heading written from its cell's edge). Never more than [`HEADER_REACH`] text heights
+/// before it. `None` for a header with no column.
+fn first_cell_left(header: &[(f64, Option<Col>, Handle, f64)], ht: f64) -> Option<f64> {
+    let first = header.first()?;
+    let (start, end) = (first.0, first.3.max(first.0));
+    let middle = (start + end) / 2.0;
+    let edge = header.get(1).map_or(end + 2.0 * ht, |next| (end + next.0) / 2.0);
+    // The mirrored edge, with half a text height of slack for a mark set right at it.
+    let mirrored = 2.0 * middle - edge.max(end) - 0.5 * ht;
+    Some(mirrored.min(start - 2.0 * ht).max(start - HEADER_REACH * ht))
+}
+
 /// A text's width at `ht` high, estimated from its characters.
 fn text_width(t: &str, ht: f64) -> f64 {
     CHAR_WIDTH * ht * t.chars().count() as f64
@@ -427,14 +448,41 @@ fn overlaps(a: (f64, f64), b: (f64, f64), slack: f64) -> bool {
 /// all as seen along its baseline) and its lines above (up to the schedule's title) and below
 /// (a line naming a column with nothing under the mark heading: the heading is centred on two
 /// lines), each within a line step of the last. Only the table's: from just before the mark
-/// heading (the first column) to past the last heading naming a column on its line (a note
-/// printed beside the table is none of its header).
+/// heading (the first column) to past the last heading naming a column on its line, and on past
+/// each further heading of the header's lines within that reach (a note printed beside the table,
+/// farther off, is none of its header).
 fn header_band(all: &[(Handle, String, Vec2, f64)], mark: (Handle, &str, Vec2, f64)) -> Vec<(Handle, String, Vec2, f64)> {
+    let (_, _, at, ht) = mark;
+    let tol = ht.max(1e-9) * 0.6;
+    let mut hi = all
+        .iter()
+        .filter(|t| (t.2.y - at.y).abs() <= tol && t.2.x >= at.x - HEADER_LEAD * ht && column(&t.1).is_some())
+        .map(|t| t.2.x)
+        .fold(at.x, f64::max)
+        + HEADER_REACH * ht;
+    // The header reaches on past its last heading's reach while its lines hold more headings
+    // within it (Q6874: a `NOTES` heading on a line above, past the reach of the mark line's
+    // last heading, still heads its column).
+    let mut band = header_band_to(all, mark, hi);
+    for _ in 0..MAX_HEADER_REACHES {
+        let next = band.iter().map(|t| t.2.x).fold(f64::NEG_INFINITY, f64::max) + HEADER_REACH * ht;
+        if next.is_nan() || next <= hi + tol {
+            break;
+        }
+        hi = next;
+        band = header_band_to(all, mark, hi);
+    }
+    band
+}
+
+/// How many times a header's reach goes on past its last heading, at most.
+const MAX_HEADER_REACHES: usize = 8;
+
+/// [`header_band`] reaching to `hi` along the baseline.
+fn header_band_to(all: &[(Handle, String, Vec2, f64)], mark: (Handle, &str, Vec2, f64), hi: f64) -> Vec<(Handle, String, Vec2, f64)> {
     let (_, text, at, ht) = mark;
     let tol = ht.max(1e-9) * 0.6;
     let lo = at.x - HEADER_LEAD * ht;
-    let hi = all.iter().filter(|t| (t.2.y - at.y).abs() <= tol && t.2.x >= lo && column(&t.1).is_some()).map(|t| t.2.x).fold(at.x, f64::max)
-        + HEADER_REACH * ht;
     let within = |p: Vec2| p.x >= lo && p.x <= hi;
     let line = |y: f64| -> Vec<&(Handle, String, Vec2, f64)> { all.iter().filter(|t| (t.2.y - y).abs() <= tol && within(t.2)).collect() };
     let mut band: Vec<(Handle, String, Vec2, f64)> = line(at.y).into_iter().cloned().collect();
@@ -618,18 +666,127 @@ fn frames(s: &Session, p: &Value) -> Result<Vec<Frame>> {
     Ok(super::guided::sheet_frames(d, &[r]).into_iter().map(|f| Frame { rect: r, area: Some(f.area), title_block: f.title_block }).collect())
 }
 
-/// Tags: short marks inside a small circle or closed outline (a tag symbol), or attributes of a
-/// block named like a tag.
+/// A room label's name: at least this many letters.
+const MIN_NAME_LETTERS: usize = 3;
+/// How far above or below its number a room label's name stands at most, in text heights; and
+/// how far after it on its line.
+const ROOM_LABEL_LINES: f64 = 2.5;
+const ROOM_LABEL_GAP: f64 = 2.5;
+
+/// The vertices of a tag's outline read, at most.
+const MAX_TAG_VERTICES: usize = 512;
+
+/// Whether an open outline of three or more vertices ends where it starts (within a
+/// hundredth of an inch): a closed shape drawn without its closed flag.
+fn closes_on_itself(vs: &[cadaddy_geom::PolyVertex], k: f64) -> bool {
+    match (vs.first(), vs.last()) {
+        (Some(a), Some(b)) if vs.len() >= 4 => a.p.dist(b.p) <= 0.01 * k.max(1e-9),
+        _ => false,
+    }
+}
+
+/// The small open pieces (lines and open polylines) read for outlines drawn in pieces, at most.
+const MAX_OUTLINE_PIECES: usize = 200_000;
+/// How near two pieces' ends meet to join, inches.
+const PIECE_JOIN_IN: f64 = 0.05;
+
+/// Small outlines drawn in pieces (Q6903): open polylines and lines, each within `size` across,
+/// whose ends meet end to end round a closed loop (a tag's rounded box drawn as its arc ends and
+/// the line closing them). Each as its bounds. A chain left open, or one where three pieces meet
+/// at a point (a mark, a cross), is no outline.
+fn pieced_outlines(ents: &[&Arc<Entity>], size: f64, join: f64) -> Vec<cadaddy_geom::Bounds2> {
+    let small = |b: &cadaddy_geom::Bounds2| !b.is_empty() && b.width().max(b.height()) <= size;
+    let mut pieces: Vec<(Vec2, Vec2, cadaddy_geom::Bounds2)> = Vec::new();
+    for e in ents {
+        if pieces.len() >= MAX_OUTLINE_PIECES {
+            break;
+        }
+        let (a, b, bounds) = match &e.kind {
+            EntityKind::Line(l) => (l.a.xy(), l.b.xy(), cadaddy_geom::Bounds2::from_points([l.a.xy(), l.b.xy()])),
+            EntityKind::LwPolyline(p) if !p.closed && p.vertices.len() >= 2 && p.vertices.len() <= MAX_TAG_VERTICES => {
+                let (Some(a), Some(b)) = (p.vertices.first(), p.vertices.last()) else { continue };
+                (a.p, b.p, cadaddy_geom::Bounds2::from_points(p.vertices.iter().map(|v| v.p)))
+            }
+            _ => continue,
+        };
+        if small(&bounds) && a.dist(b) > join && a.is_finite() && b.is_finite() {
+            pieces.push((a, b, bounds));
+        }
+    }
+    // The pieces' ends as points joined within `join`: a grid of `join` cells.
+    let cell = |p: Vec2| ((p.x / join).floor() as i64, (p.y / join).floor() as i64);
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let mut points: Vec<Vec2> = Vec::new();
+    let mut point_of = |p: Vec2, points: &mut Vec<Vec2>| -> usize {
+        let (cx, cy) = cell(p);
+        let found = (cx - 1..=cx + 1)
+            .flat_map(|x| (cy - 1..=cy + 1).map(move |y| (x, y)))
+            .flat_map(|c| grid.get(&c).into_iter().flatten().copied())
+            .find(|&i| points.get(i).is_some_and(|q| q.dist(p) <= join));
+        found.unwrap_or_else(|| {
+            points.push(p);
+            grid.entry((cx, cy)).or_default().push(points.len() - 1);
+            points.len() - 1
+        })
+    };
+    let ends: Vec<(usize, usize)> = pieces.iter().map(|(a, b, _)| (point_of(*a, &mut points), point_of(*b, &mut points))).collect();
+    // The loops: pieces joined at their ends, each point the end of exactly two of them.
+    let mut degree = vec![0usize; points.len()];
+    let mut parent: Vec<usize> = (0..points.len()).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while let Some(&p) = parent.get(i) {
+            if p == i {
+                break;
+            }
+            let up = parent.get(p).copied().unwrap_or(p);
+            if let Some(x) = parent.get_mut(i) {
+                *x = up;
+            }
+            i = p;
+        }
+        i
+    }
+    for &(a, b) in &ends {
+        for x in [a, b] {
+            if let Some(n) = degree.get_mut(x) {
+                *n += 1;
+            }
+        }
+        let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+        if let Some(x) = parent.get_mut(ra) {
+            *x = rb;
+        }
+    }
+    let mut loops: HashMap<usize, (cadaddy_geom::Bounds2, usize, bool)> = HashMap::new();
+    for (&(a, b), (_, _, bounds)) in ends.iter().zip(&pieces) {
+        let r = root(&mut parent, a);
+        let ok = degree.get(a) == Some(&2) && degree.get(b) == Some(&2);
+        let entry = loops.entry(r).or_insert((cadaddy_geom::Bounds2::EMPTY, 0, true));
+        entry.0 = entry.0.union(bounds);
+        entry.1 += 1;
+        entry.2 &= ok;
+    }
+    loops.into_values().filter(|(b, n, ok)| *ok && *n >= 2 && small(b)).map(|(b, ..)| b).collect()
+}
+
+/// Tags: short marks inside a small circle or closed outline (a tag symbol, a masking wipeout),
+/// or attributes of a block named like a tag.
 pub(crate) fn tags(d: &Drawing, ents: &[&Arc<Entity>], skip: &[Handle]) -> Vec<(String, Vec2, Handle)> {
     let k = units_per_inch(d);
+    // A tag's outline: a small closed shape round its mark (its centre and half its size).
+    let outline = |pts: &mut dyn Iterator<Item = Vec2>| {
+        let b = cadaddy_geom::Bounds2::from_points(pts.take(MAX_TAG_VERTICES));
+        (!b.is_empty() && b.width().max(b.height()) <= 24.0 * k).then(|| (b.center(), b.width().max(b.height()) / 2.0))
+    };
     let shapes: Vec<(Vec2, f64)> = ents
         .iter()
         .filter_map(|e| match &e.kind {
             EntityKind::Circle(c) if c.radius <= 12.0 * k => Some((c.center.xy(), c.radius)),
-            EntityKind::LwPolyline(p) if p.closed => {
-                let b = cadaddy_geom::Bounds2::from_points(p.vertices.iter().map(|v| v.p));
-                (!b.is_empty() && b.width().max(b.height()) <= 24.0 * k).then(|| (b.center(), b.width().max(b.height()) / 2.0))
-            }
+            // Closed by its flag, or by its last vertex back on its first (Q6874: a tag's rounded
+            // box drawn as an open outline that comes round to its start).
+            EntityKind::LwPolyline(p) if p.closed || closes_on_itself(&p.vertices, k) => outline(&mut p.vertices.iter().map(|v| v.p)),
+            // A tag drawn as a masking outline (a wipeout's boundary is its frame, Q6874).
+            EntityKind::Wipeout(w) if w.vertices().len() >= 3 => outline(&mut w.vertices().iter().copied()),
             _ => None,
         })
         .collect();
@@ -637,12 +794,37 @@ pub(crate) fn tags(d: &Drawing, ents: &[&Arc<Entity>], skip: &[Handle]) -> Vec<(
         let t = t.trim();
         !t.is_empty() && t.len() <= 6 && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
     };
+    let all = texts(ents);
+    // Outlines drawn in pieces (Q6903): a tag's text inside one, not over its line (a glyph's
+    // strokes close loops too, smaller than the text they spell).
+    let pieced = pieced_outlines(ents, 24.0 * k, PIECE_JOIN_IN * k);
+    let in_pieced = |at: Vec2, t: &str, ht: f64| {
+        let (w, m) = (text_width(t, ht), 0.25 * ht);
+        pieced.iter().any(|b| at.x >= b.min.x - m && at.x + w <= b.max.x + m && at.y >= b.min.y - m && at.y + ht <= b.max.y + m)
+    };
+    // A room's label: its name printed over or under its number, or after it on its line, the
+    // number often boxed like a tag (Q6874). The names: texts of words, no mark.
+    let names: Vec<(Vec2, f64, f64)> = all
+        .iter()
+        .filter(|(_, t, _, _)| t.chars().filter(char::is_ascii_alphabetic).count() >= MIN_NAME_LETTERS && !mark_like(t))
+        .map(|(_, t, at, ht)| (*at, *ht, text_width(t.trim(), *ht)))
+        .collect();
+    let under_a_name = |at: Vec2, t: &str, ht: f64| {
+        let span = (at.x, at.x + text_width(t, ht));
+        names.iter().any(|(p, nht, nw)| {
+            let rise = (p.y - at.y).abs();
+            // Over or under it, or on its line just after it (`12 STORAGE`).
+            let stacked = rise > 0.3 * ht && rise <= ROOM_LABEL_LINES * ht.max(*nht) && overlaps(span, (p.x, p.x + nw), -ht);
+            let beside = rise <= 0.3 * ht && p.x >= span.1 - 0.5 * ht && p.x <= span.1 + ROOM_LABEL_GAP * ht.max(*nht);
+            stacked || beside
+        })
+    };
     let mut out = Vec::new();
-    for (h, t, at, ht) in texts(ents) {
+    for (h, t, at, ht) in all.iter().cloned() {
         if skip.contains(&h) || !short(&t) {
             continue;
         }
-        if shapes.iter().any(|(c, r)| c.dist(at) <= r + ht) {
+        if (shapes.iter().any(|(c, r)| c.dist(at) <= r + ht) || in_pieced(at, t.trim(), ht)) && !under_a_name(at, t.trim(), ht) {
             out.push((t.trim().to_string(), at, h));
         }
     }
@@ -779,28 +961,94 @@ pub(crate) fn read_back(v: &Value) -> Option<cadaddy_walk3d::Schedule> {
         })
         .take(MAX_ROWS)
         .collect();
-    Some(cadaddy_walk3d::Schedule { rows, tags })
+    // The set's window tag symbol, as its window types' marks are drawn (Q6910).
+    let window_tag = v
+        .get("schedules")?
+        .as_array()?
+        .iter()
+        .filter(|f| f.get("kind").and_then(Value::as_str) == Some("window"))
+        .find_map(|f| f.get("tag_symbol").and_then(Value::as_str).map(str::to_string));
+    Some(cadaddy_walk3d::Schedule { rows, tags, window_tag })
 }
 
+/// How far a pair's other drawn leaf's hinge may stand from the row's width off the tagged
+/// leaf's, and how much wider or narrower its leaf may be (fractions).
+const PAIR_HINGE_SLACK: f64 = 0.15;
+const PAIR_LEAF_SLACK: f64 = 0.25;
+
 /// WALLGEN: each opening nearest a tag (within 6 feet) takes its schedule row's kind, width and
-/// heights (sheet units above the floor), and its mark (`marks`).
+/// heights (sheet units above the floor), and its mark (`marks`). `keep` says which tags are the
+/// rows' (Q6910: a window row's mark printed in another trade's tag symbol is none of its). A pair
+/// whose two leaves the plan draws gives both leaves the row's heights and mark. A door row no
+/// plan tags goes to the one untagged drawn door of its width (`by_size`, Q6874).
 pub(crate) fn size_openings(
     sp: &cadaddy_walk3d::BuildingSpec,
     ops: &mut [super::perceive::geometry::Opening],
     fitted: &mut std::collections::HashMap<Handle, (Option<f64>, Option<f64>)>,
     marks: &mut std::collections::HashMap<Handle, String>,
+    by_size: &mut std::collections::HashSet<Handle>,
     upf: f64,
+    keep: &dyn Fn(&cadaddy_walk3d::OpeningTag, &ScheduleRow) -> bool,
 ) {
-    if sp.schedule.rows.is_empty() || sp.schedule.tags.is_empty() {
+    if sp.schedule.rows.is_empty() {
         return;
     }
     let k = upf / 12.0;
     for tag in &sp.schedule.tags {
-        let Some(r) = sp.schedule.row(&tag.mark) else { continue };
+        let Some(r) = sp.schedule.row(&tag.mark).filter(|r| keep(tag, r)) else { continue };
         let at = Vec2::new(tag.at[0], tag.at[1]);
-        let Some(o) = ops.iter_mut().filter(|o| o.at.dist(at) <= 72.0 * k).min_by(|a, b| a.at.dist(at).total_cmp(&b.at.dist(at))) else { continue };
+        let Some(oi) = ops
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.at.dist(at) <= 72.0 * k)
+            .min_by(|a, b| a.1.at.dist(at).total_cmp(&b.1.at.dist(at)))
+            .map(|(i, _)| i)
+        else {
+            continue;
+        };
+        // A pair drawn with both its leaves (Q6874): the row's width is twice the tagged leaf's
+        // and the plan draws the other leaf's swing at the far jamb. Both leaves are the row's
+        // door at their drawn widths (the build makes them one door of two leaves), never a
+        // second leaf hung over the drawn one.
+        let partner = ops.get(oi).and_then(|o| {
+            let w =
+                r.width_in.map(|w| w * k).filter(|w| r.kind == FamilyKind::Door && o.swing.is_some() && super::wallgen::pair_of_leaf(*w, o.width))?;
+            ops.iter().position(|p| {
+                p.handle != o.handle
+                    && p.kind == "door"
+                    && p.swing.is_some()
+                    && (p.at.dist(o.at) - w).abs() <= PAIR_HINGE_SLACK * w
+                    && (p.width - o.width).abs() <= PAIR_LEAF_SLACK * o.width
+            })
+        });
+        let mark: String = r.mark.trim().chars().take(40).collect();
+        // A schedule row's TYPE selects the spec family whose name matches: its width (when the
+        // row has none), head and sill override the defaults.
+        let family = r.kind_type.as_ref().and_then(|ty| sp.family_by_type(r.kind, ty));
+        let (mut head, mut sill) = r.heights(sp.openings.window_sill_ft);
+        if let Some(f) = family {
+            if let Some(fh) = f.head_ft {
+                head = Some(fh);
+            }
+            if f.sill_ft.is_some() {
+                sill = f.sill_ft;
+            }
+        }
+        if let Some(j) = partner {
+            if let Some(o) = ops.get_mut(oi) {
+                o.kind = "door";
+                marks.insert(o.handle, mark.clone());
+                fitted.insert(o.handle, (head.map(|h| h * upf), sill.map(|s| s * upf)));
+            }
+            if let Some(p) = ops.get_mut(j) {
+                marks.insert(p.handle, mark);
+                fitted.insert(p.handle, (head.map(|h| h * upf), sill.map(|s| s * upf)));
+            }
+            continue;
+        }
+        let Some(o) = ops.get_mut(oi) else { continue };
         o.kind = if r.kind == FamilyKind::Door { "door" } else { "window" };
-        marks.insert(o.handle, r.mark.trim().chars().take(40).collect());
+        marks.insert(o.handle, mark);
         if let Some(w) = r.width_in {
             let new_w = w * k;
             // When the opening has a swing (arc endpoints), scale the endpoints to the schedule
@@ -817,27 +1065,42 @@ pub(crate) fn size_openings(
             }
             o.width = new_w;
         }
-        let (mut head, mut sill) = r.heights(sp.openings.window_sill_ft);
-        // A schedule row's TYPE selects the spec family whose name matches: its width (when the
-        // row has none), head and sill override the defaults.
-        if let Some(ty) = &r.kind_type
-            && let Some(f) = sp.family_by_type(r.kind, ty)
+        if r.width_in.is_none()
+            && let Some(fw) = family.and_then(|f| f.width_in)
         {
-            if r.width_in.is_none()
-                && let Some(fw) = f.width_in
-            {
-                o.width = fw * k;
-            }
-            if let Some(fh) = f.head_ft {
-                head = Some(fh);
-            }
-            if f.sill_ft.is_some() {
-                sill = f.sill_ft;
-            }
+            o.width = fw * k;
         }
         fitted.insert(o.handle, (head.map(|h| h * upf), sill.map(|s| s * upf)));
     }
+    // A door row no plan tags (Q6874) is the one drawn swing no tag names whose leaf is the row's
+    // width: the sizes agree, and no other untagged swing could be it. Two or more such swings,
+    // or none, and the row stays unbuilt (reported missing) and the swings unsure.
+    let tagged: std::collections::HashSet<String> = sp.schedule.tags.iter().map(|t| t.mark.trim().to_ascii_uppercase()).collect();
+    let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for r in sp.schedule.rows.iter().filter(|r| r.kind == FamilyKind::Door) {
+        let key = r.mark.trim().to_ascii_uppercase();
+        let Some(w) = r.width_in.map(|w| w * k) else { continue };
+        if key.is_empty() || tagged.contains(&key) || !taken.insert(key) {
+            continue;
+        }
+        let fits: Vec<usize> = ops
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.kind == "door" && o.swing.is_some() && !marks.contains_key(&o.handle) && (o.width - w).abs() <= SAME_SIZE_IN * k)
+            .map(|(i, _)| i)
+            .take(2)
+            .collect();
+        let [only] = fits.as_slice() else { continue };
+        let Some(o) = ops.get(*only) else { continue };
+        let (head, sill) = r.heights(sp.openings.window_sill_ft);
+        marks.insert(o.handle, r.mark.trim().chars().take(40).collect());
+        by_size.insert(o.handle);
+        fitted.insert(o.handle, (head.map(|h| h * upf), sill.map(|s| s * upf)));
+    }
 }
+
+/// How near a drawn leaf's width and an untagged door row's width agree, inches.
+const SAME_SIZE_IN: f64 = 1.0;
 
 #[cfg(test)]
 mod tests {

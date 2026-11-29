@@ -8,7 +8,9 @@
 //! 4. `section`: a section or interior elevation that dimensions its ceiling;
 //! 5. `derived`: only then the underside of the assembly over it (the floor to floor less the
 //!    members, deck and ceiling membrane over it), never under the rule's least height, marked
-//!    inferred with its basis and asked of the architect.
+//!    inferred with its basis and asked of the architect. Never over `one_storey_most_ft` in a
+//!    one-storey building (Q6898: a storey that runs up to its roof, parapet or canopy is no
+//!    ceiling height): such a room is left at its level's ceiling and asked.
 //!
 //! Each room's `ceiling_source` says which source set it (`unit RCP: 8'-6" ceiling tag on …`), so
 //! a derived height can never pass for a read one. A lower source that disagrees with the one
@@ -87,6 +89,11 @@ pub(crate) struct Rule {
     pub default_depth_in: f64,
     pub deck_in: f64,
     pub membrane_in: f64,
+    /// The most a derived ceiling is in a one-storey building (feet), no RCP saying more.
+    pub one_storey_most_ft: f64,
+    /// The least height a bare ceiling plan tag is read as a ceiling at (feet): a lower one is a
+    /// note's mounting height.
+    pub least_tag_ft: f64,
     pub basis: String,
 }
 
@@ -121,6 +128,8 @@ impl Rule {
             default_depth_in: num("default_size_in", 24.0, 120.0),
             deck_in: num("deck_in", 1.5, 24.0),
             membrane_in: num("membrane_in", 1.5, 24.0),
+            one_storey_most_ft: num("one_storey_most_ft", 14.0, 60.0),
+            least_tag_ft: num("least_tag_ft", 7.0, 30.0),
             basis: rule.basis_for(""),
         }
     }
@@ -154,6 +163,9 @@ pub(crate) struct Settled {
     pub disagree: Vec<(String, String, f64, String, f64)>,
     /// Rooms left at their level's ceiling (no level known to derive one on).
     pub unset: usize,
+    /// Level, room, the derived height rejected and the level's ceiling it was left at (feet):
+    /// a one-storey building's room derived over the rule's most.
+    pub rejected: Vec<(String, String, f64, f64)>,
 }
 
 impl Settled {
@@ -167,6 +179,8 @@ impl Settled {
             "disagree": self.disagree.iter().take(MAX_LISTED).map(|(r, a, af, b, bf)| json!({"room": r, "taken": a, "taken_ft": r2(*af), "passed_over": b, "passed_over_ft": r2(*bf)})).collect::<Vec<_>>(),
             "disagree_total": self.disagree.len(),
             "unset": self.unset,
+            "rejected": self.rejected.iter().take(MAX_LISTED).map(|(l, r, ft, kept)| json!({"level": l, "room": r, "derived_ft": r2(*ft), "left_at_ft": r2(*kept)})).collect::<Vec<_>>(),
+            "rejected_total": self.rejected.len(),
         })
     }
 }
@@ -174,6 +188,26 @@ impl Settled {
 /// The room's label for reports: its number, else its name.
 fn room_label(r: &cadaddy_walk3d::SpecRoom) -> String {
     r.number.as_deref().map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| r.name.trim().to_string(), str::to_string)
+}
+
+/// The building's one storey, where it has one (its roof, parapet, mezzanine and datums are no
+/// storeys of their own): its level's name.
+pub(crate) fn one_storey(sp: &BuildingSpec) -> Option<String> {
+    use cadaddy_walk3d::levels::DatumKind;
+    let storeys: Vec<&cadaddy_walk3d::Level> = sp
+        .levels
+        .iter()
+        .filter(|l| l.sheet.is_none())
+        .filter(|l| {
+            cadaddy_walk3d::levels::canonical_level(&l.name)
+                .is_none_or(|(_, k)| matches!(k, DatumKind::Floor | DatumKind::Basement | DatumKind::Penthouse))
+        })
+        .take(2)
+        .collect();
+    match storeys.as_slice() {
+        [one] => Some(one.name.clone()),
+        _ => None,
+    }
 }
 
 /// `9'-6"` for 9.5.
@@ -355,6 +389,63 @@ pub(crate) fn derived_height(sp: &BuildingSpec, level: &str, rule: &Rule, ceilin
     ))
 }
 
+/// The topic of the review items [`raise_rfis`] raises.
+pub(crate) const RFI_TOPIC: &str = "ceiling height: none derived over a one-storey building's";
+
+/// One review item per room whose derived ceiling [`settle`] rejected (Q6898: a ceiling of a
+/// room no document gives a height, left at its level's), at the room's place (`at_of(level,
+/// room)`, else the level's origin), at most [`cadaddy_walk3d::rfi::MAX_RFIS`] in all. An earlier
+/// build's open item for a room no longer rejected (its RCP read since) is dropped; one sent or
+/// answered stays. Their count.
+pub(crate) fn raise_rfis(sp: &mut BuildingSpec, settled: &Settled, rule: &Rule, at_of: &dyn Fn(&str, &str) -> Option<[f64; 2]>) -> usize {
+    let id_of = |level: &str, room: &str| {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in format!("{}|{}", room.trim().to_ascii_uppercase(), level.trim().to_ascii_lowercase()).bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        format!("RFI-H{:08x}", h as u32)
+    };
+    let ids: Vec<String> = settled.rejected.iter().map(|(l, r, _, _)| id_of(l, r)).collect();
+    sp.rfis.retain(|r| r.topic != RFI_TOPIC || r.status != cadaddy_walk3d::RfiStatus::Open || ids.contains(&r.id));
+    let mut n = 0usize;
+    for ((level, room, ft, kept), id) in settled.rejected.iter().zip(&ids) {
+        let kind = cadaddy_walk3d::RfiKind::CeilingUnspecified;
+        let rfi = cadaddy_walk3d::Rfi {
+            id: id.clone(),
+            kind: Some(kind),
+            severity: kind.severity(),
+            level: level.clone(),
+            at: at_of(level, room).filter(|p| p.iter().all(|v| v.is_finite())).unwrap_or([0.0, 0.0]),
+            about: format!("room {room}: ceiling height"),
+            issue: format!(
+                "No reflected ceiling plan, unit RCP, ceiling legend or section gives room {room} a ceiling height, and what is over it ({} up) is the roof, parapet or canopy of a one-storey building, not a ceiling: over {} none is derived.",
+                ft_in(*ft),
+                ft_in(rule.one_storey_most_ft)
+            ),
+            assumed: if kept.is_finite() {
+                format!("Built at the level's ceiling, {} (inferred, {RULE}).", ft_in(*kept))
+            } else {
+                format!("Built at the level's ceiling (inferred, {RULE}).")
+            },
+            proposed: Some(format!("Give room {room}'s ceiling height on the RCP (or confirm it is open to the structure)")),
+            topic: RFI_TOPIC.to_string(),
+            ..cadaddy_walk3d::Rfi::default()
+        };
+        let room_left = sp.rfis.len() < cadaddy_walk3d::rfi::MAX_RFIS;
+        match sp.rfis.iter_mut().find(|r| r.id == *id) {
+            Some(old) => {
+                old.issue = rfi.issue;
+                old.assumed = rfi.assumed;
+                old.at = rfi.at;
+            }
+            None if room_left => sp.rfis.push(rfi),
+            None => continue,
+        }
+        n += 1;
+    }
+    n
+}
+
 /// Set each room's ceiling height from its candidates by the rule: the first source in the
 /// rule's order that gives one; a room with none keeps a height its own record carries from the
 /// documents, else is derived (marked inferred) on its level: its record's, else `levels`' (by
@@ -407,6 +498,7 @@ pub(crate) fn settle(sp: &mut BuildingSpec, cands: &[Candidate], rule: &Rule, le
     // The rest: the underside of the assembly over them.
     let only = (sp.levels.len() == 1).then(|| sp.levels.first().map(|l| l.name.clone())).flatten();
     let label = rule.label(Src::Derived).to_string();
+    let one_storey = one_storey(sp).is_some();
     for i in derive {
         let Some(level) = sp.rooms.get(i).and_then(|r| r.level.clone()).or_else(|| levels.get(i).cloned().flatten()).or_else(|| only.clone()) else {
             out.unset += 1;
@@ -417,6 +509,29 @@ pub(crate) fn settle(sp: &mut BuildingSpec, cands: &[Candidate], rule: &Rule, le
             out.unset += 1;
             continue;
         };
+        // A one-storey building's storey runs up to its roof (its parapet, a canopy): the
+        // underside of what is over it is no ceiling where no RCP gives one that high. The
+        // room is left at its level's ceiling and asked.
+        if one_storey && ft > rule.one_storey_most_ft + 1e-6 {
+            let kept = sp.level(&level).map(|l| l.ceiling_ft).filter(|c| c.is_finite() && *c > 0.0 && *c <= rule.one_storey_most_ft + 1e-6);
+            if let Some(r) = sp.rooms.get_mut(i) {
+                r.ceiling_ft = kept;
+                r.ceiling_source = kept.map(|k| {
+                    format!(
+                        "{label}: {} the level's ceiling; the derived {} rejected and asked of the architect: over the {} a one-storey building's ceiling is at most where no RCP prints it ({why})",
+                        ft_in(k),
+                        ft_in(ft),
+                        ft_in(rule.one_storey_most_ft)
+                    )
+                    .chars()
+                    .take(480)
+                    .collect()
+                });
+                out.rejected.push((level, room_label(r), ft, kept.unwrap_or(f64::NAN)));
+            }
+            *out.by_source.entry("rejected").or_default() += 1;
+            continue;
+        }
         if let Some(r) = sp.rooms.get_mut(i) {
             r.ceiling_ft = Some(ft);
             r.ceiling_source = Some(format!("{label}: {} {why}", ft_in(ft)).chars().take(480).collect());
@@ -581,6 +696,69 @@ mod tests {
         settle(&mut sp, &[], &rule, &[]);
         assert_eq!(sp.rooms[0].ceiling_ft, Some(7.5));
         assert!(sp.rooms[0].ceiling_source.as_deref().is_some_and(|s| s.contains("least ceiling height")));
+    }
+
+    /// Q6898: a one-storey building whose storey runs up to its roof (27'-10" to the roof's
+    /// level, nothing read over it): the underside of the assembly over a room (25'-10") is no
+    /// ceiling. With no RCP height the room is left at its level's ceiling, marked and counted as
+    /// rejected; a room the RCP gives a height keeps it, however high.
+    #[test]
+    fn a_one_storey_buildings_derived_ceiling_over_the_rules_most_is_rejected() {
+        let rule = Rule::load();
+        assert!((rule.one_storey_most_ft - 14.0).abs() < 1e-9);
+        let mut sp = BuildingSpec::from_json(
+            r#"{"version":1,"units_per_foot":12,
+                "levels":[{"name":"Level 1","elevation_ft":0,"height_ft":27.8333,"ceiling_ft":9},{"name":"Roof","elevation_ft":29.87,"height_ft":10,"ceiling_ft":8}],
+                "rooms":[{"name":"Front of House","number":"102","level":"Level 1"},{"name":"Back of House","number":"103","level":"Level 1"},{"name":"Atrium","number":"104","level":"Level 1"}]}"#,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(one_storey(&sp).as_deref(), Some("Level 1"));
+        let c = vec![cand(0, Src::RoomRcp, 10.0, "10'-0\" ceiling tag on A105"), cand(2, Src::RoomRcp, 18.0, "18'-0\" ceiling tag on A105")];
+        let s = settle(&mut sp, &c, &rule, &[]);
+        assert_eq!(sp.rooms[0].ceiling_ft, Some(10.0));
+        assert_eq!(sp.rooms[2].ceiling_ft, Some(18.0), "the RCP prints it: kept");
+        // 103: no RCP height; derived it would be 25'-10": left at the level's 9'-0".
+        assert_eq!(sp.rooms[1].ceiling_ft, Some(9.0));
+        let src = sp.rooms[1].ceiling_source.clone().unwrap_or_default();
+        assert!(src.starts_with("derived: 9'-0\" the level's ceiling") && src.contains("25'-10\"") && src.contains("rejected"), "{src}");
+        assert!(s.derived.is_empty(), "{:?}", s.derived);
+        assert_eq!(s.rejected.len(), 1);
+        assert_eq!((s.rejected[0].1.as_str(), (s.rejected[0].2 * 12.0).round(), s.rejected[0].3), ("103", 310.0, 9.0));
+        assert_eq!(s.by_source.get("rejected"), Some(&1));
+        // Asked: one review item, at the room's place.
+        assert_eq!(raise_rfis(&mut sp, &s, &rule, &|_, r| (r == "103").then_some([12.0, 34.0])), 1);
+        let rfi = sp.rfis.iter().find(|r| r.topic == RFI_TOPIC).cloned().unwrap_or_default();
+        assert_eq!((rfi.kind, rfi.level.as_str(), rfi.at), (Some(cadaddy_walk3d::RfiKind::CeilingUnspecified), "Level 1", [12.0, 34.0]));
+        assert!(rfi.issue.contains("room 103") && rfi.assumed.contains("9'-0\""), "{rfi:?}");
+        // Settled again: rejected again, never kept as documented; still one item.
+        let again = settle(&mut sp, &c, &rule, &[]);
+        assert_eq!(again.rejected.len(), 1);
+        assert_eq!(raise_rfis(&mut sp, &again, &rule, &|_, _| None), 1);
+        assert_eq!(sp.rfis.iter().filter(|r| r.topic == RFI_TOPIC).count(), 1);
+        // The RCP read since: its open item is dropped.
+        let mut read = c.clone();
+        read.push(cand(1, Src::RoomRcp, 10.0, "10'-0\" ceiling tag on A105"));
+        let s = settle(&mut sp, &read, &rule, &[]);
+        assert_eq!(raise_rfis(&mut sp, &s, &rule, &|_, _| None), 0);
+        assert!(!sp.rfis.iter().any(|r| r.topic == RFI_TOPIC));
+        // Two storeys of that height: the derived height stands (a tall lobby under a floor).
+        let mut two = BuildingSpec::from_json(
+            r#"{"version":1,"units_per_foot":12,
+                "levels":[{"name":"Level 1","elevation_ft":0,"height_ft":20,"ceiling_ft":9},{"name":"Level 2","elevation_ft":20,"height_ft":10,"ceiling_ft":8}],
+                "rooms":[{"name":"Lobby","number":"101","level":"Level 1"}]}"#,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(one_storey(&two), None);
+        let s = settle(&mut two, &[], &rule, &[]);
+        assert!(s.rejected.is_empty() && s.derived.len() == 1);
+        assert!(two.rooms[0].ceiling_ft.is_some_and(|c| c > 17.0));
+        // A one-storey building of a usual height: derived as before.
+        let mut low = BuildingSpec::from_json(
+            r#"{"version":1,"units_per_foot":12,"levels":[{"name":"Level 1","elevation_ft":0,"height_ft":12,"ceiling_ft":9},{"name":"Roof","elevation_ft":12,"height_ft":4}],"rooms":[{"name":"Office","level":"Level 1"}]}"#,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let s = settle(&mut low, &[], &rule, &[]);
+        assert!(s.rejected.is_empty() && s.derived.len() == 1, "{:?}", s.rejected);
     }
 
     #[test]

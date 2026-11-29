@@ -80,6 +80,9 @@ pub(crate) mod wallnotes;
 mod wallpacks;
 mod walls;
 
+/// The rule a stair's framing is laid by from a floor's framing layout (Q6864).
+pub(crate) const STAIR_FRAMING_RULE: &str = stairframe::RULE;
+
 pub(crate) use bearings::{Detail as GirderDetail, detail_of as girder_bearing_detail, store_detail as store_girder_bearing_detail};
 pub(crate) use docs::{Fact, slab_note_facts, store_scheduled};
 pub(crate) use finishfollow::{after_command as finishes_after_command, follow as finishes_follow};
@@ -813,6 +816,8 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<S
     let rules = Rules::of(d, sp);
     let (batch, shear_walls) = lay(d, sp, &rules, only);
     let emitted = emit(d, &batch);
+    // An open stringer stair whose stringers a framing layout laid gives up its own (Q6923).
+    let stairs_framed = super::stairs::yield_stringers_to_framing(d, sp);
     // Each ceiling at the underside of its last board layer as laid, what hangs from it flush
     // with it, their boxes on the boards (Q6806).
     let finish = super::ceilfinish::settle(d, sp);
@@ -837,6 +842,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<S
         "tradeIndexRows": rows,
         "tradeMs": (started.elapsed().as_secs_f64() * 1000.0).round(),
         "shearWalls": shear_walls,
+        "stairsOnFramedStringers": stairs_framed,
     })
 }
 

@@ -97,6 +97,59 @@ pub(super) fn tags_with_no_room(job: &mut GuidedJob, rooms: &[Value]) {
     );
 }
 
+/// Whether a rooms stage room is a room tag no outline was traced round on the plan
+/// ([`add_untraced_tags`]): the build traces it on its storey's floor from where the tag is.
+pub(super) fn untraced_tag(r: &Value) -> bool {
+    r.get("traced").and_then(Value::as_bool) == Some(false)
+}
+
+/// The room tags `rooms.list` read in the plans' tag style with no outline traced round them
+/// (`untraced`) into its rooms (Q6899): a room is its tag, so each is a room of the stage, with no
+/// area here and `traced: false`; the build traces it on its storey's floor. A number a room
+/// already has is not added again. How many were added.
+pub(super) fn add_untraced_tags(rooms_result: &mut Value) -> usize {
+    let Some(o) = rooms_result.as_object_mut() else { return 0 };
+    let Some(Value::Array(tags)) = o.remove("untraced") else { return 0 };
+    let key = |r: &Value| r.get("number").and_then(Value::as_str).unwrap_or("").trim().to_ascii_uppercase();
+    let Some(list) = o.get_mut("rooms").and_then(Value::as_array_mut) else { return 0 };
+    let mut have: BTreeSet<String> = list.iter().map(key).filter(|n| !n.is_empty()).collect();
+    let mut added = 0usize;
+    let point = |v: Option<&Value>| v.and_then(|a| Some(cadaddy_geom::Vec2::new(a.get(0)?.as_f64()?, a.get(1)?.as_f64()?))).filter(|p| p.is_finite());
+    for t in tags {
+        let n = key(&t);
+        if n.is_empty() || !have.insert(n) {
+            continue;
+        }
+        // A room traced with no number round the tag is the tag's room: it takes the number.
+        let at = point(t.get("at"));
+        let holder = list.iter_mut().find(|r| {
+            key(r).is_empty()
+                && at.is_some_and(|at| {
+                    let outline: Vec<cadaddy_geom::Vec2> =
+                        r.get("outline").and_then(Value::as_array).into_iter().flatten().filter_map(|q| point(Some(q))).collect();
+                    outline.len() >= 3 && cadaddy_geom::point_in_polygon(&outline, at)
+                })
+        });
+        if let Some(r) = holder.and_then(Value::as_object_mut) {
+            r.insert("number".into(), t.get("number").cloned().unwrap_or(Value::Null));
+            continue;
+        }
+        list.push(json!({
+            "name": t.get("name").cloned().unwrap_or(Value::Null),
+            "number": t.get("number").cloned().unwrap_or(Value::Null),
+            "at": t.get("at").cloned().unwrap_or(Value::Null),
+            "area": 0.0,
+            "areaSqFt": 0.0,
+            "traced": false,
+            "basis": t.get("basis").cloned().unwrap_or(Value::Null),
+        }));
+        added += 1;
+    }
+    let n = list.len();
+    o.insert("count".into(), json!(n));
+    added
+}
+
 /// A finish or material tag (GYP 01, CPT-1, VCT 2, ACT-1) traced in its room: a room read with a
 /// finish code for a name and a short number, or none.
 pub(super) fn finish_tag(r: &Value) -> bool {
@@ -136,8 +189,9 @@ pub(super) fn run_rooms(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         .take(MAX_QUESTIONS_PER_STAGE)
         .collect();
     let (regions, read_on) = room_regions(job);
-    // With outlines: the typical-room plans' devices are stamped into each room of the type.
-    let mut params = json!({"outline": true});
+    // With outlines: the typical-room plans' devices are stamped into each room of the type. And
+    // the room tags no outline traces round on the plan: a room is its tag (Q6899).
+    let mut params = json!({"outline": true, "untraced_tags": true});
     if !regions.is_empty() {
         params["regions"] = json!(regions);
     }
@@ -154,6 +208,7 @@ pub(super) fn run_rooms(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     };
     clock.done("rooms traced on the floor plans");
     let name_candidates = rooms_result.as_object_mut().and_then(|o| o.remove("nameCandidates"));
+    let untraced = add_untraced_tags(&mut rooms_result);
     if let Some(c) = &name_candidates {
         let n = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
         progress_line(&format!(
@@ -307,15 +362,23 @@ pub(super) fn run_rooms(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     let rooms = rooms_result.get("rooms").and_then(Value::as_array);
     let room_count = rooms.map_or(0, Vec::len);
     {
-        let mut by: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        let mut by: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
         for r in rooms.into_iter().flatten() {
             let e = by.entry(r.get("level").and_then(Value::as_str).unwrap_or("?").to_string()).or_default();
             e.0 += 1;
             if r.get("number").and_then(Value::as_str).is_some_and(|n| !n.trim().is_empty()) {
                 e.1 += 1;
             }
+            if untraced_tag(r) {
+                e.2 += 1;
+            }
         }
-        progress_line(&format!("  rooms per level (rooms, with a number): {by:?}"));
+        progress_line(&format!(
+            "  rooms per level (rooms, with a number, room tags with no outline traced on the plan: the build traces them on the floor): {by:?}"
+        ));
+        if untraced > 0 {
+            progress_line(&format!("  room tags in the plans' tag style with no outline traced round them, kept as rooms: {untraced}"));
+        }
     }
 
     // MUST 1: No empty success — 0 rooms is a finding.
@@ -411,7 +474,8 @@ pub(super) fn run_rooms(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
 
         // Verify samples: the rooms read with an outline. A tag whose room traces to nothing
         // (0 sq ft) is one finding, never a "name and area right?" sample (Q6582).
-        tags_with_no_room(job, rooms);
+        let traced: Vec<Value> = rooms.iter().filter(|r| !untraced_tag(r)).cloned().collect();
+        tags_with_no_room(job, &traced);
         for room in rooms.iter().filter(|r| room_sq_ft(r) > 0.0).take(MAX_VERIFY_SAMPLES) {
             let name = room.get("name").and_then(Value::as_str).unwrap_or("?");
             let number = room.get("number").and_then(Value::as_str).unwrap_or("");
@@ -2360,6 +2424,28 @@ pub(super) fn building_shells(
     (shells, circulation, corners)
 }
 
+/// Per level of the rooms stage: (room tags read, rooms of the model holding their number), for
+/// the report of tags read against rooms built (Q6899). Levels as the stage names them.
+pub(super) fn tags_read_vs_built(s: &Session, job: &GuidedJob) -> BTreeMap<String, (usize, usize)> {
+    let mut out: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let Ok(d) = s.doc() else { return out };
+    let sp = d.building_spec.as_deref().and_then(|t| cadaddy_walk3d::BuildingSpec::from_json(t).ok());
+    let model = super::bspec::room_elements(d);
+    let read = job.stage(StageName::Rooms).and_then(|st| st.result.as_ref()).and_then(|r| r.get("rooms")).and_then(Value::as_array);
+    for r in read.into_iter().flatten().filter(|r| r.get("other_trade").and_then(Value::as_bool) != Some(true)) {
+        let Some(number) = r.get("number").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else { continue };
+        let level = r.get("level").and_then(Value::as_str).unwrap_or("?").to_string();
+        let spec_level = sp.as_ref().and_then(|sp| sp.level(&level)).map_or_else(|| level.clone(), |l| l.name.clone());
+        let built = model
+            .iter()
+            .any(|m| m.level.eq_ignore_ascii_case(&spec_level) && m.number.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(number)));
+        let e = out.entry(level).or_default();
+        e.0 += 1;
+        e.1 += usize::from(built);
+    }
+    out
+}
+
 /// The most rooms the rooms stage kept that are checked against the model (and reported).
 pub(super) const MAX_KEPT_ROOMS: usize = 5_000;
 /// The share of the smaller box two rooms' boxes must overlap to be one room.
@@ -2428,6 +2514,22 @@ pub(super) fn build_kept_rooms(
     for r in kept {
         let outline: Vec<cadaddy_geom::Vec2> = r.get("outline").and_then(Value::as_array).into_iter().flatten().filter_map(pt).collect();
         if outline.len() < 3 {
+            // A room tag no outline traced round on the plan (Q6899): the build traced it on its
+            // storey's floor from where the tag is; one no room element of its level has is
+            // reported (nothing to build it from).
+            let (number, level) = (text(r, "number"), text(r, "level"));
+            let in_model = || {
+                let spec_level = sp.level(&level).map(|l| l.name.clone()).unwrap_or_default();
+                model
+                    .iter()
+                    .any(|m| m.level.eq_ignore_ascii_case(&spec_level) && m.number.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(&number)))
+            };
+            if untraced_tag(r) && !number.is_empty() && !in_model() {
+                not_built.push(json!({
+                    "name": text(r, "name"), "number": number, "level": level, "sheet": text(r, "sheet"),
+                    "why": "its tag closes no room: no closed outline round it on the plan, and no floor on its storey's walls (a space narrower than a door's width, on a wall, or outside the shell)",
+                }));
+            }
             continue;
         }
         let (name, number, level, sheet) = (text(r, "name"), text(r, "number"), text(r, "level"), text(r, "sheet"));
@@ -2443,12 +2545,16 @@ pub(super) fn build_kept_rooms(
         };
         let off = offset(&spec_level);
         let b = bounds(&outline);
-        let middle = b.center();
+        // Its box's middle stands for it only inside it: an outline round a corner (a patio
+        // traced round the building, an L-shaped room) has its middle on another room's floor
+        // (Q6856).
+        let middle = Some(b.center()).filter(|c| cadaddy_geom::point_in_polygon(&outline, *c));
+        let inside = |o: &[cadaddy_geom::Vec2]| cadaddy_geom::point_in_polygon(o, at) || middle.is_some_and(|c| cadaddy_geom::point_in_polygon(o, c));
         let same_number = |m: &ModelRoom| !number.is_empty() && m.number.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(&number));
         // Over it: holding its label's point or its middle, or (an unnumbered element: the same
         // room traced again) overlapping its box; another number's room only by holding it (a
         // small room inside its box is beside it, not over it).
-        let holds = |m: &ModelRoom| cadaddy_geom::point_in_polygon(&m.outline, at) || cadaddy_geom::point_in_polygon(&m.outline, middle);
+        let holds = |m: &ModelRoom| inside(&m.outline);
         let over = |m: &ModelRoom| holds(m) || overlap(&bounds(&m.outline), &b);
         let on_level: Vec<usize> = (0..model.len()).filter(|i| model.get(*i).is_some_and(|m| m.level.eq_ignore_ascii_case(&spec_level))).collect();
         let have = on_level
@@ -2465,12 +2571,7 @@ pub(super) fn build_kept_rooms(
         for i in overs {
             let Some(m) = model.get(i) else { continue };
             let (m_name, other) = (m.name.clone(), m.number.clone().unwrap_or_default());
-            let own = traced.iter().find(|(l, n, o, _)| {
-                l.eq_ignore_ascii_case(&spec_level)
-                    && n.eq_ignore_ascii_case(other.trim())
-                    && !cadaddy_geom::point_in_polygon(o, at)
-                    && !cadaddy_geom::point_in_polygon(o, middle)
-            });
+            let own = traced.iter().find(|(l, n, o, _)| l.eq_ignore_ascii_case(&spec_level) && n.eq_ignore_ascii_case(other.trim()) && !inside(o));
             let relaid = match own {
                 Some((_, _, o, own_sheet)) => relay_room(s, &sp, m, o, off, own_sheet, &number)?,
                 None => false,
@@ -2488,9 +2589,10 @@ pub(super) fn build_kept_rooms(
             report(why);
             continue;
         }
-        let outside = shells
-            .and_then(|sh| sh.iter().find(|(l, _)| l.eq_ignore_ascii_case(&spec_level)))
-            .is_some_and(|(_, rects)| !rects.iter().any(|[a, z]| middle.x >= a.x && middle.x <= z.x && middle.y >= a.y && middle.y <= z.y));
+        let outside = shells.and_then(|sh| sh.iter().find(|(l, _)| l.eq_ignore_ascii_case(&spec_level))).is_some_and(|(_, rects)| {
+            let c = b.center();
+            !rects.iter().any(|[a, z]| c.x >= a.x && c.x <= z.x && c.y >= a.y && c.y <= z.y)
+        });
         if outside {
             report(format!("outside the exterior walls of {spec_level}"));
             continue;
@@ -2872,10 +2974,16 @@ pub(super) const CEILING_UNDER_FLOOR_FT: f64 = 0.5;
 /// onto its level's floor plan by the room numbers both print (a typical floor's view by its
 /// numbers with that floor's digit), each height tag's area the floor around it on the level's
 /// floor grid (or the corridor, stair or hoistway it is on), at that height. And what was read.
+///
+/// `sheets`: the job's ceiling plan sheets. One whose view no title reads (Q6898: its title
+/// lettered no larger than the scale line under it) is read whole ([`rcp_sheet_views`]).
+/// `traced`: the rooms the rooms stage traced (spec level, outline, number or name), a tag's
+/// area where the level has no floor grid and no circulation space holds it.
 pub(super) fn rcp_ceiling_areas(
     d: &cadaddy_doc::Drawing,
     sp: &cadaddy_walk3d::BuildingSpec,
-    sheets: &[[f64; 4]],
+    sheets: &[&SheetRegion],
+    traced: &[(String, Vec<[f64; 2]>, String)],
 ) -> (Vec<cadaddy_walk3d::CeilingArea>, Vec<String>) {
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let texts = cadaddy_mepfix::sheet_facts::texts(d);
@@ -2886,32 +2994,62 @@ pub(super) fn rcp_ceiling_areas(
     let mut out: Vec<cadaddy_walk3d::CeilingArea> = Vec::new();
     let mut report = Vec::new();
     let mut floors: BTreeMap<String, Option<super::wallgen::Floors>> = BTreeMap::new();
-    let is_rcp = |title: &str| {
-        let t = title.to_ascii_uppercase();
-        t.contains("REFLECTED CEILING") || t.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "RCP")
+    // The spec levels a title's level codes name.
+    let levels_of = |codes: &[String]| -> Vec<String> {
+        codes.iter().filter_map(|code| sp.levels.iter().find(|l| digits(&l.name) == *code && l.sheet.is_none()).map(|l| l.name.clone())).collect()
     };
-    let rcp_views: Vec<&cadaddy_mepfix::sheet_facts::ViewTitle> = views.iter().take(200).filter(|v| v.region.is_some() && is_rcp(&v.title)).collect();
+    let mut rcp_views: Vec<RcpView> = views
+        .iter()
+        .take(200)
+        .filter(|v| is_rcp_title(&v.title))
+        .filter_map(|v| {
+            let mut levels = levels_of(&cadaddy_mepfix::sheet_reader::detect_levels(&v.title));
+            let strict = levels.is_empty();
+            if levels.is_empty() {
+                // A title naming no floor (`REFLECTED CEILING PLAN`, Q6898): its sheet's level,
+                // else the building's one storey.
+                levels = sheets.iter().filter(|sh| inside(&sh.rect, v.at)).flat_map(|sh| levels_of(&sh.all_levels())).collect();
+                if levels.is_empty() {
+                    levels.extend(super::ceilheight::one_storey(sp));
+                }
+            }
+            Some(RcpView { title: v.title.clone(), at: v.at, region: v.region?, levels, strict })
+        })
+        .collect();
+    rcp_views.extend(rcp_sheet_views(sp, sheets, &rcp_views, &texts, &levels_of));
     // A point's view: of the views whose block holds it, the one whose title is nearest under it
     // (a sheet of two stacked RCPs gives both the whole sheet as their block).
     let owner = |p: [f64; 2]| -> Option<usize> {
         rcp_views
             .iter()
             .enumerate()
-            .filter(|(_, v)| v.region.is_some_and(|r| inside(&r, p)) && v.at[1] < p[1])
+            .filter(|(_, v)| inside(&v.region, p) && v.at[1] < p[1])
             .min_by(|a, b| (p[1] - a.1.at[1]).total_cmp(&(p[1] - b.1.at[1])))
             .map(|(i, _)| i)
     };
+    let least = super::ceilheight::Rule::load().least_tag_ft;
     for (vi, v) in rcp_views.iter().enumerate() {
-        let Some(region) = v.region else { continue };
-        let levels = cadaddy_mepfix::sheet_reader::detect_levels(&v.title);
+        let region = v.region;
         // On the ceiling plan's own sheet (a view's block can take in the sheets laid beside it).
-        let on_sheet = |p: [f64; 2]| sheets.is_empty() || sheets.iter().any(|r| inside(r, p));
+        let on_sheet = |p: [f64; 2]| sheets.is_empty() || sheets.iter().any(|r| inside(&r.rect, p));
         let mine_only = |p: [f64; 2]| inside(&region, p) && on_sheet(p) && owner(p).is_none_or(|o| o == vi);
         let tags: Vec<(String, [f64; 2])> = numbers.iter().filter(|(_, at)| mine_only(*at)).cloned().collect();
-        let heights: Vec<([f64; 2], f64)> =
-            texts.iter().filter(|x| mine_only([x.at.x, x.at.y])).filter_map(|x| Some(([x.at.x, x.at.y], ceiling_height_tag(&x.value)?))).collect();
-        for code in &levels {
-            let Some(level) = sp.levels.iter().find(|l| digits(&l.name) == *code && l.sheet.is_none()) else { continue };
+        // A view read whole, or one whose title names no level, holds its details' dimension
+        // strings and the mounting heights of its notes too: a bare height there is a ceiling
+        // tag only as one is printed ([`ceiling_tag_form`]), never under the least ceiling.
+        let local: Vec<&cadaddy_mepfix::sheet_facts::TextItem> = texts.iter().filter(|x| mine_only([x.at.x, x.at.y])).collect();
+        let heights: Vec<([f64; 2], f64)> = local
+            .iter()
+            .filter_map(|x| Some((x, ceiling_height_tag(&x.value)?)))
+            .filter(|(x, ft)| !v.strict || (*ft >= least - 1e-6 && ceiling_tag_form(x, &local)))
+            .map(|(x, ft)| ([x.at.x, x.at.y], ft))
+            .collect();
+        if v.levels.is_empty() {
+            report.push(format!("{}: no level (its title names none the building has)", v.title));
+        }
+        for level_name in &v.levels {
+            let Some(level) = sp.levels.iter().find(|l| l.name == *level_name) else { continue };
+            let code = digits(&level.name);
             let Some(plan) = level.region else { continue };
             // The view's room numbers as this floor prints them.
             let mine: Vec<(String, [f64; 2])> = tags
@@ -2926,12 +3064,45 @@ pub(super) fn rcp_ceiling_areas(
                 })
                 .collect();
             let theirs: Vec<(String, [f64; 2])> = numbers.iter().filter(|(_, at)| inside(&plan, *at)).cloned().collect();
-            let Some(fit) = cadaddy_mepfix::tagid::fit_by_tags(&mine, &theirs, 2.0 * upf, (0.9, 1.1)).filter(|f| f.matched.len() >= 4) else {
-                report.push(format!("{} on {}: not registered (room numbers don't match the floor plan)", v.title, level.name));
-                continue;
+            let by_tags = cadaddy_mepfix::tagid::fit_by_tags(&mine, &theirs, 2.0 * upf, (0.9, 1.1)).filter(|f| f.matched.len() >= 4);
+            // Sheets are imported at their printed scales: a ceiling plan lies on its floor plan
+            // about one to one, unturned. A room number fit that scales or turns it is chance
+            // (Q6898: an RCP printing its room tags feet from the plan's, the plan's door tags
+            // sharing the numbers): the view is laid on the plan by its linework instead.
+            let plausible = |f: &cadaddy_mepfix::tagid::TagFit| {
+                let (sc, turn) = (f.sim.a.hypot(f.sim.b), f.sim.b.atan2(f.sim.a).to_degrees());
+                (sc - 1.0).abs() <= RCP_ONE_TO_ONE && turn.abs() <= RCP_MOST_TURN_DEG
             };
+            let (fit, how) = match by_tags {
+                Some(f) if plausible(&f) => (Some(f), String::new()),
+                other => {
+                    let said = other.as_ref().map_or_else(
+                        || "room numbers don't match the floor plan".to_string(),
+                        |f| {
+                            format!(
+                                "the room numbers' fit scales it {:.3} and turns it {:.1} deg",
+                                f.sim.a.hypot(f.sim.b),
+                                f.sim.b.atan2(f.sim.a).to_degrees()
+                            )
+                        },
+                    );
+                    match rcp_linework_fit(d, &region, &sheets.iter().map(|r| r.rect).collect::<Vec<_>>(), &plan, upf) {
+                        Some(sim) => (
+                            Some(cadaddy_mepfix::tagid::TagFit { sim, matched: Vec::new(), residual: 0.0 }),
+                            format!(", laid on the plan by its linework ({said})"),
+                        ),
+                        None => {
+                            report
+                                .push(format!("{} on {}: not registered ({said}; its linework doesn't lie on the floor plan)", v.title, level.name));
+                            continue;
+                        }
+                    }
+                }
+            };
+            let Some(fit) = fit else { continue };
             let grid = floors.entry(level.name.clone()).or_insert_with(|| super::wallgen::room_floors(d, sp, &level.name));
             let mut found = 0usize;
+            let mut set: Vec<String> = Vec::new();
             // Where the other tags went: off the plan, in no room or corridor, in an area set.
             let (mut off, mut neither, mut again, mut above) = (0usize, 0usize, 0usize, 0usize);
             let mut landed = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
@@ -2951,19 +3122,26 @@ pub(super) fn rcp_ceiling_areas(
                 let p = cadaddy_geom::Vec2::new(q[0], q[1]);
                 // The floor area round the tag, and its room: the circulation space's name, else the
                 // room number printed inside it.
-                let (rects, mut room): (Option<Vec<[[f64; 2]; 2]>>, Option<String>) = match grid.as_mut().map(|g| g.room_at(p)) {
-                    Some(Ok((_, rects))) => (Some(rects.iter().map(|[a, b]| [[a.x, a.y], [b.x, b.y]]).collect()), None),
-                    _ => sp
-                        .circulation
-                        .iter()
-                        .find(|c| c.level.eq_ignore_ascii_case(&level.name) && c.holds(q))
-                        .map_or((None, None), |c| (Some(c.rects.clone()), Some(c.name.clone()))),
+                // Else the room the rooms stage traced round it (Q6898: a storey with no floor grid).
+                let of_rects = |rects: Vec<[[f64; 2]; 2]>| cadaddy_walk3d::Circulation { rects, ..Default::default() }.outline();
+                let (outline, mut room): (Option<Vec<[f64; 2]>>, Option<String>) = match grid.as_mut().map(|g| g.room_at(p)) {
+                    Some(Ok((_, rects))) => (Some(of_rects(rects.iter().map(|[a, b]| [[a.x, a.y], [b.x, b.y]]).collect())), None),
+                    _ => match sp.circulation.iter().find(|c| c.level.eq_ignore_ascii_case(&level.name) && c.holds(q)) {
+                        Some(c) => (Some(of_rects(c.rects.clone())), Some(c.name.clone())),
+                        None => traced
+                            .iter()
+                            .find(|(l, o, _)| {
+                                l.eq_ignore_ascii_case(&level.name)
+                                    && o.len() >= 3
+                                    && cadaddy_geom::point_in_polygon(&o.iter().map(|v| cadaddy_geom::Vec2::new(v[0], v[1])).collect::<Vec<_>>(), p)
+                            })
+                            .map_or((None, None), |(_, o, label)| (Some(o.clone()), Some(label.clone()))),
+                    },
                 };
-                let Some(rects) = rects else {
+                let Some(outline) = outline else {
                     neither += 1;
                     continue;
                 };
-                let outline = cadaddy_walk3d::Circulation { rects, ..Default::default() }.outline();
                 if outline.len() < 3 {
                     neither += 1;
                     continue;
@@ -2977,11 +3155,17 @@ pub(super) fn rcp_ceiling_areas(
                     continue;
                 }
                 if room.is_none() {
+                    // The room number printed in the area: one of the building's rooms first (a
+                    // detail callout's `A401` prints in rooms too, Q6898).
                     let poly: Vec<cadaddy_geom::Vec2> = outline.iter().map(|p| cadaddy_geom::Vec2::new(p[0], p[1])).collect();
-                    room = numbers
+                    let held: Vec<&String> = numbers
                         .iter()
-                        .find(|(_, at)| inside(&plan, *at) && cadaddy_geom::point_in_polygon(&poly, cadaddy_geom::Vec2::new(at[0], at[1])))
-                        .map(|(n, _)| n.clone());
+                        .filter(|(_, at)| inside(&plan, *at) && cadaddy_geom::point_in_polygon(&poly, cadaddy_geom::Vec2::new(at[0], at[1])))
+                        .map(|(n, _)| n)
+                        .take(64)
+                        .collect();
+                    let a_room = |n: &str| sp.rooms.iter().any(|r| r.number.as_deref().is_some_and(|m| m.trim().eq_ignore_ascii_case(n)));
+                    room = held.iter().find(|n| a_room(n)).or(held.first()).map(|n| (*n).clone());
                 }
                 out.push(cadaddy_walk3d::CeilingArea {
                     level: level.name.clone(),
@@ -2994,12 +3178,16 @@ pub(super) fn rcp_ceiling_areas(
                     source: Some(format!("{} ceiling tag on {}", ft_in_label(*ft), v.title)),
                 });
                 found += 1;
+                if set.len() < 24 {
+                    set.push(format!("{} {}", out.last().and_then(|a| a.room.clone()).unwrap_or_else(|| "?".into()), ft_in_label(*ft)));
+                }
             }
             // Tags off the plan: where the fit put them, against the plan, to see why.
-            let why = if off > 0 {
+            let why = if off > 0 || neither > 0 {
                 let r = |v: f64| v.round();
+                let traced_here = traced.iter().filter(|(l, _, _)| l.eq_ignore_ascii_case(&level.name)).count();
                 format!(
-                    " [fit scale {:.3}, shift ({}, {}); plan [{}, {}, {}, {}]; tags landed [{}, {}, {}, {}]]",
+                    " [fit scale {:.3}, shift ({}, {}); plan [{}, {}, {}, {}]; tags landed [{}, {}, {}, {}]; floor grid {}, {traced_here} traced rooms]",
                     fit.sim.a.hypot(fit.sim.b),
                     r(fit.sim.tx),
                     r(fit.sim.ty),
@@ -3010,21 +3198,186 @@ pub(super) fn rcp_ceiling_areas(
                     r(landed[0]),
                     r(landed[1]),
                     r(landed[2]),
-                    r(landed[3])
+                    r(landed[3]),
+                    if grid.is_some() { "read" } else { "none" }
                 )
             } else {
                 String::new()
             };
             report.push(format!(
-                "{} on {}: {found} ceiling areas from {} height tags ({} room numbers matched; {again} more in an area already set, {neither} in no room or corridor, {off} off the plan, {above} at or over the next floor){why}",
+                "{} on {}: {found} ceiling areas from {} height tags ({} room numbers matched{how}; {again} more in an area already set, {neither} in no room or corridor, {off} off the plan, {above} at or over the next floor){why}: {}",
                 v.title,
                 level.name,
                 heights.len(),
-                fit.matched.len()
+                fit.matched.len(),
+                set.join(", ")
             ));
         }
     }
     (out, report)
+}
+
+/// How far (in letter heights) a ceiling word stands beside the height it marks.
+const RCP_WORD_REACH: f64 = 12.0;
+/// How far (in letter heights) the lines of one ceiling tag stand apart.
+const RCP_STACK_REACH: f64 = 2.2;
+/// How far from one to one a ceiling plan's fit onto its floor plan may scale it.
+const RCP_ONE_TO_ONE: f64 = 0.03;
+/// How far a ceiling plan's fit onto its floor plan may turn it, degrees.
+const RCP_MOST_TURN_DEG: f64 = 1.0;
+/// A line across this share of a ceiling plan's view is its sheet's border or frame.
+const RCP_FRAME_SHARE: f64 = 0.9;
+
+/// A ceiling plan's view (`region`, on one of `sheets`) laid on its level's floor plan (`plan`)
+/// by its linework, one to one (Q6898; as a level's view is laid on its plan): the largest
+/// block of its lines on the plan's lines. None where it doesn't lie on them.
+fn rcp_linework_fit(
+    d: &cadaddy_doc::Drawing,
+    region: &[f64; 4],
+    sheets: &[[f64; 4]],
+    plan: &[f64; 4],
+    upf: f64,
+) -> Option<cadaddy_mepfix::tagid::Sim> {
+    let inside =
+        |r: &[f64; 4], p: cadaddy_geom::Vec2| p.x >= r[0].min(r[2]) && p.x <= r[0].max(r[2]) && p.y >= r[1].min(r[3]) && p.y <= r[1].max(r[3]);
+    let k_in = upf / 12.0;
+    let (mut view, mut floor) = (Vec::new(), Vec::new());
+    let (w, h) = ((region[2] - region[0]).abs(), (region[3] - region[1]).abs());
+    for e in super::bspec::plan_objects(d) {
+        let b = cadaddy_doc::entity_bounds(d, e, 0);
+        if b.is_empty() {
+            continue;
+        }
+        let c = b.center();
+        if inside(plan, c) {
+            floor.push(e);
+        } else if inside(region, c)
+            && (sheets.is_empty() || sheets.iter().any(|r| inside(r, c)))
+            // Not the sheet's border or the view's frame round it.
+            && b.max.x - b.min.x < RCP_FRAME_SHARE * w
+            && b.max.y - b.min.y < RCP_FRAME_SHARE * h
+        {
+            view.push(e);
+        }
+    }
+    let pts = super::grids::largest_block(&super::grids::line_samples(&view, 12.0 * k_in), 48.0 * k_in);
+    let tgt = super::grids::line_samples(&floor, 12.0 * k_in);
+    let (s, t, score, margin) = super::grids::linework_fit_within(&pts, &tgt, k_in, 1.0 - RCP_ONE_TO_ONE, 1.0 + RCP_ONE_TO_ONE)?;
+    if !(score >= LEVEL_VIEW_F1 && margin >= 0.03) {
+        return None;
+    }
+    // A fit a few percent off one to one is its sampling's error: one to one about the view's
+    // middle.
+    let mid = pts.iter().fold(cadaddy_geom::Vec2::new(0.0, 0.0), |a, q| a + *q) * (1.0 / pts.len().max(1) as f64);
+    let t = t + mid * (s - 1.0);
+    Some(cadaddy_mepfix::tagid::Sim::scale_offset(1.0, [t.x, t.y]))
+}
+
+/// A reflected ceiling plan's view: its title, where the title is, its block, the spec levels it
+/// is the ceiling plan of, and whether its heights are read strictly (a whole sheet no view title
+/// reads, or a view whose title names no level: [`ceiling_tag_form`]).
+struct RcpView {
+    title: String,
+    at: [f64; 2],
+    region: [f64; 4],
+    levels: Vec<String>,
+    strict: bool,
+}
+
+/// Whether a text reads horizontally.
+fn flat(t: &cadaddy_mepfix::sheet_facts::TextItem) -> bool {
+    t.rotation.is_finite() && t.rotation.sin().abs() < 0.1 && t.rotation.cos() > 0.0
+}
+
+/// Whether a height on a ceiling plan is printed as a ceiling tag (Q6898), not a dimension: worded
+/// (`9'-0" AFF`, `CLG HT 9'-0"`), or a bare height with its ceiling word printed beside or under
+/// it (`10' - 0"` `A.F.F.`), or with its ceiling type's mark stacked over it (`ACT-2` over
+/// `9' - 10"`, `2' x 4' ACT System` over `10' - 0"`: the tag the legend's CEILING TAG draws).
+fn ceiling_tag_form(x: &cadaddy_mepfix::sheet_facts::TextItem, texts: &[&cadaddy_mepfix::sheet_facts::TextItem]) -> bool {
+    if super::ceilheight::height_note(&x.value).is_some_and(|(_, worded)| worded) {
+        return true;
+    }
+    let h = x.height;
+    if !(h.is_finite() && h > 0.0 && flat(x)) {
+        return false;
+    }
+    let near = |o: &cadaddy_mepfix::sheet_facts::TextItem| {
+        flat(o) && o.height.is_finite() && o.height >= 0.7 * h && o.height <= 1.4 * h && (o.at.x != x.at.x || o.at.y != x.at.y)
+    };
+    texts.iter().any(|o| {
+        if !near(o) {
+            return false;
+        }
+        let (dx, dy) = (o.at.x - x.at.x, o.at.y - x.at.y);
+        if is_ceiling_word(&o.value) {
+            // Beside it on its line, or on the line under it.
+            return (dy.abs() <= 0.6 * h && dx.abs() <= RCP_WORD_REACH * h) || (dy < 0.0 && -dy <= RCP_STACK_REACH * h && dx.abs() <= 3.0 * h);
+        }
+        // Its type's mark on the line over it: a short label with a letter, no height itself.
+        let v = o.value.trim();
+        dy > 0.0
+            && dy <= RCP_STACK_REACH * h
+            && dx.abs() <= 3.0 * h
+            && v.chars().count() <= 32
+            && v.chars().any(|c| c.is_ascii_alphabetic())
+            && super::ceilheight::height_note(v).is_none()
+            && !v.eq_ignore_ascii_case("EQ")
+    })
+}
+
+/// A title naming a reflected ceiling plan (`REFLECTED CEILING PLAN`, `UNIT RCP`).
+fn is_rcp_title(title: &str) -> bool {
+    let t = title.to_ascii_uppercase();
+    t.contains("REFLECTED CEILING") || t.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "RCP")
+}
+
+/// A ceiling word printed on its own beside a height (`A.F.F.`, `AFF`, `CLG`).
+fn is_ceiling_word(t: &str) -> bool {
+    let w = t.trim().to_ascii_uppercase();
+    cadaddy_mepfix::wordrules::words("rooms.ceiling_height_words").contains(&w.as_str())
+}
+
+/// The ceiling plan sheets no titled RCP view is on, each read whole as its own view (Q6898: an
+/// office letters its view titles no larger than the scale line under them, so no view title is
+/// read and the RCP was skipped without a word): its drawing area, on the levels the RCP title
+/// printed on it names, else the sheet's own, else the building's one storey.
+fn rcp_sheet_views(
+    sp: &cadaddy_walk3d::BuildingSpec,
+    sheets: &[&SheetRegion],
+    titled: &[RcpView],
+    texts: &[cadaddy_mepfix::sheet_facts::TextItem],
+    levels_of: &dyn Fn(&[String]) -> Vec<String>,
+) -> Vec<RcpView> {
+    let inside = |r: &[f64; 4], p: [f64; 2]| p[0] >= r[0].min(r[2]) && p[0] <= r[0].max(r[2]) && p[1] >= r[1].min(r[3]) && p[1] <= r[1].max(r[3]);
+    let mut out = Vec::new();
+    for sh in sheets.iter().filter(|s| s.kind == "rcp").take(200) {
+        if titled.iter().any(|v| inside(&sh.rect, v.at)) {
+            continue;
+        }
+        let area = sh.area.unwrap_or(sh.rect);
+        // The RCP title printed on the sheet, the one naming a level first.
+        let named: Vec<&cadaddy_mepfix::sheet_facts::TextItem> =
+            texts.iter().filter(|t| inside(&sh.rect, [t.at.x, t.at.y]) && t.value.len() <= 120 && is_rcp_title(&t.value)).take(50).collect();
+        let with_levels = named.iter().map(|t| (t, levels_of(&cadaddy_mepfix::sheet_reader::detect_levels(&t.value)))).find(|(_, l)| !l.is_empty());
+        let (title, levels) = match with_levels {
+            Some((t, l)) => (t.value.trim().to_string(), l),
+            None => {
+                let mut l = levels_of(&sh.all_levels());
+                if l.is_empty() {
+                    l.extend(super::ceilheight::one_storey(sp));
+                }
+                (named.first().map_or_else(|| "REFLECTED CEILING PLAN".to_string(), |t| t.value.trim().to_string()), l)
+            }
+        };
+        out.push(RcpView {
+            title: format!("{} {title} (the sheet read whole: no view title read on it)", sh.number),
+            at: [area[0].min(area[2]), area[1].min(area[3])],
+            region: area,
+            levels,
+            strict: true,
+        });
+    }
+    out
 }
 
 /// How far outside its storey's shell (feet) a run, terminal, piece of equipment or device may

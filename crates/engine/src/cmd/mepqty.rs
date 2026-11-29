@@ -23,7 +23,7 @@ use super::bspec::current;
 use super::*;
 use crate::{Result, Session};
 
-mod built;
+pub(crate) mod built;
 
 /// The xdata application of a linked takeoff table.
 pub const APP: &str = "CADADDY_MEPQTY";
@@ -778,6 +778,11 @@ fn takeoff(sp: &BuildingSpec, st: &Settings, types: &cadaddy_doc::bimspec::BimTy
             "tag": e.tag, "kind": e.kind, "level": e.level, "systems": e.systems, "size": size,
             "title": e.title, "properties": e.properties,
         });
+        // What a piece no plan draws is by the documents (a duct's termination, Q6918), and why.
+        if let Some(m) = e.sources.get("made").filter(|m| cadaddy_walk3d::Made::parse(m).is_some_and(|m| !m.is_drawn())) {
+            row["made"] = json!(m);
+            row["basis"] = json!(e.sources.get("basis").map_or("", String::as_str).chars().take(300).collect::<String>());
+        }
         if !e.round && through_wall.names(&e.kind) {
             let face = format!("{} x {} H", ft_in(w.max(dp)), ft_in(e.height_ft));
             row["through_wall"] = json!({

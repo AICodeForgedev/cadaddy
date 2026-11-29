@@ -31,10 +31,10 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("rooms", "Rooms", run_list)
             .menu(&["Tools", "Building", "Rooms"])
-            .params("{level?: name, outline?: bool (default true), regions?: [[x0, y0, x1, y1], ...], numbered_only?: bool (as rooms.list), unnumbered_names?: bool (as rooms.list)} → as rooms.list (typed or from the menu: the Rooms palette)")
+            .params("{level?: name, outline?: bool (default true), regions?: [[x0, y0, x1, y1], ...], numbered_only?: bool (as rooms.list), unnumbered_names?: bool (as rooms.list), untraced_tags?: bool (as rooms.list)} → as rooms.list (typed or from the menu: the Rooms palette)")
             .noundo(),
         CommandSpec::new("rooms.list", "List Rooms", run_list)
-            .params("{level?: name (only that level's rooms), outline?: bool (default true), regions?: [[x0, y0, x1, y1], ...] (read the labels only inside these sheet rectangles, each sheet in full), numbered_only?: bool (default false: only names printed with their room number, as another trade's plan numbers rooms), unnumbered_names?: bool (default false: a plan that names its rooms with no numbers, any name that traces a room is one)} → {rooms: [{name, number, area, areaSqFt, areaM2, perimeter, ceiling, ceilingFt, ceilingSource, elevation, volume, volumeCuFt, volumeM3, finishes, finishDetail, materials, level, label, at, outline}], count, nameCandidates?: {texts, outside_plan_views, numbers, kept, dropped: {reason: count}, examples} (traced, not built)}: a built model's rooms at and outline where the 3D model draws them (the levels stacked), else on the sheet")
+            .params("{level?: name (only that level's rooms), outline?: bool (default true), regions?: [[x0, y0, x1, y1], ...] (read the labels only inside these sheet rectangles, each sheet in full), numbered_only?: bool (default false: only names printed with their room number, as another trade's plan numbers rooms), unnumbered_names?: bool (default false: a plan that names its rooms with no numbers, any name that traces a room is one), untraced_tags?: bool (default false: also the room tags in the plan's tag style that no closed outline traces round, as untraced)} → {rooms: [{name, number, area, areaSqFt, areaM2, perimeter, ceiling, ceilingFt, ceilingSource, elevation, volume, volumeCuFt, volumeM3, finishes, finishDetail, materials, level, label, at, outline}], count, nameCandidates?: {texts, outside_plan_views, numbers, kept, dropped: {reason: count}, examples} (traced, not built), untraced?: [{name, number, at}] (untraced_tags: traced, not built)}: a built model's rooms at and outline where the 3D model draws them (the levels stacked), else on the sheet")
             .noundo(),
         CommandSpec::new("rooms.get", "Room", run_get).params("{name? | number? | label?} → the room (as rooms.list's)").noundo(),
         CommandSpec::new("rooms.goto", "Go to Room", run_goto).params("{name? | number? | label?} → {name, window}: the view shows the room").noundo(),
@@ -470,11 +470,16 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Traced (not built): the names whose search stopped at its reach (read again, not traced).
     // Traced (not built): the texts read as names, kept or dropped and why.
-    let (beyond, candidates) = if built {
-        (Vec::new(), None)
+    let (beyond, candidates, untraced) = if built {
+        (Vec::new(), None, Vec::new())
     } else {
         let t = super::perceive::geometry::room_trace_by(s, regions.as_deref(), rule)?;
-        (t.beyond_reach.clone(), Some(t.candidates.to_json()))
+        let untraced: Vec<Value> = if bool_or(p, "untraced_tags", false) {
+            t.untraced.iter().map(|r| json!({"name": r.name, "number": r.number, "at": [r.at.x, r.at.y], "basis": r.outline_basis})).collect()
+        } else {
+            Vec::new()
+        };
+        (t.beyond_reach.clone(), Some(t.candidates.to_json()), untraced)
     };
     if let Some(l) = &level {
         rs.retain(|r| r.level.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(l)));
@@ -501,6 +506,9 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(c) = candidates {
         out["nameCandidates"] = c;
+    }
+    if bool_or(p, "untraced_tags", false) && !built && level.is_none() {
+        out["untraced"] = json!(untraced);
     }
     Ok(out)
 }

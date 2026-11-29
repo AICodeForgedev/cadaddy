@@ -903,10 +903,133 @@ pub fn transposed(t: &Table) -> Option<Table> {
     Some(Table { sheet: t.sheet.clone(), title: t.title.clone(), columns, rows })
 }
 
+/// Whether a table lists plumbing fixtures: a fixture schedule that isn't a light's
+/// (`PLUMBING FIXTURE SCHEDULE`), or a table whose rows a `FIXTURE` column names (a sanitary
+/// sizing table's `WATER CLOSET | P-1 | 4 DFU`).
+fn lists_fixtures(t: &Table) -> bool {
+    let title = t.title.to_ascii_uppercase();
+    let schedule = title.contains("FIXTURE") && !title.contains("LIGHT") && !title.contains("LUMINAIRE");
+    schedule || t.columns.iter().any(|c| c.trim().eq_ignore_ascii_case("FIXTURE"))
+}
+
+/// The tags the tables list as plumbing fixtures (Q6894): each row of a table that lists them
+/// ([`lists_fixtures`]) whose own words name no equipment (`BOOSTER PUMP`: rules data
+/// `equipment.kind_by_row_words`). Such a tag is a fixture wherever else it is printed: no other
+/// table's tag prefix makes it equipment (`P-` is a plumbing schedule's prefix, `P-1` a water
+/// closet, not a pump).
+pub fn fixture_tags(tables: &[Table]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for t in tables.iter().filter(|t| lists_fixtures(t)) {
+        let Some(tag_col) = t.columns.iter().find(|c| is_tag_column(c)) else { continue };
+        for row in &t.rows {
+            let Some(cell) = row.get(tag_col).map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty()) else { continue };
+            if row_equipment_kind(&t.columns, row).is_none() {
+                out.extend(row_tags(&cell));
+            }
+        }
+    }
+    out
+}
+
+/// One plumbing fixture a table lists ([`fixture_names`]): its tag, its name, and the table.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListedFixture {
+    pub tag: String,
+    /// `TWO BOWL SINK`, as the table names it.
+    pub fixture: String,
+    pub sheet: String,
+    pub title: String,
+    /// Its remarks column, when it has one.
+    pub remarks: String,
+}
+
+/// A model column's words before its model number (`WATER CLOSET WC-100 ELONGATED` → `WATER
+/// CLOSET`, `TWO BOWL SINK BY OWNER` whole): the words up to the first that holds letters and digits
+/// both, or three digits or more.
+fn name_before_model(v: &str) -> String {
+    let words: Vec<&str> = v.split_whitespace().collect();
+    let model = |w: &str| {
+        let letters = w.chars().any(|c| c.is_ascii_alphabetic());
+        let digits = w.chars().filter(char::is_ascii_digit).count();
+        (letters && digits > 0) || digits >= 3
+    };
+    let end = words.iter().position(|w| model(w)).unwrap_or(words.len());
+    words.get(..end).unwrap_or(&[]).join(" ")
+}
+
+/// A fixture's name split from the words saying who supplies it, from the word `BY` on
+/// (`TWO BOWL SINK BY OWNER` → `TWO BOWL SINK`, `BY OWNER`).
+fn split_supplier(name: &str) -> (String, String) {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    match words.iter().position(|w| w.eq_ignore_ascii_case("BY")) {
+        Some(i) => (words.get(..i).unwrap_or(&[]).join(" "), words.get(i..).unwrap_or(&[]).join(" ")),
+        None => (words.join(" "), String::new()),
+    }
+}
+
+/// The plumbing fixtures the tables list ([`fixture_tags`]), each named as its table names it: a
+/// `FIXTURE` (or other name) column's cell, else its description's, else its model column's
+/// words before the model number (a schedule printing `MODEL NUMBER | TWO BOWL SINK BY
+/// OWNER`), the supplier's words left to its remarks. A fixture schedule's rows before another
+/// table's (a sanitary sizing table's `2 BOWL SINK`), the first table naming a tag wins; rows
+/// naming nothing are left out (Q6894).
+pub fn fixture_names(tables: &[Table]) -> Vec<ListedFixture> {
+    let listed = fixture_tags(tables);
+    let mut order: Vec<&Table> = tables.iter().filter(|t| lists_fixtures(t)).collect();
+    // A schedule (titled so) before a table that only names its rows' fixtures.
+    order.sort_by_key(|t| !t.title.to_ascii_uppercase().contains("FIXTURE"));
+    let mut out: Vec<ListedFixture> = Vec::new();
+    for t in order {
+        let Some(tag_col) = t.columns.iter().find(|c| is_tag_column(c)) else { continue };
+        for row in &t.rows {
+            let Some(cell) = row.get(tag_col).map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty()) else { continue };
+            let name = name_cells(&t.columns, row).into_iter().map(|v| v.trim().to_string()).find(|v| !v.is_empty()).or_else(|| {
+                row.iter()
+                    .filter(|(c, _)| c.to_ascii_uppercase().contains("MODEL"))
+                    .map(|(_, v)| name_before_model(v))
+                    .find(|v| v.chars().any(|c| c.is_ascii_alphabetic()))
+            });
+            let Some(name) = name else { continue };
+            // Who supplies it (`... BY OWNER`, `BY OTHERS`) is no part of its
+            // name: kept with its remarks; a row naming only its supplier names nothing.
+            let (name, supplier) = split_supplier(&name);
+            if !name.chars().any(|c| c.is_ascii_alphabetic()) {
+                continue;
+            }
+            let remarks = row.iter().find(|(c, _)| c.to_ascii_uppercase().contains("REMARK")).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+            let remarks = [supplier, remarks].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("; ");
+            for tag in row_tags(&cell) {
+                if listed.contains(&tag) && !out.iter().any(|x| x.tag == tag) {
+                    out.push(ListedFixture { tag, fixture: name.clone(), sheet: t.sheet.clone(), title: t.title.clone(), remarks: remarks.clone() });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The equipment a fixture table's row names by its words (rules data
+/// `equipment.kind_by_row_words`): its name columns' ([`kind_from_row`]); with no name or
+/// description column, its model's (a fixture schedule printing each item's name with its model
+/// number: `MODEL NUMBER | WATER HEATER WH-50`).
+fn row_equipment_kind(columns: &[String], row: &BTreeMap<String, String>) -> Option<&'static str> {
+    if !name_cells(columns, row).is_empty() {
+        return kind_from_row(columns, row);
+    }
+    let pairs = crate::wordrules::pairs("equipment.kind_by_row_words");
+    row.iter().filter(|(c, _)| c.to_ascii_uppercase().contains("MODEL")).find_map(|(_, v)| {
+        let v = v.to_ascii_uppercase();
+        pairs.iter().find(|(w, _)| v.contains(w)).map(|(_, k)| *k)
+    })
+}
+
 /// The scheduled equipment in the tables (one per tag; the first table naming a tag wins). A
-/// row naming several tags (`WH-4,5,6`) is one piece of equipment per tag.
+/// row naming several tags (`WH-4,5,6`) is one piece of equipment per tag. A tag a table lists
+/// as a plumbing fixture ([`fixture_tags`]) is equipment only by its row's words, never by its
+/// prefix or its table's lack of a title.
 pub fn scheduled(tables: &[Table]) -> Vec<Scheduled> {
     let mut out: Vec<Scheduled> = Vec::new();
+    let fixtures_listed = fixture_tags(tables);
     for t in tables {
         // A schedule printed on its side, a unit to a column: a unit to a row.
         let turned = transposed(t);
@@ -923,7 +1046,11 @@ pub fn scheduled(tables: &[Table]) -> Vec<Scheduled> {
         for row in &t.rows {
             let Some(cell) = row.get(tag_col).map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty()) else { continue };
             let by_row = || kind_from_row(&t.columns, row);
+            // A plumbing fixture's tag (this table's rows are fixtures, or a fixture schedule
+            // lists it): equipment only where its row's words say so.
+            let fixture = (by_title.is_none() && lists_fixtures(t)) || row_tags(&cell).iter().any(|x| fixtures_listed.contains(x));
             let Some((kind, from)) = (match (by_title, kind_from_tag(&cell)) {
+                (None, _) if fixture => row_equipment_kind(&t.columns, row).map(|k| (k, "row")),
                 // A fixture schedule: only its rows that name equipment.
                 (Some(""), _) => by_row().map(|k| (k, "row")),
                 // A fan schedule's exhaust fans.
@@ -1005,6 +1132,8 @@ pub fn rule_size_of(kind: &str) -> Option<[f64; 3]> {
         "electric_heater" => [2.0, 0.5, 1.5],
         "air_curtain" => [4.0, 1.0, 1.0],
         "air_conditioning_unit" => [3.0, 3.0, 3.0],
+        // A wall control's cover plate (a thermostat, a space sensor), Q6897.
+        "thermostat" | "space_sensor" | "humidistat" | "co2_sensor" | "control" => [0.375, 0.125, 0.375],
         MECHANICAL_EQUIPMENT => [3.0, 3.0, 3.0],
         _ => return None,
     })

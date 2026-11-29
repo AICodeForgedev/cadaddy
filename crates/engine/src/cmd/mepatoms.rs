@@ -2115,8 +2115,13 @@ fn uncounted_elements(d: &Drawing, k: &str) -> Option<(String, usize)> {
     let mut found: Option<(String, usize)> = None;
     for e in d.model.iter().take(MAX_ELEMENTS) {
         let Some(kind) = super::elemprops::element_kind(e).filter(|kind| is(kind)) else { continue };
-        if counted(e).is_some() {
-            return None;
+        // Counted: the kind is counted, unless it is counted as a piece of another kind (a pipe's
+        // hanger or insulation, Q6868: the pipe itself is still not a counted piece).
+        if let Some((key, _)) = counted(e) {
+            if is(&key.kind) || key.kind == want {
+                return None;
+            }
+            continue;
         }
         found.get_or_insert((kind, 0)).1 += 1;
     }

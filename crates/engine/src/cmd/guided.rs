@@ -19,6 +19,7 @@ use crate::{Result, Session};
 
 // ─── Job stages (one file per stage under cmd/guided/, tools/split-guided) ─────
 
+mod circuit_labels;
 mod devices_marks;
 mod keynote_steps;
 mod mech_runs;
@@ -39,21 +40,22 @@ mod walls_rooms;
 // The `cmd` items the stage files reach as `super::<name>`, as they did from guided.rs.
 use super::{
     accsched, appvent, archauthority, autospec, bimlook, bimwork, branchfeed, breakers, bspec, buildings, buildrec, caseworklights, ceilheight,
-    civilsvc, coderules, concrete, conduitroute, crossdisc, dampers, dimreader, dimspot, doc_objects, doccheck, docsource, doorside, elemprops,
-    equipdisc, equipsize, equipsub, exchange, exhaustrisers, exterior, famatrix, fashop, fieldview, file, fillin, finishsched, fixturefit, floorasm,
-    floortypes, forms, fpsupervise, gearbuild, gearspace, grids, gridtable, hoistway, identity, inventory, jobtemp, keynotes, labelspot, lighting,
-    lightsched, loadcalc, loosesym, manifolds, memstat, mep, mepatoms, modify, mountlist, onelinegear, panelsched, perceive, planscale, plumbing,
-    plumbproducts, powerpacks, printcond, printfp, printmep, printset, products, propfill, propuse, provenance, reach, readers, recess, requirements,
-    revcurrency, rooms3d, runtidy, schedequip, schedules, scope, sheetanswers, sheetcheck, sheetreg, sitegrade, sitereg, sitework, spec_import,
-    spelled, stairs, strokesheets, submittals, symbolshape, symtable, throughwall, tradeatoms, traderooms, trusslayout, ugcircuit, ugplan, ugsheets,
-    unitmarks, unplacedequip, utilityxfmr, validate, validate_gear, validate_height, valueeng, wallbuildup, wallcheck, wallgen, walllayout,
-    walltypes, waterfill, windowtypes, wiretable, wordrules,
+    civilsvc, coderules, concrete, conduitroute, crossdisc, dampers, dimreader, dimspot, doc_objects, doccheck, docsource, doorside, ductcaps,
+    elemprops, equipdisc, equipsize, equipsub, exchange, exhaustrisers, exterior, famatrix, fashop, fieldview, file, fillin, finishsched, fixturefit,
+    fixturetags, floorasm, floorcheck, floortypes, forms, fpsupervise, gearbuild, gearspace, grids, gridtable, hoistway, identity, inventory,
+    jobtemp, keynotes, labelspot, lighting, lightsched, loadcalc, loosesym, manifolds, memstat, mep, mepatoms, modify, mountlist, onelinegear,
+    panelsched, perceive, planscale, plumbing, plumbproducts, powerpacks, printcond, printfp, printmep, printset, products, propfill, propuse,
+    provenance, reach, readers, recess, requirements, revcurrency, rooms3d, runtidy, schedequip, schedules, scope, sheetanswers, sheetcheck,
+    sheetreg, sitegrade, sitereg, sitework, spec_import, spelled, stackfit, stairs, strokesheets, submittals, symbolshape, symtable, throughwall,
+    tradeatoms, traderooms, trusslayout, ugcircuit, ugplan, ugsheets, unitmarks, unplacedequip, utilityxfmr, validate, validate_gear,
+    validate_height, valueeng, wallbuildup, wallcheck, wallgen, walllayout, walltypes, waterfill, windowtypes, wiretable, wordrules,
 };
 // The ones only test code reaches that way.
 #[cfg(test)]
 use super::agentready;
 
 pub use self::devices_marks::*;
+pub(crate) use self::keynote_steps::keynote_marker_shapes;
 use self::keynote_steps::*;
 use self::mech_runs::*;
 pub(crate) use self::mep_runs::*;
@@ -579,6 +581,22 @@ pub struct GuidedJob {
     /// bim_build stage puts them in the model after it drafts the building spec.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<super::readers::ReadDevice>,
+    /// The overall plans' devices the devices stage left out as copies of a registered enlarged
+    /// view's (Q6920), where their overall plans draw them: the BIM build's symbol search takes
+    /// the same decision for the symbols drawing them, so the model holds what the stage counted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enlarged_left_out: Vec<super::readers::ReadDevice>,
+    /// The plumbing plans' fixture tags no schedule row lists that the devices stage built by
+    /// their letters (Q6878, Q6916): each one's fixture, basis and sheets. Their fixtures are in
+    /// [`Self::devices`] (the devices stage reads and counts them); the bim_build stage names the
+    /// model's fixtures, sizes their connections and asks its RFI from these rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan_tag_fixtures: Vec<PlanTagFixture>,
+    /// Those tags the devices stage built no fixture for: `[handle, kept handle, why]` (the kept
+    /// handle empty for a tag that is no fixture, else the one unit it is), so the BIM build notes
+    /// their fates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan_tag_left: Vec<[String; 3]>,
     /// How the last BIM build put [`Self::devices`] onto the levels' plans (Q6645): each sheet's
     /// registration (the transform its placer used, or why none held) and the devices that went
     /// through it. Validate's overlay maps every symbol through it. `None`: the build placed
@@ -681,6 +699,20 @@ pub struct GuidedJob {
     /// documents, and the reports name the issue they were built from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub documents: Option<super::docsource::JobDocuments>,
+}
+
+/// A plumbing plan's fixture tag no schedule row lists, named by its letters (Q6878): the row
+/// the devices stage built its fixtures by.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanTagFixture {
+    pub tag: String,
+    /// The fixture its letters (or the plan's note) name: `WATER CLOSET`.
+    pub fixture: String,
+    /// Why: the rules data or the note that says so.
+    pub basis: String,
+    /// The sheets lettering it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sheets: Vec<String>,
 }
 
 /// How the BIM build put the job's devices onto the levels' plans (Q6645).
@@ -854,6 +886,8 @@ impl GuidedJob {
             sheet_scales: Vec::new(),
             unread_sheets: Vec::new(),
             devices: Vec::new(),
+            plan_tag_fixtures: Vec::new(),
+            plan_tag_left: Vec::new(),
             device_placement: None,
             mep: None,
             circuits: Vec::new(),
@@ -879,6 +913,7 @@ impl GuidedJob {
             requirements: None,
             mark_fates: BTreeMap::new(),
             documents: None,
+            enlarged_left_out: Vec::new(),
         }
     }
 
@@ -2601,3 +2636,7 @@ mod tub_drain_tests;
 
 #[cfg(test)]
 mod wet_wall_leg_tests;
+
+/// A line a plan of a level draws is inferred there only as each fixture's leg and arm (Q6883).
+#[cfg(test)]
+mod drawn_line_fill_tests;

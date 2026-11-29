@@ -2,6 +2,20 @@
 
 use super::*;
 
+/// The line-type codes the set's plumbing legends give (Q6872: `—— D —— CONDENSATE LINE (D)`,
+/// [`crate::cmd::linelegend`]): read off its plumbing sheets, the plans in the job's drawing and the
+/// others read again from their files. None for a set with no plumbing plan.
+pub(crate) fn plumbing_line_legend(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> crate::cmd::linelegend::LineLegend {
+    if !job_sheet_refs(job).iter().any(|r| r.trade() == Some(cadaddy_walk3d::MepKind::Pipe)) {
+        return crate::cmd::linelegend::LineLegend::default();
+    }
+    let legend = crate::cmd::linelegend::read_pages(&discipline_pages(d, job, "P"));
+    if !legend.is_empty() {
+        progress_line(&format!("  the plumbing legend's line types: {}", legend.said()));
+    }
+    legend
+}
+
 /// Run the MEP read stage: ducts on each mechanical plan and pipes on each plumbing plan of
 /// the set (never on the other sheets), each on its sheet's level; a per-trade summary and a
 /// question for each plan that read nothing.
@@ -9,7 +23,14 @@ pub(super) fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result
     ensure_sheets_loaded(s, job)?;
     let refs = job_sheet_refs(job);
     let upf = job_units_per_foot(s);
-    let read = super::printmep::read_sheets(s.doc()?, &refs, upf, None);
+    // The line types the set's plumbing legend letters (Q6872: `—— D —— CONDENSATE LINE (D)`).
+    let legend = plumbing_line_legend(s.doc()?, job);
+    let read = super::printmep::read_sheets_with(s.doc()?, &refs, upf, None, &legend, None);
+    // The plans' drainage read too small to be drainage, built as what it is (Q6872): the log
+    // says so, each run keeping what was read beside it.
+    for w in read.warnings.iter().filter(|w| read.mep.runs.iter().any(|r| r.corrections.iter().any(|c| c.key == "system" && w.contains(&c.design)))) {
+        progress_line(&format!("  {w}"));
+    }
     // The electrical plans: drawn conduit, homeruns, panels, and an estimated route for each
     // circuit the devices print (Q6007).
     let cond = super::printcond::read_sheets(s.doc()?, &refs, upf, &job.devices);
@@ -68,6 +89,39 @@ pub(super) fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result
         );
     }
 
+    // The air device tags that name no drawn device or duct end (Q6871): never dropped silently.
+    let unbuilt: Vec<String> =
+        read.sheets.iter().filter(|r| !r.unbuilt_air_tags.is_empty()).map(|r| format!("{}: {}", r.sheet, r.unbuilt_air_tags.join(", "))).collect();
+    if !unbuilt.is_empty() {
+        let n: usize = read.sheets.iter().map(|r| r.unbuilt_air_tags.len()).sum();
+        progress_line(&format!("  air device tags naming no drawn device or duct end, none built for them: {n} ({})", unbuilt.join("; ")));
+        job.add_finding(
+            StageName::MepRead,
+            &format!("{n} air device tag(s) on the mechanical plans name no drawn device"),
+            &format!(
+                "no outline (solid or dashed) by the tag or at its leader's end and no open duct end by it, so no device is built for it: {}",
+                unbuilt.join("; ")
+            ),
+            1,
+            vec!["Check the air devices these tags name on the mechanical plans".into()],
+            None,
+            false,
+        );
+    }
+    // What the plumbing plans' pipe reading left out as their marks (Q6890).
+    let marks = read.marks();
+    if marks.total_ft() > 0.0 {
+        progress_line(&format!(
+            "  plumbing plans' marks left out of their pipe: {:.0} ft (curves and revision clouds {:.0}, {} rings round tags {:.0}, leaders {:.0}, tagged outlines {:.0}, hatching {:.0})",
+            marks.total_ft(),
+            marks.curves_ft,
+            marks.rings,
+            marks.rings_ft,
+            marks.leaders_ft,
+            marks.outlines_ft,
+            marks.hatch_ft
+        ));
+    }
     let duct_ft = read.length_ft("duct");
     let pipe_ft = read.length_ft("pipe");
     let (duct_runs, pipe_runs) = (read.runs("duct"), read.runs("pipe"));
@@ -2087,7 +2141,7 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
                 .sum::<f64>()
                 / upf;
             lines.push(format!(
-                "{} ({}): {} luminaire(s) ({} luminaire(s) and {} equipment on the building left to its plans, {} of the luminaires mounted on it), {} pole(s) and base(s) carrying {} head(s), {} existing left out, {} site equipment ({} moved to where it is drawn), {} drawn run(s), {} called, {} inferred, {:.0} ft of buried conduit; circuits {:?}; sizes on the sheet {}",
+                "{} ({}): {} luminaire(s) ({} luminaire(s) and {} equipment on the building left to its plans, {} of the luminaires mounted on it), {} pole(s) and base(s) carrying {} head(s), {} existing left out, {} site equipment ({} moved to where it is drawn; {} box mark(s) read: {} box(es) built one per drawn symbol, {} at an outline no box symbol's size and {} with no symbol by them not built, {} in a legend or note), {} drawn run(s), {} called, {} inferred, {:.0} ft of buried conduit; circuits {:?}; sizes on the sheet {}",
                 number,
                 fit.method,
                 built.tags.len(),
@@ -2099,6 +2153,11 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
                 built.existing,
                 built.equipment.iter().filter(|e| e.kind != "pole").count() + built.moved.len(),
                 built.moved.len(),
+                read.boxes.read,
+                read.boxes.built,
+                read.boxes.refused,
+                read.boxes.bare,
+                read.boxes.legend,
                 built.drawn_runs,
                 built.called_runs,
                 built.inferred_runs,

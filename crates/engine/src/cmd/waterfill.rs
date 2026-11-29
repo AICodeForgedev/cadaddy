@@ -66,6 +66,13 @@ pub(crate) struct FillRules {
     pub branch_size_in: f64,
     /// How far from the nearest main a branch is still run (feet); farther stays unconnected.
     pub reach_ft: f64,
+    /// A fixture farther than this (feet) outside its level's footprint is misplaced: no pipe is
+    /// inferred to it, and why (Q6883).
+    pub outside_ft: f64,
+    pub outside_basis: String,
+    /// Why a line a plan of a level draws is not inferred there but for each fixture's leg and
+    /// arm ([`drawn_systems`], Q6883).
+    pub drawn_basis: String,
     /// A need this close to a branch already run (or a room's pipes already joined) takes it, not
     /// a line of its own back to the main (feet: one room's fixtures, back-to-back rooms).
     pub share_ft: f64,
@@ -119,6 +126,10 @@ pub(crate) struct FillRules {
     /// down to it, and why (Q6554: the duct fill-in, `M-BRANCH-DUCT` `branch_within_run_basis`).
     /// Empty: a branch takes its own size.
     pub branch_within_run_basis: String,
+    /// A main carried on past its end to a need is laid at the need's size (its branch size,
+    /// never larger than the main), not the main's: an air terminal's connection is sized by the
+    /// terminal's neck, never the fan outlet's (Q6882: `M-BRANCH-DUCT` `carry_at_need_size`).
+    pub carry_at_need_size: bool,
     /// The words of the plumbing notes that say how a floor with no water plan of its own is
     /// fed (Q6738): from another floor's service, or as a typical floor of one ([`feed_of`]).
     pub feed: FeedWords,
@@ -1045,6 +1056,15 @@ fn off_square(a: [f64; 2], b: [f64; 2], u: [f64; 2]) -> f64 {
     c.min(s).asin().to_degrees()
 }
 
+/// The lines a plan of a floor draws (Q6883): the systems of its level runs (`runs`: the floor's)
+/// that a plan draws ([`DRAWN`]; a stack or riser alone draws no routing on the floor). A line
+/// drawn on the floor is never inferred there but for each
+/// fixture's leg and arm to the nearest run of it: the plans are its routing, and a fixture they
+/// leave farther off is a gap to ask about, not a branch to invent.
+pub(crate) fn drawn_systems<'a>(runs: impl Iterator<Item = &'a MepRun>) -> BTreeSet<String> {
+    runs.take(MAX_ITEMS).filter(|r| r.top_ft.is_none() && r.points.len() >= 2 && provenance(r) == DRAWN).map(|r| r.system.clone()).collect()
+}
+
 /// A main or riser (what a branch is run from): a riser, or a run no plan draws on the floor.
 pub(crate) fn is_main(r: &MepRun) -> bool {
     r.top_ft.is_some() || r.points.len() < 2 || provenance(r) != DRAWN
@@ -1328,7 +1348,9 @@ pub(crate) fn infer_clear(
                 // A main is carried on only to what a document draws, where the rules say so; off
                 // a riser to a fixture's drain connection, the leg is the fixture's arm.
                 laid.push(if off_main && !squared && (need.drawn || !ru.main_to_drawn_only) && !(need.exact && l <= 1e-9) {
-                    (lay(vec![q, corner], t.size_in, format!("inferred: {} ({sys} main carried on to {})", ru.main_basis, need.what)), true)
+                    let (carry, at) =
+                        if ru.carry_at_need_size { ([size, 0.0], format!(" at its size, {size}\"{cut}")) } else { (t.size_in, String::new()) };
+                    (lay(vec![q, corner], carry, format!("inferred: {} ({sys} main carried on to {}{at})", ru.main_basis, need.what)), true)
                 } else {
                     (lay(vec![q, corner], [size, 0.0], branch(&need.what)), false)
                 });

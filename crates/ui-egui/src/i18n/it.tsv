@@ -3630,3 +3630,5 @@ menu	Modify	Edita
 	`plane` is xy, yz or zx	`plane` è xy, yz o zx
 	give `axis` or `plane`, not both	indicare `axis` o `plane`, non entrambi
 	Rewire Run	Ricablare il tratto
+	Read Insulation and Hanger Specifications	Leggi le specifiche di isolamento e pendini
+	Edit Stair	Modifica scala

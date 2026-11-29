@@ -717,6 +717,69 @@ fn rooms_open_to_each_other_share_out_the_floor_between_their_tags() {
     assert_eq!(printed, ["printed_area_sf:870.00"], "the dining room's printed area");
 }
 
+/// Q6856: two numbered rooms in one open hall (no wall, stub or opening between them), each
+/// printing its area under its tag (520 and 1,190 sq ft of the 1,711 the hall has). Nothing
+/// narrows between them, so the floor is parted by a straight line where each room comes to its
+/// printed area, not halfway between the tags (by distance the dining room took about 830 sq
+/// ft). A hall whose second room prints no area is still divided by distance.
+#[test]
+fn rooms_open_to_each_other_are_parted_to_the_areas_they_print() {
+    let build = |servery_area: Option<&str>| {
+        let mut s = Session::new();
+        s.execute("layer.new", &json!({"name": "A-WALL", "current": true})).unwrap();
+        s.execute("layer.new", &json!({"name": "A-AREA-IDEN"})).unwrap();
+        rect(&mut s, 0.0, 0.0, 720.0, 360.0);
+        rect(&mut s, 6.0, 6.0, 714.0, 354.0);
+        s.execute("layer.current", &json!({"name": "A-AREA-IDEN"})).unwrap();
+        for (x, name, number) in [(100.0, "DINING", "110"), (600.0, "SERVERY", "120")] {
+            text(&mut s, [x, 200.0], name);
+            text(&mut s, [x, 170.0], number);
+        }
+        text(&mut s, [100.0, 140.0], "520 SF");
+        if let Some(a) = servery_area {
+            text(&mut s, [600.0, 140.0], a);
+        }
+        let levels = json!([{"name": "Level 1", "elevation_ft": 0.0, "height_ft": 10.0, "ceiling_ft": 9.0, "region": L1}]);
+        s.execute("bspec.draft", &json!({"store": true, "levels": levels})).unwrap();
+        let mut spec = s.execute("bspec.get", &json!({})).unwrap()["spec"].clone();
+        spec["rooms"] = json!([{"name": "DINING", "number": "110"}, {"name": "SERVERY", "number": "120"}]);
+        spec["shells"] = json!({"Level 1": [[0.0, 0.0, 720.0, 360.0]]});
+        s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap();
+        let r = s.execute("model.build", &json!({})).unwrap();
+        let list = s.execute("rooms.list", &json!({"outline": false})).unwrap();
+        let area = |number: &str| {
+            list["rooms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["number"] == json!(number))
+                .and_then(|x| x["areaSqFt"].as_f64())
+                .unwrap_or_else(|| panic!("room {number}: {list} {r}"))
+        };
+        let basis: Vec<String> = s
+            .doc()
+            .unwrap()
+            .model
+            .iter()
+            .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("room"))
+            .flat_map(|e| e.common.xdata.iter().filter(|t| t.value.starts_with("basis:")).map(|t| t.value.clone()).collect::<Vec<_>>())
+            .collect();
+        (area("110"), area("120"), list.clone(), basis)
+    };
+    let floor = 708.0 * 348.0 / 144.0;
+    let (dining, servery, list, basis) = build(Some("1,190 SF"));
+    assert!(basis.iter().any(|b| b.contains("divided to the areas printed in their tags")), "{basis:?}");
+    assert!((dining + servery - floor).abs() <= 0.03 * floor, "the rooms cover {dining} + {servery} of {floor:.0} sf: {list}");
+    for (got, printed) in [(dining, 520.0), (servery, 1190.0)] {
+        let want = printed / 1710.0 * floor;
+        assert!((got - want).abs() <= 0.075 * want, "{got} sf, its printed share {want:.0} sf: {list}");
+    }
+    // The servery prints no area: by distance, about half each.
+    let (dining, servery, list, basis) = build(None);
+    assert!(basis.iter().all(|b| !b.contains("areas printed")), "{basis:?}");
+    assert!((dining - servery).abs() <= 0.1 * floor, "{dining} / {servery}: {list}");
+}
+
 /// Q6365: linework read as letters on a print (`JL TL YL KJ`, `Kkkkkkkk`) is no room's name. Read
 /// first in its room, it kept the room from its numbered tag's name; alone with a number, it
 /// named that room. The plan's own tag names its room; a junk label names none.

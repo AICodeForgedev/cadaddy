@@ -1760,7 +1760,14 @@ pub fn floor_plan_view_in(d: &Drawing, area: Option<[f64; 4]>) -> Option<(PlanVi
         .filter(|b| in_area([(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0]))
         .take(MAX_PLAN_BLOCKS)
         .collect();
-    let claimed: Vec<[f64; 4]> = others.iter().filter_map(|v| v.region).collect();
+    // A riser or isometric diagram titled with no scale line (Q6755) is a view of its own too:
+    // the plan never grows over it (Q6896: a waste and vent plan took its riser diagram's pipe).
+    let diagrams: Vec<[f64; 4]> = crate::sheet_facts::diagram_titles(d, &texts)
+        .into_iter()
+        .filter_map(|v| v.region)
+        .filter(|r| in_area([(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0]))
+        .collect();
+    let claimed: Vec<[f64; 4]> = others.iter().filter_map(|v| v.region).chain(diagrams.iter().copied()).collect();
     let mut rect = region;
     for _ in 0..blocks.len() {
         let mut grew = false;
