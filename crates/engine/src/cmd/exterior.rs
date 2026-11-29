@@ -1687,7 +1687,14 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             let plumb_excess = (deck - deck_t / 12.0 * upf).max(0.0);
             let under_deck = |p: Vec2| (z0 - deck + rise(p) - bear).max(depth - plumb_excess) - depth;
             let members = roof_members(d, sp, &ext, r, &poly, f, &rule, upf, &mut layouts, &mut notes);
-            framed += frame_roof(d, &FrameJob { level: &level.name, roof: &r.name, z0: bear, depth, upf, rise: &under_deck }, f, &rule, &members);
+            let parapet = r.parapet_ft.or_else(|| sp.exterior.level_parapet(&r.level)).is_some_and(|h| h > 0.0);
+            framed += frame_roof(
+                d,
+                &FrameJob { level: &level.name, roof: &r.name, z0: bear, depth, upf, rise: &under_deck, outline: &poly, parapet },
+                f,
+                &rule,
+                &members,
+            );
         }
         let parapet = r.parapet_ft.or_else(|| sp.exterior.level_parapet(&r.level));
         // Round the outline, 8" thick inside it: a parapet up to its height over the high point;
@@ -2305,6 +2312,11 @@ struct FrameJob<'a> {
     depth: f64,
     upf: f64,
     rise: &'a dyn Fn(Vec2) -> f64,
+    /// The roof's outline and whether a parapet stands round it: a mono truss with no slope
+    /// under it to follow stands its high end against the parapet (a kicker), else at its inner
+    /// end (a lean-to on a taller wall) (Q6917).
+    outline: &'a [Vec2],
+    parapet: bool,
 }
 
 /// The basis a framed roof's piece carries: what the notes gave (their sheet and words) and what
@@ -2434,6 +2446,106 @@ fn roof_members(
     spans.into_iter().filter(|(a, b, _)| a.dist(*b) >= rule.min_span_ft * upf).map(|(a, b, bears)| Member { a, b, truss: None, bears }).collect()
 }
 
+/// A laid truss's profile when its type is a sloped one (mono, common, ... by the rule's
+/// profiles; a flat, girder or untyped truss is its envelope: none), and how its values were
+/// taken. Its overall height is its design's, else the deck's underside over it where the roof
+/// slopes along it, else the framing's depth; its heel its design's, else from its pitch, else
+/// the rule's; a mono's high end the end the deck rises to, else against the parapet (a kicker),
+/// else its inner end; its chords and webs its design's lumber, else the rule's.
+fn profile_of(
+    tr: &super::trusslayout::LaidTruss,
+    a: Vec2,
+    b: Vec2,
+    j: &FrameJob,
+    r: &super::trussbody::TrussRule,
+) -> Option<(super::trussbody::Profile, String)> {
+    use super::trussbody::Shape;
+    let shape = r.shape_of(&tr.kind);
+    if shape == Shape::Parallel {
+        return None;
+    }
+    let inch = j.upf / 12.0;
+    let span = a.dist(b);
+    let deck = |q: Vec2| j.depth + (j.rise)(q);
+    let (da, db) = (deck(a), deck(b));
+    let sloped = (da - db).abs() > inch;
+    let mut how = Vec::new();
+    let top = match tr.height_in {
+        Some(h) => {
+            how.push(format!("overall height {}\" (design)", super::tradeatoms::num_text(h)));
+            h * inch
+        }
+        None if sloped => {
+            how.push("overall height up to the deck's underside (no design height)".to_string());
+            match shape {
+                Shape::Mono => da.max(db),
+                _ => deck((a + b) * 0.5).max(da.max(db)),
+            }
+        }
+        None => {
+            how.push(format!("overall height the framing's depth {}\" (no design height)", super::tradeatoms::num_text(j.depth / inch)));
+            j.depth
+        }
+    };
+    let high_at_b = match shape {
+        Shape::Mono if sloped => {
+            how.push("high end where the deck rises".to_string());
+            db > da
+        }
+        Shape::Mono => {
+            // The end nearer the roof's edge.
+            let edge = |q: Vec2| {
+                j.outline
+                    .iter()
+                    .zip(j.outline.iter().cycle().skip(1))
+                    .map(|(p0, p1)| {
+                        let v = *p1 - *p0;
+                        let l2 = v.x * v.x + v.y * v.y;
+                        let t = if l2 > 1e-18 { (((q.x - p0.x) * v.x + (q.y - p0.y) * v.y) / l2).clamp(0.0, 1.0) } else { 0.0 };
+                        q.dist(*p0 + v * t)
+                    })
+                    .fold(f64::INFINITY, f64::min)
+            };
+            let b_outer = edge(b) < edge(a);
+            if j.parapet {
+                how.push("high end against the parapet (a kicker: no slope under it to follow)".to_string());
+                b_outer
+            } else {
+                how.push("high end at its inner end (a lean-to: no slope under it, no parapet)".to_string());
+                !b_outer
+            }
+        }
+        _ => true,
+    };
+    let rise_run_heel = match (tr.heel_in, tr.pitch_in12) {
+        (Some(h), _) => {
+            how.push(format!("heel {}\" (design)", super::tradeatoms::num_text(h)));
+            Some(h * inch)
+        }
+        (None, Some(p)) => super::trussbody::heel_from_pitch(shape, top, p, span)
+            .inspect(|_| how.push(format!("heel from its pitch {}/12 (design)", super::tradeatoms::num_text(p)))),
+        _ => None,
+    };
+    let heel = rise_run_heel.unwrap_or_else(|| {
+        how.push(format!("heel {}\" ({})", super::tradeatoms::num_text(r.heel_in), super::trussbody::RULE));
+        r.heel_in * inch
+    });
+    let depth_of = |nominal: &str, d: f64| super::elementadd::lumber_size(&nominal.to_ascii_lowercase()).map_or(d, |s| s[1]) * inch;
+    let [tc, bc, web] = &tr.lumber;
+    let p = super::trussbody::Profile {
+        shape,
+        top,
+        heel: heel.min(top),
+        high_at_b,
+        width: r.ply_in * inch * f64::from(tr.ply.max(1)),
+        top_chord: depth_of(tc, r.chord_in),
+        bottom_chord: depth_of(bc, r.chord_in),
+        web: depth_of(web, r.web_in),
+        panel: r.panel_ft * j.upf,
+    };
+    Some((p, format!("{}: {}", shape.name(), how.join("; "))))
+}
+
 /// A framed roof's members, each an element bearing at the level's elevation: how many were built.
 /// A truss the layout draws is as drawn (its label, type and plies; its design's height when
 /// given); the spacing rule's are derived or inferred as the notes gave their values.
@@ -2442,6 +2554,7 @@ fn frame_roof(d: &mut Drawing, j: &FrameJob, f: &RoofFraming, rule: &FramingRule
         d.layers.push(cadaddy_doc::Layer { name: "3D-Framing".into(), color: cadaddy_doc::color::Color::Index(42), ..cadaddy_doc::Layer::default() });
     }
     let chord = rule.chord_in / 12.0 * j.upf;
+    let truss_rule = super::trussbody::rule();
     // Every value a note gave: derived from it; else the rule's usual: inferred.
     let all_read = !ValueStatus::is_default(&f.spacing_status) && !ValueStatus::is_default(&f.depth_status);
     let made = if all_read { cadaddy_walk3d::Made::Derived } else { cadaddy_walk3d::Made::Inferred };
@@ -2462,7 +2575,16 @@ fn frame_roof(d: &mut Drawing, j: &FrameJob, f: &RoofFraming, rule: &FramingRule
                 // As deep as its design says (else the framing's), as wide as its plies.
                 let depth = tr.height_in.map_or(j.depth, |h| h / 12.0 * j.upf);
                 let extra = depth - j.depth;
-                add_box_under(&mut mesh, a, b, chord * f64::from(tr.ply), j.z0, &|p: Vec2| j.z0 + j.depth + extra + (j.rise)(p));
+                let shaped = profile_of(tr, a, b, j, &truss_rule);
+                match &shaped {
+                    // A mono, common or other sloped type (Q6917): its chords and webs along its
+                    // profile, under the deck it carries; never the box of its envelope.
+                    Some((p, _)) => {
+                        let deck = |q: Vec2| j.z0 + j.depth + (j.rise)(q);
+                        super::trussbody::add(&mut mesh, a, b, j.z0, p, Some(&deck));
+                    }
+                    None => add_box_under(&mut mesh, a, b, chord * f64::from(tr.ply), j.z0, &|p: Vec2| j.z0 + j.depth + extra + (j.rise)(p)),
+                }
                 let label: String = tr.label.chars().take(24).collect();
                 x.push(t(1000, format!("{} {} {}", j.roof, label, i + 1).chars().take(240).collect()));
                 x.push(t(1000, "kind:truss".into()));
@@ -2479,6 +2601,11 @@ fn frame_roof(d: &mut Drawing, j: &FrameJob, f: &RoofFraming, rule: &FramingRule
                 }
                 if let Some(v) = tr.reaction_lb {
                     x.push(t(1000, format!("reaction_lb:{}", v.round())));
+                }
+                if let Some((p, how)) = &shaped {
+                    x.push(t(1000, format!("profile:{}", p.shape.name())));
+                    x.push(t(1000, format!("heel_in:{}", (p.heel / j.upf * 12.0 * 100.0).round() / 100.0)));
+                    x.push(t(1000, format!("profile_basis:{}", how.chars().take(400).collect::<String>())));
                 }
                 // Drawn (on the truss layout): where, kept beside the mark.
                 x.extend(super::provenance::tags(cadaddy_walk3d::Made::Drawn, ""));

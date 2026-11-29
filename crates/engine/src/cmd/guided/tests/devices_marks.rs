@@ -426,7 +426,7 @@ fn a_plumbing_legend_not_loaded_does_not_type_an_electrical_plans_marks() {
     let legend = |sheet: &str| {
         let rows: BTreeMap<String, LegendRow> =
             [("G".to_string(), LegendRow { table: "PIPING LEGEND".into(), description: "NATURAL GAS".into() })].into_iter().collect();
-        (sheet.to_string(), Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows })
+        (sheet.to_string(), Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows, ..Default::default() })
     };
     let gas = |c: &DeviceCensus| {
         c.placed.iter().filter(|d| d.tag == "G" && format!("{} {}", d.kind, d.kind_source).to_ascii_uppercase().contains("GAS")).count()
@@ -1147,7 +1147,7 @@ fn a_keyed_mark_on_a_power_plan_survives_the_second_count() {
     // The schedule on a sheet not loaded: one luminaire type.
     let rows: BTreeMap<String, LegendRow> =
         [("LA-1".to_string(), LegendRow { table: "LIGHTING FIXTURE SCHEDULE".into(), description: "LED STRIP 120V".into() })].into_iter().collect();
-    let schedule = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows };
+    let schedule = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows, ..Default::default() };
     let first = device_census(&s, &job, &[], &[]);
     let second = device_census(&s, &job, &[], &[("E-6".to_string(), schedule)]);
     for (count, c) in [("first", &first), ("second", &second)] {
@@ -1242,6 +1242,160 @@ fn a_bare_fixture_mark_is_a_luminaire_at_its_outline() {
     assert_eq!(got, want, "{r:#}");
     assert_eq!(r["luminaires_by_bare_mark"], json!(3), "{r:#}");
     assert!(job.devices.iter().all(|d| d.kind.contains("luminaire") || d.tag != "D"), "{:?}", job.devices);
+}
+
+/// fix-tagged-luminaires-dropped-ex1-regression (Q6906): every luminaire-schedule mark a lighting
+/// plan prints as a fixture tag is a luminaire at its drawing, whatever the drawing. The schedule
+/// is on a sheet not loaded; its marks are printed in brackets with no circuit label under them.
+/// An emergency twin-head type (a row whose words read as an exit sign) is a luminaire's mark, at
+/// the circle beside its tag; a strip type drawn as two long lines closed at each end (loose
+/// lines, no closed outline) is at its strip; a type whose tag stands by no drawing the readers
+/// know is placed at its tag, unsure, rather than left on no plan; a type found at its drawing
+/// elsewhere leaves its loose copy (a note) alone; a strip whose fixture a symbol read already
+/// (at the strip's end) is that one, no second. Before the fix the twin-head and the strip
+/// were dropped and the third type was on no plan.
+#[test]
+fn every_tagged_schedule_mark_is_a_luminaire_whatever_its_drawing() {
+    use cadaddy_doc::Line;
+    use cadaddy_mepfix::device_types::{Legend, LegendRow};
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheets = Some(json!({"sheets": [{"number": "E-4", "sheet_type": "plan", "discipline": "E"}]}));
+    job.sheets_loaded = true;
+    let texts: Vec<(&str, f64, f64, f64)> = vec![
+        ("LIGHTING PLAN", 300.0, 150.0, 6.0),
+        ("(EM-7)", 300.0, 500.0, 4.0),
+        ("(LS-3)", 500.0, 520.0, 4.0),
+        ("(QZ-5)", 700.0, 500.0, 4.0),
+        ("(DN-2)", 900.0, 520.0, 4.0),
+        ("(DN-2)", 1200.0, 300.0, 4.0),
+        ("(LS-3)", 600.0, 520.0, 4.0),
+    ];
+    let lo = s.doc().map_or(0, |d| d.handseed);
+    add_sheet(&mut s, &texts, &[("LS-3", 605.0, 472.0)]);
+    if let Ok(d) = s.doc_mut() {
+        let line = |a: (f64, f64), b: (f64, f64)| EntityKind::Line(Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) });
+        for k in [
+            // The twin-head unit's body beside its tag.
+            EntityKind::Circle(Circle { center: Vec3::new(292.0, 502.0, 0.0), radius: 2.5 }),
+            // The strip under its tag: two long sides and a tick across each end.
+            line((502.0, 470.0), (502.0, 517.0)),
+            line((508.0, 517.0), (508.0, 470.0)),
+            line((500.0, 517.0), (510.0, 517.0)),
+            line((510.0, 470.0), (500.0, 470.0)),
+            // A second strip, its fixture read by the symbol at its lower end.
+            line((602.0, 470.0), (602.0, 517.0)),
+            line((608.0, 517.0), (608.0, 470.0)),
+            line((600.0, 517.0), (610.0, 517.0)),
+            line((610.0, 470.0), (600.0, 470.0)),
+            // A downlight under the first DN-2.
+            EntityKind::Circle(Circle { center: Vec3::new(905.0, 512.0, 0.0), radius: 3.0 }),
+        ] {
+            d.add(&Space::Model, Common { layer: "PDF".into(), ..Common::default() }, k).ok();
+        }
+    }
+    let hi = s.doc().map_or(0, |d| d.handseed);
+    job.sheet_spans.push(SheetSpan { sheet: "E-4".into(), lo, hi });
+    job.sheet_regions.push(SheetRegion {
+        number: "E-4".into(),
+        level: "1".into(),
+        discipline: "E".into(),
+        kind: "plan".into(),
+        rect: [0.0, 0.0, 2000.0, 1000.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    });
+    let row = |d: &str| LegendRow { table: "LIGHTING FIXTURE SCHEDULE".into(), description: d.into() };
+    let rows: BTreeMap<String, LegendRow> = [
+        ("EM-7", row("COMBO EMERGENCY LED EXIT SIGN, WITH 2 LED LAMPS, SINGLE FACE, BATTERY")),
+        ("LS-3", row("LED STRIP; VAPOR TIGHT 4 FT")),
+        ("QZ-5", row("DECORATIVE PENDANT")),
+        ("DN-2", row("6 IN LED DOWNLIGHT")),
+    ]
+    .into_iter()
+    .map(|(k, r)| (k.to_string(), r))
+    .collect();
+    let schedule = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows, ..Default::default() };
+    let c = device_census(&s, &job, &[], &[("E-6".to_string(), schedule)]);
+    let second_strip = |d: &&super::super::readers::ReadDevice| d.at[0] > 590.0 && d.at[0] < 620.0;
+    assert_eq!(c.placed.iter().filter(second_strip).count(), 1, "{:?}", c.placed);
+    let mut got: Vec<(String, String, [i64; 2], bool)> = c
+        .placed
+        .iter()
+        .filter(|d| d.kind.contains("luminaire") && !second_strip(d))
+        .map(|d| {
+            let unsure = d.notes.iter().any(|(k, v)| k == "confidence" && v == "unsure");
+            (d.tag.clone(), d.kind.clone(), [d.at[0].round() as i64, d.at[1].round() as i64], unsure)
+        })
+        .collect();
+    got.sort();
+    let want: Vec<(String, String, [i64; 2], bool)> =
+        [("DN-2", [905, 512], false), ("EM-7", [292, 502], false), ("LS-3", [505, 494], false), ("QZ-5", [700, 500], true)]
+            .iter()
+            .map(|(t, p, u)| (t.to_string(), "luminaire".to_string(), *p, *u))
+            .collect();
+    assert_eq!(got, want, "{:?}", c.placed);
+    assert_eq!(c.by_type.get("EM-7"), Some(&1), "{:?}", c.by_type);
+    assert_eq!(c.by_type.get("DN-2"), Some(&1), "{:?}", c.by_type);
+}
+
+/// fix-photometric-luminaires-duplicated (Q6888): a lighting plan's tag of a scheduled type that
+/// stands by no drawing the readers know is still placed at its tag (Q6906) when the only drawing
+/// of that type read anywhere is on the photometric plan: that sheet is the lighting designer's
+/// copy for the light calculation, not built, so it reads no type on the plans. Before the fix
+/// the photometric plan's symbol made the lighting plan's tag lettering and the type was built
+/// nowhere.
+#[test]
+fn a_photometric_plans_reading_leaves_the_lighting_plans_tags_standing() {
+    use cadaddy_mepfix::device_types::{Legend, LegendRow};
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheets = Some(json!({"sheets": [
+        {"number": "E-4", "sheet_type": "plan", "discipline": "E", "title": "LIGHTING PLAN"},
+        {"number": "E-9", "sheet_type": "plan", "discipline": "E", "title": "PHOTOMETRIC PLAN"},
+    ]}));
+    job.sheets_loaded = true;
+    let region = |number: &str, x0: f64| SheetRegion {
+        number: number.into(),
+        level: "1".into(),
+        discipline: "E".into(),
+        kind: "plan".into(),
+        rect: [x0, 0.0, x0 + 2000.0, 1000.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    };
+    // The lighting plan: the wall sconce's tag printed clear of its (unread) drawing.
+    let lo = s.doc().map_or(0, |d| d.handseed);
+    add_sheet(&mut s, &[("LIGHTING PLAN", 300.0, 150.0, 6.0), ("(QZ-5)", 700.0, 500.0, 4.0)], &[]);
+    let hi = s.doc().map_or(0, |d| d.handseed);
+    job.sheet_spans.push(SheetSpan { sheet: "E-4".into(), lo, hi });
+    job.sheet_regions.push(region("E-4", 0.0));
+    // The photometric plan: the same sconce as a symbol typed by its mark.
+    add_sheet(&mut s, &[("PHOTOMETRIC PLAN", 3300.0, 150.0, 6.0)], &[("QZ-5", 3700.0, 480.0)]);
+    let top = s.doc().map_or(0, |d| d.handseed);
+    job.sheet_spans.push(SheetSpan { sheet: "E-9".into(), lo: hi, hi: top });
+    job.sheet_regions.push(region("E-9", 3000.0));
+    let rows: BTreeMap<String, LegendRow> =
+        [("QZ-5".to_string(), LegendRow { table: "LIGHTING FIXTURE SCHEDULE".into(), description: "LED WALL SCONCE".into() })].into_iter().collect();
+    let schedule = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows, ..Default::default() };
+    let c = device_census(&s, &job, &[], &[("E-6".to_string(), schedule)]);
+    let on = |sheet: &str| -> Vec<[i64; 2]> {
+        c.placed
+            .iter()
+            .filter(|d| d.sheet == sheet && d.tag == "QZ-5" && d.kind.contains("luminaire"))
+            .map(|d| [d.at[0].round() as i64, d.at[1].round() as i64])
+            .collect()
+    };
+    assert_eq!(on("E-9").len(), 1, "the photometric plan's symbol is read: {:?}", c.placed);
+    assert_eq!(on("E-4"), vec![[700, 500]], "{:?}", c.placed);
+    let unsure = c.placed.iter().filter(|d| d.sheet == "E-4").all(|d| d.notes.iter().any(|(k, v)| k == "confidence" && v == "unsure"));
+    assert!(unsure, "{:?}", c.placed);
 }
 
 /// fix-leader-symbol-at-tag (Q6718): a wall fixture's type tag printed clear of its symbol with
@@ -1806,6 +1960,130 @@ fn a_circuit_label_under_a_luminaires_type_mark_is_no_receptacle() {
         job.devices.iter().filter(|d| d.kind == "receptacle").map(|d| (d.tag.clone(), d.circuit.clone())).collect();
     receptacles.sort();
     assert_eq!(receptacles, [("GFCI".to_string(), "Q-7".to_string()), ("REC".to_string(), "Q-5".to_string())], "{r:#}");
+}
+
+/// Q6887: a luminaire type the set schedules in a circuit's shape (`W7-3`, `W7-5`: a family of
+/// wall lights) is that luminaire's mark where no electrical sheet letters another circuit of
+/// panel `W7`: the symbol it tags is that luminaire, not a receptacle on circuit 5. Where the
+/// plans do letter that panel's circuits (`Q-5`, a receptacle's), a scheduled `Q-4` stays a
+/// circuit label, as before.
+#[test]
+fn a_scheduled_type_shaped_like_a_circuit_is_that_luminaire() {
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheets = Some(json!({"sheets": [{"number": "E-1", "sheet_type": "plan"}]}));
+    job.sheets_loaded = true;
+    job.luminaire_types = vec!["W7-3".into(), "W7-5".into(), "Q-4".into()];
+    let syms: Vec<(&str, f64, f64)> =
+        vec![("W7-3", 300.0, 502.0), ("W7-5", 500.0, 502.0), ("W7-5", 700.0, 502.0), ("Q-5", 900.0, 502.0), ("Q-4", 1100.0, 502.0)];
+    let lo = s.doc().map_or(0, |d| d.handseed);
+    add_sheet(&mut s, &[], &syms);
+    let hi = s.doc().map_or(0, |d| d.handseed);
+    job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
+    job.sheet_regions.push(SheetRegion {
+        number: "E-1".into(),
+        level: "1".into(),
+        discipline: "E".into(),
+        kind: "plan".into(),
+        rect: [0.0, 0.0, 2000.0, 1000.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    });
+    let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
+    let mut luminaires: Vec<String> = job.devices.iter().filter(|d| d.kind.contains("luminaire")).map(|d| d.tag.clone()).collect();
+    luminaires.sort();
+    assert_eq!(luminaires, ["W7-3", "W7-5", "W7-5"], "{r:#}");
+    let mut receptacles: Vec<String> = job.devices.iter().filter(|d| d.kind == "receptacle").map(|d| d.circuit.clone()).collect();
+    receptacles.sort();
+    assert_eq!(receptacles, ["Q-4", "Q-5"], "{r:#}");
+}
+
+/// An electrical plan's region for these tests: sheet `number` over `x0..x1` on level 1.
+fn plan_region(number: &str, x0: f64, x1: f64) -> SheetRegion {
+    SheetRegion {
+        number: number.into(),
+        level: "1".into(),
+        discipline: "E".into(),
+        kind: "plan".into(),
+        rect: [x0, 0.0, x1, 1000.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    }
+}
+
+/// Q6885: a luminaire schedule's mark in a circuit's shape (`EM-2`, `XT-3`) printed over the
+/// circuit label the import tagged a symbol with (`EM-2` over `L2-8`) is that symbol's type: the
+/// symbol is that luminaire on circuit L2-8, never a receptacle on it, and the mark outranks what
+/// its drawing resembles. A symbol its circuit alone labels stays a receptacle.
+#[test]
+fn a_scheduled_mark_shaped_like_a_circuit_over_its_label_is_that_luminaire() {
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheets = Some(json!({"sheets": [{"number": "E-1", "sheet_type": "plan"}]}));
+    job.sheets_loaded = true;
+    job.luminaire_types = vec!["EM-2".into(), "XT-3".into()];
+    // Lettering 2 high: each mark printed just over its symbol's circuit label.
+    let texts: Vec<(&str, f64, f64, f64)> = vec![("EM-2", 300.0, 505.2, 2.0), ("XT-3", 700.0, 505.2, 2.0)];
+    let syms: Vec<(&str, f64, f64)> = vec![("L2-8", 300.0, 502.0), ("L2-8", 700.0, 502.0), ("L2-9", 1100.0, 502.0)];
+    let lo = s.doc().map_or(0, |d| d.handseed);
+    add_sheet(&mut s, &texts, &syms);
+    let hi = s.doc().map_or(0, |d| d.handseed);
+    job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
+    job.sheet_regions.push(plan_region("E-1", 0.0, 2000.0));
+    let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
+    let mut luminaires: Vec<(String, String)> =
+        job.devices.iter().filter(|d| d.kind.contains("luminaire")).map(|d| (d.tag.clone(), d.circuit.clone())).collect();
+    luminaires.sort();
+    assert_eq!(luminaires, [("EM-2".to_string(), "L2-8".to_string()), ("XT-3".to_string(), "L2-8".to_string())], "{r:#}");
+    let receptacles: Vec<String> = job.devices.iter().filter(|d| d.kind == "receptacle").map(|d| d.circuit.clone()).collect();
+    assert_eq!(receptacles, ["L2-9"], "{r:#}");
+}
+
+/// Q6885: on a lighting plan (its title names lighting and no power) a circuit label at a symbol
+/// no legend drawing makes a receptacle (a homerun's arrow labelled `L2-14`) is wiring
+/// annotation: the circuit of the fixtures on that run, never a receptacle. A receptacle mark
+/// printed by it (`GFCI`) still makes one, and a power plan's, or a combined lighting and power
+/// plan's, circuit label by a symbol is a receptacle as before. The devices are reported per
+/// sheet by kind.
+#[test]
+fn a_circuit_label_on_a_lighting_plan_is_no_receptacle() {
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheets = Some(json!({"sheets": [
+        {"number": "E-2", "sheet_type": "plan", "title": "LEVEL 1 LIGHTING PLAN"},
+        {"number": "E-3", "sheet_type": "plan", "title": "LEVEL 1 POWER PLAN"},
+        {"number": "E-4", "sheet_type": "plan", "title": "LIGHTING AND POWER PLAN"}
+    ]}));
+    job.sheets_loaded = true;
+    for (sheet, x0, texts, syms) in [
+        ("E-2", 0.0, vec![("GFCI", 1100.0, 504.5, 2.0)], vec![("L2-14", 300.0, 502.0), ("L2-15", 700.0, 502.0), ("L2-3", 1100.0, 502.0)]),
+        ("E-3", 2000.0, vec![], vec![("L2-5", 2300.0, 502.0)]),
+        ("E-4", 4000.0, vec![], vec![("L2-11", 4300.0, 502.0)]),
+    ] {
+        let lo = s.doc().map_or(0, |d| d.handseed);
+        add_sheet(&mut s, &texts, &syms);
+        let hi = s.doc().map_or(0, |d| d.handseed);
+        job.sheet_spans.push(SheetSpan { sheet: sheet.into(), lo, hi });
+        job.sheet_regions.push(plan_region(sheet, x0, x0 + 2000.0));
+    }
+    let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
+    let mut receptacles: Vec<(String, String, String)> =
+        job.devices.iter().filter(|d| d.kind == "receptacle").map(|d| (d.sheet.clone(), d.tag.clone(), d.circuit.clone())).collect();
+    receptacles.sort();
+    let want: Vec<(String, String, String)> = [("E-2", "GFCI", "L2-3"), ("E-3", "REC", "L2-5"), ("E-4", "REC", "L2-11")]
+        .iter()
+        .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()))
+        .collect();
+    assert_eq!(receptacles, want, "{r:#}");
+    let by_sheet = &r["devices_by_sheet"];
+    assert_eq!(by_sheet["E-2"]["receptacle"], 1, "{r:#}");
+    assert_eq!(by_sheet["E-3"]["receptacle"], 1, "{r:#}");
 }
 
 /// A lone fixture mark is printed as the schedule prints its type, in its label's lettering: a
@@ -3269,6 +3547,38 @@ fn the_lighting_step_gives_luminaires_their_documents_fields_links_controls_and_
     assert_eq!(again["total"], rfis["total"]);
 }
 
+/// fix-tagged-luminaires-dropped-ex1-regression (Q6906): an exit sign built by its own kind (a
+/// symbol read as an exit sign) whose mark the fixture schedule lists is one of the schedule's
+/// luminaires: on the plans, unswitched by its row, never a scheduled type on no plan. Before
+/// the fix the lighting step looked at luminaire kinds only, so the type was asked about.
+#[test]
+fn a_scheduled_exit_sign_built_as_its_kind_is_on_the_plans() {
+    use cadaddy_doc::props;
+    let mut s = crate::Session::new();
+    s.execute("new", &json!({})).unwrap();
+    let row = |tag: &str, desc: &str| cadaddy_walk3d::FixtureType {
+        tag: tag.into(),
+        description: desc.into(),
+        source: "E-9 LIGHT FIXTURE SCHEDULE".into(),
+        ..Default::default()
+    };
+    let mut sp = cadaddy_walk3d::BuildingSpec { units_per_foot: 12.0, ..Default::default() };
+    sp.mep.fixture_schedule = vec![row("Q1", "OFFICE TROFFER"), row("W4", "LED EXIT SIGN, SINGLE FACE, BATTERY")];
+    s.doc_mut().unwrap().building_spec = Some(sp.to_json()).into();
+    lit_device(&mut s, "luminaire", "Q1", "A1", "", [0.0, 0.0], &[]);
+    let exit = lit_device(&mut s, "exit_sign", "W4", "A1", "", [6.0, 0.0], &[]);
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    let mut result = json!({});
+    lighting_step(&mut s, &mut job, &[], &mut result).unwrap();
+    let rfis = s.execute("rfi.list", &json!({"kind": "conflict"})).unwrap();
+    let no_plan: Vec<&Value> =
+        rfis["items"].as_array().into_iter().flatten().filter(|r| r["topic"] == "lighting: scheduled type on no plan").collect();
+    assert!(no_plan.is_empty(), "{no_plan:?}");
+    let d = s.doc().unwrap();
+    let unswitched = d.model.get(exit).and_then(|e| props::read(&e.common.xdata).get("unswitched").map(|p| p.text()));
+    assert_eq!(unswitched.as_deref(), Some("yes"), "{}", result["lighting"]);
+}
+
 /// fix-lum-schedule-type-column-wrong: a schedule with a QTY column: the takeoff shows each
 /// type's luminaires in the model beside the schedule's quantity (neither replaces the other)
 /// and a difference is a review item.
@@ -3591,4 +3901,261 @@ fn one_equipment_connection_per_mark_and_spot_across_sheets() {
         Some(([106.0, 100.0], "Q1-3")),
         "the electrical copy's place, the other's circuit"
     );
+}
+
+/// Q6886 (fix-luminaire-type-from-inner-label): a luminaire's type is the schedule mark that tags
+/// it. An emergency unit's drawing lettered `EB` inside (smaller than the plan's type marks) with
+/// the schedule's `E` or `E2` printed by it is that type, the `EB` an attribute; a symbol the
+/// import made round the `E` over the same drawing is that fixture again, not a second one. An
+/// `EB` unit with no mark by it keeps what its lettering says, and an `E` fixture drawn apart (its
+/// own symbol, not over the unit's) stays its own fixture, its tag no other's. Run with the
+/// `EB` row a legend on a sheet not loaded lists, and with no legend listing it. Before the fix
+/// the units were `EB` luminaires and the import's symbol round an `E` one more `E`.
+#[test]
+fn a_luminaires_type_is_the_schedule_mark_by_it_not_the_lettering_inside_it() {
+    use cadaddy_doc::Line;
+    use cadaddy_mepfix::device_types::{Legend, LegendRow};
+    // Each unit at (x, 100): the mark beside it, and whether the import made a symbol of the mark.
+    let units: [(f64, Option<(&str, bool)>); 5] =
+        [(100.0, Some(("E", true))), (200.0, Some(("E", false))), (300.0, Some(("E2", false))), (400.0, None), (630.0, None)];
+    for listed in [true, false] {
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        job.sheets = Some(json!({"sheets": [{"number": "E-1", "discipline": "E", "sheet_type": "plan", "level": "1"}]}));
+        job.sheets_loaded = true;
+        let lo = s.doc().map_or(0, |d| d.handseed);
+        let mut copy_handle = String::new();
+        let own_e: String;
+        {
+            let Ok(d) = s.doc_mut() else { panic!("no drawing") };
+            let seg = |a: [f64; 2], b: [f64; 2]| EntityKind::Line(Line { a: Vec3::new(a[0], a[1], 0.0), b: Vec3::new(b[0], b[1], 0.0) });
+            let round = |c: [f64; 2], r: f64| EntityKind::Circle(Circle { center: Vec3::new(c[0], c[1], 0.0), radius: r });
+            let blocks: [(&str, Vec<EntityKind>); 3] = [
+                // An emergency unit: its box and two heads.
+                (
+                    "PDF-SYM-40",
+                    vec![
+                        seg([-8.0, -5.0], [8.0, -5.0]),
+                        seg([8.0, -5.0], [8.0, 5.0]),
+                        seg([8.0, 5.0], [-8.0, 5.0]),
+                        seg([-8.0, 5.0], [-8.0, -5.0]),
+                        round([-5.0, 3.0], 1.5),
+                        round([5.0, 3.0], 1.5),
+                    ],
+                ),
+                // The import's symbol round a mark: pieces of the unit's box under it.
+                ("PDF-SYM-41", vec![seg([-4.0, -4.0], [4.0, -4.0]), seg([-4.0, -4.0], [-4.0, 2.0]), seg([4.0, -4.0], [4.0, 2.0])]),
+                // A downlight.
+                ("PDF-SYM-42", vec![round([0.0, 0.0], 5.0), round([0.0, 0.0], 3.0)]),
+            ];
+            for (name, parts) in blocks {
+                let mut b = Block::new(name);
+                for kind in parts {
+                    b.entities.push(cadaddy_doc::Entity { handle: d.new_handle(), common: Common::default(), kind });
+                }
+                d.blocks.insert(name.into(), std::sync::Arc::new(b));
+            }
+            let common = || Common { layer: "PDF".into(), ..Common::default() };
+            let insert = |d: &mut cadaddy_doc::Drawing, block: &str, x: f64, y: f64, tag: &str, tag_at: [f64; 2], h: f64| {
+                let attribs = vec![Attrib {
+                    tag: "TAG".into(),
+                    text: text(tag, tag_at[0], tag_at[1], h),
+                    invisible: false,
+                    constant: false,
+                    prompt: String::new(),
+                    props: AttribProps::default(),
+                    multiline: None,
+                    modes: AttribModes::default(),
+                }];
+                let ins = Insert {
+                    block: block.into(),
+                    insert: Vec3::new(x, y, 0.0),
+                    scale: Vec3::new(1.0, 1.0, 1.0),
+                    rotation: 0.0,
+                    attribs,
+                    cols: 1,
+                    rows: 1,
+                    col_spacing: 0.0,
+                    row_spacing: 0.0,
+                    clip: None,
+                };
+                d.add(&Space::Model, common(), EntityKind::Insert(ins)).map(|h| h.hex()).unwrap_or_default()
+            };
+            let mut texts: Vec<(String, f64, f64, f64)> = vec![("LIGHTING PLAN".into(), 300.0, 400.0, 8.0)];
+            // The sheet's luminaire schedule: E, E2 and A1, no EB.
+            for (v, x, y, h) in [
+                ("LIGHTING FIXTURE SCHEDULE", 800.0, 800.0, 8.0),
+                ("TYPE", 800.0, 785.0, 5.0),
+                ("DESCRIPTION", 830.0, 785.0, 5.0),
+                ("A1", 800.0, 772.0, 5.0),
+                ("LED DOWNLIGHT", 830.0, 772.0, 5.0),
+                ("E", 800.0, 760.0, 5.0),
+                ("EMERGENCY LIGHT, BATTERY UNIT", 830.0, 760.0, 5.0),
+                ("E2", 800.0, 748.0, 5.0),
+                ("EMERGENCY LIGHT, REMOTE HEADS", 830.0, 748.0, 5.0),
+            ] {
+                texts.push((v.into(), x, y, h));
+            }
+            for (x, mark) in units {
+                insert(d, "PDF-SYM-40", x, 100.0, "EB", [x - 3.0, 98.5], 3.0);
+                // The device layer's copy of the lettering.
+                texts.push(("EB".into(), x - 3.0, 98.5, 3.0));
+                match mark {
+                    Some((m, true)) => {
+                        copy_handle = insert(d, "PDF-SYM-41", x + 6.0, 109.0, m, [x + 4.0, 107.0], 4.5);
+                        texts.push((m.into(), x + 4.0, 107.0, 4.5));
+                    }
+                    Some((m, false)) => texts.push((m.into(), x + 9.0, 106.0, 4.5)),
+                    None => {}
+                }
+            }
+            // A downlight typed A1, and an E fixture of its own 22 units from the last unit.
+            insert(d, "PDF-SYM-42", 500.0, 100.0, "A1", [506.0, 106.0], 4.5);
+            own_e = insert(d, "PDF-SYM-42", 600.0, 100.0, "E", [605.0, 103.0], 4.5);
+            texts.push(("A1".into(), 506.0, 106.0, 4.5));
+            texts.push(("E".into(), 605.0, 103.0, 4.5));
+            for (v, x, y, h) in texts {
+                d.add(&Space::Model, common(), EntityKind::Text(text(&v, x, y, h))).ok();
+            }
+        }
+        let hi = s.doc().map_or(0, |d| d.handseed);
+        job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
+        job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 1000.0, 1000.0], ..region("E-1", "1", "E", "plan", 0.0) });
+        let unloaded = if listed {
+            let row = LegendRow { table: "FIXTURE SCHEDULE".into(), description: "WALL MOUNTED EMERGENCY LIGHT FIXTURE".into() };
+            vec![(
+                "E-6".to_string(),
+                Legend {
+                    types: ["EB".to_string()].into(),
+                    rows: [("EB".to_string(), row)].into(),
+                    regions: Vec::new(),
+                    marks: std::collections::BTreeSet::new(),
+                },
+            )]
+        } else {
+            Vec::new()
+        };
+        let census = device_census(&s, &job, &[], &unloaded);
+        let at = |x: f64| census.placed.iter().find(|dv| (dv.at[0] - x).abs() < 9.0 && (dv.at[1] - 100.0).abs() < 9.0);
+        let tag_at = |x: f64| at(x).map(|dv| dv.tag.as_str());
+        assert_eq!((tag_at(100.0), tag_at(200.0), tag_at(300.0)), (Some("E"), Some("E"), Some("E2")), "listed {listed}: {:#?}", census.placed);
+        for x in [100.0, 200.0, 300.0] {
+            let Some(dv) = at(x) else { panic!("no fixture at {x}") };
+            assert!(dv.kind.contains("luminaire") && dv.ifc_class == "IfcLightFixture", "{dv:#?}");
+            assert!(dv.notes.contains(&("symbol_label".to_string(), "EB".to_string())), "the lettering kept as an attribute: {dv:#?}");
+            let basis = dv.notes.iter().find(|(k, _)| k == "symbol_label_basis").map_or("", |(_, v)| v.as_str());
+            assert!(basis.contains("an attribute, not its type") && basis.contains(&format!("mark {}", dv.tag)), "{basis}");
+            assert_eq!(dv.level, "1", "{dv:#?}");
+        }
+        if listed {
+            assert!(at(100.0).is_some_and(|dv| dv.notes.iter().any(|(_, v)| v.contains("WALL MOUNTED EMERGENCY LIGHT FIXTURE"))), "{:#?}", at(100.0));
+        }
+        // One symbol, one fixture: the import's symbol round the first unit's E is that unit.
+        assert!(!copy_handle.is_empty() && census.placed.iter().all(|dv| dv.handle != copy_handle), "{:#?}", census.placed);
+        let copy_fate = census.fates.iter().rev().find(|(h, _)| cadaddy_doc::Handle(*h).hex() == copy_handle).map(|(_, f)| f);
+        assert!(copy_fate.is_some_and(|f| f.status == crate::cmd::inventory::DUPLICATE), "{copy_fate:?}");
+        assert_eq!(census.inner_label_copies, 1);
+        assert_eq!(census.inner_labels.get("EB"), Some(&3), "{:?}", census.inner_labels);
+        // The E fixture drawn apart stays its own, and the unit by it keeps its lettering.
+        let own = census.placed.iter().filter(|dv| dv.handle == own_e).collect::<Vec<_>>();
+        assert_eq!(own.iter().map(|dv| dv.tag.as_str()).collect::<Vec<_>>(), ["E"], "{:#?}", census.placed);
+        assert_eq!(census.placed.iter().filter(|dv| dv.tag == "A1").count(), 1, "{:#?}", census.placed);
+        let count = |t: &str| census.by_type.get(t).copied().unwrap_or(0);
+        assert_eq!((count("E"), count("E2"), count("A1")), (3, 1, 1), "{:?}", census.by_type);
+        if listed {
+            // The units with no mark by them: what their lettering's row says they are.
+            assert_eq!(count("EB"), 2, "{:?} {:#?}", census.by_type, census.placed);
+            assert!(tag_at(400.0) == Some("EB") && tag_at(630.0) == Some("EB"), "{:#?}", census.placed);
+        } else {
+            // Nothing lists EB: the units with no mark by them are no fixture of a known type.
+            assert_eq!(count("EB"), 0, "{:?}", census.by_type);
+            assert!(census.unlisted.get("EB").is_none_or(|u| u.count == 2), "{:?}", census.unlisted.keys());
+        }
+    }
+}
+
+/// Q6886: the matcher alone. Lettering as tall as the plan's marks is a tag, not lettering inside
+/// a drawing; a mark of the same list as the lettering (two rows of one schedule) types nothing;
+/// a mark nearer an untagged symbol is that symbol's; a symbol's own tag over another drawing is
+/// that fixture's; one mark types one symbol, the nearer.
+#[test]
+fn inner_label_marks_pick_the_mark_by_the_drawing() {
+    use cadaddy_geom::Vec2;
+    let h = cadaddy_doc::Handle;
+    let cand = |i: u64, x: f64, lh: f64| InnerLabelSymbol {
+        handle: h(i),
+        label: "EB".into(),
+        label_at: Vec2::new(x - 3.0, 98.5),
+        label_h: lh,
+        extent: [x - 8.0, 95.0, x + 8.0, 105.0],
+    };
+    let mark = |v: &str, x: f64, y: f64, block: Option<(u64, [f64; 4])>| PrintedMark {
+        value: v.into(),
+        at: Vec2::new(x, y),
+        height: 4.5,
+        block: block.map(|(i, e)| (h(i), e)),
+    };
+    let never = |_: &str, _: &str| false;
+    // A mark beside the drawing types it; tall lettering is no inner lettering.
+    assert_eq!(inner_label_marks(&[cand(1, 100.0, 3.0)], &[mark("E", 109.0, 106.0, None)], &[], 4.5, &never), [(0, 0)]);
+    assert!(inner_label_marks(&[cand(1, 100.0, 4.5)], &[mark("E", 109.0, 106.0, None)], &[], 4.5, &never).is_empty());
+    // Too far, or the same list.
+    assert!(inner_label_marks(&[cand(1, 100.0, 3.0)], &[mark("E", 130.0, 106.0, None)], &[], 4.5, &never).is_empty());
+    assert!(inner_label_marks(&[cand(1, 100.0, 3.0)], &[mark("E", 109.0, 106.0, None)], &[], 4.5, &|_, _| true).is_empty());
+    // Nearer an untagged symbol: that one's.
+    let untagged = (h(9), [109.0, 104.0, 118.0, 113.0]);
+    assert!(inner_label_marks(&[cand(1, 100.0, 3.0)], &[mark("E", 109.0, 106.0, None)], &[untagged], 4.5, &never).is_empty());
+    // A symbol's own tag: over the drawing it is the import's copy (taken), apart it is its own.
+    let over = mark("E", 104.0, 107.0, Some((5, [102.0, 105.0, 110.0, 111.0])));
+    let apart = mark("E", 109.0, 106.0, Some((6, [109.5, 101.0, 120.0, 112.0])));
+    assert_eq!(inner_label_marks(&[cand(1, 100.0, 3.0)], &[over], &[], 4.5, &never), [(0, 0)]);
+    assert!(inner_label_marks(&[cand(1, 100.0, 3.0)], &[apart], &[], 4.5, &never).is_empty());
+    // Two units by one mark: the nearer takes it.
+    let found = inner_label_marks(&[cand(1, 100.0, 3.0), cand(2, 125.0, 3.0)], &[mark("E", 115.0, 106.0, None)], &[], 4.5, &never);
+    assert_eq!(found, [(1, 0)]);
+    assert_eq!(rect_gap(&[0.0, 0.0, 1.0, 1.0], &[4.0, 5.0, 6.0, 6.0]), 5.0);
+}
+
+/// Q6894: a plumbing plan's pipe line labels (`FW` in a filtered water line's breaks, `GW` along a
+/// grease waste line) are no fixtures, though the plumbing legend lists them (`FW  FILTERED WATER
+/// PIPING`, `GW  GREASE WASTE`) and that legend's rows otherwise type plumbing fixtures. A mark the
+/// legend makes a fixture (`EWF`) still is one; an electrical plan's same letters are not judged
+/// by the pipe codes.
+#[test]
+fn a_plumbing_plans_pipe_line_labels_are_no_fixtures() {
+    use cadaddy_mepfix::device_types::{Legend, LegendRow};
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheets = Some(json!({"sheets": [
+        {"number": "QP-1", "discipline": "P", "sheet_type": "plan", "level": "1"},
+        {"number": "QP-0", "discipline": "P", "sheet_type": "schedule", "title": "PLUMBING LEGEND AND SCHEDULES"}
+    ]}));
+    job.sheets_loaded = true;
+    let lo = s.doc().map_or(0, |d| d.handseed);
+    let mut marks: Vec<(&str, f64, f64)> = (0..4).map(|i| ("FW", 100.0 + 80.0 * f64::from(i), 300.0)).collect();
+    marks.extend((0..2).map(|i| ("GW", 100.0 + 80.0 * f64::from(i), 500.0)));
+    marks.push(("EWF", 700.0, 700.0));
+    add_sheet(&mut s, &[("PLUMBING SUPPLY PLAN", 500.0, 900.0, 8.0)], &marks);
+    let hi = s.doc().map_or(0, |d| d.handseed);
+    job.sheet_spans.push(SheetSpan { sheet: "QP-1".into(), lo, hi });
+    job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 1000.0, 1000.0], ..region("QP-1", "1", "P", "plan", 0.0) });
+    // `GW` listed in words that name no line type: its letters are a pipe system's.
+    let rows: BTreeMap<String, LegendRow> = [("FW", "FILTERED WATER PIPING"), ("GW", "GREASE WASTE"), ("EWF", "ELECTRIC WATER FOUNTAIN")]
+        .iter()
+        .map(|(k, v)| (k.to_string(), LegendRow { table: "PLUMBING SYMBOLS LEGEND".into(), description: v.to_string() }))
+        .collect();
+    let legend = ("QP-0".to_string(), Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows, ..Default::default() });
+    let census = device_census(&s, &job, &[], &[legend]);
+    let placed = |tag: &str| census.placed.iter().filter(|d| d.tag == tag).count();
+    assert_eq!((placed("FW"), placed("GW")), (0, 0), "line labels built as devices: {:?}", census.placed);
+    assert_eq!(placed("EWF"), 1, "the legend's fixture: {:?}", census.placed);
+    assert_eq!(census.not_device.get(PIPE_LINE_LABEL_WHY).copied(), Some(6), "{:?}", census.not_device);
+    // The predicate alone: a legend row naming a line type, or a plumbing plan's pipe code with
+    // no row making it a device; never another plan's letters with no line row.
+    let row = |d: &str| LegendRow { table: "PLUMBING SYMBOLS LEGEND".into(), description: d.into() };
+    assert!(pipe_line_label("FW", Some(&row("FILTERED WATER PIPING")), false));
+    assert!(pipe_line_label("GW", None, true));
+    assert!(!pipe_line_label("GW", None, false));
+    assert!(!pipe_line_label("EWF", Some(&row("ELECTRIC WATER FOUNTAIN")), true));
+    assert!(!pipe_line_label("CO", Some(&row("CLEAN OUT")), true));
 }

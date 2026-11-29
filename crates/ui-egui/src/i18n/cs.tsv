@@ -3538,3 +3538,5 @@ menu	Modify	Modifikace
 	`plane` is xy, yz or zx	`plane` je xy, yz nebo zx
 	give `axis` or `plane`, not both	zadejte `axis` nebo `plane`, ne obojí
 	Rewire Run	Znovu natáhnout vodiče trasy
+	Read Insulation and Hanger Specifications	Načíst specifikace izolace a závěsů
+	Edit Stair	Upravit schodiště

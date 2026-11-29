@@ -38,6 +38,12 @@ const MAX_PAGE_CALLOUTS: usize = 2_000;
 const BOX_LINE_COVERAGE: f64 = 0.5;
 /// ... and lands inside the box (give or take this share of its diagonal).
 const BOX_LINE_SLACK: f64 = 0.1;
+/// A view an overall plan calls out is an enlarged view of it when it prints a scale at least
+/// this many times the overall plan's (Q6873: a `1/2"` detail of a `1/4"` plan).
+const CALLED_VIEW_SCALE_RATIO: f64 = 1.2;
+/// ... and at most this many times (a larger one is a construction detail: a wall's or a jamb's
+/// plan section at 1 1/2" of a 1/8" plan).
+const CALLED_VIEW_MAX_RATIO: f64 = 4.0;
 /// Most devices kept per page.
 const MAX_PAGE_DEVICES: usize = 20_000;
 /// Most door and room numbers kept per page.
@@ -1890,6 +1896,10 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
         view: &'a PageView,
         /// Its view number: the one printed, or "1" for the only view of a sheet that numbers none.
         detail: String,
+        /// A view of a plan sheet an overall plan calls out (Q6873), not titled or sheeted as an
+        /// enlarged plan: the printed scale (paper inches per foot) of the overall plan's view its
+        /// callout is drawn in.
+        called: Option<f64>,
     }
     let mut enl_views: Vec<EnlView> = Vec::new();
     // Titles that never name a plan, even on an enlarged-plan sheet.
@@ -1906,7 +1916,7 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
             // a bare level name is a second title of a view, not one of its own).
             let scaled = v.scale_text.is_some();
             if t.contains("ENLARGED") || (enlarged_sheet && (t.contains("PLAN") || (scaled && !not_plan(&t))) && !t.contains("KEY PLAN")) {
-                enl_views.push(EnlView { page: p, view: v, detail: v.number.clone() });
+                enl_views.push(EnlView { page: p, view: v, detail: v.number.clone(), called: None });
             }
         }
         // An enlarged-plan sheet whose views this reader found no title for: the sheet's
@@ -1922,7 +1932,7 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
             if detail.trim().is_empty() && enl_views.len() > before && !p.read.views.iter().any(|v| v.number.trim() == "1") {
                 detail = "1".into();
             }
-            enl_views.push(EnlView { page: p, view: w, detail });
+            enl_views.push(EnlView { page: p, view: w, detail, called: None });
         }
         if enl_views.len() == before + 1
             && p.read.views.iter().all(|v| v.number.trim().is_empty())
@@ -1932,6 +1942,52 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
             e.detail = "1".into();
         }
     }
+    // A view an overall plan calls out (Q6873): its bubble (the view's number over its sheet's) is
+    // drawn on a plan, outside the view, inside a view printed at a smaller scale; and its title
+    // names a plan, or a detail whose bubble's leader reaches the boundary drawn round its part of
+    // the floor (`POWER PLAN - SERVICE COUNTER DETAIL` at 1/2" beside the overall plan at 1/4", its
+    // bubble on that plan by the counter's outline). It is an enlarged view of that part of the
+    // floor wherever it is drawn, on the overall plan's own sheet too.
+    let scale_of = |v: &PageView| v.scale_text.as_deref().and_then(sheet_reader::parse_scale).filter(|x| x.is_finite() && *x > 0.0);
+    // (Of a trade's sheet that draws devices: `sheets.device_disciplines`.)
+    let device_disciplines = crate::wordrules::words("sheets.device_disciplines");
+    let mut called: Vec<EnlView> = Vec::new();
+    for p in pages.iter().filter(|p| device_disciplines.iter().any(|d| d.eq_ignore_ascii_case(p.sheet.discipline.trim()))) {
+        for v in &p.read.views {
+            let t = v.title.to_ascii_uppercase();
+            let number = v.number.trim();
+            let plan = t.contains("PLAN") && !t.contains("KEY PLAN");
+            if number.is_empty() || !(plan || t.contains("DETAIL")) || enl_views.iter().any(|e| std::ptr::eq(e.view, v)) {
+                continue;
+            }
+            let Some(own) = scale_of(v) else { continue };
+            let host_scale = pages
+                .iter()
+                .filter(|h| matches!(h.sheet.sheet_type.as_str(), "plan" | "rcp" | "enlarged_plan" | "unknown"))
+                .flat_map(|h| h.read.callouts.iter().map(move |c| (h, c)))
+                .filter(|(h, c)| {
+                    norm_sheet(&c.target_sheet) == norm_sheet(&p.sheet.number)
+                        && c.detail.trim() == number
+                        && (plan || c.boundary.is_some())
+                        && !(std::ptr::eq(*h, p) && v.region.is_some_and(|rg| inside(&rg, c.at)))
+                })
+                .find_map(|(h, c)| {
+                    // The printed scale where the bubble is: the view holding it, else its page's.
+                    let at = h
+                        .read
+                        .views
+                        .iter()
+                        .filter(|w| w.region.is_some_and(|rg| inside(&rg, c.at)))
+                        .find_map(scale_of)
+                        .or_else(|| Some(h.read.scale).filter(|x| x.is_finite() && *x > 0.0))?;
+                    (own >= CALLED_VIEW_SCALE_RATIO * at && own <= CALLED_VIEW_MAX_RATIO * at).then_some(at)
+                });
+            if let Some(at) = host_scale {
+                called.push(EnlView { page: p, view: v, detail: number.to_string(), called: Some(at) });
+            }
+        }
+    }
+    enl_views.extend(called);
     // One entry per view: a sheet printed twice in the set, or one view whose title was read
     // twice, would count its devices twice.
     let mut unique: Vec<EnlView> = Vec::with_capacity(enl_views.len());
@@ -1952,8 +2008,10 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
     }
     let enl_views = unique;
 
+    // (A plan sheet one of whose views is called out stays a plan sheet.)
     let enlarged_sheets: BTreeSet<String> = enl_views
         .iter()
+        .filter(|e| e.called.is_none())
         .map(|e| norm_sheet(&e.page.sheet.number))
         .chain(sheets.iter().filter(|x| x.sheet_type == "enlarged_plan").map(|x| norm_sheet(&x.number)))
         .collect();
@@ -1988,7 +2046,15 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
             }
             // A leader reaching a box makes an enlarged plan's callout only when the sheet named
             // is one (an elevation mark's tip touches the building outline too).
-            if c.kind == "enlarged_plan" && !c.enlarged_word && !enlarged_sheets.contains(&norm_sheet(&c.target_sheet)) && !c.shape_kind.is_empty() {
+            let calls_view = enl_views
+                .iter()
+                .any(|e| e.called.is_some() && norm_sheet(&e.page.sheet.number) == norm_sheet(&c.target_sheet) && e.detail == c.detail.trim());
+            if c.kind == "enlarged_plan"
+                && !c.enlarged_word
+                && !calls_view
+                && !enlarged_sheets.contains(&norm_sheet(&c.target_sheet))
+                && !c.shape_kind.is_empty()
+            {
                 c.kind = c.shape_kind.clone();
                 c.boundary = None;
             }
@@ -2066,15 +2132,21 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
         // The overall plan: the sheet whose callout points here, else a plan of the level.
         let points_here =
             |c: &Callout| norm_sheet(&c.target_sheet) == norm_sheet(&target) && (c.detail.is_empty() || detail.is_empty() || c.detail == detail);
+        // (A called-out view's overall plan may be on its own sheet: the callout outside the view.)
         let host_callout = pages
             .iter()
-            .filter(|p| p.sheet.number != target && matches!(p.sheet.sheet_type.as_str(), "plan" | "rcp" | "enlarged_plan" | "unknown"))
+            .filter(|p| {
+                (p.sheet.number != target || e.called.is_some())
+                    && matches!(p.sheet.sheet_type.as_str(), "plan" | "rcp" | "enlarged_plan" | "unknown")
+            })
             .flat_map(|p| {
                 p.read
                     .callouts
                     .iter()
-                    .filter(|c| {
-                        points_here(c) && matches!(c.kind.as_str(), "enlarged_plan" | "enlarged_ref" | "detail_bubble" | "detail_ref" | "sheet_ref")
+                    .filter(move |c| {
+                        points_here(c)
+                            && matches!(c.kind.as_str(), "enlarged_plan" | "enlarged_ref" | "detail_bubble" | "detail_ref" | "sheet_ref")
+                            && !(std::ptr::eq(p, e.page) && e.view.region.is_some_and(|rg| inside(&rg, c.at)))
                     })
                     .map(move |c| (p, c))
             })
@@ -2126,7 +2198,9 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
             // it held square, else nothing does (`tagid::square_fit`).
             tagid::fit_by_tags(&view_tags, &theirs, tag_tol, (0.2, 5.0)).and_then(|f| tagid::square_fit(f, &view_tags, &theirs, tag_tol))
         };
-        let placed_on_host = host.is_some_and(|h| grid_fit(e.view, &h.read.grid_x, &h.read.grid_y).is_some() || by_tags(h).is_some());
+        // On its own sheet a view's grid lines and tags are the sheet's: they place it nowhere new.
+        let own_page = |h: &LinkPage| std::ptr::eq(h, e.page);
+        let placed_on_host = host.is_some_and(|h| own_page(h) || grid_fit(e.view, &h.read.grid_x, &h.read.grid_y).is_some() || by_tags(h).is_some());
         if !placed_on_host && view_tags.len() >= 3 {
             // No grid line or tag places it on the plan found: the plan sharing the most of its
             // numbers that they place it on (the same level first).
@@ -2173,17 +2247,17 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
             .region
             .map(|rg| e.page.read.lines.iter().filter(|l| inside(&rg, l.mid()) && !in_inner(l.mid())).copied().collect())
             .unwrap_or_default();
+        // The printed scales' ratio, overall plan units per the view's: the plan's (a called-out
+        // view's, the scale its callout's view prints) over the view's.
+        let printed_ratio = |h: &LinkPage| -> Option<f64> {
+            let own = scale_of(e.view)?;
+            let theirs = e.called.unwrap_or(h.read.scale);
+            (theirs.is_finite() && theirs > 0.0).then(|| theirs / own)
+        };
         let by_lines = |h: &LinkPage| -> Option<LineFit> {
             let rg = e.view.region?;
             let tol = 0.004 * (rg[2] - rg[0]).hypot(rg[3] - rg[1]);
-            let printed = e
-                .view
-                .scale_text
-                .as_deref()
-                .and_then(sheet_reader::parse_scale)
-                .filter(|v| *v > 0.0 && h.read.scale > 0.0)
-                .map(|v| h.read.scale / v)
-                .filter(|r| (r - 1.0).abs() > 0.02);
+            let printed = printed_ratio(h).filter(|r| (r - 1.0).abs() > 0.02);
             let scales: Vec<f64> = [Some(1.0), printed].into_iter().flatten().collect();
             let boxed = boxed_on(h);
             let near = host_callout.filter(|(p, _)| std::ptr::eq(*p, h)).map(|(_, c)| c.at);
@@ -2204,8 +2278,8 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
         let mut walls_only: Option<f64> = None;
         if let Some(h) = host {
             let boxed = boxed_on(h);
-            let tag_fit = by_tags(h);
-            let fit = grid_fit(e.view, &h.read.grid_x, &h.read.grid_y).map(|f| (f, "grids"));
+            let tag_fit = if own_page(h) { None } else { by_tags(h) };
+            let fit = if own_page(h) { None } else { grid_fit(e.view, &h.read.grid_x, &h.read.grid_y).map(|f| (f, "grids")) };
             let fit = fit.or_else(|| tag_fit.as_ref().map(|f| (f.sim, "tags")));
             let boundary_fit = || {
                 let (b, rg) = (boxed?, e.view.region?);
@@ -2216,19 +2290,18 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
                 // The plan fitted into its box; a scale near one to one (both sheets read at
                 // their scale notes) or near the printed scales' ratio is taken as exact.
                 let fitted = (bw / rw).min(bh / rh);
-                let printed = e
-                    .view
-                    .scale_text
-                    .as_deref()
-                    .and_then(sheet_reader::parse_scale)
-                    .filter(|v| *v > 0.0 && h.read.scale > 0.0)
-                    .map(|v| h.read.scale / v);
-                let s = [Some(1.0), printed]
-                    .into_iter()
-                    .flatten()
-                    .filter(|k| (fitted / k).ln().abs() < 0.3)
-                    .min_by(|a, b| (fitted / a).ln().abs().total_cmp(&(fitted / b).ln().abs()))
-                    .unwrap_or(fitted);
+                let printed = printed_ratio(h);
+                // A called-out view is at the printed scales' ratio (the region read round its
+                // title may take in its notes or leave out a part of it).
+                let s = match (e.called, printed) {
+                    (Some(_), Some(k)) => k,
+                    _ => [Some(1.0), printed]
+                        .into_iter()
+                        .flatten()
+                        .filter(|k| (fitted / k).ln().abs() < 0.3)
+                        .min_by(|a, b| (fitted / a).ln().abs().total_cmp(&(fitted / b).ln().abs()))
+                        .unwrap_or(fitted),
+                };
                 let cb = [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0];
                 let cr = [(rg[0] + rg[2]) / 2.0, (rg[1] + rg[3]) / 2.0];
                 Some((Sim::scale_offset(s, [cb[0] - s * cr[0], cb[1] - s * cr[1]]), "boundary"))
@@ -2358,11 +2431,20 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
         let l = levels.entry(p.sheet.level.clone()).or_insert_with(|| LevelLinks { level: p.sheet.level.clone(), ..LevelLinks::default() });
         l.sheets.push(p.sheet.number.clone());
         let bounds = boundaries.get(&p.sheet.number).cloned().unwrap_or_default();
+        // A called-out view on the plan's own sheet counts its devices as its own (below).
+        let own_views: Vec<[f64; 4]> = out
+            .enlarged
+            .iter()
+            .filter(|e| {
+                e.registered && norm_sheet(&e.sheet) == norm_sheet(&p.sheet.number) && norm_sheet(&e.overall_sheet) == norm_sheet(&p.sheet.number)
+            })
+            .filter_map(|e| e.reach)
+            .collect();
         for dv in &p.read.devices {
             if device_type(&p.read.legend_types, &dv.tag).is_none() {
                 continue;
             }
-            if bounds.iter().any(|b| inside(b, dv.at)) {
+            if bounds.iter().any(|b| inside(b, dv.at)) || own_views.iter().any(|r| inside(r, dv.at)) {
                 continue;
             }
             l.devices += 1;

@@ -432,6 +432,27 @@ struct BuiltDevice {
     type_mark: Option<String>,
     device_type: Option<String>,
     circuit: Option<String>,
+    /// The spec tag it was built from (`devid:`).
+    devid: String,
+    /// What the element itself was built as, whoever set it (its `kind`, `type`, `type_mark`
+    /// and `circuit`): a device whose tag is shared or gone is counted by these.
+    own_kind: String,
+    own_type: String,
+    own_mark: String,
+    own_circuit: String,
+}
+
+impl BuiltDevice {
+    /// Whether the element says what it was built as (a mark or a device type).
+    fn has_own_reading(&self) -> bool {
+        !self.own_mark.is_empty() || !self.own_type.is_empty()
+    }
+
+    /// Whether `t` reads as this element: its mark, else its device type, is the element's own.
+    fn reads_as(&self, t: &cadaddy_walk3d::tags::ElementTag) -> bool {
+        let same = |k: &str, own: &str| !own.is_empty() && t.fields.get(k).is_some_and(|f| f.value.trim().eq_ignore_ascii_case(own));
+        if self.own_mark.is_empty() { same("device_type", &self.own_type) } else { same("type", &self.own_mark) }
+    }
 }
 
 /// The model's device elements by the spec tag they were built from (`devid:`), as they stand
@@ -459,6 +480,7 @@ fn built_devices(d: &cadaddy_doc::Drawing) -> Option<BTreeMap<String, Vec<BuiltD
         // A mark a person assigned it in the type catalog (`bim.set_spec`) is theirs too.
         let assigned =
             cadaddy_doc::bimspec::entity_type_mark(&e.common.xdata).map(|m| m.trim().chars().take(200).collect::<String>()).filter(|m| !m.is_empty());
+        let own = |k: &str| store.get(k).filter(|p| p.has_value()).map(|p| p.text().trim().chars().take(200).collect::<String>()).unwrap_or_default();
         let v = out.entry(id.to_string()).or_default();
         if v.len() < MAX_LINE_ELEMENTS {
             v.push(BuiltDevice {
@@ -468,10 +490,100 @@ fn built_devices(d: &cadaddy_doc::Drawing) -> Option<BTreeMap<String, Vec<BuiltD
                 type_mark: by_person("type_mark").or(assigned),
                 device_type: by_person("type"),
                 circuit: by_person("circuit"),
+                devid: id.to_string(),
+                own_kind: own("kind"),
+                own_type: own("type"),
+                own_mark: own("type_mark"),
+                own_circuit: own("circuit"),
             });
         }
     }
     any.then_some(out)
+}
+
+/// The fields that say what a device is, which a built device whose tag is gone takes from a
+/// tag of the spec that reads as it.
+const WHAT_FIELDS: [&str; 8] = ["device_type", "type", "device_kind", "fa_kind", "fixture", "made", "status", "ifc_class"];
+
+/// The kinds whose BOM line is their own (a wall device's box, ring and plate; a plumbing
+/// fixture's trade): a built device of one of these whose tag is gone is counted as one.
+const OWN_LINE_KINDS: [&str; 4] = ["receptacle", "switch", "data_outlet", "plumbing_fixture"];
+
+/// Each spec tag's built elements, each element counted once
+/// (fix-takeoff-devices-sharing-spot-miscounted), and beside them the elements whose tag the
+/// spec no longer has. A tag no other tag shares its id with has every element built from it (a
+/// copy is another of its). Tags that share one id (devices built on one spot) share its
+/// elements out: each to the tag that reads as it (its own mark) with none yet, else one that
+/// reads as it, else one with none yet; so no element is counted under two tags or by another
+/// device's mark. A tag the model builds no element of is once as read (`None`), unless it is a
+/// read device the model has none of standing (erased).
+fn device_units<'a>(
+    tags: &[cadaddy_walk3d::tags::ElementTag],
+    standing: Option<&'a BTreeMap<String, Vec<BuiltDevice>>>,
+) -> (Vec<Vec<Option<&'a BuiltDevice>>>, Vec<&'a BuiltDevice>) {
+    let Some(b) = standing else {
+        return (tags.iter().map(|_| vec![None]).collect(), Vec::new());
+    };
+    let mut units: Vec<Vec<Option<&BuiltDevice>>> =
+        tags.iter().map(|t| if super::propfill::read_device(t) || b.contains_key(&t.id) { Vec::new() } else { vec![None] }).collect();
+    let mut group: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, t) in tags.iter().enumerate() {
+        group.entry(t.id.as_str()).or_default().push(i);
+    }
+    for (id, ix) in &group {
+        let Some(els) = b.get(*id) else { continue };
+        for el in els {
+            let free = |j: usize| units.get(j).is_some_and(Vec::is_empty);
+            let reads = |j: usize| tags.get(j).is_some_and(|t| el.reads_as(t));
+            let pick = match ix.as_slice() {
+                [only] => Some(*only),
+                _ => ix
+                    .iter()
+                    .copied()
+                    .find(|j| free(*j) && reads(*j))
+                    .or_else(|| ix.iter().copied().find(|j| reads(*j)))
+                    .or_else(|| ix.iter().copied().find(|j| free(*j)))
+                    .or_else(|| ix.first().copied()),
+            };
+            if let Some(u) = pick.and_then(|j| units.get_mut(j)) {
+                u.push(Some(el));
+            }
+        }
+    }
+    let orphans = b.iter().filter(|(id, _)| !group.contains_key(id.as_str())).flat_map(|(_, v)| v.iter()).collect();
+    (units, orphans)
+}
+
+/// The tag a built device whose spec tag is gone is counted by: what it is from a tag of the
+/// spec that reads as it (the same mark and device type), else from what it was built as; its
+/// own spec id, level and circuit.
+fn orphan_tag(tags: &[cadaddy_walk3d::tags::ElementTag], el: &BuiltDevice) -> cadaddy_walk3d::tags::ElementTag {
+    use cadaddy_walk3d::tags::ElementTag;
+    let same_type =
+        |t: &ElementTag| el.own_type.is_empty() || t.fields.get("device_type").is_some_and(|f| f.value.trim().eq_ignore_ascii_case(&el.own_type));
+    let mut t = match tags.iter().find(|t| t.id.starts_with("device:") && el.reads_as(t) && same_type(t)) {
+        Some(like) => ElementTag {
+            kind: like.kind.clone(),
+            fields: like.fields.iter().filter(|(k, _)| WHAT_FIELDS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect(),
+            ..ElementTag::default()
+        },
+        None => {
+            let own_line = OWN_LINE_KINDS.iter().any(|k| el.own_kind.eq_ignore_ascii_case(k));
+            let mut t = ElementTag { kind: if own_line { el.own_kind.to_ascii_lowercase() } else { "device".into() }, ..ElementTag::default() };
+            for (k, v) in [("device_type", &el.own_type), ("type", &el.own_mark), ("device_kind", &el.own_kind)] {
+                if !v.is_empty() {
+                    t.set(k, v.clone(), "plan");
+                }
+            }
+            t
+        }
+    };
+    t.id = el.devid.clone();
+    t.level = el.level.clone();
+    if !el.own_circuit.is_empty() {
+        t.set("circuit", el.own_circuit.clone(), "plan");
+    }
+    t
 }
 
 /// Add `l` into `lines`, merging with an equal line (same trade, category, item, size, level).
@@ -714,22 +826,33 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
         }
         p
     };
-    for t in sp.tags.iter().take(MAX_LINES) {
+    // A device the model builds: once per element built from it that stands now (none when
+    // erased, two when copied), each by its own handle and level and what a person set on it,
+    // and under one tag only (tags of one spot share its elements out); a tag the model has no
+    // element of (never built) once, as read; an element whose tag is gone by what it was built
+    // as (fix-takeoff-devices-sharing-spot-miscounted).
+    let tags = sp.tags.get(..sp.tags.len().min(MAX_LINES)).unwrap_or_default();
+    let (units_of, orphans) = device_units(tags, standing.as_ref());
+    let mut ids_seen: BTreeSet<&str> = BTreeSet::new();
+    let shared: BTreeSet<&str> = tags.iter().map(|t| t.id.as_str()).filter(|id| !ids_seen.insert(id)).collect();
+    let orphan_tags: Vec<cadaddy_walk3d::tags::ElementTag> = orphans.iter().map(|el| orphan_tag(tags, el)).collect();
+    let work = tags.iter().zip(units_of).chain(orphan_tags.iter().zip(orphans.into_iter().map(|el| vec![Some(el)])));
+    for (t, units) in work.take(MAX_LINES) {
         // A pathway's tag is its outlet's run, not a device: its pieces are the model's (and a
         // fire alarm circuit's tag, Q6503, is its circuit, its cable the model's pieces).
         if t.kind == lv || t.kind == super::conduitroute::fa::TAG_KIND {
             continue;
         }
-        // A device the model builds: once per element built from it that stands now (none when
-        // erased, two when copied), each by its own handle and level and what a person set on
-        // it; a tag the model has no element of (never built) once, as read.
-        let units: Vec<Option<&BuiltDevice>> = match &standing {
-            Some(b) if super::propfill::read_device(t) || b.contains_key(&t.id) => {
-                b.get(&t.id).map(|v| v.iter().map(Some).collect()).unwrap_or_default()
-            }
-            _ => vec![None],
-        };
         for el in units {
+            // An element of a shared spot that reads as none of its tags: what it was built as.
+            let own;
+            let t = match el {
+                Some(e) if shared.contains(t.id.as_str()) && e.has_own_reading() && !e.reads_as(t) => {
+                    own = orphan_tag(tags, e);
+                    &own
+                }
+                _ => t,
+            };
             let f = |k: &str| t.fields.get(k).map(|v| (v.value.clone(), v.source.clone()));
             let firm = |src: &str| if matches!(src, "plan" | "schedule" | "note" | "user" | "legend") { "firm" } else { "rule" };
             // Its circuit, when what was read beside it is one (`D-7`, not a sheet number).
@@ -815,11 +938,26 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                         None => ty,
                     };
                     let plumbing = kind == "plumbing_fixture";
+                    // A plumbing fixture row that names equipment (a water heater: MasterFormat's
+                    // plumbing equipment, `plumbing.equipment_fixture_words`) is taken off as such.
+                    let fixture = f("fixture").map(|v| v.0.to_ascii_uppercase()).unwrap_or_default();
+                    let equipment =
+                        plumbing && cadaddy_mepfix::wordrules::words("plumbing.equipment_fixture_words").iter().any(|w| fixture.contains(w));
+                    // Made by a rule, not read off a schedule (a tag's letters naming it, Q6878):
+                    // said on its line.
+                    let made = if plumbing { made_of(&f("made").or_else(|| f("status")).map(|v| v.0).unwrap_or_default()) } else { "" };
                     add(
                         lines,
                         Line {
                             trade: if plumbing { "plumbing" } else { "electrical" },
-                            category: if plumbing { "plumbing fixtures" } else { "devices" }.into(),
+                            category: if equipment {
+                                "plumbing equipment"
+                            } else if plumbing {
+                                "plumbing fixtures"
+                            } else {
+                                "devices"
+                            }
+                            .into(),
                             item: ty,
                             size: String::new(),
                             unit: "each",
@@ -831,7 +969,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                             waste_qty: None,
                             circuit: on.clone(),
                             product,
-                            made: "",
+                            made,
                             measures: None,
                         },
                     );
@@ -1464,6 +1602,28 @@ fn window_lines(d: &cadaddy_doc::Drawing, upf: f64, lines: &mut Vec<Line>) {
             made,
             ..Line::default()
         };
+        // A storefront assembly (Q6904): its own category, its glazing area and its frame's
+        // length (perimeter and the mullions the plan draws).
+        let storefront = super::bimlook::made_tag(e, "assembly").is_some_and(|a| a.trim() == "storefront") || text("assembly") == "storefront";
+        if storefront {
+            let item = if bought_as.is_empty() || bought_as.eq_ignore_ascii_case("window") { "Storefront".to_string() } else { item };
+            let mut l = line(item.clone(), "each", 1.0);
+            l.category = "storefront".into();
+            add(lines, l);
+            let mut l = line(format!("{item} glazing"), "sq ft", window_area_sf(e, upf));
+            l.category = "storefront".into();
+            add(lines, l);
+            let (w, h) = super::fieldview::mesh_box(e)
+                .map_or((0.0, 0.0), |(lo, hi)| ((hi[0] - lo[0]).abs().max((hi[1] - lo[1]).abs()) / upf, (hi[2] - lo[2]).abs() / upf));
+            let mullions = super::bimlook::made_tag(e, "mullions").and_then(|m| m.trim().parse::<usize>().ok()).unwrap_or(0);
+            let (lf, why) = super::wallgen::storefront_frame_lf(w, h, mullions);
+            let mut l = line(format!("{item} frame"), "lf", lf);
+            l.category = "storefront".into();
+            l.status = "rule";
+            l.rule = Some(why.to_string());
+            add(lines, l);
+            continue;
+        }
         add(lines, line(item.clone(), "each", 1.0));
         add(lines, line(format!("{item} area"), "sq ft", window_area_sf(e, upf)));
     }
@@ -2971,14 +3131,20 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
                     (None, Some(r)) => r.to_string(),
                     (None, None) => st(&e, "size"),
                 },
-                // Called by the one-line, placed by rule: derived (Q6216).
-                made: if oneline.is_some() { "derived" } else { "" },
+                // Called by the one-line, placed by rule: derived (Q6216); else what the piece
+                // says of itself (a duct's termination no plan draws, Q6918).
+                made: if oneline.is_some() { "derived" } else { made_of(&st(&e, "made")) },
                 unit: "each",
                 net: 1.0,
                 status: "firm",
                 level: st(&e, "level"),
                 elements: vec![st(&e, "tag")].into_iter().filter(|t| !t.is_empty()).collect(),
-                product: equipment_products.get(&st(&e, "tag")).cloned().unwrap_or_default(),
+                // Its built element's product, else the one its note or schedule row names.
+                product: equipment_products.get(&st(&e, "tag")).cloned().unwrap_or_else(|| Product {
+                    catalog: prop("PRODUCT"),
+                    source: if prop("PRODUCT").is_empty() { String::new() } else { prop("PRODUCT_SOURCE") },
+                    ..Product::default()
+                }),
                 ..Line::default()
             },
         );

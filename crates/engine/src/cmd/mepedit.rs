@@ -1857,6 +1857,7 @@ fn run_add(s: &mut Session, p: &Value) -> Result<Value> {
                 corrections: Vec::new(),
                 tag: String::new(),
                 cfm: None,
+                concealed: false,
             });
         }
         El::Equipment => {

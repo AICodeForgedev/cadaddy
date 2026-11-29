@@ -32,6 +32,10 @@ pub struct Legend {
     pub regions: Vec<[f64; 4]>,
     /// Each type's row: its table and what the row says after the type (a type's first row wins).
     pub rows: BTreeMap<String, LegendRow>,
+    /// The other marks a table's type column lists that are no device type (an equipment or
+    /// fixture mark with its number, `WH-4` in a casework and plumbing fixture schedule): that
+    /// table names them, so a plan's tag of one is that row's (Q6916). Never a device type.
+    pub marks: BTreeSet<String>,
 }
 
 /// One legend or schedule row: the table's heading and the row's other texts, left to right
@@ -60,6 +64,7 @@ impl Legend {
         for (k, v) in other.rows {
             self.rows.entry(k).or_insert(v);
         }
+        self.marks.extend(other.marks);
     }
 }
 
@@ -177,6 +182,7 @@ pub fn read_legend(texts: &[TextItem]) -> Legend {
         let abbreviated = |t: &TextItem| abbreviations.iter().any(|a| t.at.y < a.y && (t.at.x - a.x).abs() <= TYPE_COLUMN_H * hh);
         let mut tags = BTreeSet::new();
         let mut listed = BTreeSet::new();
+        let mut marks = BTreeSet::new();
         let mut described: Vec<(String, LegendRow)> = Vec::new();
         let mut ext = [h.at.x, h.at.y + hh, h.at.x, h.at.y];
         // The last type-column row (a symbol's), and the last of its keyed lines with where its
@@ -243,6 +249,11 @@ pub fn read_legend(texts: &[TextItem]) -> Legend {
                 }
             } else if in_column {
                 parent = None;
+                // A numbered mark in the type column (`WH-4`): no device type, but the table's.
+                let mark = bare_mark(&first.value);
+                if mark.contains(|c: char| c.is_ascii_digit()) && crate::fixture_schedule::is_fixture_tag(mark) && marks.len() < MAX_ROWS {
+                    marks.insert(mark.to_string());
+                }
             }
             for t in row {
                 ext = [ext[0].min(t.at.x), ext[1].min(t.at.y), ext[2].max(t.at.x + t.height * t.value.chars().count() as f64), ext[3].max(t.at.y)];
@@ -251,6 +262,7 @@ pub fn read_legend(texts: &[TextItem]) -> Legend {
         if tags.len() < MIN_TAG_ROWS {
             continue;
         }
+        out.marks.extend(marks);
         // Room for the symbols drawn left of the first column and the last row's height.
         let pad = 2.0 * hh;
         out.regions.push([ext[0] - pad, ext[1] - pad, ext[2] + pad, ext[3] + pad]);
@@ -599,6 +611,38 @@ mod tests {
         v.push(t("Q", 1505.0, 600.0, 5.0));
         v.push(t("ZZ", 1510.0, 590.0, 5.0));
         v
+    }
+
+    /// Q6916: a schedule's numbered equipment or fixture mark in its type column (`WH-4`, a water
+    /// heater in a casework and plumbing fixture schedule) is no device type, but the table lists
+    /// it: kept apart in `marks`, so a plan's tag of it is that row's, never a fixture its letters
+    /// name. A table too small to count lists none.
+    #[test]
+    fn a_schedules_numbered_marks_are_listed_but_are_no_device_types() {
+        let texts = [
+            t("CASEWORK AND PLUMBING FIXTURE SCHEDULE", 0.0, 100.0, 1.5),
+            t("LAV", 0.0, 97.0, 1.0),
+            t("LAVATORY", 6.0, 97.0, 1.0),
+            t("WC", 0.0, 95.0, 1.0),
+            t("WATER CLOSET", 6.0, 95.0, 1.0),
+            t("WH-4", 0.0, 93.0, 1.0),
+            t("WATER HEATER", 6.0, 93.0, 1.0),
+            t("FD-12", 0.0, 91.0, 1.0),
+            t("FLOOR DRAIN", 6.0, 91.0, 1.0),
+            t("2\" CW", 0.0, 89.0, 1.0),
+            t("SEE SPEC", 6.0, 89.0, 1.0),
+        ];
+        let l = read_legend(&texts);
+        assert!(l.types.contains("LAV") && l.types.contains("WC"), "{:?}", l.types);
+        assert!(!l.types.contains("WH-4") && !l.types.contains("FD-12"), "no device types: {:?}", l.types);
+        let want: BTreeSet<String> = ["FD-12", "WH-4"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(l.marks, want);
+        let mut merged = Legend::default();
+        merged.merge(l);
+        assert_eq!(merged.marks, want, "a merge keeps them");
+        // One type row only: no table, so it lists no marks either.
+        let lone = read_legend(&[t("FIXTURE SCHEDULE", 0.0, 100.0, 1.5), t("LAV", 0.0, 97.0, 1.0), t("WH-4", 0.0, 95.0, 1.0)]);
+        assert!(lone.types.is_empty() && lone.marks.is_empty(), "{lone:?}");
     }
 
     #[test]

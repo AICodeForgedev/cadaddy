@@ -945,6 +945,32 @@ fn a_schedule_tag_of_another_level_names_no_door() {
     assert!(bp["hardware_set"].is_null(), "{bp:#}");
 }
 
+/// Q6903: in a set whose door schedule marks its doors `200`, `201`, … a figure printed by a door
+/// (a dimension's `1`, a keynote's) is no door's number: the door is numbered by its schedule
+/// tag. A printed number written as the schedule's marks are, though no row lists it, still is
+/// one. Before, the dimension's `1` (nearer than the tag) was the door's number.
+#[test]
+fn a_dimensions_figure_by_a_door_is_no_door_number() {
+    let mut s = plan();
+    let (a, at_a) = door_from_to(&mut s, 42.0, 78.0);
+    let (b, at_b) = door_from_to(&mut s, 105.0, 135.0);
+    text(&mut s, "A-ANNO", [at_a.x + 8.0, at_a.y + 6.0], "1");
+    text(&mut s, "A-ANNO", [at_b.x + 6.0, at_b.y + 6.0], "202");
+    let schedule = json!({
+        "rows": [{"kind": "door", "mark": "200", "width_in": 36.0, "hardware": "HW-1"},
+                 {"kind": "door", "mark": "201", "width_in": 36.0, "hardware": "HW-2"}],
+        "tags": [{"mark": "200", "at": [at_a.x, at_a.y + 30.0]}]
+    });
+    s.execute("bspec.set", &json!({"spec": {"schedule": schedule}})).expect("schedule");
+    fill(&mut s);
+    let ap = get(&mut s, &a.hex());
+    assert_eq!(ap["number"]["value"], "200", "{ap:#}");
+    assert_eq!(ap["hardware_set"]["value"], "HW-1", "{ap:#}");
+    let bp = get(&mut s, &b.hex());
+    assert_eq!(bp["number"]["value"], "202", "{bp:#}");
+    assert_eq!(bp["number"]["source"]["kind"], "print", "{bp:#}");
+}
+
 /// Q6454: a number printed between two doors numbers the nearer one only, and its schedule tag
 /// (the same mark at the same place) is not taken again by the other.
 #[test]

@@ -862,38 +862,129 @@ fn receptacles_drawn_with_bars_of_any_length_are_found_by_the_librarys_form() {
 }
 
 /// Inside a registered enlarged plan's boundary on its overall plan the enlarged plan is the
-/// authority (Q6767): the devices stage moved its devices there and left the overall plan's own
-/// copies out, so the form search takes a copy it finds there for one read already, not a new
-/// device. A boundary of an enlarged plan that shows no devices, one that registered nowhere, and
-/// one on another overall plan leave the copies under them alone.
+/// authority (Q6767): the devices stage moved its devices there, so the form search takes a copy
+/// it finds there of a device of the same kind the view shows at that spot for one read already,
+/// not a new device (Q6873: only then). A boundary where the view shows nothing, a view that shows
+/// only another kind there (a power plan registered onto a data plan), one whose device of the
+/// kind is far off, one on another overall plan and one registered nowhere leave the copies under
+/// them alone.
 #[test]
 fn a_copy_inside_an_enlarged_plans_boundary_on_its_overall_plan_is_read_already() {
     let mut set = Set::new();
     form_plan(&mut set);
-    let view = |overall: &str, registered: bool, devices: usize, boundary: [f64; 4]| {
-        json!({"on_sheet": "E-501", "target_sheet": overall, "detail": "1", "title": "ENLARGED POWER PLAN", "level": "1",
+    let view = |on: &str, overall: &str, registered: bool, devices: usize, boundary: [f64; 4]| {
+        json!({"on_sheet": on, "target_sheet": overall, "detail": "1", "title": "ENLARGED POWER PLAN", "level": "1",
                "registered": registered, "devices": devices, "boundary": boundary})
     };
     set.job.links = Some(json!({"enlarged": [
-        // Round the ring on the left wall (2.16, 8.0): the enlarged plan shows its devices.
-        view("E-101", true, 2, [1.0, 6.0, 4.0, 10.0]),
+        // Round the ring on the left wall (2.16, 8.0): the enlarged plan shows a receptacle there.
+        view("E-501", "E-101", true, 2, [1.0, 6.0, 4.0, 10.0]),
         // Round the ring on the top wall (6.0, 19.82): an enlarged plan that shows no devices.
-        view("E-101", true, 0, [5.0, 18.0, 7.0, 21.0]),
-        // Round the ring on the bottom wall (12.0, 2.19): registered onto another overall plan.
-        view("E-102", true, 2, [11.0, 1.0, 13.0, 4.0]),
+        view("E-502", "E-101", true, 0, [5.0, 18.0, 7.0, 21.0]),
+        // Round the ring on the bottom wall (12.0, 2.19): a plan that shows a data outlet there.
+        view("E-503", "E-101", true, 2, [11.0, 1.0, 13.0, 4.0]),
+        // ... and registered onto another overall plan.
+        view("E-501", "E-102", true, 2, [11.0, 1.0, 13.0, 4.0]),
         // Round the quad on the right wall (29.84, 14.0): registered nowhere.
-        view("E-101", false, 2, [28.0, 12.0, 31.0, 16.0]),
+        view("E-504", "E-101", false, 2, [28.0, 12.0, 31.0, 16.0]),
     ]}));
+    // The devices the devices stage moved off the enlarged plans onto E-101.
+    let moved = |sheet: &str, kind: &str, at: [f64; 2], h: &str| crate::cmd::readers::ReadDevice {
+        tag: kind.to_ascii_uppercase(),
+        kind: kind.into(),
+        at,
+        sheet: sheet.into(),
+        handle: h.into(),
+        level: "1".into(),
+        ..Default::default()
+    };
+    set.job.devices = vec![moved("E-501", "receptacle", [2.3, 8.1], "AA1"), moved("E-503", "data_outlet", [12.0, 2.3], "AA2")];
     let found = set.search(&shipped(), None);
     assert_eq!(found.enlarged_authority, 1, "{:#?}", found.added);
+    assert_eq!(found.enlarged_by.get("receptacle on E-101"), Some(&1), "{:?}", found.enlarged_by);
     assert!(!found.added.iter().any(|dv| (dv.at[0] - 2.16).abs() < 0.01), "{:#?}", found.added);
     let mut at: Vec<[i64; 2]> = found.added.iter().map(|dv| [(dv.at[0] * 100.0).round() as i64, (dv.at[1] * 100.0).round() as i64]).collect();
     at.sort_unstable();
     assert_eq!(at, [[600, 1982], [1200, 219], [2984, 1400]], "{:#?}", found.added);
+    // With the enlarged plan's receptacle gone, the copy stays.
+    set.job.devices = vec![moved("E-503", "data_outlet", [12.0, 2.3], "AA2")];
+    let none = set.search(&shipped(), None);
+    assert_eq!((none.added.len(), none.enlarged_authority), (4, 0), "{:#?}", none.added);
     // With no sheet map, all four as before.
     set.job.links = None;
     let all = set.search(&shipped(), None);
     assert_eq!((all.added.len(), all.enlarged_authority), (4, 0), "{:#?}", all.added);
+}
+
+/// Q6920: one decision per overall plan's device inside a registered enlarged view's boundary.
+/// The devices stage read the receptacle on the left wall and left it out as a copy of the
+/// enlarged plan's (which lands farther off than a copy found by its drawing alone may be): its
+/// symbol is that device, read already, never put back into the model by the symbol search.
+#[test]
+fn an_overall_plans_copy_the_devices_stage_left_out_stays_out() {
+    let mut set = Set::new();
+    form_plan(&mut set);
+    set.job.links = Some(json!({"enlarged": [
+        {"on_sheet": "E-501", "target_sheet": "E-101", "detail": "1", "title": "ENLARGED POWER PLAN", "level": "1",
+         "registered": true, "devices": 1, "boundary": [1.0, 6.0, 4.0, 10.0]}
+    ]}));
+    let read = |sheet: &str, at: [f64; 2], h: &str| crate::cmd::readers::ReadDevice {
+        tag: "A".into(),
+        kind: "receptacle".into(),
+        at,
+        sheet: sheet.into(),
+        handle: h.into(),
+        level: "1".into(),
+        ..Default::default()
+    };
+    // Nothing decided by the devices stage: the copy is found, as before.
+    let before = set.search(&shipped(), None);
+    assert_eq!(before.added.len(), 4, "{:#?}", before.added);
+    assert!(before.added.iter().any(|dv| (dv.at[0] - 2.16).abs() < 0.01), "{:#?}", before.added);
+    // The stage left the overall plan's receptacle there out (read by its mark, beside the ring).
+    set.job.enlarged_left_out = vec![read("E-101", [2.18, 8.02], "BB1")];
+    let found = set.search(&shipped(), None);
+    assert!(!found.added.iter().any(|dv| (dv.at[0] - 2.16).abs() < 0.01), "{:#?}", found.added);
+    assert_eq!(found.added.len(), 3, "{:#?}", found.added);
+    assert_eq!(found.enlarged_authority, 0, "{:#?}", found.added);
+    // A copy the stage left out on another sheet decides nothing here.
+    set.job.enlarged_left_out = vec![read("E-102", [2.18, 8.02], "BB1")];
+    assert_eq!(set.search(&shipped(), None).added.len(), 4);
+}
+
+/// Q6873: a detail of a part of the floor at a larger scale beside the overall plan on its own
+/// sheet, which the overall plan calls out (the sheet map registered it into the callout's
+/// boundary), is searched for devices though the sheet is read in its overall plan's view only,
+/// and the overall plan's copy at the spot the detail's device lands on is left out. With no
+/// sheet map, only the overall plan's device is found.
+#[test]
+fn a_called_out_detail_on_the_overall_plans_sheet_is_searched_and_its_copies_left_out() {
+    let mut set = Set::new();
+    set.sheet("E-101", "plan", true, |set, x0| {
+        let r = 0.055;
+        // The overall plan (x 2..18) and the detail (x 22..34), a room each, a
+        // receptacle on each room's left wall.
+        for (lo, hi) in [([x0 + 2.0, 2.0], [x0 + 18.0, 20.0]), ([x0 + 22.0, 4.0], [x0 + 34.0, 20.0])] {
+            let (lo, _) = set.room(lo, hi);
+            let b = [lo[0] + 0.1, 8.0];
+            set.ring_outline(b, r, 24, true);
+            set.bars(b, 0.035, -0.1, 0.1, false);
+        }
+    });
+    if let Some(r) = set.job.sheet_regions.last_mut() {
+        r.area = Some([0.0, 0.0, 20.0, 24.0]);
+    }
+    let alone = set.search(&shipped(), None);
+    assert_eq!(alone.added.len(), 1, "{:#?}", alone.added);
+    // The detail (x 21..35) laid onto the overall plan's left wall: one to one, 20 to the left.
+    set.job.links = Some(json!({"enlarged": [
+        {"on_sheet": "E-101", "target_sheet": "E-101", "detail": "2", "title": "POWER PLAN - SERVICE COUNTER DETAIL", "level": "1",
+         "registered": true, "devices": 0, "boundary": [1.0, 1.0, 15.0, 21.0], "reach": [21.0, 2.5, 35.0, 21.0], "fit": [1.0, 0.0, -20.0, 0.0]}
+    ]}));
+    let found = set.search(&shipped(), None);
+    assert_eq!((found.added.len(), found.enlarged_authority), (1, 1), "{:#?}", found.added);
+    let dv = found.added.first().map(|d| d.at).unwrap_or_default();
+    assert!((dv[0] - 22.16).abs() < 0.05 && (dv[1] - 8.0).abs() < 0.05, "the detail's device, at its sheet point: {dv:?}");
 }
 
 /// A switch is a lighting or power plan's (Q6707): an `S` on a mechanical or plumbing plan (a
@@ -1069,6 +1160,97 @@ fn a_library_drawing_with_a_scheduled_luminaire_mark_by_it_is_that_luminaire() {
     assert_eq!(others, ["data_outlet", "data_outlet", "data_outlet", "switch"], "{:#?}", found.added);
     assert!(found.added.iter().any(|dv| dv.sheet == "T-101" && dv.kind == "data_outlet"), "{:#?}", found.added);
     assert!(found.added.iter().filter(|dv| dv.kind == "data_outlet").all(|dv| dv.derived.starts_with("derived: ")));
+}
+
+/// Q6887: a track head drawn like the shared library's data outlet beside a tagged symbol block
+/// (the import's `TAG` the head's mark), which the devices stage read as that luminaire already,
+/// is that luminaire, not a second one; a head whose mark is plain lettering is still its own
+/// luminaire. Before the fix the copy typed by the block's tag was built again beside it (a
+/// mezzanine's track heads came out 22 for 14 tags).
+#[test]
+fn a_library_copy_typed_by_a_read_symbols_tag_is_that_device() {
+    use cadaddy_doc::{Attrib, AttribModes, AttribProps, Block, Common, EntityKind, HAlign, Insert, Space, Text, VAlign};
+    use cadaddy_geom::Vec3;
+    let mut set = Set::new();
+    let outlet = lib_strokes("data outlet");
+    assert!(!outlet.is_empty());
+    let mut tagged = String::new();
+    let mut tag_at = [0.0, 0.0];
+    let mut device_at = [0.0, 0.0];
+    set.sheet("E-101", "plan", true, |set, x0| {
+        let (lo, _) = set.room([x0 + 2.0, 2.0], [x0 + 30.0, 20.0]);
+        // The head beside a symbol block tagged `T7` (the block draws a small mark of its own),
+        // its tag a fifth of an inch off the head and its insertion point (where the devices
+        // stage put its device) further on, beyond the head's own size.
+        set.draw(&outlet, [lo[0] + 0.09, 6.0], 1);
+        tag_at = [lo[0] + 0.3, 5.95];
+        let insert_at = [lo[0] + 0.38, 6.0];
+        device_at = insert_at;
+        let Ok(d) = set.s.doc_mut() else { panic!("no drawing") };
+        let mut b = Block::new("PDF-SYM-41");
+        b.entities.push(cadaddy_doc::Entity {
+            handle: d.new_handle(),
+            common: Common::default(),
+            kind: EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(0.3, 0.0, 0.0), b: Vec3::new(0.32, 0.0, 0.0) }),
+        });
+        d.blocks.insert("PDF-SYM-41".into(), std::sync::Arc::new(b));
+        let attrib = Attrib {
+            tag: "TAG".into(),
+            text: Text {
+                insert: Vec3::new(tag_at[0], tag_at[1], 0.0),
+                align_pt: None,
+                height: TEXT_H,
+                value: "T7".into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: HAlign::default(),
+                valign: VAlign::default(),
+            },
+            invisible: false,
+            constant: false,
+            prompt: String::new(),
+            props: AttribProps::default(),
+            multiline: None,
+            modes: AttribModes::default(),
+        };
+        let ins = Insert {
+            block: "PDF-SYM-41".into(),
+            insert: Vec3::new(insert_at[0], insert_at[1], 0.0),
+            scale: Vec3::new(1.0, 1.0, 1.0),
+            rotation: 0.0,
+            attribs: vec![attrib],
+            cols: 1,
+            rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            clip: None,
+        };
+        tagged = d.add(&Space::Model, Common::default(), EntityKind::Insert(ins)).map(|h| h.hex()).unwrap_or_default();
+        // A head whose mark is plain lettering.
+        set.draw(&outlet, [lo[0] + 0.09, 10.0], 1);
+        set.text([lo[0] + 0.2, 9.95], "T7");
+    });
+    assert!(!tagged.is_empty());
+    // The devices stage read the tagged symbol as a T7 luminaire.
+    set.job.devices = vec![ReadDevice {
+        tag: "T7".into(),
+        at: device_at,
+        sheet: "E-101".into(),
+        level: "1".into(),
+        kind: "luminaire".into(),
+        handle: tagged.clone(),
+        ..ReadDevice::default()
+    }];
+    let mut pages = legend_pages(set.s.doc().unwrap(), &set.job);
+    pages.push(("E-601".into(), fixture_schedule_page(&[("T7", "TRACK HEAD", "2")])));
+    let found = plan_symbols(&mut set.s, &mut set.job, &pages, &TypicalMarks::default(), &shipped(), None).unwrap();
+    let lum: Vec<&ReadDevice> = found.added.iter().filter(|dv| dv.kind == "luminaire").collect();
+    assert_eq!(lum.len(), 1, "{:#?}", found.added);
+    assert!(lum.iter().all(|dv| dv.tag == "T7" && (dv.at[1] - 10.0).abs() < 0.05), "{lum:#?}");
+    assert!(found.read_already >= 1, "{}", found.read_already);
+    assert!(!found.added.iter().any(|dv| (dv.at[1] - 6.0).abs() < 0.05), "{:#?}", found.added);
 }
 
 // ─── fix-lv-keyed-marks-beside-drawing: keyed lines, a key printed beside a drawing ──────────
@@ -1377,4 +1559,87 @@ fn many_plan_sheets_never_crowd_out_a_low_voltage_legend_page() {
     let got: Vec<(&str, &str)> = found.added.iter().map(|dv| (dv.sheet.as_str(), dv.kind.as_str())).collect();
     assert_eq!(got, [("QL-2", "wireless_access_point"), ("QL-2", "wireless_access_point")], "{:#?}", found.added);
     assert!(found.added.iter().all(|dv| dv.kind_source.starts_with("QL-1 legend: ")), "{:#?}", found.added);
+}
+
+// ─── Q6884: circuit labels set off their devices on leaders ─────────────────
+
+/// Four receptacles along a wall 6 ft apart, each one's circuit printed as the panel's name over
+/// the number on a leader drawn to it (Q6884): three labels printed under the next receptacle
+/// along, so the nearest receptacle to each label is its neighbour; the fourth set far below, its
+/// leader a plumb line ending in an arrowhead; a fifth's label 5 ft off to its side, its leader a
+/// plain level line ending on the ring (no arrowhead: a leader because it ends on the symbol).
+/// Each receptacle takes the label its leader ends on.
+#[test]
+fn a_circuit_label_on_a_leader_names_the_device_it_ends_on_not_the_nearest() {
+    let mut set = Set::new();
+    let mut spots: Vec<[f64; 2]> = Vec::new();
+    set.sheet("E-101", "plan", true, |set, x0| {
+        let (_, hi) = set.room([x0 + 2.0, 2.0], [x0 + 30.0, 20.0]);
+        let y = hi[1] - 0.12;
+        let xs: Vec<f64> = (0..4).map(|k| x0 + 6.0 + 0.75 * f64::from(k)).collect();
+        for &x in &xs {
+            set.circle([x, y], 0.055);
+            set.bars([x, y], 0.035, 0.12, -0.052, true);
+            spots.push([x, y]);
+        }
+        let stacked = |set: &mut Set, at: [f64; 2], number: &str| {
+            set.text(at, "Q");
+            set.text([at[0], at[1] - 0.14], number);
+        };
+        for (k, number) in ["1", "3", "5"].iter().enumerate() {
+            let (here, next) = (xs[k], xs[k + 1]);
+            stacked(set, [next - 0.03, y - 0.35], number);
+            set.line([next - 0.06, y - 0.29], [here + 0.06, y - 0.07]);
+        }
+        // The fourth: 0.8" (6 ft) below, a plumb leader up to it, an arrowhead at its tip.
+        let x = xs[3];
+        stacked(set, [x - 0.03, y - 0.9], "7");
+        set.line([x, y - 0.76], [x, y - 0.09]);
+        set.s.execute("pline", &json!({"vertices": [[x - 0.02, y - 0.11], [x + 0.02, y - 0.11], [x, y - 0.07]], "closed": true})).unwrap();
+        // The fifth, its label 0.6" to the right, a plain level line from it to the ring.
+        let x = xs[3] + 1.5;
+        set.circle([x, y], 0.055);
+        set.bars([x, y], 0.035, 0.12, -0.052, true);
+        spots.push([x, y]);
+        stacked(set, [x + 0.6, y - 0.03], "9");
+        set.line([x + 0.56, y - 0.02], [x + 0.07, y - 0.02]);
+    });
+    let found = set.search(&shipped(), None);
+    let circuit = |p: [f64; 2]| {
+        found.added.iter().find(|dv| (dv.at[0] - p[0]).hypot(dv.at[1] - p[1]) <= 0.01).map(|dv| dv.circuit.clone()).unwrap_or_else(|| "none".into())
+    };
+    let got: Vec<String> = spots.iter().map(|p| circuit(*p)).collect();
+    assert_eq!(got, ["Q-1", "Q-3", "Q-5", "Q-7", "Q-9"], "{:#?}", found.added);
+    assert_eq!((found.circuits_by_leader, found.circuits_by_distance, found.circuit_labels_unread), (5, 0, 0));
+}
+
+/// Without a leader a circuit label is the nearest device's within its reach on paper (Q6884:
+/// printed a foot or three off it, past three of the symbol's sizes), one label to one device: two
+/// receptacles 6 ft apart, each label 5 ft under its own; a third label 2" (16 ft) off any names
+/// none.
+#[test]
+fn a_circuit_label_without_a_leader_names_the_nearest_device_within_its_reach() {
+    let mut set = Set::new();
+    let mut spots: Vec<[f64; 2]> = Vec::new();
+    set.sheet("E-101", "plan", true, |set, x0| {
+        let (_, hi) = set.room([x0 + 2.0, 2.0], [x0 + 30.0, 20.0]);
+        let y = hi[1] - 0.12;
+        for (k, number) in ["11", "13"].iter().enumerate() {
+            let x = x0 + 6.0 + 0.75 * k as f64;
+            set.circle([x, y], 0.055);
+            set.bars([x, y], 0.035, 0.12, -0.052, true);
+            spots.push([x, y]);
+            set.text([x - 0.03, y - 0.6], "Q");
+            set.text([x - 0.06, y - 0.74], number);
+        }
+        set.text([x0 + 6.4, y - 2.6], "Q");
+        set.text([x0 + 6.37, y - 2.74], "15");
+    });
+    let found = set.search(&shipped(), None);
+    let circuit = |p: [f64; 2]| {
+        found.added.iter().find(|dv| (dv.at[0] - p[0]).hypot(dv.at[1] - p[1]) <= 0.01).map(|dv| dv.circuit.clone()).unwrap_or_else(|| "none".into())
+    };
+    let got: Vec<String> = spots.iter().map(|p| circuit(*p)).collect();
+    assert_eq!(got, ["Q-11", "Q-13"], "{:#?}", found.added);
+    assert_eq!((found.circuits_by_leader, found.circuits_by_distance, found.circuit_labels_unread), (0, 2, 1));
 }

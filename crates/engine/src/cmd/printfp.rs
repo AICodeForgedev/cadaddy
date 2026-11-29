@@ -1184,6 +1184,7 @@ fn add_source(
                 corrections: Vec::new(),
                 tag: String::new(),
                 cfm: None,
+                concealed: false,
             });
         }
         for p in &page.pipes {

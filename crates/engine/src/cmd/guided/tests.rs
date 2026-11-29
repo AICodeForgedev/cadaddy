@@ -11,6 +11,7 @@ mod registration;
 mod reports;
 mod schedule_tables;
 mod sheet_index;
+mod tag_prefix_rows;
 mod typical_units;
 mod unit_codes;
 mod view_scales;
