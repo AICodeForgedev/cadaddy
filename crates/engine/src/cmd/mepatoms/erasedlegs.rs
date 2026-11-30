@@ -26,6 +26,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use cadaddy_doc::props::{self, Prop};
 use cadaddy_doc::{Drawing, Entity, EntityKind, Handle, Mesh};
 use cadaddy_geom::Vec3;
+use cadaddy_mepfix::key;
 use serde::{Deserialize, Serialize};
 
 /// Where the erased legs are kept among the drawing's embedded files.
@@ -281,8 +282,8 @@ pub(crate) fn leave_out(d: &mut Drawing, legs: &Legs, made: &[Handle], upf: f64)
         let kept: Vec<String> = cn.iter().filter(|c| !out.contains(c)).map(|c| c.hex()).collect();
         let _ = d.modify_entity(h, |e| {
             let mut ps = props::read(&e.common.xdata);
-            let source = ps.get("connects").map(|p| p.source.clone()).unwrap_or_else(props::Source::computed);
-            ps.set("connects", Prop::new(kept.join(","), source));
+            let source = ps.get(key::CONNECTS).map(|p| p.source.clone()).unwrap_or_else(props::Source::computed);
+            ps.set(key::CONNECTS, Prop::new(kept.join(","), source));
             e.common.xdata = props::write(&e.common.xdata, &ps).into();
         });
     }

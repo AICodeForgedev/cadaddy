@@ -1047,7 +1047,7 @@ pub(crate) fn relay_walls(d: &mut Drawing, sp: &BuildingSpec, walls: &BTreeMap<H
         if super::overrides::hand_made(e) || !element_by_type(e, ps) {
             return None;
         }
-        ps.get("host").and_then(|p| hosts.get(p.text().trim()).copied())
+        ps.get(key::HOST).and_then(|p| hosts.get(p.text().trim()).copied())
     };
     let r = replace_owned(d, &batch, &of_piece, &of_element, true, upf / 12.0);
     // A kept piece is the new type's now.
@@ -1165,7 +1165,7 @@ fn other_sources(d: &mut Drawing, batch: &Batch, hosts: &HashMap<String, Handle>
     let mut kept: Vec<Handle> = Vec::new();
     for e in d.model.iter().filter(|e| is_trade_piece(e)).take(MAX_ELEMENTS) {
         let ps = props::read(&e.common.xdata);
-        if ps.get("host").and_then(|p| hosts.get(p.text().trim())).is_none() {
+        if ps.get(key::HOST).and_then(|p| hosts.get(p.text().trim())).is_none() {
             continue;
         }
         if super::overrides::hand_made(e) {
@@ -1175,7 +1175,7 @@ fn other_sources(d: &mut Drawing, batch: &Batch, hosts: &HashMap<String, Handle>
         if element_by_type(e, &ps) {
             continue;
         }
-        let Some(host) = ps.get("host").and_then(|p| hosts.get(p.text().trim()).copied()) else { continue };
+        let Some(host) = ps.get(key::HOST).and_then(|p| hosts.get(p.text().trim()).copied()) else { continue };
         kept.push(e.handle);
         let k = standin::kept(e, &ps, host);
         let edited = super::overrides::hand_edited(e);
