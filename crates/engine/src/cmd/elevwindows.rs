@@ -235,6 +235,44 @@ fn jamb_boxes(hs: &[Run], vs: &[Run], tol: f64) -> Vec<Rect> {
     out
 }
 
+/// The boxes of each tagged type's scheduled size (at the view's scale `k`, sheet units a foot)
+/// round its tag (`tags`) that lines draw three or four sides of, whatever runs on past their
+/// corners: two lines up its width apart and two across its height apart. At most
+/// [`MAX_BOXES`], [`MAX_PAIRS`] corners tried.
+fn sized_boxes(hs: &[Run], vs: &[Run], tags: &[(&TypeSize, Vec2)], k: f64, tol: f64) -> Vec<Rect> {
+    let mut out: Vec<Rect> = Vec::new();
+    let mut tried = 0usize;
+    for (ty, m) in tags {
+        let (Some(w), Some(h)) = (ty.width_in.filter(|w| *w > 0.0), ty.height_in.filter(|h| *h > 0.0)) else { continue };
+        let (bw, bh) = (w / 12.0 * k, h / 12.0 * k);
+        let (tw, th) = (SIZE_TOL_IN.max(SIZE_TOL_SHARE * w) / 12.0 * k, SIZE_TOL_IN.max(SIZE_TOL_SHARE * h) / 12.0 * k);
+        let reach = TAG_REACH * bw.max(bh);
+        // The lines that may be its sides: within its size and reach of the tag.
+        let ups: Vec<&Run> = vs.iter().filter(|v| (v.at - m.x).abs() <= bw + reach && v.hi - v.lo >= 0.5 * bh).take(MAX_TAGS).collect();
+        let acrosses: Vec<&Run> = hs.iter().filter(|r| (r.at - m.y).abs() <= bh + reach && r.hi - r.lo >= 0.5 * bw).take(MAX_TAGS).collect();
+        for l in &ups {
+            for r in ups.iter().filter(|r| ((r.at - l.at) - bw).abs() <= tw) {
+                for b in &acrosses {
+                    for t in acrosses.iter().filter(|t| ((t.at - b.at) - bh).abs() <= th) {
+                        tried += 1;
+                        if tried > MAX_PAIRS || out.len() >= MAX_BOXES {
+                            return out;
+                        }
+                        let (x0, x1, y0, y1) = (l.at, r.at, b.at, t.at);
+                        let sides =
+                            [covered(vs, x0, y0, y1, tol), covered(vs, x1, y0, y1, tol), covered(hs, y0, x0, x1, tol), covered(hs, y1, x0, x1, tol)];
+                        // (three sides: a sill or a head among them)
+                        if sides.iter().filter(|s| **s).count() >= 3 && (sides[2] || sides[3]) {
+                            out.push([x0, y0, x1, y1]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The axis-aligned closed outlines of four corners among the view's objects.
 fn outline_boxes(d: &Drawing, region: &Rect, tol: f64) -> Vec<Rect> {
     let mut out = Vec::new();
@@ -513,6 +551,11 @@ fn read_traced(d: &Drawing, sheet: &str, types: &[TypeSize], mut trace: Option<&
                 boxes.extend(segment_boxes(&h_runs, &v_runs, tol));
                 // (and its head may be no line of its own: glazing meeting a hatched band)
                 boxes.extend(jamb_boxes(&h_runs, &v_runs, tol));
+                // (and its sill and head may run on past its jambs: a band of glazing between
+                // piers)
+                if let Some((k, _)) = &scale {
+                    boxes.extend(sized_boxes(&h_runs, &v_runs, &tags, *k, tol));
+                }
             }
             boxes.sort_by(|a, b| a.iter().zip(b.iter()).fold(std::cmp::Ordering::Equal, |o, (x, y)| o.then(x.total_cmp(y))));
             boxes.dedup_by(|a, b| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() <= tol));
