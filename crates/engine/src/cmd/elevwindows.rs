@@ -1383,7 +1383,7 @@ mod tests {
         assert_eq!(facade_of_title("EAST"), None);
     }
 
-    /// Q6929 (R04): a type the schedule gives a sill is read only where the elevation draws it
+    /// Q6929: a type the schedule gives a sill is read only where the elevation draws it
     /// at that sill (within a foot): a box of its size at another height is another thing.
     #[test]
     fn a_scheduled_sill_keeps_boxes_at_other_heights_out() {
@@ -1491,7 +1491,7 @@ mod tests {
         v
     }
 
-    /// Q6929 (R04-like): two exterior elevations in one row of a sheet each read in its own
+    /// Q6929: two exterior elevations in one row of a sheet each read in its own
     /// cell (the second's linework is not the first's), as drawn: the same windows on each.
     #[test]
     fn two_elevations_in_a_row_are_each_read_in_their_own_cell() {
@@ -1509,7 +1509,7 @@ mod tests {
         assert_eq!(rounded(&w), want, "{why:?}");
     }
 
-    /// Q6929 (R04): elevations printed as one picture under their vector lettering and tags
+    /// Q6929: elevations printed as one picture under their vector lettering and tags
     /// (an approved set's pages): no line of the views is a vector, so the building's ends, its
     /// floor and its windows come off the picture's traced lines in each view's cell, and the
     /// same windows are read as off the drawn lines. Without the picture there is nothing to read.

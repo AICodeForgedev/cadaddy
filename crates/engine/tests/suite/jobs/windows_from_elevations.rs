@@ -169,7 +169,7 @@ fn an_elevation_of_another_facade_length_or_a_type_built_already_places_nothing(
     assert_eq!(built["elevation_windows"], json!([]), "{built}");
 }
 
-/// The plan drawn turned a quarter (R04-like): the elevations name the plan's north wall their
+/// The plan drawn turned a quarter: the elevations name the plan's north wall their
 /// east facade (the north elevation is the plan's west end). The facades' lengths fit the plan
 /// turned either way round; the service window the plan places where the east elevation draws
 /// windows settles which, and the clerestory is cut into the plan's north wall. With no window of
@@ -222,7 +222,7 @@ fn a_window_rising_over_the_walls_top_is_built_where_the_facade_stands_over_it()
     assert_eq!(windows(&mut s).len(), 2, "{built}");
     assert_eq!(built["window_types_short"], json!([]), "{built}");
     let notes = built["notes"].as_array().expect("notes").iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
-    assert!(notes.contains("stands over the wall's top (11.00 ft)") && notes.contains("left open for it"), "{notes}");
+    assert!(notes.contains("its head (12.00 ft) stands over the wall's top (") && notes.contains("left open for it"), "{notes}");
     let (mut s, built) = building_high(rows(), clerestory(30.0), 11.0);
     assert_eq!(windows(&mut s).len(), 1, "{built}");
     let notes = built["notes"].as_array().expect("notes").iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
