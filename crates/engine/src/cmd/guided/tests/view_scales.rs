@@ -794,3 +794,72 @@ fn a_titled_views_linework_stops_short_of_the_notes_and_schedules_beyond_it() {
     // A table drawn in the plan's region is the plan's (an equipment list in its corner).
     assert!(bounding_tables(&[(plan, "MECHANICAL PLAN".to_string())], &[[500.0, 120.0, 690.0, 200.0]]).is_empty());
 }
+
+/// Q6934: a trade sheet's titled plan view whose title's region is the plan's first row of
+/// rooms, a corridor apart from the next, with a schedule 40" to its right that is read as no
+/// ruled table (its lines hold no tags) and holds most of the sheet's linework. The view grew
+/// by every block within its reach, the schedule too: it took in most of the sheet, so it was
+/// no view and the plan was never fitted on its own. It grows by the next row of rooms, stops
+/// at the schedule, and the schedule bounds it: none of the schedule's linework is the view's,
+/// though it stands within the view's reach.
+#[test]
+fn a_titled_view_never_grows_into_most_of_its_sheet_and_the_block_it_stops_at_bounds_it() {
+    use cadaddy_doc::{Common, EntityKind, Line, Space, geom::Vec3};
+    let mut d = cadaddy_doc::Drawing::default();
+    let mut line = |a: [f64; 2], b: [f64; 2]| {
+        let l = Line { a: Vec3::new(a[0], a[1], 0.0), b: Vec3::new(b[0], b[1], 0.0) };
+        let _ = d.add(&Space::Model, Common::default(), EntityKind::Line(l));
+    };
+    // Four sheets of one title block (left out of the sheets' linework); the first prints the plan.
+    for i in 0..4 {
+        let x0 = 2000.0 * f64::from(i);
+        for (a, b) in [
+            ([20.0, 20.0], [1708.0, 20.0]),
+            ([1708.0, 20.0], [1708.0, 1132.0]),
+            ([1708.0, 1132.0], [20.0, 1132.0]),
+            ([20.0, 1132.0], [20.0, 20.0]),
+            ([1550.0, 20.0], [1550.0, 1132.0]),
+            ([1550.0, 200.0], [1708.0, 200.0]),
+            ([1550.0, 400.0], [1708.0, 400.0]),
+        ] {
+            line([x0 + a[0], a[1]], [x0 + b[0], b[1]]);
+        }
+    }
+    // Two rows of rooms a corridor apart: [100, 100] - [700, 300] and [100, 330] - [700, 530].
+    for (y0, y1) in [(100.0, 300.0), (330.0, 530.0)] {
+        line([100.0, y0], [700.0, y0]);
+        line([100.0, y1], [700.0, y1]);
+        for k in 0..7 {
+            let x = 100.0 + 100.0 * f64::from(k);
+            line([x, y0], [x, y1]);
+        }
+    }
+    // The schedule, 40" right of the plan: rows 6" apart.
+    for k in 0..72 {
+        line([740.0, 100.0 + 6.0 * f64::from(k)], [1500.0, 100.0 + 6.0 * f64::from(k)]);
+    }
+    for x in [740.0, 900.0, 1100.0, 1300.0, 1500.0] {
+        line([x, 100.0], [x, 526.0]);
+    }
+    let rects: Vec<[f64; 4]> = (0..4).map(|i| [2000.0 * f64::from(i), 0.0, 2000.0 * f64::from(i) + 1728.0, 1152.0]).collect();
+    let lines = crate::cmd::sheetreg::SheetLines::new(&d, &rects, 1.0);
+    let (first_row, second_row, schedule) = ([100.0, 100.0, 700.0, 300.0], [100.0, 330.0, 700.0, 530.0], [740.0, 100.0, 1500.0, 526.0]);
+    let all = lines.count(0, None) as f64;
+    assert!(lines.count(0, Some(&schedule)) as f64 >= VIEW_OF_ITS_SHEET * all, "the schedule is most of the sheet");
+    let keeps = |r: &[f64; 4]| (lines.count(0, Some(r)) as f64) < VIEW_OF_ITS_SHEET * all;
+    let mut plans = vec![(first_row, "MECHANICAL PLAN".to_string())];
+    let reach = VIEW_REACH_CELLS * lines.block_cell();
+    let stopped = grown_views(&mut plans, &[], &[first_row, second_row, schedule], reach, &keeps);
+    assert_eq!(plans.first().map(|(r, _)| *r), Some([100.0, 100.0, 700.0, 530.0]), "grown by the next row, never the schedule");
+    assert_eq!(stopped, vec![schedule], "the schedule it stopped at bounds it");
+    // Without the rule's refusal it would have grown over the schedule.
+    let mut free = vec![(first_row, "MECHANICAL PLAN".to_string())];
+    assert!(grown_views(&mut free, &[], &[first_row, second_row, schedule], reach, &|_| true).is_empty());
+    assert_eq!(free.first().map(|(r, _)| r[2]), Some(1500.0));
+    let cut = sheet_cut(&lines, 0, &(plans, stopped));
+    let view = cut.iter().find(|c| c.title.as_deref() == Some("MECHANICAL PLAN")).expect("the plan view is kept");
+    assert!(!view.whole && view.plan, "a view of its own, not the whole sheet");
+    assert!(view.pts.len() >= crate::cmd::sheetreg::MIN_POINTS, "{}", view.pts.len());
+    let b = cadaddy_geom::Bounds2::from_points(view.pts.iter().copied());
+    assert!(b.max.x <= 701.0 && b.max.y <= 531.0 && b.min.y >= 99.0, "the plan's linework only, none of the schedule's: {b:?}");
+}

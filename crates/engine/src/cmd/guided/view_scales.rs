@@ -1055,20 +1055,36 @@ pub(super) const MAX_SHEET_BLOCKS: usize = 2_000;
 /// Each titled plan view's region of `plans` grown by the sheet's blocks of linework (`blocks`)
 /// standing within `reach` of it (Q6892, Q6640: a title's region can be a row of rooms the
 /// corridor parts from the next row), as long as the grown region takes in no other view's or
-/// table's (`others`): the notes, legends and schedules beyond stay out.
-pub(super) fn grown_views(plans: &mut [([f64; 4], String)], others: &[[f64; 4]], blocks: &[[f64; 4]], reach: f64) {
+/// table's (`others`): the notes, legends and schedules beyond stay out. Nor does it grow into
+/// a region `keeps` refuses (Q6934: one taking in most of its sheet is no view, [`sheet_cut`]; a
+/// lighting plan's schedules 4' beside it, read as no table, made the plan the whole sheet and
+/// it was never fitted). The blocks beside a view it stopped at are returned: they bound it as
+/// a table does.
+pub(super) fn grown_views(
+    plans: &mut [([f64; 4], String)],
+    others: &[[f64; 4]],
+    blocks: &[[f64; 4]],
+    reach: f64,
+    keeps: &dyn Fn(&[f64; 4]) -> bool,
+) -> Vec<[f64; 4]> {
     let overlap = |a: &[f64; 4], b: &[f64; 4]| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
     let gap = |a: &[f64; 4], b: &[f64; 4]| (a[0] - b[2]).max(b[0] - a[2]).max(0.0).hypot((a[1] - b[3]).max(b[1] - a[3]).max(0.0));
     let seeds: Vec<[f64; 4]> = plans.iter().map(|(r, _)| *r).collect();
+    let mut stopped: Vec<[f64; 4]> = Vec::new();
     for (k, (rect, _)) in plans.iter_mut().enumerate() {
         let claimed: Vec<[f64; 4]> = seeds.iter().enumerate().filter(|(j, _)| *j != k).map(|(_, r)| *r).chain(others.iter().copied()).collect();
         for _ in 0..blocks.len().min(MAX_SHEET_BLOCKS) {
             let mut grew = false;
             for b in blocks {
                 let joined = [rect[0].min(b[0]), rect[1].min(b[1]), rect[2].max(b[2]), rect[3].max(b[3])];
-                if joined != *rect && gap(b, rect) <= reach && !claimed.iter().any(|c| overlap(c, &joined)) {
+                if joined == *rect || gap(b, rect) > reach || claimed.iter().any(|c| overlap(c, &joined)) {
+                    continue;
+                }
+                if keeps(&joined) {
                     *rect = joined;
                     grew = true;
+                } else if !overlap(b, rect) && !stopped.contains(b) {
+                    stopped.push(*b);
                 }
             }
             if !grew {
@@ -1076,6 +1092,9 @@ pub(super) fn grown_views(plans: &mut [([f64; 4], String)], others: &[[f64; 4]],
             }
         }
     }
+    // A block one view stopped at that another grew over is that view's.
+    stopped.retain(|b| !plans.iter().any(|(r, _)| overlap(b, r)));
+    stopped
 }
 
 /// Tables a sheet's views are bounded by, at most (a guard on hostile sheets).
@@ -1130,11 +1149,16 @@ pub(super) fn sheet_cut(lines: &super::sheetreg::SheetLines, i: usize, views: &T
     // strings): never the notes, legends or schedules a sheet prints beyond, though they touch.
     let titled = seeds.iter().any(|s| s.1.is_some());
     let reach = VIEW_REACH_CELLS * lines.block_cell();
+    // Nor what lies in the sheet's other views past its region (Q6934: a schedule beside the plan
+    // it bounds, though the schedule is most of the sheet and no view to fit itself).
+    let in_other = |s: &([f64; 4], Option<String>, bool), p: &cadaddy_geom::Vec2| {
+        s.1.is_some() && far(&s.0, p) > 0.0 && views.1.iter().any(|r| far(r, p) <= 0.0)
+    };
     let mut pts: Vec<Vec<cadaddy_geom::Vec2>> = vec![Vec::new(); seeds.len()];
     for p in &all {
         if let Some(k) = (0..seeds.len()).min_by(|a, b| far(&seeds[*a].0, p).total_cmp(&far(&seeds[*b].0, p)))
             && let Some(v) = pts.get_mut(k)
-            && (!titled || seeds.get(k).is_some_and(|s| far(&s.0, p) <= reach))
+            && (!titled || seeds.get(k).is_some_and(|s| far(&s.0, p) <= reach && !in_other(s, p)))
         {
             v.push(*p);
         }
