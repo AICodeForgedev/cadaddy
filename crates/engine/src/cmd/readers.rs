@@ -229,6 +229,7 @@ fn current_plan(s: &Session, level: Option<&str>) -> Result<Option<(super::print
                 circuit_review: String::new(),
                 hoistway: String::new(),
                 hoistway_view: String::new(),
+                read_in: String::new(),
             }
         })
         .collect();
@@ -1843,6 +1844,11 @@ pub struct ReadDevice {
     pub hoistway: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hoistway_view: String,
+    /// The titled plan view of its sheet it was read in (its sheet, title and rectangle), where the
+    /// build asks (Q6927: two tags of one view are two fixtures). Empty: not asked, or no titled
+    /// view holds it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub read_in: String,
 }
 
 impl ReadDevice {
