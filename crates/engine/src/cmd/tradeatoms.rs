@@ -69,6 +69,7 @@ pub(crate) mod headers;
 pub(crate) use floors::{clip_box, floor_top, roof_spans};
 pub(crate) use layout::sawn;
 mod layout;
+pub(crate) mod mountblock;
 mod openings;
 mod rooms;
 mod scope;
@@ -493,6 +494,8 @@ pub(crate) struct Batch {
     /// What the layouts checked, for the report (`wallTops`: the walls' framing under the floor
     /// and roof framing, Q6768).
     pub checks: BTreeMap<String, Value>,
+    /// The walls the stud layout framed, for the blocking behind what hangs on them (Q6937).
+    framed: Vec<walls::FramedWall>,
 }
 
 impl Batch {
@@ -882,6 +885,11 @@ fn lay_focused(d: &mut Drawing, sp: &BuildingSpec, rules: &Rules, only: Option<&
     }
     if want("finishes") || want("drywall") || want("specialties") || want("framing") {
         rooms::lay_out(d, sp, rules, &ctx, &mut batch, &want);
+    }
+    // Blocking behind what hangs on the framed walls (Q6937): the accessories, casework and rails
+    // just laid (else the model's), the devices and the stairs' handrails.
+    if want("framing") {
+        mountblock::lay_out(d, sp, rules, &ctx, &mut batch, &want);
     }
     // The floor/ceiling and roof/ceiling assemblies' own layers over the ceilings (Q6779), after
     // the framing they hang from and the ceilings' boards.
