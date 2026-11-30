@@ -537,12 +537,31 @@ fn read_traced(d: &Drawing, sheet: &str, types: &[TypeSize], mut trace: Option<&
                 let mut v_long: Vec<&Run> = v_runs.iter().collect();
                 v_long.sort_by(|a, b| (b.hi - b.lo).total_cmp(&(a.hi - a.lo)));
                 let v_long: Vec<Value> = v_long.iter().take(12).map(|r| json!([r.at, r.lo, r.hi])).collect();
+                // The boxes and the lines across by each tag.
+                let mut near: Vec<Value> = Vec::new();
+                for (_, m) in &tags {
+                    let mut bs: Vec<&Rect> = boxes.iter().filter(|b| rect_dist(b, *m) <= 2.0 * TAG_REACH * (b[2] - b[0]).max(b[3] - b[1])).collect();
+                    bs.sort_by(|a, b| rect_dist(a, *m).total_cmp(&rect_dist(b, *m)));
+                    let hl: Vec<Value> = h_runs
+                        .iter()
+                        .filter(|r| (r.at - m.y).abs() <= 8.0 * k && r.lo <= m.x + 12.0 * k && r.hi >= m.x - 12.0 * k)
+                        .take(30)
+                        .map(|r| json!([r.at, r.lo, r.hi]))
+                        .collect();
+                    let vl: Vec<Value> = v_runs
+                        .iter()
+                        .filter(|r| (r.at - m.x).abs() <= 12.0 * k && r.lo <= m.y + 8.0 * k && r.hi >= m.y - 8.0 * k)
+                        .take(40)
+                        .map(|r| json!([r.at, r.lo, r.hi]))
+                        .collect();
+                    near.push(json!({"tag": [m.x, m.y], "boxes": bs.iter().take(12).collect::<Vec<_>>(), "h": hl, "v": vl}));
+                }
                 t.push(json!({
                 "title": title, "pass": pass, "traced": traced.len(), "cell": cell, "region": r, "area": area, "scale": k, "scale_from": how, "floor": floor,
                 "levels": levels.iter().map(|l| json!([l.y, l.label.chars().take(60).collect::<String>(), l.elevation_ft])).collect::<Vec<_>>(),
                 "tall": tall.iter().take(40).map(|v| json!([v.at, v.lo, v.hi])).collect::<Vec<_>>(),
                 "ends": [left, right], "tags": tags.iter().map(|(ty, m)| json!([ty.mark, m.x, m.y])).collect::<Vec<_>>(),
-                "tol": tol, "segs": segs.len(), "v_long": v_long, "boxes": boxes.len(), "found": found.iter().map(|(ty, b)| json!([ty.mark, b])).collect::<Vec<_>>(),
+                "tol": tol, "near": near, "segs": segs.len(), "v_long": v_long, "boxes": boxes.len(), "found": found.iter().map(|(ty, b)| json!([ty.mark, b])).collect::<Vec<_>>(),
             }));
             }
             if !(left.is_finite() && right.is_finite() && right - left >= TALL_FT * k) {
@@ -598,7 +617,7 @@ const PAPER_MAX_IN: f64 = 100.0;
 /// Pictures looked at on one sheet, at most.
 const MAX_PICTURES: usize = 64;
 /// Lines traced off a picture are joined within this many of its pixels.
-const PIXEL_TOL: f64 = 3.0;
+const PIXEL_TOL: f64 = 6.0;
 /// A picture holds a view when it covers at least this share of the view's cell.
 const PICTURE_COVER: f64 = 0.5;
 /// Pixels of a picture traced for one view, at most (a larger crop is traced at a coarser step).
@@ -682,7 +701,8 @@ fn picture_segments(pic: &cadaddy_doc::Image, cell: &Rect) -> (Vec<(Vec2, Vec2)>
                 }
             }
             pixel = u.x.abs().max(v.y.abs()) * step as f64;
-            // Ink: darker than the level that best parts the crop's paper from its strokes.
+            // Ink: darker than the level that best parts the crop's paper from its strokes, never a
+            // light tint.
             let threshold = cadaddy_geom::vectorize::otsu(&gray).clamp(INK_MIN, INK_MAX);
             let ink: Vec<bool> = gray.iter().map(|&g| g <= threshold).collect();
             // Crop pixels (`x` from its left column, `y` down from its top row) back to the sheet.
@@ -842,9 +862,10 @@ fn joined(runs: &[Run], tol: f64) -> Vec<Run> {
     out
 }
 
-/// A picture's ink is at least this dark, and anything this dark is ink (grey levels).
-const INK_MIN: u8 = 96;
-const INK_MAX: u8 = 200;
+/// A picture's strokes are darker than mid grey (a lighter tint is a fill: tinted glazing, a
+/// material's shade), and anything this dark is ink (grey levels).
+const INK_MIN: u8 = 64;
+const INK_MAX: u8 = 128;
 /// A stroke is at least this many pixels long.
 const MIN_RUN_PX: usize = 12;
 /// Gaps of this many pixels along a stroke are bridged.
