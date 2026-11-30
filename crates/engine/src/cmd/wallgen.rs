@@ -7023,7 +7023,12 @@ fn place_from_elevations(
             });
             let facade = side.name().to_ascii_lowercase();
             let plan_side = turned(side, t).name().to_ascii_lowercase();
-            match place_one(pl, w, turned(side, t), row, &mark, ground, upf) {
+            let mut over_top: Vec<String> = Vec::new();
+            let placed = place_one(pl, w, turned(side, t), row, &mark, ground, upf, &mut over_top);
+            if placed.is_ok() {
+                notes.extend(over_top.iter().map(|n| format!("{level}: window type {mark} the {facade} elevation draws: {n}.")));
+            }
+            match placed {
                 Ok(Placed::Cut) => {
                     need -= 1;
                     out.push(json!({"mark": mark, "level": level, "facade": facade, "plan_side": plan_side, "sheet": w.sheet, "view": w.view, "from_ft": w.from_ft, "to_ft": w.to_ft, "sill_ft": w.sill_ft, "head_ft": w.head_ft, "placed": "cut"}));
@@ -7189,6 +7194,7 @@ fn place_one(
     mark: &str,
     ground: f64,
     upf: f64,
+    over_top: &mut Vec<String>,
 ) -> std::result::Result<Placed, String> {
     let k = pl.k;
     // The plan's facade: its walls' outer extent.
@@ -7273,7 +7279,20 @@ fn place_one(
         }
         let Some(x) = pl.walls.get(*i) else { continue };
         if pl.z0 + head > x.top + tol {
-            return Err(format!("its head ({:.2} ft) stands over the wall's top ({:.2} ft)", head / upf, (x.top - pl.z0) / upf));
+            // (the facade the elevation draws stands over it: the outside wall carried up over
+            // the wall's top, round the roof's framing, takes it)
+            if w.top_ft > 0.0 && ground + w.top_ft * upf >= pl.z0 + head - tol {
+                if !over_top.iter().any(|n| n.contains("over the wall's top")) {
+                    over_top.push(format!(
+                        "its head ({:.2} ft) stands over the wall's top ({:.2} ft), under the facade's ({:.2} ft) the elevation draws: the outside wall over the wall's top is left open for it",
+                        head / upf,
+                        (x.top - pl.z0) / upf,
+                        w.top_ft
+                    ));
+                }
+            } else {
+                return Err(format!("its head ({:.2} ft) stands over the wall's top ({:.2} ft)", head / upf, (x.top - pl.z0) / upf));
+            }
         }
         let len = x.a.dist(x.b);
         let ua = ((x.b - x.a) * (1.0 / len)).dot(axis);

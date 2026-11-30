@@ -25,6 +25,11 @@ fn line(d: &mut Drawing, a: (f64, f64), b: (f64, f64)) {
 /// `elevations`: the windows the exterior elevations draw (`trades.elevation_windows`). Built
 /// and its properties filled.
 fn building(rows: Value, elevations: Value) -> (Session, Value) {
+    building_high(rows, elevations, 14.0)
+}
+
+/// [`building`], its storey `height_ft` high.
+fn building_high(rows: Value, elevations: Value, height_ft: f64) -> (Session, Value) {
     let mut d = Drawing::new_imperial();
     // The north wall's faces, broken at the service window.
     for y in [14.0, 13.5] {
@@ -53,7 +58,7 @@ fn building(rows: Value, elevations: Value) -> (Session, Value) {
     s.execute("text", &json!({"at": [190.0, 182.0], "text": "S1", "height": 6})).expect("tag");
     let spec = json!({
         "version": 1, "units_per_foot": 12,
-        "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 14, "ceiling_ft": 10, "base": [0, 0]}],
+        "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": height_ft, "ceiling_ft": 9, "base": [0, 0]}],
         "layers": [{"layer": "A-WALL", "role": "wall", "wall_type": "Exterior"}, {"layer": "A-GLAZ", "role": "window"}],
         "wall_types": [{"name": "Exterior", "thickness_in": 6}],
         "schedule": {"rows": rows},
@@ -204,4 +209,22 @@ fn a_plan_drawn_turned_is_registered_by_the_facades_and_the_windows_it_places() 
     assert_eq!(built["elevation_windows"], json!([]), "{built}");
     let notes = built["notes"].as_array().expect("notes").iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
     assert!(notes.contains("the plan's north is not settled"), "{notes}");
+}
+
+/// The clerestory's head (12') over the storey's walls (11' high): built when the elevation draws
+/// the facade standing over it (its top 16'), the outside wall over the walls' tops left open for
+/// it; refused when the elevation gives no facade top.
+#[test]
+fn a_window_rising_over_the_walls_top_is_built_where_the_facade_stands_over_it() {
+    let mut c4 = clerestory(30.0);
+    c4[0]["top_ft"] = json!(16.0);
+    let (mut s, built) = building_high(rows(), c4, 11.0);
+    assert_eq!(windows(&mut s).len(), 2, "{built}");
+    assert_eq!(built["window_types_short"], json!([]), "{built}");
+    let notes = built["notes"].as_array().expect("notes").iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+    assert!(notes.contains("stands over the wall's top (11.00 ft)") && notes.contains("left open for it"), "{notes}");
+    let (mut s, built) = building_high(rows(), clerestory(30.0), 11.0);
+    assert_eq!(windows(&mut s).len(), 1, "{built}");
+    let notes = built["notes"].as_array().expect("notes").iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+    assert!(notes.contains("stands over the wall's top"), "{notes}");
 }

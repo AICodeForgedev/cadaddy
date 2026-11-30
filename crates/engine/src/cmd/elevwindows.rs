@@ -93,6 +93,8 @@ pub(crate) struct ElevWindow {
     /// Its sill and head above the elevation's floor line, feet.
     pub sill_ft: f64,
     pub head_ft: f64,
+    /// How high the facade stands over its floor line at its ends, feet (0: not read).
+    pub top_ft: f64,
     /// How the elevation's scale was found.
     pub scale: String,
 }
@@ -661,6 +663,9 @@ fn read_traced(d: &Drawing, sheet: &str, types: &[TypeSize], mut trace: Option<&
                     facade_ft: round((right - left) / k),
                     sill_ft: round(sill.max(0.0)),
                     head_ft: round((b[3] - floor) / k),
+                    top_ft: round(
+                        (tall.iter().filter(|v| v.at <= left + tol || v.at >= right - tol).map(|v| v.hi).fold(floor, f64::max) - floor) / k,
+                    ),
                     scale: how.clone(),
                 });
             }

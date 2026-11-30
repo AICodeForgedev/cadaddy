@@ -1611,6 +1611,10 @@ fn slab(poly: &[Vec2], top: &dyn Fn(Vec2) -> f64, t: f64) -> Option<Mesh> {
 /// glass and materials. The counts.
 pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
     let upf = units(sp);
+    // The windows built (their footprints, sills and heads): an outside wall carried up over the
+    // walls' tops leaves the openings of those that rise into it (Q6929: a clerestory read off an
+    // elevation, its head at the deck).
+    let windows = windows_built(d);
     let PlanRoofs { ext, notes, corrections, made } = with_plan_roofs(d, sp);
     for (layer, color) in [("3D-Roofs", 33), ("3D-Parapets", 8), ("3D-Equipment", 252)] {
         if d.layer(layer).is_none() {
@@ -1739,7 +1743,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
                     }
                     let u = (pc.b - pc.a) * (1.0 / len);
                     let inward = if ccw { Vec2::new(-u.y, u.x) } else { Vec2::new(u.y, -u.x) };
-                    super::wallgen::add_box(&mut m, pc.a + inward * (t / 2.0), pc.b + inward * (t / 2.0), t, bear, z1);
+                    add_band_under(&mut m, pc.a + inward * (t / 2.0), pc.b + inward * (t / 2.0), t, bear, &|_| z1, &windows);
                     lf += len / upf;
                 }
                 let mut x = measured(tag("parapet", &level.name, &r.name), "lf", lf);
@@ -1783,7 +1787,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
                 let u = (*b - *a) * (1.0 / len);
                 let inward = if ccw { Vec2::new(-u.y, u.x) } else { Vec2::new(u.y, -u.x) };
                 let (pa, pb) = (*a + inward * (t / 2.0), *b + inward * (t / 2.0));
-                add_box_under(&mut m, pa, pb, t, bear, &wall_top);
+                add_band_under(&mut m, pa, pb, t, bear, &wall_top, &windows);
             }
             let part = if parapet.is_some() { "parapet" } else { ROOF_WALL };
             let mut x = measured(tag(part, &level.name, &r.name), "lf", perimeter(&poly));
@@ -2276,6 +2280,76 @@ pub(crate) const DECK_RULE: &str = "A-ROOF-SLOPED-DECK";
 /// A box `t` wide along `a`–`b` from `z0` up to `top` at each of its corners: its top follows a
 /// sloped deck along it and across it (a truss's top chord, a roof wall under the deck). Nothing
 /// when it has no height anywhere.
+/// Windows looked at for the outside walls carried up, at most.
+const MAX_BAND_WINDOWS: usize = 4_000;
+
+/// The windows built in `d` ([`super::wallgen::made_as`] `window`): each body's footprint, its
+/// lowest and its highest point.
+fn windows_built(d: &Drawing) -> Vec<(Bounds2, f64, f64)> {
+    let mut out = Vec::new();
+    for e in d.model.iter() {
+        if out.len() >= MAX_BAND_WINDOWS {
+            break;
+        }
+        let EntityKind::Mesh(m) = &e.kind else { continue };
+        if super::wallgen::made_as(e).as_deref() != Some("window") || m.vertices.is_empty() {
+            continue;
+        }
+        let fp = Bounds2::from_points(m.vertices.iter().map(|v| v.xy()));
+        let (lo, hi) = m.vertices.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v.z), hi.max(v.z)));
+        if !fp.is_empty() && lo.is_finite() && hi.is_finite() {
+            out.push((fp, lo, hi));
+        }
+    }
+    out
+}
+
+/// [`add_box_under`] on `a`–`b`, leaving the openings of the windows (`windows`: footprint, sill,
+/// head) that rise over `z0` through it: over each one's stretch of it, only under its sill and
+/// over its head.
+fn add_band_under(m: &mut Mesh, a: Vec2, b: Vec2, t: f64, z0: f64, top: &dyn Fn(Vec2) -> f64, windows: &[(Bounds2, f64, f64)]) {
+    let len = a.dist(b);
+    if !(len > 1e-9 && t > 1e-9) {
+        return;
+    }
+    let u = (b - a) * (1.0 / len);
+    let n = u.perp();
+    let tol = 1e-6 * len.max(1.0);
+    // Each window's stretch of the line (its footprint within the band's thickness of it, and
+    // its own), with its sill and head.
+    let mut cuts: Vec<(f64, f64, f64, f64)> = windows
+        .iter()
+        .filter(|(_, _, head)| *head > z0 + tol)
+        .filter_map(|(fp, sill, head)| {
+            let corners = [fp.min, Vec2::new(fp.max.x, fp.min.y), fp.max, Vec2::new(fp.min.x, fp.max.y)];
+            let (s0, s1) = corners.iter().map(|c| (*c - a).dot(u)).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| (l.min(v), h.max(v)));
+            let (o0, o1) = corners.iter().map(|c| (*c - a).dot(n)).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| (l.min(v), h.max(v)));
+            let (s0, s1) = (s0.max(0.0), s1.min(len));
+            (s1 - s0 > tol && o0 <= t && o1 >= -t).then_some((s0, s1, *sill, *head))
+        })
+        .collect();
+    cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let at = |s: f64| a + u * s;
+    let mut pos = 0.0;
+    for (s0, s1, sill, head) in cuts {
+        let s0 = s0.max(pos);
+        if s1 <= s0 + tol {
+            continue;
+        }
+        if s0 > pos + tol {
+            add_box_under(m, at(pos), at(s0), t, z0, top);
+        }
+        if sill > z0 + tol {
+            add_box_under(m, at(s0), at(s1), t, z0, &|p| top(p).min(sill));
+        }
+        add_box_under(m, at(s0), at(s1), t, head.max(z0), top);
+        pos = s1;
+    }
+    if len > pos + tol {
+        add_box_under(m, at(pos), b, t, z0, top);
+    }
+}
+
 fn add_box_under(m: &mut Mesh, a: Vec2, b: Vec2, t: f64, z0: f64, top: &dyn Fn(Vec2) -> f64) {
     let len = a.dist(b);
     if !(len > 1e-9 && t > 1e-9 && z0.is_finite()) {
@@ -3581,6 +3655,35 @@ pub(crate) fn built_bounds(d: &Drawing, level: &str, parts: &[&str]) -> Bounds2 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Q6929: the outside wall carried up over the walls' tops (from z 100 to the deck at 130)
+    /// leaves the opening of a window rising into it (x 20–60, sill 90, head 125): full height
+    /// either side, only over the head across it; a window under its foot changes nothing.
+    #[test]
+    fn a_band_up_to_the_deck_leaves_a_clerestory_open() {
+        let boxes = |windows: &[(Bounds2, f64, f64)]| {
+            let mut m = super::super::wallgen::empty_mesh();
+            add_band_under(&mut m, Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), 8.0, 100.0, &|_| 130.0, windows);
+            let mut out: Vec<[i64; 4]> = m
+                .vertices
+                .chunks(8)
+                .map(|b| {
+                    let (x0, x1) = b.iter().fold((f64::MAX, f64::MIN), |(l, h), v| (l.min(v.x), h.max(v.x)));
+                    let (z0, z1) = b.iter().fold((f64::MAX, f64::MIN), |(l, h), v| (l.min(v.z), h.max(v.z)));
+                    [x0, x1, z0, z1].map(|v| v.round() as i64)
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        let fp = Bounds2::from_points([Vec2::new(20.0, -2.0), Vec2::new(60.0, 2.0)]);
+        assert_eq!(boxes(&[(fp, 90.0, 125.0)]), vec![[0, 20, 100, 130], [20, 60, 125, 130], [60, 100, 100, 130]]);
+        // A window with its sill over the band's foot keeps the band under it too.
+        assert_eq!(boxes(&[(fp, 110.0, 125.0)]), vec![[0, 20, 100, 130], [20, 60, 100, 110], [20, 60, 125, 130], [60, 100, 100, 130]]);
+        // A window under the band's foot, or off its line, changes nothing.
+        let off = Bounds2::from_points([Vec2::new(20.0, 40.0), Vec2::new(60.0, 44.0)]);
+        assert_eq!(boxes(&[(fp, 30.0, 80.0), (off, 90.0, 125.0)]), vec![[0, 100, 100, 130]]);
+    }
 
     /// A framing note's member, spacing (`@ 24" OC`) and depth (`24" DEEP`), whatever the note's
     /// wording; a note naming no member says nothing of the framing.
