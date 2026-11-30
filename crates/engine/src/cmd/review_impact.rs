@@ -27,6 +27,7 @@
 //! (numbers aside) are one item with a count: a thousand receptacles with no product data are one
 //! decision, not a thousand.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -398,7 +399,7 @@ fn job_items(agent: &Value, places: &Places, out: &mut Vec<Item>) {
         out.push(it);
     }
     for w in job["worklist"].as_array().into_iter().flatten().take(MAX_ITEMS) {
-        if w["kind"] != "question" || !matches!(w["status"].as_str(), Some("pending") | None) {
+        if w[key::KIND] != "question" || !matches!(w["status"].as_str(), Some("pending") | None) {
             continue;
         }
         let id = w["id"].as_str().unwrap_or_default();
@@ -456,7 +457,7 @@ fn validate_items(rows: &[Value], places: &Places, out: &mut Vec<Item>) {
         }
         let rule = f["rule"].as_str().unwrap_or_default();
         let coverage = rule == super::validate_coverage::RULE;
-        let kind = f["kind"].as_str().unwrap_or_default();
+        let kind = f[key::KIND].as_str().unwrap_or_default();
         let issue = f["issue"].as_str().unwrap_or_default();
         let key = if coverage {
             format!("{rule}|{verdict}|{kind}|{}", f["id"].as_str().unwrap_or_default())
@@ -474,7 +475,7 @@ fn validate_items(rows: &[Value], places: &Places, out: &mut Vec<Item>) {
                 it.verdict = verdict.to_string();
                 it.effect = r.of_verdict(rule, verdict);
                 it.title = cut(issue, TITLE_MAX);
-                it.level = f["level"].as_str().unwrap_or_default().to_string();
+                it.level = f[key::LEVEL].as_str().unwrap_or_default().to_string();
                 it.severity = sev_rank(f["severity"].as_str().unwrap_or_default());
                 it.count = 0;
                 it.not_priced = r.shown_not_priced.get(rule).cloned();
@@ -491,7 +492,7 @@ fn validate_items(rows: &[Value], places: &Places, out: &mut Vec<Item>) {
         };
         let Some(it) = out.get_mut(at) else { continue };
         it.count += 1;
-        if !it.level.is_empty() && f["level"].as_str().is_some_and(|l| !l.eq_ignore_ascii_case(&it.level)) {
+        if !it.level.is_empty() && f[key::LEVEL].as_str().is_some_and(|l| !l.eq_ignore_ascii_case(&it.level)) {
             it.level.clear();
         }
         if let Some(h) = f["handle"].as_str() {
@@ -544,7 +545,7 @@ fn shortfall(f: &Value) -> (String, String, f64) {
     let m = &f["measured"];
     let item = m["item"].as_str().unwrap_or_default();
     let set_kind = item.split(['=', '@']).next().unwrap_or_default().trim();
-    let kind = f["kind"].as_str().or_else(|| m["kind"].as_str()).filter(|k| !k.trim().is_empty()).unwrap_or(set_kind).to_string();
+    let kind = f[key::KIND].as_str().or_else(|| m[key::KIND].as_str()).filter(|k| !k.trim().is_empty()).unwrap_or(set_kind).to_string();
     let mark = f["mark"].as_str().or_else(|| m["mark"].as_str()).or_else(|| m["type"].as_str()).unwrap_or_default().to_string();
     let n = |v: &Value| v.as_f64().filter(|x| x.is_finite());
     let set_count = item.split_once('=').and_then(|(_, c)| c.trim().trim_end_matches('+').parse::<f64>().ok()).filter(|c| c.is_finite());
@@ -748,7 +749,7 @@ struct Prices {
 /// then its tag and name (shared by every element of that tag).
 fn keys_of(e: &Entity) -> (Vec<String>, Vec<String>) {
     let mut specific = vec![e.handle.hex().to_ascii_uppercase()];
-    if let Some(t) = super::bimlook::made_tag(e, "devid").filter(|t| !t.is_empty()) {
+    if let Some(t) = super::bimlook::made_tag(e, key::DEVID).filter(|t| !t.is_empty()) {
         specific.push(t.to_ascii_uppercase());
     }
     let mut shared = Vec::new();
@@ -1320,7 +1321,7 @@ fn item_json(x: &Ranked, n: usize) -> Value {
         "verdict": it.verdict,
         "effect": it.effect,
         "title": it.title,
-        "level": it.level,
+        key::LEVEL: it.level,
         "count": it.count,
         "status": x.status,
         "impact": impact,
@@ -1361,7 +1362,7 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(CMD, format!("`source` is one of {}", SOURCES.join(", "))));
     }
-    let level = str_param(p, "level");
+    let level = str_param(p, key::LEVEL);
     let prescreen = bool_or(p, "prescreen", true);
     let (cursor, limit) = page(p);
     // The range needs every item; the list shows the ones asked for.

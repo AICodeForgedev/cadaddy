@@ -2,6 +2,7 @@
 //! to the cent), the estimate as CSV or XLSX, and a bid summary with its assumptions,
 //! clarifications and exclusions drafted from the scope decisions and the open findings.
 
+use cadaddy_mepfix::key;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -19,7 +20,7 @@ const COLUMNS: [&str; 17] = [
     "unit",
     "qty",
     "net",
-    "level",
+    key::LEVEL,
     "material",
     "labor_hours",
     "labor_cost",
@@ -113,7 +114,7 @@ fn line_row(job: &Job, p: &Priced, total: Option<f64>, cols: &[String]) -> Vec<S
     let v = super::line_json(p);
     cols.iter()
         .map(|c| match c.as_str() {
-            "level" => level_split(job, p).iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>().join("; "),
+            key::LEVEL => level_split(job, p).iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>().join("; "),
             "total" => format!("{:.2}", total.unwrap_or(0.0)),
             "material" | "labor_cost" | "cost" | "labor_hours" => format!("{:.2}", v[c.as_str()].as_f64().unwrap_or(0.0)),
             k => match &v[k] {
@@ -225,7 +226,7 @@ pub(super) fn bid_summary(st: &Map<String, Value>, job: &Job, findings: &[Value]
     for f in findings.iter().take(50) {
         clarifications.push(format!(
             "Open item ({}): {}{}. {}",
-            f["kind"].as_str().unwrap_or_default(),
+            f[key::KIND].as_str().unwrap_or_default(),
             f["line"].as_str().map(|l| format!("{l}: ")).unwrap_or_default(),
             f["message"].as_str().unwrap_or_default(),
             f["fix"].as_str().unwrap_or_default()
@@ -245,7 +246,7 @@ pub(super) fn bid_summary(st: &Map<String, Value>, job: &Job, findings: &[Value]
         if n > 0 && f["basis"].as_str() == Some("assumption") {
             assumptions.push(format!(
                 "Labor on {n} line(s) assumes the {} condition \"{fname}\" (× {}; {}).",
-                f["kind"].as_str().unwrap_or_default(),
+                f[key::KIND].as_str().unwrap_or_default(),
                 f["multiplier"],
                 f["source"].as_str().unwrap_or_default()
             ));

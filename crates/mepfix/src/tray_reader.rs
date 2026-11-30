@@ -12,6 +12,7 @@
 //!
 //! Positions come from Q255's sheet map (each sheet aligned by its grid), not from the truth.
 
+use crate::key;
 use crate::score::FoundRun;
 use crate::sheet_reader::{Alignment, RecognisedSheet, SheetMap, building_from_model};
 use crate::truth::Truth;
@@ -344,8 +345,8 @@ pub struct LevelInfo<'a> {
 /// out. Riser banks matched across levels become vertical conduit runs.
 pub fn spec_runs(res: &TrayResult, levels: &[LevelInfo<'_>]) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
     let systems = vec![
-        serde_json::json!({"name": "E-CABL-TRAY", "layer": "E-CABL-TRAY", "kind": "tray", "size_in": [12, 4], "bottom_ft": 9}),
-        serde_json::json!({"name": "E-FDR-COND", "layer": "E-FDR-COND", "kind": "conduit", "size_in": [2, 0], "bottom_ft": 9}),
+        serde_json::json!({"name": "E-CABL-TRAY", "layer": "E-CABL-TRAY", key::KIND: "tray", "size_in": [12, 4], "bottom_ft": 9}),
+        serde_json::json!({"name": "E-FDR-COND", "layer": "E-FDR-COND", key::KIND: "conduit", "size_in": [2, 0], "bottom_ft": 9}),
     ];
     let level_name = |code: &str| levels.iter().find(|l| l.code == code).map(|l| l.name);
     let level_elev = |code: &str| levels.iter().find(|l| l.code == code).map(|l| l.elevation_ft);
@@ -357,8 +358,8 @@ pub fn spec_runs(res: &TrayResult, levels: &[LevelInfo<'_>]) -> (Vec<serde_json:
             let b = r.bottom_ft?;
             let (system, size) = if r.kind == "tray" { ("E-CABL-TRAY", r.size_in) } else { ("E-FDR-COND", [r.size_in[0], 0.0]) };
             Some(serde_json::json!({
-                "system": system,
-                "level": level,
+                key::SYSTEM: system,
+                key::LEVEL: level,
                 "points": [[r.from_ft[0] * 12.0, r.from_ft[1] * 12.0], [r.to_ft[0] * 12.0, r.to_ft[1] * 12.0]],
                 "size_in": size,
                 "bottoms_ft": [b],
@@ -399,8 +400,8 @@ pub fn spec_runs(res: &TrayResult, levels: &[LevelInfo<'_>]) -> (Vec<serde_json:
         let top_ft = above.elevation_ft - up_elev + 0.5;
         for _ in 0..up.conduits {
             runs.push(serde_json::json!({
-                "system": "E-FDR-COND",
-                "level": up_name,
+                key::SYSTEM: "E-FDR-COND",
+                key::LEVEL: up_name,
                 "points": [pt],
                 "size_in": [up.size_in, 0],
                 "bottoms_ft": [bottom_ft],

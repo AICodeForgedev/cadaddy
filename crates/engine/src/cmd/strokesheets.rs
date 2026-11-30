@@ -10,6 +10,7 @@
 use cadaddy_doc::{Drawing, EntityKind};
 use cadaddy_geom::{Bounds2, Vec2};
 use cadaddy_mepfix::fixture_schedule::{FixtureSchedule, ScheduledFixture};
+use cadaddy_mepfix::key;
 use cadaddy_mepfix::printset::Lettering;
 use cadaddy_walk3d::{FixtureType, PanelSchedule};
 use serde_json::{Value, json};
@@ -96,7 +97,7 @@ pub(crate) fn lettering_report(job: &mut GuidedJob, classified: &mut Value) {
         }
         rows.push(json!({
             "sheet": number, "title": text(sh, "title"), "type": text(sh, "type"),
-            "stroke_share": l.stroke_share, "ocr_share": l.ocr_share, "words": l.words, "confidence": l.confidence,
+            "stroke_share": l.stroke_share, "ocr_share": l.ocr_share, "words": l.words, key::CONFIDENCE: l.confidence,
             "cells": l.cells, "cells_unsure": l.cells_unsure, "in_strokes": l.in_strokes(), "unsure": l.unsure(),
         }));
     }
@@ -413,7 +414,7 @@ fn picture(d: &Drawing, window: Option<Bounds2>, dir: &std::path::Path, name: &s
 fn answer_schema() -> Value {
     json!({"type": "object", "properties": {
         "panels": {"type": "array", "items": {"type": "object", "properties": {
-            "panel": {"type": "string"}, "header": {"type": "object"},
+            key::PANEL: {"type": "string"}, "header": {"type": "object"},
             "circuits": {"type": "array", "items": {"type": "object", "properties": {
                 "number": {"type": "string"}, "description": {"type": "string"}, "breaker": {"type": "string"}, "poles": {"type": "number"},
                 "wire": {"type": "string"}, "load_va": {"type": "number"}}}}}}},
@@ -524,7 +525,7 @@ pub(crate) fn table_questions(
         if !in_strokes && !(page.is_some() && electrical_tables(sh) && (unread_titles || (none_read && no_table_text))) {
             continue;
         }
-        let lettering = json!({"stroke_share": l.stroke_share, "ocr_share": l.ocr_share, "words": l.words, "confidence": l.confidence,
+        let lettering = json!({"stroke_share": l.stroke_share, "ocr_share": l.ocr_share, "words": l.words, key::CONFIDENCE: l.confidence,
                                "cells": l.cells, "cells_unsure": l.cells_unsure});
         if (carries_tables(sh, &l) && l.unsure()) || (electrical_tables(sh) && none_read) || unread_titles {
             // Its picture from the page read again with its images (a table pasted as a picture

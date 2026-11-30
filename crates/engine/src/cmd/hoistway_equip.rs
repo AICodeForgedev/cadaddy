@@ -28,6 +28,7 @@
 use cadaddy_doc::props::{self, Prop, Props, Source, SourceKind};
 use cadaddy_doc::{Common, Drawing, EntityKind, Handle, Mesh, MeshFace, RawTag, Space};
 use cadaddy_geom::{Bounds2, Vec2};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, ElevatorData, Made};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -926,7 +927,7 @@ pub(super) fn build(d: &mut Drawing, sp: &BuildingSpec, hr: &hw::Rules, data: &E
                 (cz - sht / 2.0, cz + sht / 2.0),
                 Made::Inferred,
                 &hbasis,
-                &[("mount_height", r.hall_station_height_in / 12.0, r.hall_station_basis.as_str(), SourceKind::Rule)],
+                &[(key::MOUNT_HEIGHT, r.hall_station_height_in / 12.0, r.hall_station_basis.as_str(), SourceKind::Rule)],
                 &[("buttons", buttons, "the landings the elevator serves", SourceKind::Computed)],
             );
         }

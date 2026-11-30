@@ -23,6 +23,7 @@
 //!   run it serves (on a drawn run it is drawn work: the run is, and the documents or the code
 //!   say how it is hung and wrapped), its rod up to the underside of the structure over it.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::props::{self, Prop, Props, Source, SourceKind};
@@ -913,7 +914,7 @@ pub(crate) const PIECES: [&str; 4] = ["pipe_insulation", "duct_insulation", "pip
 /// ([`PIECES`]); None for anything else (the pipe or duct itself, a raceway's pieces).
 pub(crate) fn accessory_of(e: &cadaddy_doc::Entity) -> Option<&'static str> {
     use super::bimlook::made_tag;
-    if !matches!(made_tag(e, "kind"), Some("pipe" | "duct")) {
+    if !matches!(made_tag(e, key::KIND), Some("pipe" | "duct")) {
         return None;
     }
     let piece = made_tag(e, "part")?.strip_prefix("atom:")?;
@@ -954,7 +955,7 @@ fn host_of(e: &cadaddy_doc::Entity, upf: f64) -> Option<Host> {
     if !super::wallgen::made_as(e)?.eq_ignore_ascii_case("mep") {
         return None;
     }
-    let kind = match made_tag(e, "kind")? {
+    let kind = match made_tag(e, key::KIND)? {
         "pipe" => "pipe",
         "duct" => "duct",
         _ => return None,
@@ -980,7 +981,7 @@ fn host_of(e: &cadaddy_doc::Entity, upf: f64) -> Option<Host> {
         }
         _ => return None,
     };
-    let system = made_tag(e, "system").unwrap_or_default().to_string();
+    let system = made_tag(e, key::SYSTEM).unwrap_or_default().to_string();
     let service = if kind == "pipe" {
         made_tag(e, "carries")
             .filter(|s| !s.is_empty())
@@ -999,7 +1000,7 @@ fn host_of(e: &cadaddy_doc::Entity, upf: f64) -> Option<Host> {
         size_tag,
         service,
         duct_type: made_tag(e, "duct_type").map(str::to_string),
-        mepid: made_tag(e, "mepid").unwrap_or_default().to_string(),
+        mepid: made_tag(e, key::MEPID).unwrap_or_default().to_string(),
         legs,
         drop,
         height_source: props::read(&e.common.xdata).get("elevation").map(|p| p.source.clone()),
@@ -1523,10 +1524,10 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         ps.set("item", Prop::new(p.item.clone(), Source::computed()));
         ps.set("type", Prop::new(p.ty.clone(), Source::computed()));
         ps.set("size", Prop::new(h.size_tag.clone(), Source::computed()));
-        ps.set("system", Prop::new(h.system.clone(), Source::computed()));
+        ps.set(key::SYSTEM, Prop::new(h.system.clone(), Source::computed()));
         let trade = if h.kind == "duct" { "mechanical" } else { cadaddy_walk3d::pipeservice::service_trade(&h.service) };
         ps.set("trade", Prop::new(trade, Source::computed()));
-        ps.set("host", Prop::new(h.handle.hex(), Source::computed()));
+        ps.set(key::HOST, Prop::new(h.handle.hex(), Source::computed()));
         let placed = if p.made == Made::Derived { SourceKind::Spec } else { SourceKind::Rule };
         ps.set("placement", Prop::new(p.basis.chars().take(240).collect::<String>(), Source::from_doc(placed, &p.basis)));
         // Its height above its level, by its own body; its source the run's height's.

@@ -17,6 +17,7 @@
 //! Everything comes from the sheets and the sheet map (Q255); the truth is only used to score.
 
 use crate::ceiling_reader::CeilingResult;
+use crate::key;
 use crate::sheet_reader::{Alignment, RecognisedSheet, SheetMap, building_from_model};
 use crate::truth::{Truth, fmt_in};
 use cadaddy_doc::{Drawing, EntityKind};
@@ -691,8 +692,8 @@ pub fn spec_terminals(res: &SprinklerResult, system: &str, level_names: &[(&str,
             let level = level_names.iter().find(|(c, _)| *c == h.level)?.1;
             let z = h.height_ft?;
             Some(serde_json::json!({
-                "system": system,
-                "level": level,
+                key::SYSTEM: system,
+                key::LEVEL: level,
                 "at": [h.at_ft[0] * 12.0, h.at_ft[1] * 12.0],
                 "size_in": [2.0, 0.0],
                 "bottom_ft": z,

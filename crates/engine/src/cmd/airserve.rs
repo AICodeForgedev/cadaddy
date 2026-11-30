@@ -17,6 +17,7 @@
 
 use cadaddy_doc::{Drawing, Entity, Handle};
 use cadaddy_geom::Vec2;
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, Made, MepEquipment};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -163,7 +164,7 @@ pub(crate) fn serve(d: &Drawing, sp: &BuildingSpec, room_of: &dyn Fn(Option<&str
         } else if is_air_terminal(e)
             && let Some(at) = at()
         {
-            terms.push(Term { h: e.handle, level, at, system: made(e, "system").unwrap_or_default() });
+            terms.push(Term { h: e.handle, level, at, system: made(e, key::SYSTEM).unwrap_or_default() });
         }
     }
     // The units the network starts from: those that move air. Other equipment on a duct (a

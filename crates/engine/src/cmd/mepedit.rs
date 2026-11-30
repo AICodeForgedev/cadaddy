@@ -22,6 +22,7 @@
 //! through its ducts (an added segment among them) to the unit that serves it. The reaches are
 //! rules data (`mepedit.json`) with their bases.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::props::{self, Prop, Source};
@@ -747,7 +748,7 @@ fn apply_one(sp: &mut BuildingSpec, e: &MepEdit, tol: f64) -> std::result::Resul
                 At::Run(i) => {
                     let r = sp.mep.runs.get_mut(i).ok_or("the run is gone")?;
                     if let Some(sy) = &e.new_system {
-                        push_correction(&mut r.corrections, "system", r.system.clone(), sy.clone(), &reason, &rule);
+                        push_correction(&mut r.corrections, key::SYSTEM, r.system.clone(), sy.clone(), &reason, &rule);
                         r.system.clone_from(sy);
                     }
                     for (k, v) in e.properties.iter().take(MAX_PROPS).filter(|(_, v)| !v.is_empty()) {
@@ -757,11 +758,11 @@ fn apply_one(sp: &mut BuildingSpec, e: &MepEdit, tol: f64) -> std::result::Resul
                 At::Terminal(i) => {
                     let t = sp.mep.terminals.get_mut(i).ok_or("the terminal is gone")?;
                     if let Some(sy) = &e.new_system {
-                        push_correction(&mut t.corrections, "system", t.system.clone(), sy.clone(), &reason, &rule);
+                        push_correction(&mut t.corrections, key::SYSTEM, t.system.clone(), sy.clone(), &reason, &rule);
                         t.system.clone_from(sy);
                     }
                     if let Some(k) = &e.kind {
-                        push_correction(&mut t.corrections, "kind", t.terminal_kind.clone(), k.clone(), &reason, &rule);
+                        push_correction(&mut t.corrections, key::KIND, t.terminal_kind.clone(), k.clone(), &reason, &rule);
                         t.terminal_kind.clone_from(k);
                     }
                     for (k, v) in e.properties.iter().take(MAX_PROPS).filter(|(_, v)| !v.is_empty()) {
@@ -772,11 +773,11 @@ fn apply_one(sp: &mut BuildingSpec, e: &MepEdit, tol: f64) -> std::result::Resul
                     let q = sp.mep.equipment.get_mut(i).ok_or("the equipment is gone")?;
                     if let Some(m) = &e.type_mark {
                         let was = if q.type_mark.is_empty() { q.tag.clone() } else { q.type_mark.clone() };
-                        push_correction(&mut q.corrections, "type_mark", was, m.clone(), &reason, &rule);
+                        push_correction(&mut q.corrections, key::TYPE_MARK, was, m.clone(), &reason, &rule);
                         q.type_mark.clone_from(m);
                     }
                     if let Some(k) = &e.kind {
-                        push_correction(&mut q.corrections, "kind", q.kind.clone(), k.clone(), &reason, &rule);
+                        push_correction(&mut q.corrections, key::KIND, q.kind.clone(), k.clone(), &reason, &rule);
                         q.kind.clone_from(k);
                     }
                     for (k, v) in e.properties.iter().take(MAX_PROPS) {
@@ -983,7 +984,7 @@ pub(crate) fn join(d: &mut Drawing, net: &Net, upf: f64) -> usize {
             all.extend(set.iter().copied());
             all.sort_unstable();
             all.dedup();
-            ps.set("connects", Prop::new(all.iter().take(MAX_CONNECTS).map(|x| x.hex()).collect::<Vec<_>>().join(","), Source::computed()));
+            ps.set(key::CONNECTS, Prop::new(all.iter().take(MAX_CONNECTS).map(|x| x.hex()).collect::<Vec<_>>().join(","), Source::computed()));
             let x = props::write(&e.common.xdata, &ps);
             e.common.xdata = x.into();
             written += set.len();
@@ -1140,7 +1141,7 @@ fn target(cmd: &str, s: &Session, v: &BuildingSpec, p: &Value) -> Result<At> {
             .map(At::Run)
             .ok_or_else(|| bad(cmd, format!("no run with id {id} (mep.list lists them)")));
     }
-    let level = text(cmd, p, "level")?.unwrap_or_default();
+    let level = text(cmd, p, key::LEVEL)?.unwrap_or_default();
     if let Some(tag) = text(cmd, p, "tag")?.filter(|t| !t.is_empty()) {
         let probe = MepEdit { element: "equipment".into(), tag: tag.clone(), level: level.clone(), ..MepEdit::default() };
         return find(v, &probe, tol)
@@ -1165,7 +1166,7 @@ fn target(cmd: &str, s: &Session, v: &BuildingSpec, p: &Value) -> Result<At> {
         if level.is_empty() {
             return Err(bad(cmd, "with `at`, `level` is required"));
         }
-        let system = text(cmd, p, "system")?.unwrap_or_default();
+        let system = text(cmd, p, key::SYSTEM)?.unwrap_or_default();
         return match el {
             El::Run => v
                 .mep
@@ -1192,8 +1193,8 @@ fn target(cmd: &str, s: &Session, v: &BuildingSpec, p: &Value) -> Result<At> {
 fn from_element(cmd: &str, v: &BuildingSpec, e: &Entity, tol: f64) -> Result<At> {
     let part = super::bimlook::made_tag(e, "part").unwrap_or_default().to_ascii_lowercase();
     let level = super::bspec::made_level(e).unwrap_or_default();
-    let system = super::bimlook::made_tag(e, "system").unwrap_or_default().to_string();
-    let id = super::bimlook::made_tag(e, "mepid").unwrap_or_default().to_string();
+    let system = super::bimlook::made_tag(e, key::SYSTEM).unwrap_or_default().to_string();
+    let id = super::bimlook::made_tag(e, key::MEPID).unwrap_or_default().to_string();
     let not_mep = || bad(cmd, format!("{} is not a duct, pipe, terminal or piece of equipment the build made", e.handle.hex()));
     if part.starts_with("equipment") {
         let tag = super::bimlook::made_tag(e, "tag").unwrap_or_default().to_string();
@@ -1243,8 +1244,8 @@ pub(crate) fn built_from(v: &BuildingSpec, e: &Entity) -> Option<At> {
         return None;
     }
     let level = super::bspec::made_level(e).unwrap_or_default();
-    let system = super::bimlook::made_tag(e, "system").unwrap_or_default();
-    let id = super::bimlook::made_tag(e, "mepid").unwrap_or_default();
+    let system = super::bimlook::made_tag(e, key::SYSTEM).unwrap_or_default();
+    let id = super::bimlook::made_tag(e, key::MEPID).unwrap_or_default();
     let base = id.rsplit_once('/').map(|(b, _)| b)?;
     v.mep
         .runs
@@ -1491,13 +1492,13 @@ fn mep_piece(e: &Entity) -> bool {
 /// What a built piece is, as a rebuild makes it again: its level, part, MEP id, tag and system.
 fn piece_key(e: &Entity) -> String {
     let t = |k: &str| super::bimlook::made_tag(e, k).unwrap_or_default().to_string();
-    format!("{}|{}|{}|{}|{}", super::bspec::made_level(e).unwrap_or_default(), t("part"), t("mepid"), t("tag"), t("system"))
+    format!("{}|{}|{}|{}|{}", super::bspec::made_level(e).unwrap_or_default(), t("part"), t(key::MEPID), t("tag"), t(key::SYSTEM))
 }
 
 /// A piece's connections (`connects`, hex handles; at most [`MAX_CONNECTS`]).
 fn connects(e: &Entity) -> Vec<Handle> {
     props::read(&e.common.xdata)
-        .get("connects")
+        .get(key::CONNECTS)
         .map(Prop::text)
         .map(|t| t.split([',', ' ']).filter_map(Handle::parse_hex).take(MAX_CONNECTS).collect())
         .unwrap_or_default()
@@ -1506,7 +1507,7 @@ fn connects(e: &Entity) -> Vec<Handle> {
 fn set_connects(d: &mut Drawing, h: Handle, list: &[Handle]) {
     let _ = d.modify_entity(h, |e: &mut Entity| {
         let mut ps = props::read(&e.common.xdata);
-        ps.set("connects", Prop::new(list.iter().take(MAX_CONNECTS).map(|x| x.hex()).collect::<Vec<_>>().join(","), Source::computed()));
+        ps.set(key::CONNECTS, Prop::new(list.iter().take(MAX_CONNECTS).map(|x| x.hex()).collect::<Vec<_>>().join(","), Source::computed()));
         e.common.xdata = props::write(&e.common.xdata, &ps).into();
     });
 }
@@ -1518,7 +1519,7 @@ fn chain_of(e: &Entity) -> Option<&str> {
     if !part.starts_with("atom:") {
         return None;
     }
-    super::bimlook::made_tag(e, "mepid")?.rsplit_once('/').map(|(c, _)| c)
+    super::bimlook::made_tag(e, key::MEPID)?.rsplit_once('/').map(|(c, _)| c)
 }
 
 /// The wiring chains in `d` laid along a run of `ats` (in `v`): a conduit or cable run is built
@@ -1537,7 +1538,7 @@ fn chains_along(d: &Drawing, v: &BuildingSpec, ats: &BTreeSet<At>) -> BTreeSet<S
     let mut chains: BTreeMap<String, (String, String, Vec<(Vec2, Vec2)>, f64)> = BTreeMap::new();
     for e in d.model.iter().filter(|e| mep_piece(e)) {
         let Some(chain) = chain_of(e) else { continue };
-        let system = super::bimlook::made_tag(e, "system").unwrap_or_default();
+        let system = super::bimlook::made_tag(e, key::SYSTEM).unwrap_or_default();
         if !runs.iter().any(|(_, r)| r.system.eq_ignore_ascii_case(system)) {
             continue;
         }
@@ -1757,12 +1758,12 @@ fn run_add(s: &mut Session, p: &Value) -> Result<Value> {
             if pts.len() < 2 && top.is_none() {
                 return Err(bad(CMD, "a run needs two distinct points (one point with top_ft is a riser)"));
             }
-            let level = match text(CMD, p, "level")?.filter(|l| !l.is_empty()) {
+            let level = match text(CMD, p, key::LEVEL)?.filter(|l| !l.is_empty()) {
                 Some(l) => level_of(&l)?,
                 None => level_of(&from.as_ref().or(to.as_ref()).map(|j| j.level.clone()).ok_or_else(|| bad(CMD, "`level` is required"))?)?,
             };
             let inherited = from.as_ref().and_then(|j| j.run.clone()).or_else(|| to.as_ref().and_then(|j| j.run.clone()));
-            let system = match text(CMD, p, "system")?.filter(|x| !x.is_empty()) {
+            let system = match text(CMD, p, key::SYSTEM)?.filter(|x| !x.is_empty()) {
                 Some(x) => system_named(CMD, &sp, &x, true)?,
                 None => system_named(
                     CMD,
@@ -1818,11 +1819,11 @@ fn run_add(s: &mut Session, p: &Value) -> Result<Value> {
         El::Terminal => {
             let at = pair(CMD, p, "at", 1e12)?.ok_or_else(|| bad(CMD, "`at` ([x, y], drawing units) is required"))?;
             let from = joint(CMD, s, &v, p, "from", Some(at))?;
-            let level = match text(CMD, p, "level")?.filter(|l| !l.is_empty()) {
+            let level = match text(CMD, p, key::LEVEL)?.filter(|l| !l.is_empty()) {
                 Some(l) => level_of(&l)?,
                 None => level_of(&from.as_ref().map(|j| j.level.clone()).ok_or_else(|| bad(CMD, "`level` is required"))?)?,
             };
-            let system = match text(CMD, p, "system")?.filter(|x| !x.is_empty()) {
+            let system = match text(CMD, p, key::SYSTEM)?.filter(|x| !x.is_empty()) {
                 Some(x) => system_named(CMD, &sp, &x, false)?,
                 None => from
                     .as_ref()
@@ -1830,7 +1831,7 @@ fn run_add(s: &mut Session, p: &Value) -> Result<Value> {
                     .ok_or_else(|| bad(CMD, "`system` is required (or `from` a run)"))?,
             };
             let sprinkler = word.contains("sprinkler") || word == "head";
-            let kind = match text(CMD, p, "kind")?.filter(|k| !k.is_empty()) {
+            let kind = match text(CMD, p, key::KIND)?.filter(|k| !k.is_empty()) {
                 Some(k) => k.to_ascii_lowercase().replace(' ', "_"),
                 None if sprinkler => "sprinkler_pendent".into(),
                 None if matches!(word.as_str(), "register" | "grille" | "diffuser") => word.clone(),
@@ -1862,10 +1863,10 @@ fn run_add(s: &mut Session, p: &Value) -> Result<Value> {
         }
         El::Equipment => {
             let tag = text(CMD, p, "tag")?.filter(|t| !t.is_empty()).ok_or_else(|| bad(CMD, "`tag` is required (the equipment's mark: FCU-1)"))?;
-            let kind = text(CMD, p, "kind")?
+            let kind = text(CMD, p, key::KIND)?
                 .filter(|t| !t.is_empty())
                 .ok_or_else(|| bad(CMD, "`kind` is required (ahu, fan_coil, exhaust_fan, pump, water_heater…)"))?;
-            let level = level_of(&text(CMD, p, "level")?.ok_or_else(|| bad(CMD, "`level` is required"))?)?;
+            let level = level_of(&text(CMD, p, key::LEVEL)?.ok_or_else(|| bad(CMD, "`level` is required"))?)?;
             if v.mep.equipment.iter().any(|q| q.tag.eq_ignore_ascii_case(&tag) && same_level(&v, &q.level, &level)) {
                 return Err(bad(CMD, format!("{level} has equipment {tag} already: mep.move, mep.resize or mep.set change it")));
             }
@@ -1897,7 +1898,7 @@ fn run_add(s: &mut Session, p: &Value) -> Result<Value> {
                 bottom_ft: bottom,
                 height_ft: height,
                 systems,
-                type_mark: text(CMD, p, "type_mark")?.unwrap_or_default(),
+                type_mark: text(CMD, p, key::TYPE_MARK)?.unwrap_or_default(),
                 properties: props_param(CMD, p)?.into_iter().filter(|(_, v)| !v.is_empty()).collect(),
                 confidence: 1.0,
                 ..MepEquipment::default()
@@ -2026,7 +2027,7 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "mep.set";
     let (sp, _, at, mut e) = keyed(CMD, s, p, "set")?;
     let is_eq = matches!(at, At::Equipment(_));
-    e.type_mark = text(CMD, p, "type_mark")?.filter(|m| !m.is_empty());
+    e.type_mark = text(CMD, p, key::TYPE_MARK)?.filter(|m| !m.is_empty());
     if e.type_mark.is_some() && !is_eq {
         return Err(bad(CMD, "`type_mark` is set on equipment (a run's or terminal's type is its system and size)"));
     }
@@ -2036,7 +2037,7 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         e.new_system = Some(system_named(CMD, &sp, &sy, matches!(at, At::Run(_)))?);
     }
-    e.kind = text(CMD, p, "kind")?.filter(|k| !k.is_empty()).map(|k| k.to_ascii_lowercase().replace(' ', "_"));
+    e.kind = text(CMD, p, key::KIND)?.filter(|k| !k.is_empty()).map(|k| k.to_ascii_lowercase().replace(' ', "_"));
     if e.kind.is_some() && matches!(at, At::Run(_)) {
         return Err(bad(CMD, "a run's kind is its system's: mep.set `new_system`"));
     }
@@ -2089,7 +2090,7 @@ fn run_edits(s: &mut Session, p: &Value) -> Result<Value> {
             if only_status.as_deref().is_some_and(|x| x != st) {
                 return None;
             }
-            let mut j = json!({"id": e.id, "op": e.op, "element": e.element, "level": e.level, "system": e.system, "tag": e.tag, "at": e.points.first(), "reason": e.reason, "by": e.by, "status": st});
+            let mut j = json!({"id": e.id, "op": e.op, "element": e.element, key::LEVEL: e.level, key::SYSTEM: e.system, "tag": e.tag, "at": e.points.first(), "reason": e.reason, "by": e.by, "status": st});
             // Why it is orphaned, or what an applied one did besides (joined to the documents' unit).
             if let Some(o) = o.filter(|o| !o.why.is_empty()) {
                 j["why"] = json!(o.why);

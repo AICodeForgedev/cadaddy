@@ -1,6 +1,7 @@
 //! The model as the sheets see it: each element's plan outline, height range, discipline and the
 //! property texts its tags print, read once from the drawing.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_doc::{Drawing, EntityKind, Handle};
@@ -215,7 +216,7 @@ fn item(d: &Drawing, el: &El) -> Item {
     let words = el.words();
     let sprinkler = propuse::is_sprinkler(el);
     let fire_pipe = el.kind == "pipe"
-        && has_any(&format!("{words} {}", el.text("system").unwrap_or_default().to_ascii_lowercase()), &["fire", "sprink", "standpipe"]);
+        && has_any(&format!("{words} {}", el.text(key::SYSTEM).unwrap_or_default().to_ascii_lowercase()), &["fire", "sprink", "standpipe"]);
     let disc = if sprinkler || fire_pipe {
         Disc::Fire
     } else if el.kind == "equipment" && propuse::is_water_heater(el) {

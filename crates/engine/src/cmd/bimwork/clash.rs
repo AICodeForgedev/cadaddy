@@ -12,6 +12,7 @@
 //! ([`super::framing`]): an allowed bored hole is listed in `bores`, a conflict is a clash with
 //! its `framing` verdict (why, the rule and its source).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::{Drawing, EntityKind, Handle};
@@ -501,7 +502,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let tol = p.get("tolerance").and_then(Value::as_f64).filter(|t| t.is_finite() && *t >= 0.0).unwrap_or(0.5).min(1_000.0) * inch;
     let clearance = p.get("clearance").and_then(Value::as_f64).filter(|t| t.is_finite() && *t >= 0.0).unwrap_or(0.0).min(1_000.0) * inch;
     let group_by = str_param(p, "group_by").unwrap_or("pair").to_ascii_lowercase();
-    if !matches!(group_by.as_str(), "pair" | "area" | "level") {
+    if !matches!(group_by.as_str(), "pair" | "area" | key::LEVEL) {
         return Err(bad(CMD, "`group_by` is pair, area or level"));
     }
     let hosted = bool_or(p, "hosted", false);
@@ -548,7 +549,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             if bores.len() < MAX_CLASHES {
                 j["a"] = r.json();
                 j["b"] = m.json();
-                j["level"] = json!(if m.level.is_empty() { r.level.clone() } else { m.level.clone() });
+                j[key::LEVEL] = json!(if m.level.is_empty() { r.level.clone() } else { m.level.clone() });
                 j["at"] = json!([r3(v.at.x), r3(v.at.y), r3(v.at.z)]);
                 bores.push(j);
             }
@@ -583,8 +584,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let level = if f.a.level.is_empty() { f.b.level.clone() } else { f.a.level.clone() };
         let size = ((f.a.hi - f.a.lo).len().min((f.b.hi - f.b.lo).len()) * 2.0).max(8.0 * upf);
         let mut c = json!({
-            "id": f.id, "kind": if f.hard { "hard" } else { "clearance" }, "status": status,
-            "a": f.a.json(), "b": f.b.json(), "level": level, "area": area,
+            "id": f.id, key::KIND: if f.hard { "hard" } else { "clearance" }, "status": status,
+            "a": f.a.json(), "b": f.b.json(), key::LEVEL: level, "area": area,
             "at": [r3(f.at.x), r3(f.at.y), r3(f.at.z)], "depth_in": r3((f.depth / inch).max(0.0)),
             "message": format!("{} {} {} {}", f.a.category, if f.hard { "runs into" } else { "is within the clearance of" }, f.b.category, f.b.system),
             "viewpoint": viewpoint(f.at, size), "first_run": first,
@@ -602,7 +603,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         }
         items.insert(
             f.id.clone(),
-            json!({"status": status, "first_run": first, "seen_run": run_no, "note": note, "a": f.a.handle.hex(), "b": f.b.handle.hex(), "hard": f.hard, "level": level}),
+            json!({"status": status, "first_run": first, "seen_run": run_no, "note": note, "a": f.a.handle.hex(), "b": f.b.handle.hex(), "hard": f.hard, key::LEVEL: level}),
         );
         clashes.push(c);
     }
@@ -623,8 +624,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for c in &clashes {
         let k = match group_by.as_str() {
-            "level" => format!("level {}", c["level"].as_str().unwrap_or_default()),
-            "area" => format!("{} area {}", c["level"].as_str().unwrap_or_default(), c["area"].as_str().unwrap_or_default()),
+            key::LEVEL => format!("level {}", c[key::LEVEL].as_str().unwrap_or_default()),
+            "area" => format!("{} area {}", c[key::LEVEL].as_str().unwrap_or_default(), c["area"].as_str().unwrap_or_default()),
             _ => format!("{} × {}", c["a"]["category"].as_str().unwrap_or_default(), c["b"]["category"].as_str().unwrap_or_default()),
         };
         groups.entry(k).or_default().push(c["id"].as_str().unwrap_or_default().to_string());

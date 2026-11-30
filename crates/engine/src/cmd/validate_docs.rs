@@ -20,6 +20,7 @@
 //! reflected ceiling plan over the area, else the room's record (its source), else the level's
 //! height (which no document read for this room gives).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_geom::Vec2;
@@ -267,7 +268,7 @@ pub(crate) fn ceiling(sp: &BuildingSpec, frame: &Frame, area: &Area) -> Value {
         let o = on_ft(&c.outline);
         let source = c.source.clone().unwrap_or_else(|| "the reflected ceiling plan".into());
         if rcp.is_none() && point_in(&o, middle) {
-            rcp = Some(json!({"height_ft": r2(c.height_ft), "source": source, "type": c.ceiling_type, "room": c.room}));
+            rcp = Some(json!({"height_ft": r2(c.height_ft), "source": source, "type": c.ceiling_type, key::ROOM: c.room}));
         } else if touches(&o) && also.len() < 12 {
             also.push(json!({"what": "ceiling", "height_ft": r2(c.height_ft), "source": source, "type": c.ceiling_type}));
         }
@@ -299,7 +300,7 @@ pub(crate) fn ceiling(sp: &BuildingSpec, frame: &Frame, area: &Area) -> Value {
         (Some(c), _, _) => ("rcp", Some(c.clone())),
         (None, Some(r), _) => ("room", Some(r.clone())),
         (None, None, Some(h)) => (
-            "level",
+            key::LEVEL,
             Some(
                 json!({"height_ft": r2(h), "source": format!("level {level}'s ceiling height: no reflected ceiling plan or room record read gives this room's")}),
             ),

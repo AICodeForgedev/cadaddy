@@ -21,6 +21,8 @@
 //! against what was placed. Nothing here names a job: the words are rule data
 //! (`wordrules.json` `fire_alarm.*`, `devices.legend_kind`).
 
+use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::{Drawing, EntityKind};
@@ -291,7 +293,7 @@ pub(crate) fn legend_of(d: &Drawing, texts: &[TextItem]) -> Option<LegendTable> 
     let backbox = texts.iter().filter(on_row).find(|t| t.value.trim().to_ascii_uppercase().starts_with("BACKBOX"));
     // The columns by their headers' middles: each cell's text goes to the nearest.
     let mut cols: Vec<(&str, f64)> = vec![("qty", text_centre(qty).x), ("desc", text_centre(desc).x)];
-    for (name, t) in [("symbol", symbol), ("model", model), ("mounting", mounting), ("backbox", backbox)] {
+    for (name, t) in [("symbol", symbol), ("model", model), (key::MOUNTING, mounting), ("backbox", backbox)] {
         if let Some(t) = t {
             cols.push((name, text_centre(t).x));
         }
@@ -375,7 +377,7 @@ pub(crate) fn legend_of(d: &Drawing, texts: &[TextItem]) -> Option<LegendTable> 
             qty: q.split_whitespace().rev().find_map(|w| w.parse().ok()),
             description: cell("desc"),
             model: cell("model"),
-            mounting: cell("mounting"),
+            mounting: cell(key::MOUNTING),
             weatherproof,
             letters,
         });
@@ -1072,13 +1074,13 @@ fn shop_json(shop: &FaShop) -> Value {
         "file": shop.doc,
         "legend_page": shop.legend_page,
         "legend": shop.legend.iter().map(|r| json!({
-            "qty": r.qty, "description": r.description, "model": r.model, "mounting": r.mounting,
-            "kind": r.appliance(), "mount": r.mount(), "weatherproof": r.outdoor(),
+            "qty": r.qty, "description": r.description, "model": r.model, key::MOUNTING: r.mounting,
+            key::KIND: r.appliance(), "mount": r.mount(), "weatherproof": r.outdoor(),
         })).collect::<Vec<_>>(),
         "plans": shop.plans.iter().map(|p| json!({
-            "page": p.page, "title": p.title, "level": p.level, "rooms": p.rooms.len(),
+            "page": p.page, "title": p.title, key::LEVEL: p.level, "rooms": p.rooms.len(),
             "appliances": p.appliances.iter().map(|a| json!({
-                "address": a.address, "circuit": a.circuit, "candela": a.candela, "at": [a.at.x, a.at.y],
+                "address": a.address, key::CIRCUIT: a.circuit, "candela": a.candela, "at": [a.at.x, a.at.y],
                 "weatherproof": a.weatherproof, "row": a.row.and_then(|r| shop.legend.get(r)).map(|r| r.description.clone()), "row_basis": a.row_basis,
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
@@ -1232,7 +1234,7 @@ fn fire_alarm_design(dv: &ReadDevice) -> bool {
     if notification(dv) || dv.fire_alarm.is_some() {
         return false;
     }
-    dv.kind == "fire alarm device"
+    dv.kind == Kind::FireAlarmDeviceWords
         || super::guided::legend_kind(&dv.kind_source).is_some_and(|(k, _)| cadaddy_mepfix::wordrules::words("fire_alarm.design_kinds").contains(&k))
 }
 
@@ -1240,7 +1242,7 @@ fn fire_alarm_design(dv: &ReadDevice) -> bool {
 /// and legend row read together.
 pub(crate) fn notification(dv: &ReadDevice) -> bool {
     let words = format!("{} {} {}", dv.tag, dv.kind, dv.kind_source);
-    super::guided::legend_kind(&words).is_some_and(|(k, _)| k == "fire_alarm_notification") || dv.kind == "fire_alarm_notification"
+    super::guided::legend_kind(&words).is_some_and(|(k, _)| k == "fire_alarm_notification") || dv.kind == Kind::FireAlarmNotification
 }
 
 /// Lay the shop drawings' plans onto the model and let their appliances supersede the design
@@ -1318,7 +1320,7 @@ pub(crate) fn apply(shops: &[FaShop], rooms: &[ModelRoom], devices: &mut Vec<Rea
                     row_basis: a.row_basis.clone(),
                     design: String::new(),
                     loop_device: false,
-                    kind: String::new(),
+                    kind: Kind::default(),
                 };
                 let kind_source = format!(
                     "{} device legend: {}",
@@ -1345,7 +1347,7 @@ pub(crate) fn apply(shops: &[FaShop], rooms: &[ModelRoom], devices: &mut Vec<Rea
                         }
                         dv.at = [at.x, at.y];
                         dv.tag = tag.to_string();
-                        dv.kind = "fire alarm device".to_string();
+                        dv.kind = Kind::FireAlarmDeviceWords;
                         dv.kind_source = kind_source;
                         dv.ifc_class = ifc.to_string();
                         dv.circuit = a.circuit.clone();
@@ -1360,7 +1362,7 @@ pub(crate) fn apply(shops: &[FaShop], rooms: &[ModelRoom], devices: &mut Vec<Rea
                             sheet: shop.source(plan.page),
                             level: level.clone(),
                             circuit: a.circuit.clone(),
-                            kind: "fire alarm device".to_string(),
+                            kind: Kind::FireAlarmDeviceWords,
                             kind_source,
                             ifc_class: ifc.to_string(),
                             fire_alarm: Some(facts),
@@ -1526,7 +1528,7 @@ fn lay_devices(
             source: source.clone(),
             row: row.map(|r| r.description.clone()).unwrap_or_default(),
             row_basis: d.row_basis.clone(),
-            kind: kind.map(|k| k.0.to_string()).unwrap_or_default(),
+            kind: kind.map(|k| Kind::parse(k.0)).unwrap_or_default(),
             ..Default::default()
         };
         let kind_source = format!(
@@ -1571,7 +1573,7 @@ fn lay_devices(
                     dv.ifc_class = ifc.to_string();
                     dv.aff_in = if aff.is_some() || retype { aff } else { dv.aff_in };
                 }
-                dv.kind = "fire alarm device".to_string();
+                dv.kind = Kind::FireAlarmDeviceWords;
                 // Its circuit: the loop its address names, not the design's.
                 if !d.circuit.is_empty() {
                     dv.circuit = d.circuit.clone();
@@ -1589,7 +1591,7 @@ fn lay_devices(
                     sheet: shop.source(plan.page),
                     level: level.to_string(),
                     circuit: d.circuit.clone(),
-                    kind: "fire alarm device".to_string(),
+                    kind: Kind::FireAlarmDeviceWords,
                     kind_source,
                     ifc_class: ifc.to_string(),
                     aff_in: aff,

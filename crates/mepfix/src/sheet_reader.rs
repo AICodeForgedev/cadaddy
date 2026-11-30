@@ -1736,8 +1736,16 @@ pub fn floor_plan_view_in(d: &Drawing, area: Option<[f64; 4]>) -> Option<(PlanVi
     // A sheet of no floor plan whose one plan is its roof's or its ceiling's (beside its details):
     // that plan is the sheet's view.
     let plans: Vec<&crate::sheet_facts::ViewTitle> = titles.iter().filter(|v| crate::sheet_facts::names_a_plan(&v.title)).collect();
-    let floor = match (floors.as_slice(), plans.as_slice()) {
-        ([one], _) | ([], [one]) => *one,
+    // A sheet of several plans none titled as the floor plan (an equipment plan beside an
+    // enlarged plan and a life safety plan, Q6892): its one plan that is no reference plan, no
+    // enlarged or other plan of the outline (ceiling, roof, framing) and no other level's.
+    let level_plans: Vec<&crate::sheet_facts::ViewTitle> = plans
+        .iter()
+        .copied()
+        .filter(|v| v.region.is_some() && !is_reference_plan(&v.title) && !other(&v.title) && !names_other_level(&v.title))
+        .collect();
+    let floor = match (floors.as_slice(), plans.as_slice(), level_plans.as_slice()) {
+        ([one], _, _) | ([], [one], _) | ([], [_, _, ..], [one]) => *one,
         _ => return None,
     };
     let region = floor.region?;
@@ -1783,6 +1791,47 @@ pub fn floor_plan_view_in(d: &Drawing, area: Option<[f64; 4]>) -> Option<(PlanVi
 
 /// Most blocks of linework weighed for a floor plan's view (a guard on hostile sheets).
 const MAX_PLAN_BLOCKS: usize = 2_000;
+
+/// Whether a view's title names a reference plan (life safety, egress, code, a key plan: rule
+/// data `sheets.reference_plan_title_words`, and [`crate::sheet_facts::is_reference_sheet`]): it
+/// draws the floor again for review, never the level's plan.
+pub fn is_reference_plan(title: &str) -> bool {
+    crate::sheet_facts::is_reference_sheet(title) || title_names(title, crate::wordrules::words("sheets.reference_plan_title_words"))
+}
+
+/// Whether a plan view's title names another level than its sheet's floor, or the ground about
+/// the building (rule data `sheets.other_level_view_title_words`: the roof, the foundation, the
+/// site).
+pub fn names_other_level(title: &str) -> bool {
+    title_names(title, crate::wordrules::words("sheets.other_level_view_title_words"))
+}
+
+/// The plan views of a sheet whose titles name a level of their own (`MECHANICAL ROOF PLAN`
+/// beside `MECHANICAL PLAN`, Q6892: [`detect_levels`], never a typical plan), each with its block
+/// of linework, its title in `area` (`None`: the whole sheet). A sheet read in its floor plan's
+/// view ([`floor_plan_view_in`]) gives these their own level: the roof plan's marks are the
+/// roof's, never the floor's.
+pub fn own_level_views_in(d: &Drawing, area: Option<[f64; 4]>) -> Vec<(PlanView, [f64; 4])> {
+    let holds = |r: &[f64; 4], p: [f64; 2]| p[0] >= r[0].min(r[2]) && p[0] <= r[0].max(r[2]) && p[1] >= r[1].min(r[3]) && p[1] <= r[1].max(r[3]);
+    let texts = crate::sheet_facts::texts(d);
+    let mut out: Vec<(PlanView, [f64; 4])> = Vec::new();
+    for v in crate::sheet_facts::view_titles(d, &texts).into_iter().take(MAX_OWN_LEVEL_VIEWS) {
+        if area.is_some_and(|a| !holds(&a, v.at)) || !crate::sheet_facts::names_a_plan(&v.title) || out.iter().any(|(o, _)| o.title == v.title) {
+            continue;
+        }
+        let levels = detect_levels(&v.title);
+        if let Some(region) = v.region
+            && !levels.is_empty()
+            && !is_typical_sentinel(&levels)
+        {
+            out.push((PlanView { title: v.title, levels, at: v.at, height: 0.0 }, region));
+        }
+    }
+    out
+}
+
+/// Views weighed for a level of their own on one sheet, at most (a guard on hostile sheets).
+const MAX_OWN_LEVEL_VIEWS: usize = 64;
 
 /// The views titled over a `SCALE:` line ([`crate::sheet_facts::view_titles`]) that name a level,
 /// each with its block of linework; several titles under one block (two floor plans whose
@@ -2462,6 +2511,47 @@ mod tests {
         let (v, r) = floor_plan_view(&d).expect("the mezzanine's view");
         assert_eq!(v.title, "MEZZANINE PLAN");
         assert!(r[2] < 600.0, "only the mezzanine's block: {r:?}");
+    }
+
+    #[test]
+    fn a_sheet_of_several_plans_none_titled_the_floor_plan_is_read_in_its_one_level_plan() {
+        // Q6892: an equipment plan beside an enlarged plan and a life safety plan, none titled
+        // as the floor plan: the sheet was read whole (the inset and the life safety plan in its
+        // linework). Its one plan that is no reference, enlarged or other plan is its view.
+        let mut d = bordered();
+        titled_block(&mut d, 100.0, 600.0, "EQUIPMENT PLAN");
+        titled_block(&mut d, 700.0, 600.0, "ENLARGED STORAGE PLAN");
+        titled_block(&mut d, 700.0, 100.0, "LIFE SAFETY PLAN");
+        let (v, r) = floor_plan_view(&d).expect("the equipment plan's view");
+        assert_eq!(v.title, "EQUIPMENT PLAN");
+        assert!(r[1] >= 500.0 && r[2] < 600.0, "only the equipment plan's block: {r:?}");
+        // An egress plan is a reference plan too (rule data `sheets.reference_plan_title_words`).
+        let mut d = bordered();
+        titled_block(&mut d, 100.0, 600.0, "FURNITURE PLAN");
+        titled_block(&mut d, 700.0, 600.0, "EGRESS PLAN");
+        assert_eq!(floor_plan_view(&d).map(|(v, _)| v.title), Some("FURNITURE PLAN".to_string()));
+        // Two plans of the floor (a power plan and a lighting plan): no one of them is the
+        // sheet's plan, the sheet is read as before.
+        let mut d = bordered();
+        titled_block(&mut d, 100.0, 600.0, "POWER PLAN");
+        titled_block(&mut d, 700.0, 600.0, "LIGHTING PLAN");
+        assert!(floor_plan_view(&d).is_none());
+    }
+
+    #[test]
+    fn a_roof_plan_beside_a_trade_plan_is_a_view_of_the_roof() {
+        // Q6892: a mechanical plan beside the mechanical roof plan: the roof plan's view is the
+        // roof's (its title names the level), the mechanical plan is the sheet's floor.
+        let mut d = bordered();
+        titled_block(&mut d, 100.0, 600.0, "MECHANICAL ROOF PLAN");
+        titled_block(&mut d, 700.0, 600.0, "MECHANICAL PLAN");
+        let (v, r) = floor_plan_view(&d).expect("the mechanical plan's view");
+        assert_eq!(v.title, "MECHANICAL PLAN");
+        assert!(r[0] >= 600.0, "only the mechanical plan's block: {r:?}");
+        let own = own_level_views_in(&d, None);
+        let got: Vec<(&str, &[String])> = own.iter().map(|(v, _)| (v.title.as_str(), v.levels.as_slice())).collect();
+        assert_eq!(got, [("MECHANICAL ROOF PLAN", &["R".to_string()][..])]);
+        assert!(own.first().is_some_and(|(_, r)| r[2] < 600.0), "the roof plan's block: {own:?}");
     }
 
     #[test]

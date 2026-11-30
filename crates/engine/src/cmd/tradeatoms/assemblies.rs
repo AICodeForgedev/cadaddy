@@ -15,6 +15,7 @@
 //! the framing's and the roof's own pieces.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// Most ceilings looked at, rows of one layer over one ceiling.
 const MAX_AREAS: usize = 100_000;
@@ -84,7 +85,7 @@ fn areas(d: &Drawing, sp: &BuildingSpec, ctx: &Ctx, upf: f64) -> Vec<Area> {
             continue;
         }
         let c = centroid(polys.first().map(Vec::as_slice).unwrap_or(&[]));
-        let room = super::super::bimlook::made_tag(e, "room")
+        let room = super::super::bimlook::made_tag(e, key::ROOM)
             .map(str::to_string)
             .filter(|x| !x.is_empty())
             .or_else(|| ctx.room_at(&level, c).map(Ctx::room_label))

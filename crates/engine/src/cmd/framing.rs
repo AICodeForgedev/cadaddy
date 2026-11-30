@@ -22,6 +22,7 @@ use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Mesh, MeshFace, RawTag, S
 use cadaddy_geom::Vec3;
 use cadaddy_mepfix::bore::{self, BitLine};
 use cadaddy_mepfix::framing::{self as fr, End, Framing, Kind, Status, WallFrame};
+use cadaddy_mepfix::key;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -275,10 +276,10 @@ fn apply(base: &Framing, st: &State) -> (Framing, Vec<Value>) {
         match locate(&f, &e.wall, &e.level, e.at_ft) {
             Some((i, s)) => {
                 if let Err(why) = f.field_point(i, s) {
-                    stale.push(json!({"kind": "field_point", "wall": e.wall, "why": why}));
+                    stale.push(json!({key::KIND: "field_point", "wall": e.wall, "why": why}));
                 }
             }
-            None => stale.push(json!({"kind": "field_point", "wall": e.wall, "why": "no wall of the rebuilt framing is under the measured stud"})),
+            None => stale.push(json!({key::KIND: "field_point", "wall": e.wall, "why": "no wall of the rebuilt framing is under the measured stud"})),
         }
     }
     (f, stale)
@@ -351,7 +352,7 @@ fn counts(w: &WallFrame) -> Value {
 fn wall_row(w: &WallFrame) -> Value {
     let f = &w.wall;
     json!({
-        "id": f.id, "level": f.level, "type": f.wall_type, "len": fr::inch(f.len_in()),
+        "id": f.id, key::LEVEL: f.level, "type": f.wall_type, "len": fr::inch(f.len_in()),
         "a_ft": [r2(f.a_ft[0]), r2(f.a_ft[1])], "b_ft": [r2(f.b_ft[0]), r2(f.b_ft[1])],
         "stud_in": f.stud_in, "spacing_in": f.spacing_in, "settled": w.settled,
         "counts": counts(w), "flags": w.flags.len() + w.field_changes.len(),
@@ -375,7 +376,7 @@ fn page(p: &Value) -> (usize, usize) {
 }
 
 fn list(f: &Framing, p: &Value) -> Value {
-    let level = str_param(p, "level").map(str::trim).filter(|l| !l.is_empty());
+    let level = str_param(p, key::LEVEL).map(str::trim).filter(|l| !l.is_empty());
     let flagged = p.get("flagged").and_then(Value::as_bool);
     let settled = p.get("settled").and_then(Value::as_bool);
     let rows: Vec<&WallFrame> = f
@@ -426,7 +427,7 @@ fn run_build(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = summary(&c.applied);
     out["sheets"] = json!(read);
     out["reapplied"] = json!({
-        "field_points": st.field_points.len().saturating_sub(c.stale.iter().filter(|x| x["kind"] == "field_point").count()),
+        "field_points": st.field_points.len().saturating_sub(c.stale.iter().filter(|x| x[key::KIND] == "field_point").count()),
         "shop_drawings": st.shop_drawings.len(),
     });
     out["stale"] = json!(c.stale);
@@ -484,7 +485,7 @@ fn run_wall(s: &mut Session, p: &Value) -> Result<Value> {
             .skip(offset)
             .take(limit)
             .map(|m| {
-                let mut v = json!({"kind": kind_key(m.kind), "status": status_key(m.status), "s_in": r2(m.s_in), "width_in": r2(m.width_in), "z_in": [r2(m.z_in[0]), r2(m.z_in[1])]});
+                let mut v = json!({key::KIND: kind_key(m.kind), "status": status_key(m.status), "s_in": r2(m.s_in), "width_in": r2(m.width_in), "z_in": [r2(m.z_in[0]), r2(m.z_in[1])]});
                 if let Some(l) = m.layout {
                     v["layout"] = json!(l.letter());
                 }
@@ -606,7 +607,7 @@ pub(crate) fn run_field(s: &mut Session, p: &Value) -> Result<Value> {
         save(s, &st)?;
     }
     Ok(json!({
-        "changed": changed, "wall": entry.wall, "level": entry.level, "at_ft": entry.at_ft, "centre_in": r2(centre), "how": entry.how, "author": entry.author,
+        "changed": changed, "wall": entry.wall, key::LEVEL: entry.level, "at_ft": entry.at_ft, "centre_in": r2(centre), "how": entry.how, "author": entry.author,
         "matches": snap.matches.map(End::letter), "off_in": r2(snap.off_in), "walls": snapped, "settled": settled, "next_stud": next,
         "message": if changed { "entered: kept in the job and re-applied on every rebuild" } else { "already entered: nothing changed" },
     }))
@@ -618,7 +619,7 @@ fn run_shop(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|v| !v.is_empty())
         .ok_or_else(|| bad(SHOP, "`file` (a DXF shop drawing) is required"))?
         .to_string();
-    let level = str_param(p, "level")
+    let level = str_param(p, key::LEVEL)
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .ok_or_else(|| bad(SHOP, "`level` (the level it frames) is required"))?
@@ -671,7 +672,7 @@ fn run_shop(s: &mut Session, p: &Value) -> Result<Value> {
     let after = framing(s, SHOP)?;
     let walls_changed = after.applied.walls.iter().zip(&before.walls).filter(|(a, b)| a.members != b.members).count();
     Ok(json!({
-        "changed": changed, "file": file, "level": level, "author": entry.author,
+        "changed": changed, "file": file, key::LEVEL: level, "author": entry.author,
         "studs": entry.drawing.studs.len(), "joists": entry.drawing.joists.len(), "tendons": entry.drawing.tendons.len(),
         "walls_changed": walls_changed,
         "message": if changed { "applied: kept in the job and re-applied on every rebuild" } else { "already applied: nothing changed" },
@@ -752,7 +753,7 @@ fn run_view(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => Some(find_wall(&f, VIEW, p)?.1.clone()),
         None => None,
     };
-    let level = match (str_param(p, "level").map(str::trim).filter(|v| !v.is_empty()), &wall) {
+    let level = match (str_param(p, key::LEVEL).map(str::trim).filter(|v| !v.is_empty()), &wall) {
         (Some(l), _) => {
             let found = f.walls.iter().find(|w| w.wall.level.eq_ignore_ascii_case(l)).map(|w| w.wall.level.clone());
             Some(found.ok_or_else(|| bad(VIEW, format!("no framed wall on level `{}`", l.chars().take(40).collect::<String>())))?)

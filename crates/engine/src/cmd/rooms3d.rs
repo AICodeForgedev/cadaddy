@@ -13,6 +13,7 @@ use super::perceive::geometry::NameRule;
 use cadaddy_doc::{Common, EntityKind, Handle, Mesh, MeshFace, MeshKind, RawTag, Space};
 use cadaddy_geom::{Bounds2, Vec2, Vec3};
 use cadaddy_mepfix::arch_reader::{RoomFinish, find_finish_schedule};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::BuildingSpec;
 use serde_json::{Value, json};
 
@@ -157,7 +158,7 @@ fn rooms_traced_in(s: &mut Session, regions: Option<&[[f64; 4]]>, rule: NameRule
             .map(|f| (f * ft, "spec"))
             .or_else(|| sched_row.and_then(|r| r.ceiling_height_ft).map(|f| (f * ft, "schedule")))
             .or_else(|| note.map(|i| (i * k, "note")))
-            .or_else(|| level.map(|l| (l.ceiling_ft * ft, "level")))
+            .or_else(|| level.map(|l| (l.ceiling_ft * ft, key::LEVEL)))
             .filter(|(c, _)| c.is_finite() && *c > 0.0)
             .unwrap_or((DEFAULT_CEILING_IN * k, "default"));
         // Finishes: schedule slots first, then in-room finish codes.
@@ -346,7 +347,7 @@ fn built_rooms(s: &mut Session) -> Result<Option<Vec<Room3>>> {
             .map(|h| (h, "spec"))
             .or_else(|| sched_row.and_then(|r| r.ceiling_height_ft).map(|f| (f * upf, "schedule")))
             .or_else(|| note_in.map(|i| (i * k, "note")))
-            .or_else(|| level.map(|l| (l.ceiling_ft * upf, "level")))
+            .or_else(|| level.map(|l| (l.ceiling_ft * upf, key::LEVEL)))
             .filter(|(c, _)| c.is_finite() && *c > 0.0)
             .unwrap_or((DEFAULT_CEILING_IN * k, "default"));
         let mut finishes: Vec<String> = Vec::new();
@@ -404,7 +405,7 @@ fn room_json(d: &cadaddy_doc::Drawing, r: &Room3, outline: bool) -> Value {
         })
         .collect();
     let mut v = json!({
-        "name": r.name, "number": r.number, "level": r.level, "label": r.label.hex(), "at": pt(r.at),
+        "name": r.name, "number": r.number, key::LEVEL: r.level, "label": r.label.hex(), "at": pt(r.at),
         "area": round(r.area), "areaSqFt": round(r.area / (ft * ft)), "areaM2": round(r.area / (m * m)),
         "perimeter": round(r.perimeter),
         "elevation": round(r.elevation), "ceiling": round(r.ceiling), "ceilingFt": round(r.ceiling / ft),
@@ -445,7 +446,7 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
             .collect()
     });
     // One level's rooms: the spec's name for it (any case), else as the rooms have it.
-    let level = match str_param(p, "level").map(str::trim).filter(|l| !l.is_empty()) {
+    let level = match str_param(p, key::LEVEL).map(str::trim).filter(|l| !l.is_empty()) {
         None => None,
         Some(l) => {
             let d = s.doc()?;

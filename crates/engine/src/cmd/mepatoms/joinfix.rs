@@ -14,6 +14,7 @@
 use cadaddy_doc::props::{self, Prop, Props, Source};
 use cadaddy_doc::{Drawing, Entity, EntityKind, Handle, Mesh};
 use cadaddy_geom::Vec3;
+use cadaddy_mepfix::key;
 
 use super::super::propfill::WithNote;
 use super::follow::{path_len, restate_ends, segments, square_leg, tubes};
@@ -138,7 +139,7 @@ fn relay_to_own(d: &mut Drawing, f: &Inside, upf: f64) -> bool {
     let Some(e) = d.model.get(f.stick) else { return false };
     let Some((segs, r, sides)) = mesh_of(e).and_then(segments) else { return false };
     let ps = props::read(&e.common.xdata);
-    let own: Option<Vec3> = handles(&text(&ps, "connects"))
+    let own: Option<Vec3> = handles(&text(&ps, key::CONNECTS))
         .into_iter()
         .filter_map(|c| d.model.get(c))
         .filter(|c| matches!(text(&props::read(&c.common.xdata), ATOM_KEY).as_str(), "connector" | "bushing" | "coupling"))
@@ -202,7 +203,7 @@ fn new_piece(
     if !size.is_empty() {
         ps.set("size", Prop::new(size.to_string(), super::rule_source(source)));
     }
-    for k in ["level", "system", "run", "circuit", "circuits", "panel", "room", "feeder"] {
+    for k in [key::LEVEL, key::SYSTEM, "run", "circuit", "circuits", "panel", "room", "feeder"] {
         if let Some(v) = tp.get(k) {
             ps.set(k, v.clone());
         }
@@ -211,7 +212,7 @@ fn new_piece(
     for (k, v) in extra {
         ps.set(k, Prop::new(v.clone(), super::rule_source(RULE)));
     }
-    ps.set("connects", Prop::new(hexes(connects), Source::computed()));
+    ps.set(key::CONNECTS, Prop::new(hexes(connects), Source::computed()));
     let mut e = t.clone();
     e.handle = h;
     e.kind = EntityKind::Mesh(body);
@@ -225,13 +226,13 @@ fn new_piece(
 fn relink(d: &mut Drawing, h: Handle, add: &[Handle], drop: &[Handle]) {
     let _ = d.modify_entity(h, |e| {
         let mut ps = props::read(&e.common.xdata);
-        let mut cn: Vec<Handle> = handles(&text(&ps, "connects")).into_iter().filter(|x| !drop.contains(x)).collect();
+        let mut cn: Vec<Handle> = handles(&text(&ps, key::CONNECTS)).into_iter().filter(|x| !drop.contains(x)).collect();
         for a in add {
             if !cn.contains(a) {
                 cn.push(*a);
             }
         }
-        ps.set("connects", Prop::new(hexes(&cn), Source::computed()));
+        ps.set(key::CONNECTS, Prop::new(hexes(&cn), Source::computed()));
         let x = props::write(&e.common.xdata, &ps);
         e.common.xdata = x.into();
     });
@@ -278,7 +279,7 @@ fn junction(d: &mut Drawing, branch: Handle, at: Vec3, host: Handle, upf: f64) -
     // The run's far piece: its own stick, with the fittings on that side.
     let fh = d.new_handle();
     let gap = |q: Vec3, path: &[(Vec3, Vec3)]| path.iter().map(|(x, y)| super::supportfollow::to_segment(q, *x, *y).0).fold(f64::INFINITY, f64::min);
-    let on_far: Vec<Handle> = handles(&text(&hps, "connects"))
+    let on_far: Vec<Handle> = handles(&text(&hps, key::CONNECTS))
         .into_iter()
         .filter(|c| d.model.get(*c).and_then(|e| middle(e)).is_some_and(|q| gap(q, &far) < gap(q, &near)))
         .collect();
@@ -286,7 +287,7 @@ fn junction(d: &mut Drawing, branch: Handle, at: Vec3, host: Handle, upf: f64) -
     restate_ends(&mut fps, &far, upf);
     fps.set("length_ft", Prop::new(feet(far_ft), Source::computed()).with_unit("ft"));
     fps.set("cut", Prop::new("true", Source::computed()));
-    fps.set("connects", Prop::new(hexes(&on_far), Source::computed()));
+    fps.set(key::CONNECTS, Prop::new(hexes(&on_far), Source::computed()));
     fps.remove("relaid");
     let mut fe = he.clone();
     fe.handle = fh;
@@ -308,8 +309,8 @@ fn junction(d: &mut Drawing, branch: Handle, at: Vec3, host: Handle, upf: f64) -
             Prop::new(feet(t), Source::computed()).with_note("the stick as it was laid, before the branch's junction box cut it"),
         );
     }
-    let keep: Vec<Handle> = handles(&text(&hps, "connects")).into_iter().filter(|c| !on_far.contains(c)).collect();
-    nps.set("connects", Prop::new(hexes(&keep), Source::computed()));
+    let keep: Vec<Handle> = handles(&text(&hps, key::CONNECTS)).into_iter().filter(|c| !on_far.contains(c)).collect();
+    nps.set(key::CONNECTS, Prop::new(hexes(&keep), Source::computed()));
     let nm = tubes(&near, r, sides);
     let _ = d.modify_entity(host, |e| {
         e.kind = EntityKind::Mesh(nm);

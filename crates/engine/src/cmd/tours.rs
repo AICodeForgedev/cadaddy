@@ -9,6 +9,7 @@
 //! Positions are Walk's: feet, x east, y north, z up, as the building spec or the walk rules place
 //! the plan.
 
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, Look, Rules, Scene, Tour, Tours, Viewpoint, rooms};
 use serde_json::{Value, json};
 
@@ -108,7 +109,7 @@ fn run_view(s: &mut Session, p: &Value) -> Result<Value> {
         store(s, &t)?;
         return Ok(json!({"deleted": name, "views": t.views.len()}));
     }
-    let room = str_param(p, "room").map(str::trim).filter(|r| !r.is_empty()).map(str::to_string);
+    let room = str_param(p, key::ROOM).map(str::trim).filter(|r| !r.is_empty()).map(str::to_string);
     let at_room = match &room {
         Some(r) => plan_rooms(s)?.into_iter().find(|(n, ..)| n.eq_ignore_ascii_case(r)),
         None => None,
@@ -119,7 +120,7 @@ fn run_view(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) if room.is_some() => return Err(bad(CMD, format!("no room named {} on the plans", room.unwrap_or_default()))),
         (None, None) => return Err(bad(CMD, "give `eye` or `room`")),
     };
-    let level = match p.get("level").and_then(Value::as_u64) {
+    let level = match p.get(key::LEVEL).and_then(Value::as_u64) {
         Some(l) => usize::try_from(l).unwrap_or(usize::MAX).min(10_000),
         None => at_room.as_ref().map_or(0, |r| r.1),
     };
@@ -240,7 +241,7 @@ fn run_timing(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = json!({"tour": tour.name, "length": path.length(), "duration": path.duration(), "fps": fps, "frames": path.frame_count(fps)});
     if let Some(at) = num(p, "at") {
         let q = path.pose(at);
-        out["pose"] = json!({"eye": [q.eye.x, q.eye.y, q.eye.z], "yaw": q.yaw.to_degrees(), "pitch": q.pitch.to_degrees(), "level": q.level});
+        out["pose"] = json!({"eye": [q.eye.x, q.eye.y, q.eye.z], "yaw": q.yaw.to_degrees(), "pitch": q.pitch.to_degrees(), key::LEVEL: q.level});
     }
     Ok(out)
 }

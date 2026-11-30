@@ -16,6 +16,7 @@
 //! is one of these tags: kept in the spec, every build builds its door again.
 
 use cadaddy_geom::Vec2;
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, Family, FamilyKind, Level, ScheduleRow};
 use serde_json::Value;
 
@@ -301,7 +302,7 @@ impl DoorTagReport {
     /// The report row for `level` (positions in sheet units).
     pub(crate) fn to_json(&self, level: &str) -> Value {
         serde_json::json!({
-            "level": level,
+            key::LEVEL: level,
             "built": self.built.iter().take(MAX_LISTED).map(|(m, at, p)| serde_json::json!({"mark": m, "at": [at.x, at.y], "placed": p.as_str()})).collect::<Vec<_>>(),
             "built_count": self.built.len(),
             "answered": self.answered,

@@ -25,6 +25,7 @@
 //! job.
 
 use super::*;
+use cadaddy_mepfix::key;
 use cadaddy_mepfix::sheet_facts::{self, TextItem};
 
 /// Most members, table rows and labels a page gives; most layouts a spec keeps.
@@ -112,7 +113,7 @@ pub(crate) struct Layout {
 
 impl Row {
     fn to_json(&self) -> Value {
-        json!({"label": self.label, "kind": self.kind, "section": self.section, "description": self.description,
+        json!({"label": self.label, key::KIND: self.kind, "section": self.section, "description": self.description,
             "width_in": self.width_in, "depth_in": self.depth_in, "plies": self.plies, "pcs": self.pcs, "length_ft": self.length_ft,
             "by_others": self.by_others})
     }
@@ -122,7 +123,7 @@ impl Row {
         let label = t("label");
         (!label.is_empty()).then(|| Row {
             label,
-            kind: t("kind"),
+            kind: t(key::KIND),
             section: t("section"),
             description: t("description"),
             width_in: n("width_in").unwrap_or(0.0),

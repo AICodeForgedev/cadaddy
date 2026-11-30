@@ -244,7 +244,7 @@ fn a_legends_loose_symbols_are_found_on_an_ordinary_floor_plan() {
     let found = set.search(&shipped(), None);
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
     for dv in &found.added {
-        *kinds.entry(dv.kind.clone()).or_default() += 1;
+        *kinds.entry(dv.kind.to_string()).or_default() += 1;
     }
     assert_eq!(
         kinds,
@@ -269,7 +269,7 @@ fn a_legends_loose_symbols_are_found_on_an_ordinary_floor_plan() {
         assert!(super::super::forms::template_for(&ts, k).is_some(), "no form for {k}");
     }
     // The objects drawing them are objects of their kinds in the print inventory.
-    assert!(found.added.iter().all(|dv| job_fate_is_object(&set.job, &dv.handle, &dv.kind)), "{:?}", set.job.mark_fates);
+    assert!(found.added.iter().all(|dv| job_fate_is_object(&set.job, &dv.handle, dv.kind.as_str())), "{:?}", set.job.mark_fates);
     // Searched again with what it found: no more.
     set.job.devices.extend(found.added.iter().cloned());
     let again = set.search(&shipped(), None);
@@ -331,7 +331,7 @@ fn a_device_found_by_its_drawing_alone_has_no_expected_tag() {
     let mut set = Set::new();
     library_plan(&mut set);
     let found = set.search(&shipped(), None);
-    let receptacles: Vec<&ReadDevice> = found.added.iter().filter(|dv| dv.kind == "receptacle").collect();
+    let receptacles: Vec<&ReadDevice> = found.added.iter().filter(|dv| dv.kind == "receptacle".into()).collect();
     assert_eq!(receptacles.len(), 3, "{:#?}", found.added);
     assert!(receptacles.iter().all(|dv| dv.tag.eq_ignore_ascii_case("receptacle") && dv.printed_mark().is_none()), "{receptacles:#?}");
     set.job.devices = found.added.clone();
@@ -380,12 +380,12 @@ fn a_library_copy_by_a_switch_read_by_its_mark_is_read_already() {
     // The switch read by its mark, between the two `S`; the three-way switch by its `S3`.
     set.job.devices = vec![read("S", [x0, y + 0.35]), read("S3", [12.0, SHEET_H - 4.0 - 0.06 - 0.15 - 0.3])];
     let found = set.search(&shipped(), None);
-    let mut got: Vec<String> = found.added.iter().map(|dv| dv.kind.clone()).collect();
+    let mut got: Vec<String> = found.added.iter().map(|dv| dv.kind.to_string()).collect();
     got.sort();
     assert_eq!(got, ["receptacle", "receptacle", "receptacle", "switch"], "{:#?}", found.added);
     assert_eq!(found.read_already, 2);
     // The new switch is the second `S`, not the one read.
-    let sw = found.added.iter().find(|dv| dv.kind == "switch").map(|dv| dv.at).unwrap_or_default();
+    let sw = found.added.iter().find(|dv| dv.kind == "switch".into()).map(|dv| dv.at).unwrap_or_default();
     assert!(sw[1] > y + 0.5, "{sw:?}");
 }
 
@@ -395,23 +395,23 @@ fn a_library_copy_by_a_switch_read_by_its_mark_is_read_already() {
 fn turning_a_symbol_off_on_one_set_leaves_another_set_unchanged() {
     let mut one = Set::new();
     library_plan(&mut one);
-    assert_eq!(one.search(&shipped(), None).added.iter().filter(|dv| dv.kind == "receptacle").count(), 3);
+    assert_eq!(one.search(&shipped(), None).added.iter().filter(|dv| dv.kind == "receptacle".into()).count(), 3);
     let r = one
         .s
         .execute("bim.symbol.set", &json!({"action": "off", "id": "library:duplex-receptacle", "reason": "the bars are a wall's hatch here"}))
         .unwrap();
     let change = r["change"].as_u64().unwrap();
     let off = one.search(&shipped(), None);
-    assert_eq!(off.added.iter().filter(|dv| dv.kind == "receptacle").count(), 0, "{:#?}", off.added);
-    assert_eq!(off.added.iter().filter(|dv| dv.kind.contains("switch")).count(), 2);
+    assert_eq!(off.added.iter().filter(|dv| dv.kind == "receptacle".into()).count(), 0, "{:#?}", off.added);
+    assert_eq!(off.added.iter().filter(|dv| dv.kind.as_str().contains("switch")).count(), 2);
     let log = one.s.execute("bim.symbol.log", &json!({"id": "library:duplex-receptacle"})).unwrap();
     assert!(log["changes"].as_array().is_some_and(|c| c.iter().any(|x| x["action"] == "off" && x["who"] == "user")), "{log}");
     let mut two = Set::new();
     library_plan(&mut two);
-    assert_eq!(two.search(&shipped(), None).added.iter().filter(|dv| dv.kind == "receptacle").count(), 3);
+    assert_eq!(two.search(&shipped(), None).added.iter().filter(|dv| dv.kind == "receptacle".into()).count(), 3);
     // Reverted: back.
     one.s.execute("bim.symbol.revert", &json!({"change": change})).unwrap();
-    assert_eq!(one.search(&shipped(), None).added.iter().filter(|dv| dv.kind == "receptacle").count(), 3);
+    assert_eq!(one.search(&shipped(), None).added.iter().filter(|dv| dv.kind == "receptacle".into()).count(), 3);
 }
 
 /// A set's legend that draws a receptacle its own odd way, gives the library's duplex drawing
@@ -456,7 +456,7 @@ fn a_sets_own_drawings_win_and_universal_kinds_are_shown_with_the_librarys_symbo
         found.added
     );
     let odd_sig = symtable::signature(&odd);
-    assert!(found.added.iter().filter(|dv| dv.kind == "receptacle").all(|dv| dv.symbol.as_ref().is_some_and(|y| y.as_drawn == odd_sig)));
+    assert!(found.added.iter().filter(|dv| dv.kind == "receptacle".into()).all(|dv| dv.symbol.as_ref().is_some_and(|y| y.as_drawn == odd_sig)));
     let t = symtable::stored(set.s.doc().unwrap());
     assert!(
         t.get("library:duplex-receptacle").is_some_and(|e| e.off && e.off_reason.contains("another meaning")),
@@ -467,7 +467,7 @@ fn a_sets_own_drawings_win_and_universal_kinds_are_shown_with_the_librarys_symbo
     let mut s2 = crate::Session::new();
     let sp = cadaddy_walk3d::BuildingSpec { units_per_foot: 12.0, ..Default::default() };
     s2.doc_mut().unwrap().building_spec = Some(sp.to_json()).into();
-    let recs: Vec<super::super::readers::ReadDevice> = found.added.iter().filter(|dv| dv.kind == "receptacle").cloned().collect();
+    let recs: Vec<super::super::readers::ReadDevice> = found.added.iter().filter(|dv| dv.kind == "receptacle".into()).cloned().collect();
     super::super::readers::place_devices(&mut s2, &recs, "test").unwrap();
     let sp = cadaddy_walk3d::BuildingSpec::from_json(s2.doc().unwrap().building_spec.as_deref().unwrap()).unwrap();
     let tags: Vec<&cadaddy_walk3d::tags::ElementTag> = sp.tags.iter().filter(|t| t.id.starts_with("device:")).collect();
@@ -512,7 +512,7 @@ fn an_unexplained_repeating_symbol_is_asked_once_and_its_answer_carries_to_the_n
     learn_from_answer(&mut set.job, &q);
     assert_eq!(answer_effect(&mut set.job, &q).unwrap().0, Some(StageName::BimBuild));
     let after = set.search(&shipped(), Some(&dir));
-    assert_eq!(after.added.iter().filter(|dv| dv.kind == "card_reader").count(), 4, "{:#?}", after.added);
+    assert_eq!(after.added.iter().filter(|dv| dv.kind == "card_reader".into()).count(), 4, "{:#?}", after.added);
     assert!(after.added.iter().all(|dv| dv.kind_source == format!("answer {}", q.id) && dv.derived.is_empty()));
     let lib = symtable::library(Some(&dir));
     assert!(lib.iter().any(|(s, learned)| *learned && s.kind == "card_reader" && s.sets == 1), "{lib:?}");
@@ -525,7 +525,7 @@ fn an_unexplained_repeating_symbol_is_asked_once_and_its_answer_carries_to_the_n
         }
     });
     let carried = next.search(&lib, None);
-    assert_eq!(carried.added.iter().filter(|dv| dv.kind == "card_reader").count(), 3, "{:#?}", carried.added);
+    assert_eq!(carried.added.iter().filter(|dv| dv.kind == "card_reader".into()).count(), 3, "{:#?}", carried.added);
     assert!(
         carried.added.iter().all(|dv| dv.kind_source == "symbol library: card reader" && dv.symbol.as_ref().is_some_and(|y| y.status == "derived"))
     );
@@ -726,7 +726,7 @@ fn a_low_voltage_sets_own_legend_finds_its_unmarked_symbols_on_each_floor_view()
         let found = run(true, notes);
         let mut got: BTreeMap<(String, String), usize> = BTreeMap::new();
         for dv in &found.added {
-            *got.entry((dv.level.clone(), dv.kind.clone())).or_default() += 1;
+            *got.entry((dv.level.clone(), dv.kind.to_string())).or_default() += 1;
         }
         assert_eq!(got, want, "{notes}: {:#?}", found.added);
         assert!(found.added.iter().all(|dv| dv.sheet == "QL-2" && dv.kind_source.starts_with("QL-1 legend: ")), "{:#?}", found.added);
@@ -857,8 +857,8 @@ fn receptacles_drawn_with_bars_of_any_length_are_found_by_the_librarys_form() {
     set.job.devices.clear();
     set.s.execute("bim.symbol.set", &json!({"action": "off", "id": "library:duplex-receptacle", "reason": "not receptacles here"})).unwrap();
     let off = set.search(&shipped(), None);
-    assert_eq!(off.added.iter().filter(|dv| dv.kind == "receptacle").count(), 0, "{:#?}", off.added);
-    assert_eq!(off.added.iter().filter(|dv| dv.kind == "quad_receptacle").count(), 1);
+    assert_eq!(off.added.iter().filter(|dv| dv.kind == "receptacle".into()).count(), 0, "{:#?}", off.added);
+    assert_eq!(off.added.iter().filter(|dv| dv.kind == "quad_receptacle".into()).count(), 1);
 }
 
 /// Inside a registered enlarged plan's boundary on its overall plan the enlarged plan is the
@@ -1074,7 +1074,7 @@ fn a_receptacle_deep_in_a_symbol_block_is_found() {
         d.add(&Space::Model, Common::default(), EntityKind::Insert(ins)).ok();
     });
     let found = set.search(&shipped(), None);
-    let recs: Vec<[f64; 2]> = found.added.iter().filter(|dv| dv.kind == "receptacle").map(|dv| dv.at).collect();
+    let recs: Vec<[f64; 2]> = found.added.iter().filter(|dv| dv.kind == "receptacle".into()).map(|dv| dv.at).collect();
     assert_eq!(recs.len(), 1, "{:#?}", found.added);
     assert!(recs.iter().all(|a| (a[0] - 2.18).abs() < 0.005 && (a[1] - 9.0).abs() < 0.005), "{recs:?}");
 }
@@ -1141,7 +1141,7 @@ fn a_library_drawing_with_a_scheduled_luminaire_mark_by_it_is_that_luminaire() {
     let mut pages = legend_pages(set.s.doc().unwrap(), &set.job);
     pages.push(("E-601".into(), fixture_schedule_page(&[("K1B", "TRACK HEAD", "4"), ("K2", "TRACK HEAD, WIDE", "1"), ("A1", "2X4 TROFFER", "6")])));
     let found = plan_symbols(&mut set.s, &mut set.job, &pages, &TypicalMarks::default(), &shipped(), None).unwrap();
-    let lum: Vec<&super::super::readers::ReadDevice> = found.added.iter().filter(|dv| dv.kind == "luminaire").collect();
+    let lum: Vec<&super::super::readers::ReadDevice> = found.added.iter().filter(|dv| dv.kind == "luminaire".into()).collect();
     assert_eq!(lum.len(), heads.len() + 2, "{:#?}", found.added);
     let at = |y: f64| lum.iter().find(|dv| (dv.at[1] - y).abs() < 0.05).map(|dv| dv.tag.as_str());
     assert_eq!((at(4.0), at(4.3)), (Some("K1B"), Some("K2")), "{lum:#?}");
@@ -1155,11 +1155,11 @@ fn a_library_drawing_with_a_scheduled_luminaire_mark_by_it_is_that_luminaire() {
     }
     assert_eq!(lum.iter().filter(|dv| dv.tag == "K1B").count(), heads.len() + 1);
     assert_eq!(found.by_schedule_mark, heads.len() + 2);
-    let mut others: Vec<&str> = found.added.iter().filter(|dv| dv.kind != "luminaire").map(|dv| dv.kind.as_str()).collect();
+    let mut others: Vec<&str> = found.added.iter().filter(|dv| dv.kind != "luminaire".into()).map(|dv| dv.kind.as_str()).collect();
     others.sort_unstable();
     assert_eq!(others, ["data_outlet", "data_outlet", "data_outlet", "switch"], "{:#?}", found.added);
-    assert!(found.added.iter().any(|dv| dv.sheet == "T-101" && dv.kind == "data_outlet"), "{:#?}", found.added);
-    assert!(found.added.iter().filter(|dv| dv.kind == "data_outlet").all(|dv| dv.derived.starts_with("derived: ")));
+    assert!(found.added.iter().any(|dv| dv.sheet == "T-101" && dv.kind == "data_outlet".into()), "{:#?}", found.added);
+    assert!(found.added.iter().filter(|dv| dv.kind == "data_outlet".into()).all(|dv| dv.derived.starts_with("derived: ")));
 }
 
 /// Q6887: a track head drawn like the shared library's data outlet beside a tagged symbol block
@@ -1246,7 +1246,7 @@ fn a_library_copy_typed_by_a_read_symbols_tag_is_that_device() {
     let mut pages = legend_pages(set.s.doc().unwrap(), &set.job);
     pages.push(("E-601".into(), fixture_schedule_page(&[("T7", "TRACK HEAD", "2")])));
     let found = plan_symbols(&mut set.s, &mut set.job, &pages, &TypicalMarks::default(), &shipped(), None).unwrap();
-    let lum: Vec<&ReadDevice> = found.added.iter().filter(|dv| dv.kind == "luminaire").collect();
+    let lum: Vec<&ReadDevice> = found.added.iter().filter(|dv| dv.kind == "luminaire".into()).collect();
     assert_eq!(lum.len(), 1, "{:#?}", found.added);
     assert!(lum.iter().all(|dv| dv.tag == "T7" && (dv.at[1] - 10.0).abs() < 0.05), "{lum:#?}");
     assert!(found.read_already >= 1, "{}", found.read_already);
@@ -1350,7 +1350,7 @@ fn a_low_voltage_legends_keyed_lines_find_its_cameras_drawn_the_way_they_aim() {
         set.text([x0 + 5.3, 10.05], "C");
     });
     let found = set.search(&shipped(), None);
-    let mut got: Vec<(String, String, String)> = found.added.iter().map(|dv| (dv.sheet.clone(), dv.tag.clone(), dv.kind.clone())).collect();
+    let mut got: Vec<(String, String, String)> = found.added.iter().map(|dv| (dv.sheet.clone(), dv.tag.clone(), dv.kind.to_string())).collect();
     got.sort();
     let want: Vec<(String, String, String)> =
         [("QL-2", "C"), ("QL-2", "W"), ("QL-2", "W/B")].iter().map(|(s, t)| (s.to_string(), t.to_string(), "camera".to_string())).collect();
@@ -1384,7 +1384,7 @@ fn a_camera_found_by_its_drawing_takes_the_key_printed_by_it_from_its_kinds_keye
     let lv = cadaddy_mepfix::printset::title_trade_discipline("L", "LOW VOLTAGE PLAN - LEVEL 1");
     set.retag(&lv, &[]);
     let found = set.search(&shipped(), None);
-    let got: Vec<(String, String, Option<f64>)> = found.added.iter().map(|dv| (dv.tag.clone(), dv.kind.clone(), dv.aff_in)).collect();
+    let got: Vec<(String, String, Option<f64>)> = found.added.iter().map(|dv| (dv.tag.clone(), dv.kind.to_string(), dv.aff_in)).collect();
     assert_eq!(got, [("W".to_string(), "camera".to_string(), Some(108.0))], "{:#?}", found.added);
 }
 
@@ -1486,7 +1486,7 @@ fn legend_rows_drawn_alike_are_told_apart_by_the_letters_in_their_drawing() {
         set.symbol_block("PDF-SYM-9", &box_on_stem(), [x0 + 21.0, lo[1] + 0.07], "P", [0.0, 0.025]);
     });
     let found = set.search(&shipped(), None);
-    let mut got: Vec<(i64, String)> = found.added.iter().map(|dv| ((dv.at[0] * 10.0).round() as i64, dv.kind.clone())).collect();
+    let mut got: Vec<(i64, String)> = found.added.iter().map(|dv| ((dv.at[0] * 10.0).round() as i64, dv.kind.to_string())).collect();
     got.sort();
     let x0 = SHEET_W + 4.0;
     let want: Vec<(i64, String)> =

@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::{Result, Session};
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -126,9 +127,9 @@ pub fn report_pdf(s: &mut Session, p: &Value) -> Result<Report> {
     let mut groups: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
     for c in &clashes {
         let g = c.get("group").and_then(Value::as_str).filter(|g| !g.trim().is_empty()).map(str::to_string).unwrap_or_else(|| {
-            let level = sv(c, "level");
+            let level = sv(c, key::LEVEL);
             let level = if level.is_empty() { c.pointer("/reference/level").and_then(Value::as_str).unwrap_or("").to_string() } else { level };
-            format!("Level {} — {}", if level.is_empty() { "?" } else { &level }, kind_label(&sv(c, "kind")))
+            format!("Level {} — {}", if level.is_empty() { "?" } else { &level }, kind_label(&sv(c, key::KIND)))
         });
         if !groups.contains_key(&g) {
             order.push(g.clone());
@@ -149,10 +150,10 @@ pub fn report_pdf(s: &mut Session, p: &Value) -> Result<Report> {
                 if st.is_empty() { "New".to_string() } else { st }
             };
             let level = {
-                let l = sv(c, "level");
+                let l = sv(c, key::LEVEL);
                 if l.is_empty() { c.pointer("/reference/level").and_then(Value::as_str).unwrap_or("").to_string() } else { l }
             };
-            let whole = [id.clone(), kind_label(&sv(c, "kind")), level, systems, status, sv(c, "trade"), String::new(), sv(c, "message")];
+            let whole = [id.clone(), kind_label(&sv(c, key::KIND)), level, systems, status, sv(c, "trade"), String::new(), sv(c, "message")];
             let mut row: [String; 8] = Default::default();
             for (k, (cell, w)) in whole.iter().zip(COLS).enumerate() {
                 let (shown, was_cut) = fit(cell, fits(w));

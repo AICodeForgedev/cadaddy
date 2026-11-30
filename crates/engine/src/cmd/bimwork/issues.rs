@@ -12,6 +12,7 @@
 
 use cadaddy_doc::{Circle, Common, EntityKind, Handle, RawTag, Space, Text};
 use cadaddy_geom::Vec3;
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 
 use super::{El, elements, frame, handles_of, r3, units_per_foot, vec3_of, viewpoint};
@@ -131,7 +132,7 @@ fn bcf_view(s: &Session, at: Vec3, guids: Vec<String>, handles: Vec<String>, sho
 
 fn run_create(s: &mut Session, p: &Value) -> Result<Value> {
     let title = text(p, "title").filter(|t| !t.is_empty()).ok_or_else(|| bad(CMD_CREATE, "`title` is required"))?;
-    let kind = str_param(p, "kind").unwrap_or("issue");
+    let kind = str_param(p, key::KIND).unwrap_or("issue");
     let ty = kind_type(kind).ok_or_else(|| bad(CMD_CREATE, "`kind` is issue, rfi or punch"))?;
     let hs: Vec<Handle> = match p.get("elements") {
         Some(v) => {
@@ -153,8 +154,8 @@ fn run_create(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let (at, level) = match (at, spot(&els, &hs)) {
-        (Some(a), sp) => (a, text(p, "level").or(sp.map(|x| x.1)).unwrap_or_default()),
-        (None, Some((c, lv))) => (c, text(p, "level").unwrap_or(lv)),
+        (Some(a), sp) => (a, text(p, key::LEVEL).or(sp.map(|x| x.1)).unwrap_or_default()),
+        (None, Some((c, lv))) => (c, text(p, key::LEVEL).unwrap_or(lv)),
         (None, None) => return Err(bad(CMD_CREATE, "pin the issue: `elements` (or select them) or `at`")),
     };
     let shot = photo(CMD_CREATE, p)?;
@@ -192,8 +193,8 @@ fn run_create(s: &mut Session, p: &Value) -> Result<Value> {
         ..Topic::default()
     };
     let out = json!({
-        "guid": t.guid, "index": t.index, "kind": kind_of(&t), "title": title, "status": t.status,
-        "elements": hs.iter().map(|h| h.hex()).collect::<Vec<_>>(), "at": t.at, "level": level,
+        "guid": t.guid, "index": t.index, key::KIND: kind_of(&t), "title": title, "status": t.status,
+        "elements": hs.iter().map(|h| h.hex()).collect::<Vec<_>>(), "at": t.at, key::LEVEL: level,
         "viewpoint": viewpoint(at, 20.0 * units_per_foot(s)), "photo": has_photo,
     });
     topics.topics.push(t);
@@ -248,7 +249,7 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
     let topics = bcf::load(s.doc()?);
     let els = elements(s.doc()?);
     let f = |k: &str| str_param(p, k).map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty());
-    let (kind, status, assignee, level, text) = (f("kind"), f("status"), f("assignee"), f("level"), f("text"));
+    let (kind, status, assignee, level, text) = (f(key::KIND), f("status"), f("assignee"), f(key::LEVEL), f("text"));
     let element = str_param(p, "element").and_then(Handle::parse_hex);
     let mut out = Vec::new();
     for t in &topics.topics {
@@ -269,11 +270,11 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let upf = units_per_foot(s);
         out.push(json!({
-            "guid": t.guid, "index": t.index, "kind": kind_of(t), "title": t.title, "status": t.status, "assignee": t.assignee,
+            "guid": t.guid, "index": t.index, key::KIND: kind_of(t), "title": t.title, "status": t.status, "assignee": t.assignee,
             "priority": t.priority, "due": t.due, "description": t.description, "author": t.author, "created": t.created, "modified": t.modified,
             "elements": hs.iter().map(|h| h.hex()).collect::<Vec<_>>(),
-            "at": at.map(|a| [r3(a.x), r3(a.y), r3(a.z)]), "level": lv,
-            "sheet": at.map(|a| json!({"level": lv, "at": [r3(a.x), r3(a.y)]})),
+            "at": at.map(|a| [r3(a.x), r3(a.y), r3(a.z)]), key::LEVEL: lv,
+            "sheet": at.map(|a| json!({key::LEVEL: lv, "at": [r3(a.x), r3(a.y)]})),
             "viewpoint": at.map(|a| viewpoint(a, 20.0 * upf)),
             "photo": t.viewpoints.iter().any(|v| v.snapshot.is_some()), "comments": t.comments.len(),
         }));
@@ -386,7 +387,7 @@ fn run_marks(s: &mut Session, p: &Value) -> Result<Value> {
     if bool_or(p, "clear", false) {
         return Ok(json!({"marks": 0, "removed": removed, "layer": MARK_LAYER}));
     }
-    let level = str_param(p, "level").map(str::trim).filter(|x| !x.is_empty());
+    let level = str_param(p, key::LEVEL).map(str::trim).filter(|x| !x.is_empty());
     let status = str_param(p, "status").map(str::trim).filter(|x| !x.is_empty());
     let topics = bcf::load(s.doc()?);
     let els = elements(s.doc()?);
@@ -449,7 +450,7 @@ fn run_link(s: &mut Session, p: &Value) -> Result<Value> {
     let upf = units_per_foot(s);
     // The level: named, else the sheet region holding the point (a sheet point) or the storey
     // the height is in (a 3D point), else the first.
-    let named = str_param(p, "level").and_then(|l| sp.level(l.trim()));
+    let named = str_param(p, key::LEVEL).and_then(|l| sp.level(l.trim()));
     let by_region = || cadaddy_walk3d::level_at(&sp.levels, x, y);
     let by_height =
         |z: f64| sp.levels.iter().filter(|l| l.elevation_ft * upf <= z + 0.05 * upf).max_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft));
@@ -489,7 +490,7 @@ fn run_link(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     near.sort_by(|a, b| a.0.total_cmp(&b.0));
     Ok(json!({
-        "from": from, "level": lname, "sheet": [r3(x), r3(y)], "model": [r3(x), r3(y), r3(z)],
+        "from": from, key::LEVEL: lname, "sheet": [r3(x), r3(y)], "model": [r3(x), r3(y), r3(z)],
         "building_ft": [r3((x - base[0]) / upf), r3((y - base[1]) / upf), r3(z / upf)],
         "viewpoint": vp, "window": {"min": [r3(x - half), r3(y - half)], "max": [r3(x + half), r3(y + half)]},
         "near": near.into_iter().take(10).map(|(_, v)| v).collect::<Vec<_>>(),

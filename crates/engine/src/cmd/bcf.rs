@@ -236,19 +236,7 @@ fn summary(t: &Topic) -> Value {
         "snapshot": t.viewpoints.iter().any(|v| v.snapshot.is_some()),
     })
 }
-
-// ---------------- creating ----------------
-
-fn vec3_param(cmd: &str, p: &Value, key: &str) -> Result<Option<Vec3>> {
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
-    let n: Vec<f64> = v.as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
-    match n[..] {
-        [x, y, z] if x.is_finite() && y.is_finite() && z.is_finite() && x.abs() < 1e12 && y.abs() < 1e12 && z.abs() < 1e12 => {
-            Ok(Some(Vec3::new(x, y, z)))
-        }
-        _ => Err(bad(cmd, format!("`{key}` must be [x, y, z]"))),
-    }
-}
+use crate::cmd::helpers::vec3_param;
 
 fn unit(v: Vec3) -> Vec3 {
     let l = v.len();

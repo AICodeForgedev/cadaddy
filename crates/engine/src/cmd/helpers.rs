@@ -1,7 +1,16 @@
-//! Shared geometry helpers for commands.
+//! Shared geometry helpers for commands, and small helpers several command modules had copied
+//! word for word, kept once here (Q6212): the distance from a point to a segment, a model's plan
+//! bounds, an entity adopted into a drawing, a 3-D point parameter, a spec's fields as JSON.
 
-use cadaddy_doc::{EntityKind, Line};
-use cadaddy_geom::{PolyVertex, Vec2, Vec3};
+use super::bad;
+use crate::Result;
+use cadaddy_doc::bimspec::{Confidence, SpecField};
+use cadaddy_doc::library::models3d::Model;
+use cadaddy_doc::{Drawing, Entity, EntityKind, Line};
+use cadaddy_geom::{Bounds2, PolyVertex, Vec2, Vec3};
+use cadaddy_mepfix::key;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 pub fn v3(p: Vec2) -> Vec3 {
     p.to3(0.0)
@@ -129,4 +138,100 @@ fn read_support_file(cmd: &str, path: &str) -> crate::Result<String> {
 #[cfg(target_arch = "wasm32")]
 fn read_support_file(cmd: &str, _path: &str) -> crate::Result<String> {
     Err(super::bad(cmd, "paths are not available on the web; pass the file's contents"))
+}
+
+// Was copied in: bspec.rs, exterior.rs, mep.rs, pipefollow.rs, printrev.rs, wallgen.rs, walltypes.rs.
+pub(crate) fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let d = b - a;
+    let l2 = d.dot(d);
+    let t = if l2 > 1e-18 { ((p - a).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    p.dist(a + d * t)
+}
+
+// Was copied in: printmep.rs, ugplan.rs.
+/// The distance from `p` to the segment `a`–`b`.
+pub(crate) fn seg_dist_pts(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let l2 = dx * dx + dy * dy;
+    let t = if l2 > 1e-18 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    (p[0] - a[0] - dx * t).hypot(p[1] - a[1] - dy * t)
+}
+
+// Was copied in: symtable.rs, unitmarks.rs.
+pub(crate) fn seg_dist_or_end(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let ab = b - a;
+    let l2 = ab.len2();
+    if l2 <= 0.0 {
+        return p.dist(a);
+    }
+    let u = ((p - a).dot(ab) / l2).clamp(0.0, 1.0);
+    p.dist(a + ab * u)
+}
+
+// Was copied in: casework.rs, furnish.rs.
+/// A model's plan bounds, inches.
+pub(crate) fn plan_bounds(m: &Model) -> Bounds2 {
+    let d = Drawing::new_imperial();
+    let mut b = Bounds2::EMPTY;
+    for e in m.plan() {
+        let eb = cadaddy_doc::entity_bounds(&d, &e, 0);
+        if !eb.is_empty() {
+            b = b.union(&eb);
+        }
+    }
+    b
+}
+
+// Was copied in: clipboard.rs, exchange.rs.
+/// A copy of a clipboard object for `d`: a fresh handle, block references renamed, and links to
+/// objects of the source drawing (associative dimension points) dropped.
+pub(crate) fn adopt(d: &mut Drawing, e: &Entity, renames: &BTreeMap<String, String>) -> Entity {
+    let mut e = e.clone();
+    e.handle = d.new_handle();
+    match &mut e.kind {
+        EntityKind::Insert(i) => {
+            if let Some(n) = renames.get(&i.block) {
+                i.block = n.clone();
+            }
+        }
+        EntityKind::Dimension(dm) => {
+            dm.assoc.clear();
+            if let Some(n) = dm.block.as_ref().and_then(|b| renames.get(b)) {
+                dm.block = Some(n.clone());
+            }
+        }
+        _ => {}
+    }
+    e
+}
+
+// Was copied in: bcf.rs, ifcmodel.rs.
+// ---------------- creating ----------------
+
+pub(crate) fn vec3_param(cmd: &str, p: &Value, key: &str) -> Result<Option<Vec3>> {
+    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let n: Vec<f64> = v.as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+    match n[..] {
+        [x, y, z] if x.is_finite() && y.is_finite() && z.is_finite() && x.abs() < 1e12 && y.abs() < 1e12 && z.abs() < 1e12 => {
+            Ok(Some(Vec3::new(x, y, z)))
+        }
+        _ => Err(bad(cmd, format!("`{key}` must be [x, y, z]"))),
+    }
+}
+
+// Was copied in: bimprops.rs, spec_import.rs.
+pub(crate) fn fields_to_json(fields: &std::collections::BTreeMap<String, SpecField>) -> Value {
+    let mut obj = serde_json::Map::new();
+    for (key, field) in fields {
+        let mut f = serde_json::Map::new();
+        f.insert("value".into(), json!(field.value));
+        if !field.source.is_empty() {
+            f.insert("source".into(), json!(field.source));
+        }
+        if field.confidence != Confidence::Stated {
+            f.insert(key::CONFIDENCE.into(), json!(field.confidence.as_str()));
+        }
+        obj.insert(key.clone(), Value::Object(f));
+    }
+    Value::Object(obj)
 }

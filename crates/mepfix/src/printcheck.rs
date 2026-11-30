@@ -4,6 +4,7 @@
 //! ([`cadaddy_walk3d::validate`]) can be shown to pass a true model and to catch every kind of
 //! planted error ([`plant`]).
 
+use crate::key;
 use std::collections::BTreeMap;
 
 use cadaddy_walk3d::validate::{
@@ -466,7 +467,7 @@ pub fn model(t: &Truth) -> Model {
 /// The kinds of planted error [`plant`] makes, one per rule the validator has.
 pub const PLANTED: [&str; 24] = [
     "missing_in_model",
-    "misplaced",
+    key::MISPLACED,
     "not_on_print",
     "room_count",
     "schedule_quantity",
@@ -503,7 +504,7 @@ pub fn plant(m: &mut Model, p: &Prints, kind: &str) -> Option<String> {
             // Its conduits stay; they would dangle, which is fine: a different rule.
             Some(id)
         }
-        "misplaced" => {
+        key::MISPLACED => {
             // Move a light beyond place_in but within search_in. The location doctrine
             // fires because without a wall, d > place_in triggers misplaced.
             let e = m.elements.iter_mut().find(|e| e.kind == "light_fixture")?;

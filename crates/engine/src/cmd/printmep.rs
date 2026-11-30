@@ -8,6 +8,7 @@
 //! (same sheet size: the same title block and plan placement) so a level's trades line up.
 
 use cadaddy_doc::{Drawing, EntityStore, Space};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, Level, Mep, MepKind, MepRun};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -123,14 +124,7 @@ fn invert_notes(sub: &Drawing) -> Vec<InvertNote> {
     }
     out.into_iter().map(|(n, _)| n).collect()
 }
-
-/// The distance from `p` to the segment `a`–`b`.
-fn seg_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    let l2 = dx * dx + dy * dy;
-    let t = if l2 > 1e-18 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    (p[0] - a[0] - dx * t).hypot(p[1] - a[1] - dy * t)
-}
+use crate::cmd::helpers::seg_dist_pts as seg_dist;
 
 /// Feet to one decimal (never `-0.0`).
 pub(crate) fn r1(v: f64) -> f64 {
@@ -226,12 +220,15 @@ pub(crate) struct SheetRead {
     /// Duct sheets: the air device tags naming no drawn device or duct end, none built for
     /// them (Q6871), as `WG7 (10x10, 200 CFM)`.
     pub unbuilt_air_tags: Vec<String>,
+    /// Pipe sheets read over a screened background: the self-check's line (its pipe on its pipe
+    /// pen, else nothing built from it: [`super::mep::PenCheck`]).
+    pub pen_check: Option<String>,
 }
 
 impl SheetRead {
     pub fn to_json(&self) -> Value {
         let mut out = json!({
-            "sheet": self.sheet, "level": self.level, "trade": self.trade, "runs": self.runs,
+            "sheet": self.sheet, key::LEVEL: self.level, "trade": self.trade, "runs": self.runs,
             "length_ft": r1(self.length_ft), "terminals": self.terminals,
             "equipment": self.equipment, "warnings": self.warnings,
         });
@@ -256,6 +253,9 @@ impl SheetRead {
                     "curves": r1(m.curves_ft), "rings": m.rings, "rings_ft": r1(m.rings_ft), "leaders": r1(m.leaders_ft),
                     "outlines": r1(m.outlines_ft), "hatching": r1(m.hatch_ft),
                 });
+            }
+            if let Some(c) = &self.pen_check {
+                out["pen_check"] = json!(c);
             }
         }
         out
@@ -746,8 +746,15 @@ fn read_sheet_with(
             let mut t = Session::empty();
             t.open_drawing(sub, &sh.number, None);
             match super::mep::read_with_marks(&t, &spec, None, title) {
-                Ok((systems, runs, marks)) => {
+                Ok((systems, runs, marks, check)) => {
                     read.marks = marks;
+                    if let Some(c) = check {
+                        let line = c.line(&sh.number);
+                        if !c.kept {
+                            read.warnings.push(line.clone());
+                        }
+                        read.pen_check = Some(line);
+                    }
                     let pipes: Vec<String> = systems.iter().filter(|s| s.kind == MepKind::Pipe).map(|s| s.name.clone()).collect();
                     let mut m = Mep {
                         runs: runs.into_iter().filter(|r| pipes.contains(&r.system)).collect(),
@@ -767,7 +774,7 @@ fn read_sheet_with(
                     }
                     m.runs = super::runtidy::tidy_runs(std::mem::take(&mut m.runs), sheet_upf);
                     // What was read as drainage too small to be one (Q6872).
-                    let small: Vec<&MepRun> = m.runs.iter().filter(|r| r.corrections.iter().any(|c| c.key == "system")).collect();
+                    let small: Vec<&MepRun> = m.runs.iter().filter(|r| r.corrections.iter().any(|c| c.key == key::SYSTEM)).collect();
                     if let Some(c) = small.first().and_then(|r| r.corrections.first()) {
                         let ft: f64 = small.iter().map(|r| path_ft(&r.points, sheet_upf)).sum();
                         read.warnings.push(format!(
@@ -949,6 +956,7 @@ pub(crate) fn read_sheets_with(
                 // (Its marks are counted once, with the level it was read for, as its tags.)
                 marks: super::mep::Marks::default(),
                 unbuilt_air_tags: Vec::new(),
+                pen_check: read.pen_check.clone(),
             });
             let room = MAX_SET_RUNS.saturating_sub(out.mep.runs.len());
             if room == 0 {
@@ -1182,6 +1190,10 @@ fn ensure_levels(sp: &mut BuildingSpec) {
     }
 }
 
+/// A plan view titled as another level beside a sheet's floor plan is that level's view when its
+/// region is at least this share of the floor plan's (Q6892): a roof hatch's plan is a detail.
+const OWN_LEVEL_VIEW_SHARE: f64 = 0.25;
+
 /// Most plan sheets looked at for several level views in one drawing (a guard on hostile sets).
 const MAX_VIEW_SHEETS: usize = 400;
 
@@ -1255,7 +1267,25 @@ pub(crate) fn sheet_views(d: &Drawing, sheets: &[Option<([f64; 4], [f64; 4], Vec
                 && rect[3] > rect[1]
                 && let Some(slot) = out.get_mut(*i)
             {
-                *slot = vec![SheetViewRead { title: v.title, level: String::new(), levels: Vec::new(), rect }];
+                let mut read = vec![SheetViewRead { title: v.title.clone(), level: String::new(), levels: Vec::new(), rect }];
+                // Its plans titled as a level of their own (a roof plan beside the floor's, Q6892):
+                // each on its level, never the sheet's floor.
+                // A plan of a few square feet (a roof hatch's, a detail titled as a plan) is no
+                // level's view: at least a share of the floor plan's.
+                let area = |r: &[f64; 4]| (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
+                for (o, cell) in cadaddy_mepfix::sheet_reader::own_level_views_in(&sub, Some(a)) {
+                    let r = [cell[0].max(a[0]), cell[1].max(a[1]), cell[2].min(a[2]), cell[3].min(a[3])];
+                    let Some(level) = o.levels.first().cloned() else { continue };
+                    if o.title != v.title
+                        && r.iter().all(|x| x.is_finite())
+                        && r[2] > r[0]
+                        && r[3] > r[1]
+                        && area(&r) >= OWN_LEVEL_VIEW_SHARE * area(&rect)
+                    {
+                        read.push(SheetViewRead { title: o.title, level, levels: if o.levels.len() > 1 { o.levels } else { Vec::new() }, rect: r });
+                    }
+                }
+                *slot = read;
             }
             continue;
         }
@@ -1395,6 +1425,12 @@ fn split_sheet_refs(sheets: Vec<SheetRef>, views: Vec<Vec<SheetViewRead>>) -> Ve
         }
         let base = r.number.split('/').next().unwrap_or(&r.number).to_string();
         for v in vs {
+            // The storey's own plan beside another level's (a roof plan, Q6892) keeps the sheet's
+            // number and level.
+            if v.level.is_empty() {
+                split.push(SheetRef { view: Some(v.rect), ..r.clone() });
+                continue;
+            }
             split.push(SheetRef { number: format!("{base}/{}", v.level), level: v.level, levels: v.levels, view: Some(v.rect), ..r.clone() });
         }
     }

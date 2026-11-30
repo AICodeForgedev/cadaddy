@@ -1,6 +1,8 @@
 //! Keynotes: keynote lists read and applied to the model.
 
 use super::*;
+use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 
 /// One box a keynote asks for, where it is.
 pub(super) struct KeynoteBox {
@@ -116,7 +118,7 @@ pub(super) fn keynote_penetrations(
                     },
                 };
                 out.push(json!({
-                    "kind": "floor", "floor": l.name, "level": r.level, "system": r.system, "keynote": cite, "raceway_in": r.size_in[0],
+                    key::KIND: "floor", "floor": l.name, key::LEVEL: r.level, key::SYSTEM: r.system, key::KEYNOTE: cite, "raceway_in": r.size_in[0],
                     "at": [r2(p.x), r2(p.y), r2(z)], "rating": rating, "rating_from": from,
                     "firestop": format!("{} for {size} raceway through the {} floor ({rating})", fs.item, l.name),
                     "source": fs.source,
@@ -138,8 +140,8 @@ pub(super) fn keynote_penetrations(
                     let at = wall.hull.iter().fold(Vec2::ZERO, |s, p| s + *p) * (1.0 / wall.hull.len().max(1) as f64);
                     let note = k.rating.as_ref().filter(|n| n.walls).map(|n| n.words());
                     out.push(json!({
-                        "kind": "wall", "wall": wall.handle.hex(), "wall_type": wall.wall_type, "level": r.level, "system": r.system,
-                        "keynote": cite, "raceway_in": r.size_in[0], "at": [r2(at.x), r2(at.y), r2(z / upf - base)],
+                        key::KIND: "wall", "wall": wall.handle.hex(), "wall_type": wall.wall_type, key::LEVEL: r.level, key::SYSTEM: r.system,
+                        key::KEYNOTE: cite, "raceway_in": r.size_in[0], "at": [r2(at.x), r2(at.y), r2(z / upf - base)],
                         "rating": wall.rating, "rating_from": format!("wall type {}", wall.wall_type), "note_rating": note,
                         "firestop": format!("{} for {size} raceway in a {} wall", fs.item, wall.rating),
                         "source": fs.source,
@@ -187,6 +189,17 @@ pub(crate) fn keynote_marker_shapes(sub: &cadaddy_doc::Drawing, texts: &[cadaddy
     (segs, symbol_boxes, rounds)
 }
 
+/// A device the keynote step reads: where its symbol is on its sheet, and where it is on its
+/// level.
+struct KeynoteDev {
+    i: usize,
+    sheet: String,
+    level: String,
+    doc: cadaddy_geom::Vec2,
+    plan: cadaddy_geom::Vec2,
+    junction: bool,
+}
+
 /// The electrical keynotes' work ([`super::keynotes`]).
 ///
 /// - Each sheet's keynote lists (number → text) and its markers on the plans, every note.
@@ -203,22 +216,15 @@ pub(crate) fn keynote_marker_shapes(sub: &cadaddy_doc::Drawing, texts: &[cadaddy
 ///   (`fed_from`), and what no document places `undecided`, with why.
 /// - Counts per level: boxes by kind, conduit by size, penetrations.
 pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(String, cadaddy_doc::Drawing)], result: &mut Value) -> crate::Result<()> {
-    use super::keynotes::{self, Route};
-    use cadaddy_doc::props::{self, Prop, Source, SourceKind};
+    use super::keynotes::{self};
+
     use cadaddy_geom::Vec2;
     let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     // A sheet by its number (`E-4/3`: E-4's view of level 3).
     let norm = |v: &str| cadaddy_mepfix::printlinks::norm_sheet(v.split('/').next().unwrap_or(v));
     // The devices: where each one's symbol is on its sheet, and where it is on its level.
-    struct Dev {
-        i: usize,
-        sheet: String,
-        level: String,
-        doc: Vec2,
-        plan: Vec2,
-        junction: bool,
-    }
+    type Dev = KeynoteDev;
     let devs: Vec<Dev> = {
         let d = s.doc()?;
         sp.tags
@@ -244,6 +250,239 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
     let mut lists_out: Vec<Value> = Vec::new();
     let mut all_notes: Vec<(String, String, String)> = Vec::new();
     let mut markers: BTreeMap<String, usize> = BTreeMap::new();
+    keynote_lists_read(pages, &devs, &mut all_notes, &mut boxes, &mut lists_out, &mut markers, &norm)?;
+    let marker_total: usize = markers.values().sum();
+    if boxes.is_empty() {
+        if !lists_out.is_empty() {
+            result["keynotes"] = json!({"lists": lists_out, "markers": markers, "boxes": 0, "runs": 0});
+        }
+        return Ok(());
+    }
+    // One box per spot (a tag on two sheets of one level).
+    boxes.dedup_by(|a, b| a.level == b.level && (a.plan - b.plan).len() < 1.0 * upf && a.work.system == b.work.system);
+    let above_in = super::conduitroute::rules().route.above_ceiling_in.max(0.0);
+    let fmt_in = |b: [f64; 3]| format!("{}\"x{}\"x{}\"", b[0], b[1], b[2]);
+    let system_of = |w: &keynotes::Work| format!("E-{}", if w.system.is_empty() { "KEYNOTE" } else { w.system.as_str() });
+    let mut new_equipment: BTreeSet<String> = BTreeSet::new();
+    let (mut on_devices, mut at_tags) = (0usize, 0usize);
+    // Each box's top (feet over its floor): where its conduit leaves it; the element it is (the
+    // tag of the box added, the id of the device that is it) and what it says of itself.
+    let mut box_top: Vec<f64> = Vec::with_capacity(boxes.len());
+    let mut box_said: BTreeMap<String, Vec<(&str, String)>> = BTreeMap::new();
+    // What a box's element says of itself (its props): its note, sheet and number, kind, size, system.
+    // Only a note's box gives its element a kind and mounting (a buried note's tag points at what
+    // it serves: a floor box stays what it is).
+    let said = |b: &KeynoteBox, kind: &str, size: &str| -> Vec<(&'static str, String)> {
+        let mut v = vec![
+            (key::KEYNOTE, format!("{} keynote {}: {}", b.sheet, b.number, b.text)),
+            ("keynote_sheet", b.sheet.clone()),
+            ("keynote_number", b.number.clone()),
+        ];
+        if b.work.box_in.is_some() && kind != "junction_box" {
+            v.push((key::KIND, kind.to_string()));
+            v.push((key::MOUNTING, "ceiling".to_string()));
+        }
+        if !size.is_empty() {
+            v.push(("box_size", size.to_string()));
+        }
+        if !b.work.system.is_empty() {
+            v.push((key::SYSTEM, b.work.system.clone()));
+        }
+        v
+    };
+    keynote_boxes_into_spec(
+        &mut sp,
+        upf,
+        &mut boxes,
+        &said,
+        &system_of,
+        &mut at_tags,
+        &mut box_said,
+        &mut box_top,
+        &fmt_in,
+        &mut new_equipment,
+        &mut on_devices,
+    )?;
+    // A box's level by its name (made after the boxes are built into the spec: it reads the
+    // levels only).
+    let level_of = |name: &str| sp.levels.iter().find(|l| l.name.eq_ignore_ascii_case(name)).cloned();
+    // The conduit.
+    let mut runs: Vec<KeynoteRun> = Vec::new();
+    let rooms = {
+        let d = s.doc()?;
+        let offsets: BTreeMap<cadaddy_doc::Handle, Vec2> = d
+            .model
+            .iter()
+            .filter(|e| super::wallgen::made_as(e).as_deref() == Some("room"))
+            .map(|e| (e.handle, super::bspec::stacked_by(e)))
+            .collect();
+        super::bspec::room_elements(d)
+            .into_iter()
+            .map(|r| {
+                let off = offsets.get(&r.handle).copied().unwrap_or(Vec2::ZERO);
+                (r.level, r.name.to_ascii_uppercase(), r.outline.iter().map(|p| *p - off).collect::<Vec<Vec2>>())
+            })
+            .collect::<Vec<_>>()
+    };
+    // A level's lanes for a space a note names (`CORRIDOR`): its corridors (all of them for a
+    // corridor or hall; else those whose label names it).
+    let lanes = |level: &str, via: &str| -> Vec<[[f64; 2]; 2]> {
+        let any = cadaddy_mepfix::wordrules::words("rooms.corridor_words").iter().any(|w| via.contains(w));
+        sp.circulation
+            .iter()
+            .filter(|c| c.level.eq_ignore_ascii_case(level) && matches!(c.kind, cadaddy_walk3d::CirculationKind::Corridor))
+            .filter(|c| any || c.name.to_ascii_uppercase().contains(via))
+            .flat_map(|c| c.rects.iter().copied())
+            .take(2_000)
+            .collect()
+    };
+    let mut risers = 0usize;
+    let mut hard_lid = [0.0f64; 3];
+    keynote_conduit_laid(&sp, upf, &mut boxes, &lanes, &level_of, &system_of, above_in, &mut box_top, &mut hard_lid, &mut risers, &rooms, &mut runs)?;
+    // The penetrations: rated walls the conduit crosses, floors the risers pass.
+    let rated = {
+        let d = s.doc()?;
+        super::conduitroute::rated_walls(d, &sp, MAX_RATED_WALLS)
+    };
+    let mut penetrations: Vec<Value> = Vec::new();
+    let mut run_pens: Vec<usize> = Vec::with_capacity(runs.len());
+    for k in &runs {
+        let before = penetrations.len();
+        keynote_penetrations(&sp, &rated, k, upf, &mut penetrations);
+        run_pens.push(penetrations.len() - before);
+    }
+    // Counts per level: boxes by kind, conduit by size, penetrations.
+    let mut by_level: BTreeMap<String, Value> = BTreeMap::new();
+    let mut add = |l: &str, key: &str, n: f64, sub: Option<&str>| {
+        let e = by_level
+            .entry(l.to_string())
+            .or_insert_with(|| json!({"antenna_boxes": 0, "riser_boxes": 0, "other_boxes": 0, "conduit_ft": {}, "rated_penetrations": 0}));
+        match sub {
+            Some(s) => {
+                let v = e[key][s].as_f64().unwrap_or(0.0) + n;
+                e[key][s] = json!((v * 10.0).round() / 10.0);
+            }
+            None => e[key] = json!(e[key].as_f64().unwrap_or(0.0) as u64 + n as u64),
+        }
+    };
+    for b in &boxes {
+        let key = if b.work.antenna {
+            "antenna_boxes"
+        } else if b.work.riser {
+            "riser_boxes"
+        } else if b.work.box_in.is_some() {
+            "other_boxes"
+        } else {
+            continue;
+        };
+        add(&b.level, key, 1.0, None);
+    }
+    let mut ft_by_size: BTreeMap<String, f64> = BTreeMap::new();
+    for k in &runs {
+        let size = super::mepatoms::trade_size(k.run.size_in[0]);
+        let ft = run_length_ft(&k.run, upf);
+        add(&k.run.level, "conduit_ft", ft, Some(&size));
+        *ft_by_size.entry(size).or_default() += ft;
+    }
+    for p in &penetrations {
+        if p["rating"].as_str().is_some_and(|r| r != "not given") {
+            add(p[key::LEVEL].as_str().unwrap_or_default(), "rated_penetrations", 1.0, None);
+        }
+    }
+    let rated_count = penetrations.iter().filter(|p| p["rating"].as_str().is_some_and(|r| r != "not given")).count();
+    // Each system's parts the documents must place: its head-end and power, its donor antenna.
+    let systems: BTreeSet<String> = boxes.iter().map(|b| b.work.system.clone()).filter(|v| !v.is_empty()).collect();
+    let mut systems_out = serde_json::Map::new();
+    let mut undecided: Vec<Value> = Vec::new();
+    keynote_systems(&mut sp, &mut all_notes, &mut systems_out, &systems, &mut undecided)?;
+    // Build them, and say on each conduit piece what it is from.
+    let mep_runs: Vec<cadaddy_walk3d::MepRun> = runs.iter().map(|k| k.run.clone()).collect();
+    let run_count = runs.len();
+    // Its levels, for a box raised to its level's ceiling after the spec goes to the build.
+    let levels_of =
+        cadaddy_walk3d::BuildingSpec { units_per_foot: sp.units_per_foot, levels: sp.levels.clone(), ..cadaddy_walk3d::BuildingSpec::default() };
+    let made = build_new_mep(s, sp, mep_runs, &new_equipment)?;
+    keynote_props_written(s, result, &mut box_said, &levels_of, made, &mut run_pens, &mut runs)?;
+    s.touch();
+    let line = format!(
+        "  keynotes: {} lists, {marker_total} markers; {} boxes ({} on the junction boxes the plans show, {at_tags} added at their tags; systems {:?}); conduit runs {run_count} ({risers} risers; {}); penetrations {} ({rated_count} rated)",
+        lists_out.len(),
+        boxes.len(),
+        on_devices,
+        systems,
+        ft_by_size.iter().map(|(k, v)| format!("{k} {v:.0} ft")).collect::<Vec<_>>().join(", "),
+        penetrations.len(),
+    );
+    report_progress(s, json!({"step": "keynotes"}), &line);
+    s.echo(line);
+    for (l, v) in &by_level {
+        let ft = v["conduit_ft"]
+            .as_object()
+            .map(|m| m.iter().map(|(k, x)| format!("{k} {:.0} ft", x.as_f64().unwrap_or(0.0))).collect::<Vec<_>>().join(", "))
+            .unwrap_or_default();
+        progress_line(&format!(
+            "    level {l}: antenna boxes {}, riser boxes {}, other boxes {}; conduit {ft}; rated penetrations {}",
+            v["antenna_boxes"], v["riser_boxes"], v["other_boxes"], v["rated_penetrations"]
+        ));
+    }
+    if boxes.iter().any(|b| b.text.to_ascii_uppercase().contains("VENDOR")) {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} system boxes and conduit built from the keynotes; their notes leave locations and requirements to the system vendor", systems.iter().cloned().collect::<Vec<_>>().join(", ")),
+            "keynotes as the sheets print them: boxes where their tags point, conduit as the notes say (risers floor to floor, stubs, runs to the riser), above the ceiling",
+            3,
+            vec!["Confirm the box locations and the conduit with the system vendor (and where the corridor's ceiling is hard lid)".into()],
+            None,
+            false,
+        );
+    }
+    if !undecided.is_empty() {
+        let what: Vec<String> = undecided
+            .iter()
+            .map(|u| {
+                format!(
+                    "{} {} {}: {}",
+                    u[key::SYSTEM].as_str().unwrap_or_default(),
+                    u["part"].as_str().unwrap_or_default().replace('_', " "),
+                    u["what"].as_str().unwrap_or_default(),
+                    u["why"].as_str().unwrap_or_default()
+                )
+            })
+            .collect();
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} parts of the keynotes' systems undecided: the documents don't place them", undecided.len()),
+            &what.join("; "),
+            2,
+            vec!["Ask the engineer or the system vendor where each goes (and its conduit); answer the job so the build places it".into()],
+            None,
+            false,
+        );
+    }
+    result["keynotes"] = json!({
+        "lists": lists_out, "markers": markers, "boxes": boxes.len(), "on_devices": on_devices, "added": at_tags, "runs": run_count, "risers": risers,
+        "conduit_ft_by_size": ft_by_size.iter().map(|(k, v)| (k.clone(), json!((v * 10.0).round() / 10.0))).collect::<serde_json::Map<_, _>>(),
+        "hard_lid_ft": {"hard_lid": (hard_lid[0] * 10.0).round() / 10.0, "grid": (hard_lid[1] * 10.0).round() / 10.0, "type_unknown": (hard_lid[2] * 10.0).round() / 10.0},
+        "penetrations": penetrations, "rated_penetrations": rated_count, "by_level": by_level, "systems": systems_out, "undecided": undecided,
+    });
+    Ok(())
+}
+
+/// Each electrical sheet's keynote lists read, and the plans' keynote markers with the devices
+/// they point at made boxes (a step of [`keynote_step`]).
+fn keynote_lists_read(
+    pages: &[(String, cadaddy_doc::Drawing)],
+    devs: &[KeynoteDev],
+    all_notes: &mut Vec<(String, String, String)>,
+    boxes: &mut Vec<KeynoteBox>,
+    lists_out: &mut Vec<Value>,
+    markers: &mut BTreeMap<String, usize>,
+    norm: &dyn Fn(&str) -> String,
+) -> Result<()> {
+    use super::keynotes::{self};
+
+    use cadaddy_geom::Vec2;
+    type Dev = KeynoteDev;
     for (number, sub) in pages {
         let texts = cadaddy_mepfix::sheet_facts::texts(sub);
         let lists = keynotes::lists(&texts);
@@ -314,59 +553,37 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
             }
         }
     }
-    let marker_total: usize = markers.values().sum();
-    if boxes.is_empty() {
-        if !lists_out.is_empty() {
-            result["keynotes"] = json!({"lists": lists_out, "markers": markers, "boxes": 0, "runs": 0});
-        }
-        return Ok(());
-    }
-    // One box per spot (a tag on two sheets of one level).
-    boxes.dedup_by(|a, b| a.level == b.level && (a.plan - b.plan).len() < 1.0 * upf && a.work.system == b.work.system);
-    let level_of = |name: &str| sp.levels.iter().find(|l| l.name.eq_ignore_ascii_case(name)).cloned();
-    let above_in = super::conduitroute::rules().route.above_ceiling_in.max(0.0);
-    let fmt_in = |b: [f64; 3]| format!("{}\"x{}\"x{}\"", b[0], b[1], b[2]);
-    let system_of = |w: &keynotes::Work| format!("E-{}", if w.system.is_empty() { "KEYNOTE" } else { w.system.as_str() });
-    let mut new_equipment: BTreeSet<String> = BTreeSet::new();
-    let (mut on_devices, mut at_tags) = (0usize, 0usize);
-    // Each box's top (feet over its floor): where its conduit leaves it; the element it is (the
-    // tag of the box added, the id of the device that is it) and what it says of itself.
-    let mut box_top: Vec<f64> = Vec::with_capacity(boxes.len());
-    let mut box_said: BTreeMap<String, Vec<(&str, String)>> = BTreeMap::new();
-    // What a box's element says of itself (its props): its note, sheet and number, kind, size, system.
-    // Only a note's box gives its element a kind and mounting (a buried note's tag points at what
-    // it serves: a floor box stays what it is).
-    let said = |b: &KeynoteBox, kind: &str, size: &str| -> Vec<(&'static str, String)> {
-        let mut v = vec![
-            ("keynote", format!("{} keynote {}: {}", b.sheet, b.number, b.text)),
-            ("keynote_sheet", b.sheet.clone()),
-            ("keynote_number", b.number.clone()),
-        ];
-        if b.work.box_in.is_some() && kind != "junction_box" {
-            v.push(("kind", kind.to_string()));
-            v.push(("mounting", "ceiling".to_string()));
-        }
-        if !size.is_empty() {
-            v.push(("box_size", size.to_string()));
-        }
-        if !b.work.system.is_empty() {
-            v.push(("system", b.work.system.clone()));
-        }
-        v
-    };
+    Ok(())
+}
+
+/// Each box the keynotes make, into the spec: onto the device its tag names, or new equipment,
+/// with what the note says of it (a step of [`keynote_step`]).
+fn keynote_boxes_into_spec(
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    upf: f64,
+    boxes: &mut [KeynoteBox],
+    said: &dyn Fn(&KeynoteBox, &str, &str) -> Vec<(&'static str, String)>,
+    system_of: &dyn Fn(&keynotes::Work) -> String,
+    at_tags: &mut usize,
+    box_said: &mut BTreeMap<String, Vec<(&'static str, String)>>,
+    box_top: &mut Vec<f64>,
+    fmt_in: &dyn Fn([f64; 3]) -> String,
+    new_equipment: &mut BTreeSet<String>,
+    on_devices: &mut usize,
+) -> Result<()> {
     for (k, b) in boxes.iter().enumerate() {
         let why = format!("{} keynote {}: {}", b.sheet, b.number, b.text);
         let size = b.work.box_in.map(fmt_in).unwrap_or_default();
         let kind = b.work.box_kind();
-        let (ceiling, ceiling_from, _) = ceiling_at(&sp, &b.level, b.plan);
+        let (ceiling, ceiling_from, _) = ceiling_at(sp, &b.level, b.plan);
         box_top.push(ceiling + b.work.box_in.map_or(0.0, |bx| bx[2] / 12.0));
         match b.device.and_then(|i| sp.tags.get_mut(i)) {
             Some(t) => {
-                t.set("keynote", why.clone(), "note");
+                t.set(key::KEYNOTE, why.clone(), "note");
                 t.set("keynote_sheet", b.sheet.clone(), "note");
                 t.set("keynote_number", b.number.clone(), "note");
                 if !b.work.system.is_empty() {
-                    t.set("system", b.work.system.clone(), "note");
+                    t.set(key::SYSTEM, b.work.system.clone(), "note");
                 }
                 if !size.is_empty() {
                     t.set("box_size", size.clone(), "note");
@@ -382,7 +599,7 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
                     }
                 }
                 box_said.insert(format!("device:{}", t.id), said(b, &kind, &size));
-                on_devices += 1;
+                *on_devices += 1;
             }
             None => {
                 let Some(bx) = b.work.box_in else { continue };
@@ -391,21 +608,21 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
                 let tag = format!("{}-JB-{}", if b.work.system.is_empty() { "KN" } else { b.work.system.as_str() }, k + 1);
                 let mut props = BTreeMap::new();
                 props.insert("size".to_string(), size.clone());
-                props.insert("keynote".to_string(), why.clone());
+                props.insert(key::KEYNOTE.to_string(), why.clone());
                 props.insert("keynote_sheet".to_string(), b.sheet.clone());
                 props.insert("keynote_number".to_string(), b.number.clone());
                 if !b.work.system.is_empty() {
-                    props.insert("system".to_string(), b.work.system.clone());
+                    props.insert(key::SYSTEM.to_string(), b.work.system.clone());
                 }
                 props.insert("MOUNTING".to_string(), "ceiling (face in the ceiling, the box above it)".to_string());
                 let mut sources = BTreeMap::new();
                 sources.insert("position".to_string(), format!("{} keynote {} tag (the symbol it points at not read)", b.sheet, b.number));
                 sources.insert("size".to_string(), format!("{} keynote {}", b.sheet, b.number));
-                sources.insert("kind".to_string(), format!("{} keynote {}: its words", b.sheet, b.number));
+                sources.insert(key::KIND.to_string(), format!("{} keynote {}: its words", b.sheet, b.number));
                 sources.insert("elevation".to_string(), ceiling_from);
                 sp.mep.equipment.push(cadaddy_walk3d::MepEquipment {
                     tag: tag.clone(),
-                    kind: kind.clone(),
+                    kind: kind.to_string(),
                     level: b.level.clone(),
                     min: [b.plan.x - w / 2.0, b.plan.y - dpt / 2.0],
                     max: [b.plan.x + w / 2.0, b.plan.y + dpt / 2.0],
@@ -420,42 +637,32 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
                 });
                 box_said.insert(format!("tag:{}", tag.to_ascii_uppercase()), said(b, &kind, &size));
                 new_equipment.insert(tag.to_ascii_uppercase());
-                at_tags += 1;
+                *at_tags += 1;
             }
         }
     }
-    // The conduit.
-    let mut runs: Vec<KeynoteRun> = Vec::new();
-    let rooms = {
-        let d = s.doc()?;
-        let offsets: BTreeMap<cadaddy_doc::Handle, Vec2> = d
-            .model
-            .iter()
-            .filter(|e| super::wallgen::made_as(e).as_deref() == Some("room"))
-            .map(|e| (e.handle, super::bspec::stacked_by(e)))
-            .collect();
-        super::bspec::room_elements(d)
-            .into_iter()
-            .map(|r| {
-                let off = offsets.get(&r.handle).copied().unwrap_or(Vec2::ZERO);
-                (r.level, r.name.to_ascii_uppercase(), r.outline.iter().map(|p| *p - off).collect::<Vec<Vec2>>())
-            })
-            .collect::<Vec<_>>()
-    };
-    // A level's lanes for a space a note names (`CORRIDOR`): its corridors (all of them for a
-    // corridor or hall; else those whose label names it).
-    let lanes = |level: &str, via: &str| -> Vec<[[f64; 2]; 2]> {
-        let any = cadaddy_mepfix::wordrules::words("rooms.corridor_words").iter().any(|w| via.contains(w));
-        sp.circulation
-            .iter()
-            .filter(|c| c.level.eq_ignore_ascii_case(level) && matches!(c.kind, cadaddy_walk3d::CirculationKind::Corridor))
-            .filter(|c| any || c.name.to_ascii_uppercase().contains(via))
-            .flat_map(|c| c.rects.iter().copied())
-            .take(2_000)
-            .collect()
-    };
-    let mut risers = 0usize;
-    let mut hard_lid = [0.0f64; 3];
+    Ok(())
+}
+
+/// Each box's conduits laid: their routes above the ceiling or below the slab, along the lanes,
+/// up and down the risers, the hard lid's (a step of [`keynote_step`]).
+fn keynote_conduit_laid(
+    sp: &cadaddy_walk3d::BuildingSpec,
+    upf: f64,
+    boxes: &mut [KeynoteBox],
+    lanes: &dyn Fn(&str, &str) -> Vec<[[f64; 2]; 2]>,
+    level_of: &dyn Fn(&str) -> Option<cadaddy_walk3d::Level>,
+    system_of: &dyn Fn(&keynotes::Work) -> String,
+    above_in: f64,
+    box_top: &mut [f64],
+    hard_lid: &mut [f64; 3],
+    risers: &mut usize,
+    rooms: &[(String, String, Vec<cadaddy_geom::Vec2>)],
+    runs: &mut Vec<KeynoteRun>,
+) -> Result<()> {
+    use super::keynotes::Route;
+
+    use cadaddy_geom::Vec2;
     for (bi, b) in boxes.iter().enumerate() {
         let sys = system_of(&b.work);
         let top_here = box_top.get(bi).copied().unwrap_or(9.0);
@@ -482,7 +689,7 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
                         .filter(|(_, o, ol)| ol.elevation_ft > lv.elevation_ft + 1.0 && (o.plan - corner(ol) - here).len() <= RISER_REACH_FT * upf)
                         .min_by(|a, b| a.2.elevation_ft.total_cmp(&b.2.elevation_ft));
                     let Some((oi, o, ol)) = above else { continue };
-                    let (o_ceiling, _, _) = ceiling_at(&sp, &o.level, o.plan);
+                    let (o_ceiling, _, _) = ceiling_at(sp, &o.level, o.plan);
                     r.points = vec![[b.plan.x, b.plan.y]];
                     r.top_ft = Some(ol.elevation_ft - lv.elevation_ft + o_ceiling);
                     r.height_source =
@@ -506,7 +713,7 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
                         jog.id = format!("{}:jog", r.id);
                         extra.push(jog);
                     }
-                    risers += 1;
+                    *risers += 1;
                 }
                 Route::Stub(room) => {
                     // To the nearest such room's edge on its level, and a little into it, above its ceiling.
@@ -526,7 +733,7 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
                         continue;
                     }
                     let end = edge + dir * (STUB_INTO_FT * upf / dir.len());
-                    let (c_end, _, _) = ceiling_at(&sp, &b.level, end);
+                    let (c_end, _, _) = ceiling_at(sp, &b.level, end);
                     r.points = vec![[b.plan.x, b.plan.y], [end.x, end.y]];
                     r.bottoms_ft = vec![top_here.max(c_end + above_in / 12.0)];
                     how = format!("stubbed into the {}", room.to_ascii_lowercase());
@@ -588,7 +795,7 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
                     r.points.dedup();
                     let (top, from) = pts
                         .iter()
-                        .map(|p| ceiling_at(&sp, &b.level, *p))
+                        .map(|p| ceiling_at(sp, &b.level, *p))
                         .fold((0.0f64, String::new()), |(m, f), (c, cf, _)| if c > m { (c, cf) } else { (m, f) });
                     let z = (top + above_in / 12.0).max(top_here);
                     r.bottoms_ft = vec![z; r.points.len().saturating_sub(1).max(1)];
@@ -598,7 +805,7 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
                         let [p, q] = w else { continue };
                         let len = (q[0] - p[0]).hypot(q[1] - p[1]) / upf;
                         let mid = Vec2::new((p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0);
-                        let slot = match ceiling_at(&sp, &b.level, mid).2 {
+                        let slot = match ceiling_at(sp, &b.level, mid).2 {
                             Some(true) => 0,
                             Some(false) => 1,
                             None => 2,
@@ -636,62 +843,21 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
             }
         }
     }
-    // The penetrations: rated walls the conduit crosses, floors the risers pass.
-    let rated = {
-        let d = s.doc()?;
-        super::conduitroute::rated_walls(d, &sp, MAX_RATED_WALLS)
-    };
-    let mut penetrations: Vec<Value> = Vec::new();
-    let mut run_pens: Vec<usize> = Vec::with_capacity(runs.len());
-    for k in &runs {
-        let before = penetrations.len();
-        keynote_penetrations(&sp, &rated, k, upf, &mut penetrations);
-        run_pens.push(penetrations.len() - before);
-    }
-    // Counts per level: boxes by kind, conduit by size, penetrations.
-    let mut by_level: BTreeMap<String, Value> = BTreeMap::new();
-    let mut add = |l: &str, key: &str, n: f64, sub: Option<&str>| {
-        let e = by_level
-            .entry(l.to_string())
-            .or_insert_with(|| json!({"antenna_boxes": 0, "riser_boxes": 0, "other_boxes": 0, "conduit_ft": {}, "rated_penetrations": 0}));
-        match sub {
-            Some(s) => {
-                let v = e[key][s].as_f64().unwrap_or(0.0) + n;
-                e[key][s] = json!((v * 10.0).round() / 10.0);
-            }
-            None => e[key] = json!(e[key].as_f64().unwrap_or(0.0) as u64 + n as u64),
-        }
-    };
-    for b in &boxes {
-        let key = if b.work.antenna {
-            "antenna_boxes"
-        } else if b.work.riser {
-            "riser_boxes"
-        } else if b.work.box_in.is_some() {
-            "other_boxes"
-        } else {
-            continue;
-        };
-        add(&b.level, key, 1.0, None);
-    }
-    let mut ft_by_size: BTreeMap<String, f64> = BTreeMap::new();
-    for k in &runs {
-        let size = super::mepatoms::trade_size(k.run.size_in[0]);
-        let ft = run_length_ft(&k.run, upf);
-        add(&k.run.level, "conduit_ft", ft, Some(&size));
-        *ft_by_size.entry(size).or_default() += ft;
-    }
-    for p in &penetrations {
-        if p["rating"].as_str().is_some_and(|r| r != "not given") {
-            add(p["level"].as_str().unwrap_or_default(), "rated_penetrations", 1.0, None);
-        }
-    }
-    let rated_count = penetrations.iter().filter(|p| p["rating"].as_str().is_some_and(|r| r != "not given")).count();
-    // Each system's parts the documents must place: its head-end and power, its donor antenna.
-    let systems: BTreeSet<String> = boxes.iter().map(|b| b.work.system.clone()).filter(|v| !v.is_empty()).collect();
-    let mut systems_out = serde_json::Map::new();
-    let mut undecided: Vec<Value> = Vec::new();
-    for name in &systems {
+    Ok(())
+}
+
+/// Each system the keynotes name: its rules' parts, the notes that decide none (a step of
+/// [`keynote_step`]).
+fn keynote_systems(
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    all_notes: &mut [(String, String, String)],
+    systems_out: &mut serde_json::Map<String, Value>,
+    systems: &BTreeSet<String>,
+    undecided: &mut Vec<Value>,
+) -> Result<()> {
+    use super::keynotes::{self};
+
+    for name in systems {
         let rules = keynotes::system_rules(name);
         let mut parts = Vec::new();
         for part in &rules.parts {
@@ -710,7 +876,7 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
                     let words = t.fields.values().map(|f| f.value.as_str()).chain([t.kind.as_str()]).collect::<Vec<_>>().join(" ");
                     rules.named_in(&words) && part.named_in(&words)
                 })
-                .map(|t| json!({"element": t.id, "level": t.level, "at_ft": t.at_ft}))
+                .map(|t| json!({"element": t.id, key::LEVEL: t.level, "at_ft": t.at_ft}))
                 .or_else(|| {
                     sp.mep
                         .equipment
@@ -720,7 +886,7 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
                             let words = format!("{} {} {}", e.tag, e.title, e.kind);
                             rules.named_in(&words) && part.named_in(&words)
                         })
-                        .map(|e| json!({"element": e.tag, "level": e.level}))
+                        .map(|e| json!({"element": e.tag, key::LEVEL: e.level}))
                 });
             let mut entry = json!({"part": part.part, "what": part.what, "notes": notes});
             match &placed {
@@ -745,7 +911,7 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
                     };
                     entry["status"] = json!("undecided");
                     entry["why"] = json!(why.clone());
-                    undecided.push(json!({"system": name, "part": part.part, "what": "location", "why": why}));
+                    undecided.push(json!({key::SYSTEM: name, "part": part.part, "what": "location", "why": why}));
                 }
             }
             if part.powered {
@@ -753,18 +919,18 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
                     .into_iter()
                     .map(|(p, c)| {
                         json!({
-                            "fed_from": format!("panel {}, circuit {}", p.panel, c.number),
-                            "panel": p.panel, "circuit": c.number, "description": c.description, "breaker": c.breaker, "poles": c.poles,
+                            key::FED_FROM: format!("panel {}, circuit {}", p.panel, c.number),
+                            key::PANEL: p.panel, key::CIRCUIT: c.number, "description": c.description, "breaker": c.breaker, "poles": c.poles,
                             "source": format!("{} panel {} schedule, circuit {}: {}", if c.source.is_empty() { p.source.as_str() } else { c.source.as_str() }, p.panel, c.number, c.description),
                         })
                     })
                     .collect();
                 if fed.is_empty() {
                     let why = format!("no panel schedule circuit names the {} system", name);
-                    undecided.push(json!({"system": name, "part": part.part, "what": "power", "why": why}));
+                    undecided.push(json!({key::SYSTEM: name, "part": part.part, "what": "power", "why": why}));
                     entry["power"] = json!({"status": "undecided", "why": why});
                 } else {
-                    entry["fed_from"] = json!(fed.first().and_then(|f| f["fed_from"].as_str()));
+                    entry[key::FED_FROM] = json!(fed.first().and_then(|f| f[key::FED_FROM].as_str()));
                     entry["power"] = json!({"status": "from the schedule", "circuits": fed});
                 }
             }
@@ -772,19 +938,28 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
         }
         systems_out.insert(name.clone(), json!({"title": rules.title, "source": rules.source, "parts": parts}));
     }
-    // Build them, and say on each conduit piece what it is from.
-    let mep_runs: Vec<cadaddy_walk3d::MepRun> = runs.iter().map(|k| k.run.clone()).collect();
-    let run_count = runs.len();
-    // Its levels, for a box raised to its level's ceiling after the spec goes to the build.
-    let levels_of =
-        cadaddy_walk3d::BuildingSpec { units_per_foot: sp.units_per_foot, levels: sp.levels.clone(), ..cadaddy_walk3d::BuildingSpec::default() };
-    let made = build_new_mep(s, sp, mep_runs, &new_equipment)?;
+    Ok(())
+}
+
+/// The keynotes' runs and boxes written onto their elements with their sources, and the
+/// penetrations they make (a step of [`keynote_step`]).
+fn keynote_props_written(
+    s: &mut Session,
+    result: &mut Value,
+    box_said: &mut BTreeMap<String, Vec<(&'static str, String)>>,
+    levels_of: &cadaddy_walk3d::BuildingSpec,
+    made: Vec<cadaddy_doc::Handle>,
+    run_pens: &mut [usize],
+    runs: &mut [KeynoteRun],
+) -> Result<()> {
+    use cadaddy_doc::props::{self, Prop, Source, SourceKind};
+
     {
         let bases: Vec<String> = runs.iter().map(|k| super::mep::run_base(&k.run)).collect();
         let d = s.doc_mut()?;
         for h in made {
             let Some(e) = d.model.get(h) else { continue };
-            let Some(id) = super::bimlook::made_tag(e, "mepid") else { continue };
+            let Some(id) = super::bimlook::made_tag(e, key::MEPID) else { continue };
             // A piece of a run (its id under the run's), else a fitting where runs meet (`elbow@x,y`):
             // the run with a point there.
             let joint = || {
@@ -797,10 +972,10 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
             let (Some(k), Some(n)) = (runs.get(i), run_pens.get(i)) else { continue };
             let mut store = props::read(&e.common.xdata);
             let from = || Source::from_doc(SourceKind::Note, &format!("{} keynote {}", k.sheet, k.number));
-            store.set("keynote", Prop::new(format!("{} keynote {}: {}", k.sheet, k.number, k.text), from()));
+            store.set(key::KEYNOTE, Prop::new(format!("{} keynote {}: {}", k.sheet, k.number, k.text), from()));
             store.set("keynote_sheet", Prop::new(k.sheet.clone(), from()));
             store.set("keynote_number", Prop::new(k.number.clone(), from()));
-            store.set("system", Prop::new(k.run.system.clone(), from()));
+            store.set(key::SYSTEM, Prop::new(k.run.system.clone(), from()));
             store.set("route", Prop::new(k.route.clone(), from()));
             store.set("pull_tape", Prop::new(if k.pull_tape { "yes" } else { "no" }, from()));
             if *n > 0 {
@@ -817,7 +992,7 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
                 break;
             }
             let key = match super::wallgen::made_as(e).as_deref() {
-                Some("device") => super::bimlook::made_tag(e, "devid").map(|v| format!("device:{v}")),
+                Some("device") => super::bimlook::made_tag(e, key::DEVID).map(|v| format!("device:{v}")),
                 Some("mep") => super::bimlook::made_tag(e, "tag").map(|v| format!("tag:{}", v.to_ascii_uppercase())),
                 _ => None,
             };
@@ -839,8 +1014,8 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
             let _ = d.modify_entity(h, |e| e.common.xdata = x.into());
             // The plan's junction box that is a note's ceiling box: up in the ceiling.
             if device
-                && said.iter().any(|(k, v)| *k == "mounting" && v == "ceiling")
-                && super::propfill::hang_at_ceiling(d, &levels_of, h, &format!("{cite} keynote {num}: a ceiling-mounted box"))
+                && said.iter().any(|(k, v)| *k == key::MOUNTING && v == "ceiling")
+                && super::propfill::hang_at_ceiling(d, levels_of, h, &format!("{cite} keynote {num}: a ceiling-mounted box"))
             {
                 hung += 1;
             }
@@ -849,68 +1024,6 @@ pub(super) fn keynote_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Strin
             result["keynotes_ceiling_boxes_raised"] = json!(hung);
         }
     }
-    s.touch();
-    let line = format!(
-        "  keynotes: {} lists, {marker_total} markers; {} boxes ({} on the junction boxes the plans show, {at_tags} added at their tags; systems {:?}); conduit runs {run_count} ({risers} risers; {}); penetrations {} ({rated_count} rated)",
-        lists_out.len(),
-        boxes.len(),
-        on_devices,
-        systems,
-        ft_by_size.iter().map(|(k, v)| format!("{k} {v:.0} ft")).collect::<Vec<_>>().join(", "),
-        penetrations.len(),
-    );
-    report_progress(s, json!({"step": "keynotes"}), &line);
-    s.echo(line);
-    for (l, v) in &by_level {
-        let ft = v["conduit_ft"]
-            .as_object()
-            .map(|m| m.iter().map(|(k, x)| format!("{k} {:.0} ft", x.as_f64().unwrap_or(0.0))).collect::<Vec<_>>().join(", "))
-            .unwrap_or_default();
-        progress_line(&format!(
-            "    level {l}: antenna boxes {}, riser boxes {}, other boxes {}; conduit {ft}; rated penetrations {}",
-            v["antenna_boxes"], v["riser_boxes"], v["other_boxes"], v["rated_penetrations"]
-        ));
-    }
-    if boxes.iter().any(|b| b.text.to_ascii_uppercase().contains("VENDOR")) {
-        job.add_finding(
-            StageName::BimBuild,
-            &format!("{} system boxes and conduit built from the keynotes; their notes leave locations and requirements to the system vendor", systems.iter().cloned().collect::<Vec<_>>().join(", ")),
-            "keynotes as the sheets print them: boxes where their tags point, conduit as the notes say (risers floor to floor, stubs, runs to the riser), above the ceiling",
-            3,
-            vec!["Confirm the box locations and the conduit with the system vendor (and where the corridor's ceiling is hard lid)".into()],
-            None,
-            false,
-        );
-    }
-    if !undecided.is_empty() {
-        let what: Vec<String> = undecided
-            .iter()
-            .map(|u| {
-                format!(
-                    "{} {} {}: {}",
-                    u["system"].as_str().unwrap_or_default(),
-                    u["part"].as_str().unwrap_or_default().replace('_', " "),
-                    u["what"].as_str().unwrap_or_default(),
-                    u["why"].as_str().unwrap_or_default()
-                )
-            })
-            .collect();
-        job.add_finding(
-            StageName::BimBuild,
-            &format!("{} parts of the keynotes' systems undecided: the documents don't place them", undecided.len()),
-            &what.join("; "),
-            2,
-            vec!["Ask the engineer or the system vendor where each goes (and its conduit); answer the job so the build places it".into()],
-            None,
-            false,
-        );
-    }
-    result["keynotes"] = json!({
-        "lists": lists_out, "markers": markers, "boxes": boxes.len(), "on_devices": on_devices, "added": at_tags, "runs": run_count, "risers": risers,
-        "conduit_ft_by_size": ft_by_size.iter().map(|(k, v)| (k.clone(), json!((v * 10.0).round() / 10.0))).collect::<serde_json::Map<_, _>>(),
-        "hard_lid_ft": {"hard_lid": (hard_lid[0] * 10.0).round() / 10.0, "grid": (hard_lid[1] * 10.0).round() / 10.0, "type_unknown": (hard_lid[2] * 10.0).round() / 10.0},
-        "penetrations": penetrations, "rated_penetrations": rated_count, "by_level": by_level, "systems": systems_out, "undecided": undecided,
-    });
     Ok(())
 }
 
@@ -983,7 +1096,7 @@ pub(super) fn scoped_keynotes_step(s: &mut Session, pages: &[(String, cadaddy_do
     {
         let d = s.doc()?;
         for (e, base) in super::elemprops::elements(d).take(MAX_SCOPED_ELEMENTS) {
-            if base != "device" {
+            if base != Kind::Device {
                 continue;
             }
             let kind = super::elemprops::reported_kind(e, base.clone());
@@ -992,17 +1105,17 @@ pub(super) fn scoped_keynotes_step(s: &mut Session, pages: &[(String, cadaddy_do
             if !text(&store, "receptacle_for").is_empty() {
                 continue;
             }
-            let room = text(&store, "room").to_ascii_uppercase();
+            let room = text(&store, key::ROOM).to_ascii_uppercase();
             let name = names.get(&room).cloned().unwrap_or_default();
             let before = store.clone();
             for (cite, k, rooms, q) in &notes {
-                if !kind.replace('_', " ").contains(k.as_str()) {
+                if !kind.as_str().replace('_', " ").contains(k.as_str()) {
                     continue;
                 }
                 if !room_in_scope(rooms, &room, &name, &units, &guest_words) {
                     continue;
                 }
-                let feats = q.features_for(&kind);
+                let feats = q.features_for(kind.as_str());
                 if feats.is_empty() {
                     continue;
                 }
@@ -1036,7 +1149,7 @@ pub(super) fn scoped_keynotes_step(s: &mut Session, pages: &[(String, cadaddy_do
         progress_line(&format!("  room-wide keynotes onto their devices: {took:?}"));
     }
     result["keynote_scopes"] = json!({
-        "notes": notes.iter().map(|(c, k, r, _)| json!({"keynote": c.chars().take(120).collect::<String>(), "kind": k, "rooms": r})).collect::<Vec<_>>(),
+        "notes": notes.iter().map(|(c, k, r, _)| json!({key::KEYNOTE: c.chars().take(120).collect::<String>(), key::KIND: k, "rooms": r})).collect::<Vec<_>>(),
         "devices": took,
     });
     Ok(())

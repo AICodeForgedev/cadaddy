@@ -18,6 +18,7 @@
 //!   `pipe_slope`, `fixture_waste_vent`, `water_heater` (recovery against the fixtures' demand),
 //!   `gas_size` (each gas pipe's load against its size at the run's length).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
@@ -110,10 +111,10 @@ impl Out {
         let mut f = json!({"check": check, "severity": severity, "message": message});
         if let Some(el) = el {
             f["handle"] = json!(el.handle().hex());
-            f["kind"] = json!(el.kind);
+            f[key::KIND] = json!(el.kind);
             let lv = el.level();
             if !lv.is_empty() {
-                f["level"] = json!(lv);
+                f[key::LEVEL] = json!(lv);
             }
         }
         if !values.is_null() {
@@ -173,11 +174,11 @@ const WET: [&str; 22] = [
 
 fn is_gfci(el: &El) -> bool {
     let w = el.words();
-    w.contains("gfci")
+    w.contains(key::GFCI)
         || w.contains("gfi")
         || w.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| x == "gf" || x == "wp" && w.contains("gf"))
         || el
-            .get("gfci")
+            .get(key::GFCI)
             .is_some_and(|p| p.value.as_bool() == Some(true) || matches!(p.text().trim().to_ascii_lowercase().as_str(), "yes" | "true" | "y"))
 }
 
@@ -210,7 +211,7 @@ fn same_level(a: &El, b: &El) -> bool {
 
 /// The wall a door is in: its `host_wall`, else the wall of its level its box overlaps most.
 fn host_wall<'m>(m: &'m Model, door: &El) -> Option<&'m El<'m>> {
-    if let Some(w) = m.link(door, &["host_wall", "wall"]).and_then(|i| m.get(i)) {
+    if let Some(w) = m.link(door, &[key::HOST_WALL, "wall"]).and_then(|i| m.get(i)) {
         return Some(w);
     }
     let db = door.plan();
@@ -238,7 +239,7 @@ fn crosses(duct: &El, wall: &El, tol: f64) -> bool {
 
 fn is_damper(el: &El) -> bool {
     let w = el.words();
-    let mark = el.text("type_mark").unwrap_or_default().to_ascii_uppercase();
+    let mark = el.text(key::TYPE_MARK).unwrap_or_default().to_ascii_uppercase();
     w.contains("damper") || matches!(mark.as_str(), "FD" | "FSD" | "SD" | "CRD")
 }
 
@@ -260,7 +261,7 @@ fn chain(m: &Model, start: usize, keys: &[&str]) -> Vec<usize> {
 }
 
 fn drain_system(el: &El) -> bool {
-    let sys = el.first(&["system", "service"]).unwrap_or_default().to_ascii_uppercase();
+    let sys = el.first(&[key::SYSTEM, "service"]).unwrap_or_default().to_ascii_uppercase();
     let words: Vec<&str> = sys.split(|c: char| !c.is_ascii_alphanumeric()).collect();
     ["SAN", "SANITARY", "WASTE", "SOIL", "W", "SS", "STORM", "SD", "RD", "DRAIN", "GW", "IW"].iter().any(|k| words.contains(k))
         || sys.contains("WASTE")
@@ -268,7 +269,7 @@ fn drain_system(el: &El) -> bool {
 }
 
 fn gas_system(el: &El) -> bool {
-    let sys = el.first(&["system", "service"]).unwrap_or_default().to_ascii_uppercase();
+    let sys = el.first(&[key::SYSTEM, "service"]).unwrap_or_default().to_ascii_uppercase();
     sys.contains("GAS") || sys.trim() == "G" || sys.trim() == "NG"
 }
 
@@ -311,7 +312,7 @@ pub(crate) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some(_) => return Err(bad(CHECK, "`checks` is a list of check names")),
     };
-    let level = str_param(p, "level").map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
+    let level = str_param(p, key::LEVEL).map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
     let lim = Limits::from(p.get("limits").unwrap_or(&Value::Null));
     // The door schedule's marks (the building spec's rows).
     let door_marks: BTreeSet<String> = crate::cmd::bspec::current(s, CHECK)
@@ -330,16 +331,16 @@ pub(crate) fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let devices: Vec<&El> = els.iter().copied().filter(|e| matches!(e.kind.as_str(), "device" | "light_fixture")).collect();
     if wants(&set, "no_circuit") {
         out.checked("no_circuit", devices.len());
-        for el in devices.iter().filter(|e| e.first(&["circuit", "fed_from"]).is_none()) {
+        for el in devices.iter().filter(|e| e.first(&["circuit", key::FED_FROM]).is_none()) {
             out.add("no_circuit", "warning", Some(el), format!("{} has no circuit", el.label()), Value::Null);
         }
     }
     if wants(&set, "no_fed_from") {
-        let with: Vec<&&El> = devices.iter().filter(|e| e.text("circuit").is_some()).collect();
+        let with: Vec<&&El> = devices.iter().filter(|e| e.text(key::CIRCUIT).is_some()).collect();
         out.checked("no_fed_from", with.len());
         for el in with {
-            let panel = el.text("panel").is_some()
-                || el.text("fed_from").is_some_and(|f| f.to_ascii_lowercase().contains("panel"))
+            let panel = el.text(key::PANEL).is_some()
+                || el.text(key::FED_FROM).is_some_and(|f| f.to_ascii_lowercase().contains("panel"))
                 || el.text("fed_from_handle").is_some()
                 || super::circuit_of(el).is_some_and(|c| !c.panel.is_empty());
             if !panel {
@@ -347,7 +348,7 @@ pub(crate) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                     "no_fed_from",
                     "warning",
                     Some(el),
-                    format!("{} is on circuit {} but nothing says which panel feeds it", el.label(), el.text("circuit").unwrap_or_default()),
+                    format!("{} is on circuit {} but nothing says which panel feeds it", el.label(), el.text(key::CIRCUIT).unwrap_or_default()),
                     Value::Null,
                 );
             }
@@ -356,13 +357,13 @@ pub(crate) fn run(s: &mut Session, p: &Value) -> Result<Value> {
     if wants(&set, "default_height") {
         out.checked("default_height", devices.len());
         for el in &devices {
-            match el.get("mount_height") {
+            match el.get(key::MOUNT_HEIGHT) {
                 Some(p) if p.source.kind.is_assumed() => out.add(
                     "default_height",
                     "info",
                     Some(el),
                     format!("{}: mounting height {} is assumed ({}), not read from the prints", el.label(), p.text(), p.source.kind.as_str()),
-                    json!({"mount_height": p.text()}),
+                    json!({key::MOUNT_HEIGHT: p.text()}),
                 ),
                 None => out.add("default_height", "info", Some(el), format!("{} has no mounting height", el.label()), Value::Null),
                 _ => {}
@@ -421,7 +422,7 @@ pub(crate) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let recs: Vec<&El> = els.iter().copied().filter(|e| is_receptacle(e)).collect();
         out.checked("gfci_wet", recs.len());
         for el in recs {
-            let Some(room) = el.text("room") else { continue };
+            let Some(room) = el.text(key::ROOM) else { continue };
             let words = room_words(&m, &room);
             if WET.iter().any(|w| words.contains(w)) && !is_gfci(el) {
                 out.add(
@@ -429,7 +430,7 @@ pub(crate) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                     "error",
                     Some(el),
                     format!("{} is in {room} (a wet room) but is not GFCI protected", el.label()),
-                    json!({"room": room}),
+                    json!({key::ROOM: room}),
                 );
             }
         }
@@ -453,7 +454,7 @@ pub(crate) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                     if pct > 100.0 { "error" } else { "warning" },
                     first,
                     format!("circuit {}: {} VA on a {}A breaker is {}% of it (limit {}%)", c.id.key, r2(c.load_va), r2(brk), r2(pct), lim.load_pct),
-                    json!({"circuit": c.id.key, "load_va": r2(c.load_va), "breaker_a": brk, "percent": r2(pct), "assumed_loads": c.assumed_load}),
+                    json!({key::CIRCUIT: c.id.key, "load_va": r2(c.load_va), "breaker_a": brk, "percent": r2(pct), "assumed_loads": c.assumed_load}),
                 );
             }
         }
@@ -472,7 +473,7 @@ pub(crate) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                     "error",
                     c.devices.first().copied(),
                     format!("circuit {}: #{size} wire may be protected at {max}A at most, the breaker is {}A", c.id.key, r2(brk)),
-                    json!({"circuit": c.id.key, "wire": size, "breaker_a": brk, "max_a": max}),
+                    json!({key::CIRCUIT: c.id.key, "wire": size, "breaker_a": brk, "max_a": max}),
                 );
             }
         }
@@ -501,7 +502,7 @@ pub(crate) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let mut n = 0;
         for el in els.iter().filter(|e| e.kind == "conduit") {
             let wire = el
-                .first(&["wire", "wire_size", "conductors"])
+                .first(&["wire", "wire_size", key::CONDUCTORS])
                 .or_else(|| super::circuit_of(el).and_then(|c| cs.get(&c.key)).and_then(|c| c.wire.clone()));
             let Some(w) = wire.as_deref().and_then(codes::Wire::parse) else { continue };
             let trade = el.text("size").and_then(|t| codes::inches(&t)).or(w.conduit_in);
@@ -523,7 +524,7 @@ pub(crate) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                         trade,
                         r2(limit * 100.0)
                     ),
-                    json!({"conductors": w.count(), "fill_pct": r2(fill * 100.0), "limit_pct": r2(limit * 100.0), "trade_size_in": trade}),
+                    json!({key::CONDUCTORS: w.count(), "fill_pct": r2(fill * 100.0), "limit_pct": r2(limit * 100.0), "trade_size_in": trade}),
                 );
             }
         }
@@ -546,7 +547,7 @@ pub(crate) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                     "warning",
                     c.devices.first().copied(),
                     format!("circuit {}: {}% voltage drop over {} ft of #{size} at {} VA (limit {}%)", c.id.key, r2(vd), r2(len), r2(c.load_va), lim.voltage_drop_pct),
-                    json!({"circuit": c.id.key, "drop_pct": r2(vd), "length_ft": r2(len), "route": if estimated { "estimated route" } else { "conduit" }}),
+                    json!({key::CIRCUIT: c.id.key, "drop_pct": r2(vd), "length_ft": r2(len), "route": if estimated { "estimated route" } else { "conduit" }}),
                 );
             }
         }
@@ -685,7 +686,7 @@ pub(crate) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         out.checked("terminal_unserved", heads.len());
         for (i, head) in heads {
             let linked = m
-                .link(head, &["served_by", "fed_from"])
+                .link(head, &["served_by", key::FED_FROM])
                 .and_then(|j| m.get(j))
                 .is_some_and(|p| super::conn::system_of(p).is_some_and(|s| super::conn::is_fire_protection(&s)) || super::is_sprinkler(p));
             if !linked && !nets.on_fire_pipe(&m, i) {
@@ -726,7 +727,7 @@ pub(crate) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                     "{lvl} has {} corridor room(s) and no air terminal: its supply, return or exhaust terminals were not read or not built",
                     rooms.len()
                 ),
-                json!({"level": lvl, "corridors": rooms.len()}),
+                json!({key::LEVEL: lvl, "corridors": rooms.len()}),
             );
         }
     }
@@ -743,7 +744,7 @@ pub(crate) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 (None, _) => unknown_n += 1,
                 (Some(true), why) => {
                     n += 1;
-                    if el.first(&["circuit", "fed_from", "fed_from_handle"]).is_none() {
+                    if el.first(&["circuit", key::FED_FROM, "fed_from_handle"]).is_none() {
                         out.add("equipment_power", "warning", Some(el), format!("{} has no power circuit", el.label()), json!({"needs_power": why}));
                     }
                 }
@@ -787,7 +788,7 @@ pub(crate) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 v
             });
             let Some(units) = units else { continue };
-            for pipe in chain(&m, i, &["waste", "drains_to", "drain", "fed_from"]) {
+            for pipe in chain(&m, i, &["waste", "drains_to", "drain", key::FED_FROM]) {
                 let e = dfu.entry(pipe).or_insert((0.0, 0));
                 e.0 += units;
                 e.1 += 1;
@@ -860,7 +861,7 @@ pub(crate) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 .enumerate()
                 .filter(|(_, e)| is_plumbing_fixture(e) && !is_water_heater(e))
                 .filter(|(i, _)| {
-                    chain(&m, *i, &["hw_from", "hot_water", "fed_from"]).contains(hi)
+                    chain(&m, *i, &["hw_from", "hot_water", key::FED_FROM]).contains(hi)
                         || heaters.len() == 1 && m.els.get(*i).is_some_and(|e| e.first(&["hw_from", "hot_water"]).is_none())
                 })
                 .map(|(_, e)| e)
@@ -905,7 +906,7 @@ pub(crate) fn run(s: &mut Session, p: &Value) -> Result<Value> {
             if el.kind == "pipe" {
                 continue;
             }
-            let path: Vec<usize> = chain(&m, i, &["gas_from", "fed_from"])
+            let path: Vec<usize> = chain(&m, i, &["gas_from", key::FED_FROM])
                 .into_iter()
                 .filter(|p| m.get(*p).is_some_and(|e| e.kind == "pipe" && gas_system(e)))
                 .collect();
