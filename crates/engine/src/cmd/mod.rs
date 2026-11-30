@@ -994,6 +994,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(ceilings::specs());
         v.extend(rfi::specs());
         v.extend(exterior::specs());
+        v.extend(elevwindows::specs());
         v.extend(stairs::specs());
         v.extend(hoistway::specs());
         v.extend(pipeaccess::specs());

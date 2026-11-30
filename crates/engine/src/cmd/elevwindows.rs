@@ -29,6 +29,10 @@ use cadaddy_geom::Vec2;
 use cadaddy_mepfix::sheet_facts as sf;
 use cadaddy_walk3d::Side;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{CommandSpec, bad, bool_or, str_param};
+use crate::{Result, Session};
 
 /// Where the windows read are kept in the building spec (`trades`).
 pub(crate) const KEY: &str = "elevation_windows";
@@ -210,6 +214,12 @@ struct LevelLine {
 /// The windows an elevation sheet `d` (the sheet `sheet`) draws by the tags of the scheduled
 /// window types `types`, and why a view gave none.
 pub(crate) fn read(d: &Drawing, sheet: &str, types: &[TypeSize]) -> (Vec<ElevWindow>, Vec<String>) {
+    read_traced(d, sheet, types, None)
+}
+
+/// [`read`], with what each view gave on the way (its region, level lines, scale, floor, ends,
+/// tags and boxes) put in `trace` when given.
+fn read_traced(d: &Drawing, sheet: &str, types: &[TypeSize], mut trace: Option<&mut Vec<Value>>) -> (Vec<ElevWindow>, Vec<String>) {
     let mut out: Vec<ElevWindow> = Vec::new();
     let mut why: Vec<String> = Vec::new();
     if types.is_empty() {
@@ -219,12 +229,13 @@ pub(crate) fn read(d: &Drawing, sheet: &str, types: &[TypeSize]) -> (Vec<ElevWin
     let flat: Vec<&sf::TextItem> =
         texts.iter().filter(|t| t.rotation.abs() < 0.05 && t.height.is_finite() && t.height > 0.0 && t.at.is_finite()).collect();
     // The facades' titles: the sheet's view titles, then lettering that titles a facade alone.
-    let mut titles: Vec<(String, Side, Vec2, f64, Option<Rect>)> = Vec::new();
-    for v in sf::view_titles(d, &texts) {
+    let mut titles: Vec<(String, Side, Vec2, f64, Option<String>)> = Vec::new();
+    let views = sf::view_titles(d, &texts);
+    for v in &views {
         if let Some(side) = facade_of_title(&v.title) {
             let at = Vec2::new(v.at[0], v.at[1]);
             let h = flat.iter().find(|t| t.at.dist(at) < 1e-6).map_or(0.0, |t| t.height);
-            titles.push((v.title.clone(), side, at, h, v.region));
+            titles.push((v.title.clone(), side, at, h, v.scale_text.clone()));
         }
     }
     for t in &flat {
@@ -234,144 +245,277 @@ pub(crate) fn read(d: &Drawing, sheet: &str, types: &[TypeSize]) -> (Vec<ElevWin
             titles.push((t.value.clone(), side, t.at, t.height, None));
         }
     }
+    // Every view's title: where the sheet's views part (a view stands over its title).
+    let all_titles: Vec<Vec2> = views.iter().map(|v| Vec2::new(v.at[0], v.at[1])).chain(titles.iter().map(|t| t.2)).take(MAX_TITLES).collect();
+    let ext = d.extents(&cadaddy_doc::Space::Model);
+    // A page read at its sheet's size (inches): a view's scale note gives its scale.
+    let on_paper = !ext.is_empty() && ext.width() <= PAPER_MAX_IN && ext.height() <= PAPER_MAX_IN;
     titles.truncate(MAX_VIEWS);
     if titles.is_empty() {
         return (out, why);
     }
     let blocks: Vec<Rect> = sf::view_regions(d).into_iter().map(|(r, _)| r).collect();
     let all_segs: Vec<(Vec2, Vec2)> = super::gridtable::segments(d).into_iter().filter(|(a, b)| a.is_finite() && b.is_finite()).collect();
-    for (title, side, at, h, region) in &titles {
+    // The sheet's pictures (never one in its title block: a seal, a stamp, a logo).
+    let pictures: Vec<&cadaddy_doc::Image> = d
+        .model
+        .iter()
+        .filter_map(|e| if let EntityKind::Image(i) = &e.kind { Some(i.as_ref()) } else { None })
+        .filter(|i| !super::guided::in_title_strip(i, &ext))
+        .take(MAX_PICTURES)
+        .collect();
+    // The pictures looked at: their pixels are let go once the sheet is read (a set's pages are
+    // large).
+    let mut used: Vec<String> = Vec::new();
+    // What is drawn across `x0`–`x1` between the heights `y0` and `y1`, in [`DIVIDE_BINS`] bins:
+    // the lines, the lettering and the pictures' ink there (never a line across all of it: a
+    // sheet's frame, a rule over views).
+    let drawn = |x0: f64, x1: f64, y0: f64, y1: f64| -> Vec<bool> {
+        let mut bins = vec![false; DIVIDE_BINS];
+        let step = (x1 - x0) / DIVIDE_BINS as f64;
+        if !(step.is_finite() && step > 0.0) {
+            return bins;
+        }
+        let mut fill = |a: f64, b: f64| {
+            let (a, b) = (a.min(b), a.max(b));
+            if !(a.is_finite() && b.is_finite()) || b < x0 || a > x1 || (a <= x0 && b >= x1) {
+                return;
+            }
+            let i0 = ((a - x0) / step).floor().max(0.0) as usize;
+            let i1 = (((b - x0) / step).floor().max(0.0) as usize).min(DIVIDE_BINS - 1);
+            for k in i0..=i1 {
+                if let Some(v) = bins.get_mut(k) {
+                    *v = true;
+                }
+            }
+        };
+        for (a, b) in &all_segs {
+            if a.y.max(b.y) >= y0 && a.y.min(b.y) <= y1 {
+                fill(a.x, b.x);
+            }
+        }
+        for t in &flat {
+            if t.at.y >= y0 && t.at.y <= y1 {
+                fill(t.at.x, t.at.x + CHAR_WIDTH * t.height * t.value.chars().count() as f64);
+            }
+        }
+        for pic in &pictures {
+            for (k, ink) in picture_ink(pic, [x0, y0, x1, y1], DIVIDE_BINS).into_iter().enumerate() {
+                if ink && let Some(v) = bins.get_mut(k) {
+                    *v = true;
+                }
+            }
+        }
+        bins
+    };
+    if !pictures.is_empty() {
+        used.extend(pictures.iter().map(|p| p.path.clone()));
+    }
+    'view: for (title, side, at, h, scale_text) in &titles {
         let h = if *h > 0.0 { *h } else { flat.iter().map(|t| t.height).fold(0.0, f64::max).max(1e-6) };
         let width = CHAR_WIDTH * h * title.chars().count() as f64;
-        // The view's linework: its title's region, else the block just over the title, with the
-        // blocks beside it (never past another view's title).
-        let others: Vec<Vec2> = titles.iter().map(|t| t.2).filter(|p| p.dist(*at) > 2.0 * h).collect();
-        let Some(r) = view_rect(&blocks, *region, *at, h, width, &others) else {
-            why.push(format!("{sheet} {title}: no linework over its title"));
-            continue;
-        };
-        let size = (r[2] - r[0]).max(r[3] - r[1]);
-        if !(size.is_finite() && size > 0.0) {
-            continue;
-        }
-        let tol = 1e-3 * size;
-        let grown = [r[0] - 4.0 * h, r[1] - h, r[2] + 4.0 * h, r[3] + h];
-        let view: Vec<&sf::TextItem> = flat.iter().copied().filter(|t| rect_holds(&grown, t.at)).collect();
-        // Its lines: those crossing it (a level line or a building's edge runs past the blocks of
-        // linework a sheet's views are found by): the view widened to the level lines crossing it,
-        // then raised to the building's edges crossing that, never by a line much longer than the
-        // view (a sheet's border).
-        let crosses = |r: &Rect, a: &Vec2, b: &Vec2| a.x.max(b.x) >= r[0] && a.x.min(b.x) <= r[2] && a.y.max(b.y) >= r[1] && a.y.min(b.y) <= r[3];
-        let longest = LONG_LINE_SHARE * (grown[2] - grown[0]).max(grown[3] - grown[1]);
-        let mut area = grown;
-        for vertical in [false, true] {
-            let before = area;
-            for (a, b) in all_segs.iter().filter(|(a, b)| a.dist(*b) <= longest && crosses(&before, a, b)) {
-                if !vertical && (a.y - b.y).abs() <= tol {
-                    area = [area[0].min(a.x.min(b.x)), area[1], area[2].max(a.x.max(b.x)), area[3]];
-                } else if vertical && (a.x - b.x).abs() <= tol {
-                    area = [area[0], area[1].min(a.y.min(b.y)), area[2], area[3].max(a.y.max(b.y))];
+        // The view's cell of the sheet.
+        let cell = title_cell(*at, h, &all_titles, &ext, &drawn);
+        // A view its lines don't read (a picture of the elevation under its vector lettering, as
+        // an approved or rendered set prints it) is read again with the picture's lines traced.
+        let picture = pictures.iter().find(|pic| covers_cell(pic, &cell));
+        let mut traced: Vec<(Vec2, Vec2)> = Vec::new();
+        // The traced picture's pixel on the sheet.
+        let mut pixel = 0.0;
+        // Why its lines gave nothing, while its picture is still to be read.
+        let mut first_why: Option<String> = None;
+        for pass in 0..2u8 {
+            if pass == 1 {
+                let Some(pic) = picture else { continue 'view };
+                (traced, pixel) = picture_segments(pic, &cell);
+                if traced.is_empty() {
+                    why.extend(first_why.take());
+                    continue 'view;
                 }
             }
-        }
-        let segs: Vec<(Vec2, Vec2)> = all_segs.iter().filter(|(a, b)| crosses(&area, a, b)).take(MAX_SEGS).copied().collect();
-        let (mut hs, mut vs) = (Vec::new(), Vec::new());
-        for (a, b) in &segs {
-            if (a.y - b.y).abs() <= tol && (a.x - b.x).abs() > tol {
-                hs.push(Run { at: 0.5 * (a.y + b.y), lo: a.x.min(b.x), hi: a.x.max(b.x) });
-            } else if (a.x - b.x).abs() <= tol && (a.y - b.y).abs() > tol {
-                vs.push(Run { at: 0.5 * (a.x + b.x), lo: a.y.min(b.y), hi: a.y.max(b.y) });
+            // Gives the view up: on its lines, to read it again off its picture; else for good.
+            macro_rules! give_up {
+                ($why:expr) => {{
+                    let mut w: String = $why;
+                    if pass == 0 && picture.is_some() {
+                        first_why = Some(w);
+                        continue;
+                    }
+                    if pass == 1 {
+                        w.push_str(" (its picture traced too)");
+                    }
+                    why.push(w);
+                    continue 'view;
+                }};
             }
-        }
-        let levels = level_lines(&hs, &flat, &r, tol);
-        let mut scale = levels_scale(&levels).map(|k| (k, "level lines".to_string()));
-        let labelled_floor = levels
-            .iter()
-            .filter(|l| l.elevation_ft.is_some() && !l.label.to_ascii_uppercase().contains("GRADE"))
-            .map(|l| l.y)
-            .fold(f64::INFINITY, f64::min);
-        // The tags of the scheduled types.
-        let ents: Vec<&std::sync::Arc<cadaddy_doc::Entity>> = d
-            .model
-            .iter()
-            .filter(|e| {
-                let b = cadaddy_doc::entity_bounds(d, e, 0);
-                !b.is_empty() && rect_holds(&grown, b.center())
-            })
-            .take(MAX_SEGS)
-            .collect();
-        let shapes = super::windowtypes::TagShapes::of(d, &ents);
-        let tags: Vec<(&TypeSize, Vec2)> = view
-            .iter()
-            .filter_map(|t| {
-                let v = t.value.trim();
-                let ty = types.iter().find(|ty| ty.mark.trim().eq_ignore_ascii_case(v))?;
-                let named = v.chars().any(|c| c.is_ascii_alphabetic()) && v.chars().any(|c| c.is_ascii_digit());
-                (named || shapes.holds(t.at, t.height, v))
-                    .then(|| (ty, t.at + Vec2::new(0.5 * CHAR_WIDTH * t.height * v.chars().count() as f64, 0.5 * t.height)))
-            })
-            .take(MAX_TAGS)
-            .collect();
-        if tags.is_empty() {
-            continue;
-        }
-        let mut boxes = outline_boxes(d, &grown, tol);
-        boxes.extend(segment_boxes(&hs, &vs, tol));
-        boxes.sort_by(|a, b| a.iter().zip(b.iter()).fold(std::cmp::Ordering::Equal, |o, (x, y)| o.then(x.total_cmp(y))));
-        boxes.dedup_by(|a, b| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() <= tol));
-        // Each tag's window: the box of its type's size by it.
-        let mut found: Vec<(&TypeSize, Rect)> = Vec::new();
-        for (ty, m) in &tags {
-            if let Some((b, k)) = tag_box(&boxes, ty, *m, scale.as_ref().map(|s| s.0), tol) {
-                if scale.is_none()
-                    && let Some(k) = k
-                {
-                    scale = Some((k, format!("window type {}'s scheduled size", ty.mark.trim())));
+            let pool = || all_segs.iter().chain(traced.iter());
+            // Its linework: the block just over the title with the blocks beside it in the cell (the
+            // cell itself for a view read off its picture).
+            // (a view read off its picture: all of its cell, its lines are the picture's)
+            let Some(r) = (if pass == 1 { Some(cell) } else { view_rect(&blocks, *at, h, width, &cell) }) else {
+                give_up!(format!("{sheet} {title}: no linework over its title"))
+            };
+            let size = (r[2] - r[0]).max(r[3] - r[1]);
+            if !(size.is_finite() && size > 0.0) {
+                continue 'view;
+            }
+            // (a traced line stands a pixel or two off, and parts where others meet it)
+            let tol = if pass == 1 { (1e-3 * size).max(PIXEL_TOL * pixel) } else { 1e-3 * size };
+            let grown = [r[0] - 4.0 * h, r[1] - h, r[2] + 4.0 * h, r[3] + h];
+            let view: Vec<&sf::TextItem> = flat.iter().copied().filter(|t| rect_holds(&grown, t.at)).collect();
+            // Its lines: those crossing it (a level line or a building's edge runs past the blocks of
+            // linework a sheet's views are found by): the view widened to the level lines crossing it,
+            // then raised to the building's edges crossing that, never by a line much longer than the
+            // view (a sheet's border).
+            let crosses = |r: &Rect, a: &Vec2, b: &Vec2| a.x.max(b.x) >= r[0] && a.x.min(b.x) <= r[2] && a.y.max(b.y) >= r[1] && a.y.min(b.y) <= r[3];
+            let longest = LONG_LINE_SHARE * (grown[2] - grown[0]).max(grown[3] - grown[1]);
+            let mut area = clip(grown, &cell);
+            for vertical in [false, true] {
+                let before = area;
+                for (a, b) in pool().filter(|(a, b)| a.dist(*b) <= longest && crosses(&before, a, b)) {
+                    if !vertical && (a.y - b.y).abs() <= tol {
+                        area = [area[0].min(a.x.min(b.x)), area[1], area[2].max(a.x.max(b.x)), area[3]];
+                    } else if vertical && (a.x - b.x).abs() <= tol {
+                        area = [area[0], area[1].min(a.y.min(b.y)), area[2], area[3].max(a.y.max(b.y))];
+                    }
                 }
-                if !found.iter().any(|(t, x)| t.mark == ty.mark && x.iter().zip(b.iter()).all(|(p, q)| (p - q).abs() <= tol)) {
-                    found.push((ty, b));
+                area = clip(area, &cell);
+            }
+            let segs: Vec<(Vec2, Vec2)> = pool().filter(|(a, b)| crosses(&area, a, b)).take(MAX_SEGS).copied().collect();
+            let (mut hs, mut vs) = (Vec::new(), Vec::new());
+            // Each line kept to the view's cell (a sheet's frame line crossing it is not its own).
+            for (a, b) in &segs {
+                if (a.y - b.y).abs() <= tol && (a.x - b.x).abs() > tol {
+                    let (lo, hi) = (a.x.min(b.x).max(cell[0]), a.x.max(b.x).min(cell[2]));
+                    if hi - lo > tol {
+                        hs.push(Run { at: 0.5 * (a.y + b.y), lo, hi });
+                    }
+                } else if (a.x - b.x).abs() <= tol && (a.y - b.y).abs() > tol {
+                    let (lo, hi) = (a.y.min(b.y).max(cell[1]), a.y.max(b.y).min(cell[3]));
+                    if hi - lo > tol {
+                        vs.push(Run { at: 0.5 * (a.x + b.x), lo, hi });
+                    }
                 }
             }
-        }
-        let Some((k, how)) = scale else {
-            why.push(format!("{sheet} {title}: no scale (no two labelled level lines, no tagged window of its scheduled size)"));
-            continue;
-        };
-        if !(k.is_finite() && k > 0.0) {
-            continue;
-        }
-        // The floor and the building's ends: its tall edges standing on it.
-        let tall: Vec<&Run> = vs.iter().filter(|v| v.hi - v.lo >= TALL_FT * k).collect();
-        let floor = if labelled_floor.is_finite() { labelled_floor } else { tall.iter().map(|v| v.lo).fold(f64::INFINITY, f64::min) };
-        if !floor.is_finite() {
-            why.push(format!("{sheet} {title}: no floor line and no building edges"));
-            continue;
-        }
-        let ends: Vec<f64> = tall.iter().filter(|v| (v.lo - floor).abs() <= BASE_REACH_FT * k).map(|v| v.at).collect();
-        let (left, right) = (ends.iter().copied().fold(f64::INFINITY, f64::min), ends.iter().copied().fold(f64::NEG_INFINITY, f64::max));
-        if !(left.is_finite() && right.is_finite() && right - left >= TALL_FT * k) {
-            why.push(format!("{sheet} {title}: the building's ends are not drawn (no tall edges on its floor)"));
-            continue;
-        }
-        for (ty, b) in found {
-            let sill = (b[1] - floor) / k;
-            if sill < -BELOW_FLOOR_FT || b[0] < left - tol || b[2] > right + tol || out.len() >= MAX_WINDOWS {
+            // A level line or a building's edge drawn in pieces (parted where other lines meet it);
+            // never a line the cell cuts at both its ends (the sheet's frame, a rule between views).
+            let (mut h_runs, mut v_runs) = (joined(&hs, tol), joined(&vs, tol));
+            h_runs.retain(|r| !(r.lo <= cell[0] + tol && r.hi >= cell[2] - tol));
+            v_runs.retain(|r| !(r.lo <= cell[1] + tol && r.hi >= cell[3] - tol));
+            let levels = level_lines(&h_runs, &flat, &r, tol);
+            let mut scale = levels_scale(&levels).map(|k| (k, "level lines".to_string())).or_else(|| {
+                let k = scale_text.as_deref().filter(|_| on_paper).and_then(cadaddy_mepfix::sheet_reader::parse_scale)?;
+                (k.is_finite() && k > 0.0).then(|| (k, format!("the view's scale note {}", scale_text.as_deref().unwrap_or(""))))
+            });
+            let labelled_floor = levels
+                .iter()
+                .filter(|l| l.elevation_ft.is_some() && !l.label.to_ascii_uppercase().contains("GRADE"))
+                .map(|l| l.y)
+                .fold(f64::INFINITY, f64::min);
+            // The tags of the scheduled types.
+            let ents: Vec<&std::sync::Arc<cadaddy_doc::Entity>> = d
+                .model
+                .iter()
+                .filter(|e| {
+                    let b = cadaddy_doc::entity_bounds(d, e, 0);
+                    !b.is_empty() && rect_holds(&grown, b.center())
+                })
+                .take(MAX_SEGS)
+                .collect();
+            let shapes = super::windowtypes::TagShapes::of(d, &ents);
+            let tags: Vec<(&TypeSize, Vec2)> = view
+                .iter()
+                .filter_map(|t| {
+                    let v = t.value.trim();
+                    let ty = types.iter().find(|ty| ty.mark.trim().eq_ignore_ascii_case(v))?;
+                    let named = v.chars().any(|c| c.is_ascii_alphabetic()) && v.chars().any(|c| c.is_ascii_digit());
+                    (named || shapes.holds(t.at, t.height, v))
+                        .then(|| (ty, t.at + Vec2::new(0.5 * CHAR_WIDTH * t.height * v.chars().count() as f64, 0.5 * t.height)))
+                })
+                .take(MAX_TAGS)
+                .collect();
+            if tags.is_empty() {
+                continue 'view;
+            }
+            let mut boxes = outline_boxes(d, &grown, tol);
+            boxes.extend(segment_boxes(&hs, &vs, tol));
+            if pass == 1 {
+                // (a traced window's head and sill part at each mullion)
+                boxes.extend(segment_boxes(&h_runs, &v_runs, tol));
+            }
+            boxes.sort_by(|a, b| a.iter().zip(b.iter()).fold(std::cmp::Ordering::Equal, |o, (x, y)| o.then(x.total_cmp(y))));
+            boxes.dedup_by(|a, b| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() <= tol));
+            // Each tag's window: the box of its type's size by it.
+            let mut found: Vec<(&TypeSize, Rect)> = Vec::new();
+            for (ty, m) in &tags {
+                if let Some((b, k)) = tag_box(&boxes, ty, *m, scale.as_ref().map(|s| s.0), tol) {
+                    if scale.is_none()
+                        && let Some(k) = k
+                    {
+                        scale = Some((k, format!("window type {}'s scheduled size", ty.mark.trim())));
+                    }
+                    if !found.iter().any(|(t, x)| t.mark == ty.mark && x.iter().zip(b.iter()).all(|(p, q)| (p - q).abs() <= tol)) {
+                        found.push((ty, b));
+                    }
+                }
+            }
+            let Some((k, how)) = scale else {
+                give_up!(format!("{sheet} {title}: no scale (no two labelled level lines, no tagged window of its scheduled size)"))
+            };
+            if !(k.is_finite() && k > 0.0) {
+                continue 'view;
+            }
+            // The floor and the building's ends: its tall edges standing on it.
+            let tall: Vec<&Run> = v_runs.iter().filter(|v| v.hi - v.lo >= TALL_FT * k).collect();
+            let floor = if labelled_floor.is_finite() { labelled_floor } else { tall.iter().map(|v| v.lo).fold(f64::INFINITY, f64::min) };
+            if !floor.is_finite() {
+                give_up!(format!("{sheet} {title}: no floor line and no building edges"))
+            }
+            let ends: Vec<f64> = tall.iter().filter(|v| (v.lo - floor).abs() <= BASE_REACH_FT * k).map(|v| v.at).collect();
+            let (left, right) = (ends.iter().copied().fold(f64::INFINITY, f64::min), ends.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+            if let Some(t) = trace.as_deref_mut() {
+                let mut v_long: Vec<&Run> = v_runs.iter().collect();
+                v_long.sort_by(|a, b| (b.hi - b.lo).total_cmp(&(a.hi - a.lo)));
+                let v_long: Vec<Value> = v_long.iter().take(12).map(|r| json!([r.at, r.lo, r.hi])).collect();
+                t.push(json!({
+                "title": title, "pass": pass, "traced": traced.len(), "cell": cell, "region": r, "area": area, "scale": k, "scale_from": how, "floor": floor,
+                "levels": levels.iter().map(|l| json!([l.y, l.label.chars().take(60).collect::<String>(), l.elevation_ft])).collect::<Vec<_>>(),
+                "tall": tall.iter().take(40).map(|v| json!([v.at, v.lo, v.hi])).collect::<Vec<_>>(),
+                "ends": [left, right], "tags": tags.iter().map(|(ty, m)| json!([ty.mark, m.x, m.y])).collect::<Vec<_>>(),
+                "tol": tol, "segs": segs.len(), "v_long": v_long, "boxes": boxes.len(), "found": found.iter().map(|(ty, b)| json!([ty.mark, b])).collect::<Vec<_>>(),
+            }));
+            }
+            if !(left.is_finite() && right.is_finite() && right - left >= TALL_FT * k) {
+                give_up!(format!("{sheet} {title}: the building's ends are not drawn (no tall edges on its floor)"))
+            }
+            // Tags with no window box of their type on the view's lines: its picture may draw them.
+            if found.is_empty() && pass == 0 && picture.is_some() {
                 continue;
             }
-            let round = |v: f64| (v * 96.0).round() / 96.0;
-            out.push(ElevWindow {
-                mark: ty.mark.trim().to_string(),
-                facade: Some(*side),
-                sheet: sheet.to_string(),
-                view: title.chars().take(120).collect(),
-                from_ft: round((b[0] - left) / k),
-                to_ft: round((b[2] - left) / k),
-                facade_ft: round((right - left) / k),
-                sill_ft: round(sill.max(0.0)),
-                head_ft: round((b[3] - floor) / k),
-                scale: how.clone(),
-            });
+            for (ty, b) in found {
+                let sill = (b[1] - floor) / k;
+                if sill < -BELOW_FLOOR_FT || b[0] < left - tol || b[2] > right + tol || out.len() >= MAX_WINDOWS {
+                    continue;
+                }
+                let round = |v: f64| (v * 96.0).round() / 96.0;
+                out.push(ElevWindow {
+                    mark: ty.mark.trim().to_string(),
+                    facade: Some(*side),
+                    sheet: sheet.to_string(),
+                    view: title.chars().take(120).collect(),
+                    from_ft: round((b[0] - left) / k),
+                    to_ft: round((b[2] - left) / k),
+                    facade_ft: round((right - left) / k),
+                    sill_ft: round(sill.max(0.0)),
+                    head_ft: round((b[3] - floor) / k),
+                    scale: how.clone(),
+                });
+            }
+            continue 'view;
         }
+    }
+    for path in &used {
+        cadaddy_render::images::forget(path);
     }
     (out, why)
 }
@@ -382,21 +526,247 @@ const LONG_LINE_SHARE: f64 = 2.5;
 const REGION_GAP: f64 = 8.0;
 /// Rounds a view grows by the blocks beside it, at most.
 const MAX_REGION_GROWTH: usize = 16;
+/// Titles within this many title heights of one another's height stand in one row.
+const ROW_TITLES: f64 = 3.0;
+/// A view's title stands this many title heights inside its view's left end, at most (its
+/// number's bubble before it).
+const TITLE_INSET: f64 = 6.0;
+/// View titles looked at on one sheet, at most.
+const MAX_TITLES: usize = 80;
+/// A page read at its sheet's size is no more than this many inches across.
+const PAPER_MAX_IN: f64 = 100.0;
+/// Pictures looked at on one sheet, at most.
+const MAX_PICTURES: usize = 64;
+/// Lines traced off a picture are joined within this many of its pixels.
+const PIXEL_TOL: f64 = 3.0;
+/// A picture holds a view when it covers at least this share of the view's cell.
+const PICTURE_COVER: f64 = 0.5;
+/// Pixels of a picture traced for one view, at most (a larger crop is traced at a coarser step).
+const MAX_TRACE_PIXELS: usize = 16_000_000;
 
-/// The linework of the view titled at `at` (`h` high, `width` long): `seed` (the sheet's view
-/// title's region), else the block nearest over the title; grown by the blocks within
-/// [`REGION_GAP`] title heights of it. Never a block under its title, holding another view's
-/// title (`others`) or standing over another title that stands over this one.
-fn view_rect(blocks: &[Rect], seed: Option<Rect>, at: Vec2, h: f64, width: f64, others: &[Vec2]) -> Option<Rect> {
-    let usable =
-        |b: &Rect| b[1] >= at.y - h && !others.iter().any(|p| rect_holds(b, *p) || (p.y > at.y && p.y < b[1] && p.x + width >= b[0] && p.x <= b[2]));
-    let first = seed.or_else(|| {
-        blocks
-            .iter()
-            .filter(|b| usable(b) && b[1] - at.y <= TITLE_REACH * h && b[0] <= at.x + width + 4.0 * h && b[2] >= at.x - 4.0 * h)
-            .min_by(|a, b| (a[1] - at.y).total_cmp(&(b[1] - at.y)))
-            .copied()
-    })?;
+/// Where a picture is placed: its corner, the drawing's step per pixel along its width and its
+/// height (pixels counted up from its bottom row), when it stands square to the sheet.
+fn picture_frame(pic: &cadaddy_doc::Image, w: f64, h: f64) -> Option<(Vec2, Vec2, Vec2)> {
+    if !(w >= 1.0 && h >= 1.0) {
+        return None;
+    }
+    let (u, v) = (pic.u.xy() * (pic.size.x / w), pic.v.xy() * (pic.size.y / h));
+    let square = u.y.abs() <= 1e-6 * u.x.abs() && v.x.abs() <= 1e-6 * v.y.abs() && u.x.abs() > 0.0 && v.y.abs() > 0.0;
+    (square && u.is_finite() && v.is_finite() && pic.insert.xy().is_finite()).then_some((pic.insert.xy(), u, v))
+}
+
+/// The picture's box on the sheet.
+fn picture_rect(pic: &cadaddy_doc::Image) -> Option<Rect> {
+    let (o, u, v) = (pic.insert.xy(), pic.u.xy() * pic.size.x, pic.v.xy() * pic.size.y);
+    let b = cadaddy_geom::Bounds2::from_points([o, o + u, o + v, o + u + v]);
+    (!b.is_empty() && b.min.is_finite() && b.max.is_finite()).then_some([b.min.x, b.min.y, b.max.x, b.max.y])
+}
+
+/// Whether the picture `pic` covers most of the view's cell `cell` ([`PICTURE_COVER`]).
+fn covers_cell(pic: &cadaddy_doc::Image, cell: &Rect) -> bool {
+    let Some(p) = picture_rect(pic) else { return false };
+    let (w, h) = ((p[2].min(cell[2]) - p[0].max(cell[0])).max(0.0), (p[3].min(cell[3]) - p[1].max(cell[1])).max(0.0));
+    let area = (cell[2] - cell[0]) * (cell[3] - cell[1]);
+    area > 0.0 && w * h >= PICTURE_COVER * area
+}
+
+/// The lines of the picture `pic` inside the view's cell `cell`, traced
+/// ([`cadaddy_geom::vectorize`]): each traced line, a thick stroke by its middle, on the sheet.
+/// With the size of the pixel traced on the sheet; none when its pixels can't be read.
+fn picture_segments(pic: &cadaddy_doc::Image, cell: &Rect) -> (Vec<(Vec2, Vec2)>, f64) {
+    let mut out = Vec::new();
+    let mut pixel = 0.0;
+    let Some(raster) = cadaddy_render::images::get(&pic.path) else { return (out, pixel) };
+    let (w, h) = (raster.width as usize, raster.height as usize);
+    if let Some((o, u, v)) = picture_frame(pic, w as f64, h as f64) {
+        // The cell in pixels (x from the left column, y up from the bottom row).
+        let px = |x: f64| (x - o.x) / u.x;
+        let py = |y: f64| (y - o.y) / v.y;
+        let (x0, x1) = (px(cell[0]).min(px(cell[2])), px(cell[0]).max(px(cell[2])));
+        let (y0, y1) = (py(cell[1]).min(py(cell[3])), py(cell[1]).max(py(cell[3])));
+        let clampu = |t: f64, n: usize| if t.is_finite() { t.clamp(0.0, n as f64) as usize } else { 0 };
+        let (c0, c1, b0, b1) = (clampu(x0.floor(), w), clampu(x1.ceil(), w), clampu(y0.floor(), h), clampu(y1.ceil(), h));
+        let (cw, ch) = (c1.saturating_sub(c0), b1.saturating_sub(b0));
+        let n = cw.saturating_mul(ch);
+        if n > 0 && raster.rgba.len() >= w.saturating_mul(h).saturating_mul(4) {
+            // A coarser step for a large crop: a pixel is ink when any pixel it stands for is.
+            let mut step = 1usize;
+            while n / (step * step) > MAX_TRACE_PIXELS && step < 64 {
+                step += 1;
+            }
+            let (sw, sh) = (cw.div_ceil(step), ch.div_ceil(step));
+            let mut gray = vec![255u8; sw * sh];
+            // Rows top down: the crop's top row is the picture's row `h - b1`.
+            for (gy, row) in gray.chunks_mut(sw).enumerate() {
+                for (gx, g) in row.iter_mut().enumerate() {
+                    for dy in 0..step {
+                        let r = h - b1 + gy * step + dy;
+                        if r >= h - b0 {
+                            break;
+                        }
+                        for dx in 0..step {
+                            let c = c0 + gx * step + dx;
+                            if c >= c1 {
+                                break;
+                            }
+                            if let Some(p) = raster.rgba.get((r * w + c) * 4..(r * w + c) * 4 + 4) {
+                                let grey = if p[3] < 128 {
+                                    255
+                                } else {
+                                    ((u32::from(p[0]) * 299 + u32::from(p[1]) * 587 + u32::from(p[2]) * 114) / 1000) as u8
+                                };
+                                *g = (*g).min(grey);
+                            }
+                        }
+                    }
+                }
+            }
+            pixel = u.x.abs().max(v.y.abs()) * step as f64;
+            let o2 = cadaddy_geom::vectorize::Options { walls: false, ..Default::default() };
+            if let Ok(t) = cadaddy_geom::vectorize::trace(&gray, sw, sh, &o2) {
+                // Crop pixels (y up from its bottom row) back to the sheet.
+                let to = |q: [f64; 2]| o + u * (c0 as f64 + q[0] * step as f64) + v * (b0 as f64 + q[1] * step as f64);
+                for s in &t.shapes {
+                    if let cadaddy_geom::vectorize::Shape::Line { a, b, .. } = s {
+                        let (a, b) = (to(*a), to(*b));
+                        if a.is_finite() && b.is_finite() && out.len() < MAX_SEGS {
+                            out.push((a, b));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (out, pixel)
+}
+
+/// The cell of the sheet the view titled at `at` (`h` high) holds, by the sheet's view titles
+/// (`titles`; a view stands over its title): from where it parts from the view of the next title
+/// left of it on its row to where it parts from the next one's right of it, from just under its
+/// title up to the next title over it in that span; the drawing's extents `ext` where no title
+/// bounds it. Two views part in the middle of the widest stretch between their titles nothing is
+/// drawn in (`drawn`: what is drawn across a span, in bins); where all of it is drawn, at
+/// [`TITLE_INSET`] title heights left of the right one's title (a title at its view's left).
+fn title_cell(at: Vec2, h: f64, titles: &[Vec2], ext: &cadaddy_geom::Bounds2, drawn: &dyn Fn(f64, f64, f64, f64) -> Vec<bool>) -> Rect {
+    let row = |p: &&Vec2| (p.y - at.y).abs() <= ROW_TITLES * h;
+    let y0 = at.y - 2.0 * h;
+    let top = |x0: f64, x1: f64| {
+        titles.iter().filter(|p| p.y > at.y + ROW_TITLES * h && p.x >= x0 && p.x <= x1).map(|p| p.y - 2.0 * h).fold(ext.max.y, f64::min)
+    };
+    let part = |lo: f64, hi: f64, right_title: f64| {
+        let (a, b) = (lo + h, hi - h);
+        parting(a, b, &drawn(a, b, y0, top(lo, hi))).unwrap_or(right_title - TITLE_INSET * h)
+    };
+    let prev = titles.iter().filter(row).filter(|p| p.x < at.x - h).map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    let next = titles.iter().filter(row).filter(|p| p.x > at.x + h).map(|p| p.x).fold(f64::INFINITY, f64::min);
+    let x0 = if prev.is_finite() { part(prev, at.x, at.x) } else { ext.min.x };
+    let x1 = if next.is_finite() { part(at.x, next, next) } else { ext.max.x };
+    let y1 = top(x0, x1);
+    [x0, y0, x1.max(x0), y1.max(at.y)]
+}
+
+/// Bins a span between two views' titles is looked at in, for where the views part.
+const DIVIDE_BINS: usize = 256;
+
+/// The middle of the widest run of empty bins in `filled` (the span `lo`–`hi`); `None` when
+/// none is empty, or all of them are (nothing drawn tells nothing).
+fn parting(lo: f64, hi: f64, filled: &[bool]) -> Option<f64> {
+    let n = filled.len();
+    if n == 0 || !(hi > lo) {
+        return None;
+    }
+    let mut best: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < n {
+        if filled.get(i).copied().unwrap_or(true) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && !filled.get(i).copied().unwrap_or(true) {
+            i += 1;
+        }
+        if best.is_none_or(|(_, len)| i - start > len) {
+            best = Some((start, i - start));
+        }
+    }
+    let (start, len) = best.filter(|(_, len)| *len < n)?;
+    Some(lo + (hi - lo) / n as f64 * (start as f64 + len as f64 / 2.0))
+}
+
+/// Which of `bins` bins across the box `r` (`[x0, y0, x1, y1]`) the picture `pic` puts ink in
+/// (a pixel darker than mid grey); none where its pixels can't be read.
+fn picture_ink(pic: &cadaddy_doc::Image, r: Rect, bins: usize) -> Vec<bool> {
+    let mut out = vec![false; bins];
+    let Some(raster) = cadaddy_render::images::get(&pic.path) else { return out };
+    let (w, h) = (raster.width as usize, raster.height as usize);
+    let Some((o, u, v)) = picture_frame(pic, w as f64, h as f64) else { return out };
+    if raster.rgba.len() < w.saturating_mul(h).saturating_mul(4) || bins == 0 || !(r[2] > r[0]) {
+        return out;
+    }
+    let (px, py) = (|x: f64| (x - o.x) / u.x, |y: f64| (y - o.y) / v.y);
+    let clampu = |t: f64, n: usize| if t.is_finite() { t.clamp(0.0, n as f64) as usize } else { 0 };
+    let (c0, c1) = (clampu(px(r[0]).min(px(r[2])).floor(), w), clampu(px(r[0]).max(px(r[2])).ceil(), w));
+    let (b0, b1) = (clampu(py(r[1]).min(py(r[3])).floor(), h), clampu(py(r[1]).max(py(r[3])).ceil(), h));
+    let n = c1.saturating_sub(c0).saturating_mul(b1.saturating_sub(b0));
+    let mut step = 1usize;
+    while n / (step * step) > MAX_TRACE_PIXELS && step < 64 {
+        step += 1;
+    }
+    for c in (c0..c1).step_by(step) {
+        // The bin of the column's middle on the sheet.
+        let x = o.x + u.x * (c as f64 + 0.5);
+        let k = ((x - r[0]) / (r[2] - r[0]) * bins as f64).floor();
+        if !(k >= 0.0 && k < bins as f64) {
+            continue;
+        }
+        let k = k as usize;
+        if out.get(k).copied().unwrap_or(true) {
+            continue;
+        }
+        let ink = (b0..b1).step_by(step).any(|b| {
+            let row = h - 1 - b;
+            raster
+                .rgba
+                .get((row * w + c) * 4..(row * w + c) * 4 + 4)
+                .is_some_and(|p| p[3] >= 128 && (u32::from(p[0]) * 299 + u32::from(p[1]) * 587 + u32::from(p[2]) * 114) / 1000 < 128)
+        });
+        if ink && let Some(v) = out.get_mut(k) {
+            *v = true;
+        }
+    }
+    out
+}
+
+/// `r` kept inside `c`.
+fn clip(r: Rect, c: &Rect) -> Rect {
+    [r[0].max(c[0]), r[1].max(c[1]), r[2].min(c[2]).max(r[0].max(c[0])), r[3].min(c[3]).max(r[1].max(c[1]))]
+}
+
+/// Lines in line with each other (at one height within `tol`) that meet or overlap, joined.
+fn joined(runs: &[Run], tol: f64) -> Vec<Run> {
+    let mut v: Vec<Run> = runs.to_vec();
+    v.sort_by(|a, b| a.at.total_cmp(&b.at).then(a.lo.total_cmp(&b.lo)));
+    let mut out: Vec<Run> = Vec::new();
+    for r in v {
+        match out.last_mut() {
+            Some(l) if (l.at - r.at).abs() <= tol && r.lo <= l.hi + tol => l.hi = l.hi.max(r.hi),
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+/// The linework of the view titled at `at` (`h` high, `width` long) in its cell `cell`: the
+/// block nearest over the title, grown by the blocks within [`REGION_GAP`] title heights of it,
+/// each block's middle in the cell; kept to the cell.
+fn view_rect(blocks: &[Rect], at: Vec2, h: f64, width: f64, cell: &Rect) -> Option<Rect> {
+    let usable = |b: &Rect| rect_holds(cell, Vec2::new(0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])));
+    let first = blocks
+        .iter()
+        .filter(|b| usable(b) && b[1] >= at.y - h && b[1] - at.y <= TITLE_REACH * h && b[0] <= at.x + width + 4.0 * h && b[2] >= at.x - 4.0 * h)
+        .min_by(|a, b| (a[1] - at.y).total_cmp(&(b[1] - at.y)))
+        .copied()?;
     let mut r = first;
     for _ in 0..MAX_REGION_GROWTH {
         let before = r;
@@ -410,7 +780,65 @@ fn view_rect(blocks: &[Rect], seed: Option<Rect>, at: Vec2, h: f64, width: f64, 
             break;
         }
     }
-    Some(r)
+    Some(clip(r, cell))
+}
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![CommandSpec::new("elev.windows", "Windows", run_windows).params(
+        "{path?: a PDF (else the open drawing), page?: its page (default 1), images?: bool (default true: its pictures read too, a view drawn as a picture read off its traced lines), sheet?: the sheet's name for the report, types?: [{mark, width_in?, height_in?}] (default: the building spec's window schedule rows), apply?: bool (into the spec's trades.elevation_windows, which model.build places the scheduled types no plan places by), trace?: bool (each view's cell, region, level lines, scale, floor, ends, tags and boxes)} → {windows: [{mark, facade, sheet, view, from_ft, to_ft (along the facade from its left end as seen from outside), facade_ft, sill_ft, head_ft (over the floor line), scale}], why: [a view that gave none, and why], trace?, applied}",
+    )]
+}
+
+/// `elev.windows`: the windows an exterior elevation sheet draws by the tags of the scheduled
+/// window types ([`read`]).
+fn run_windows(s: &mut Session, p: &Value) -> Result<Value> {
+    let spec = super::bspec::current(s, "elev.windows").ok().map(|(sp, _)| sp);
+    let types: Vec<TypeSize> = match p.get("types").and_then(Value::as_array) {
+        Some(a) => a
+            .iter()
+            .take(MAX_TAGS)
+            .filter_map(|t| {
+                Some(TypeSize {
+                    mark: t.get("mark").and_then(Value::as_str)?.trim().to_string(),
+                    width_in: t.get("width_in").and_then(Value::as_f64),
+                    height_in: t.get("height_in").and_then(Value::as_f64),
+                })
+            })
+            .collect(),
+        None => spec
+            .iter()
+            .flat_map(|sp| sp.schedule.rows.iter())
+            .filter(|r| r.kind == cadaddy_walk3d::FamilyKind::Window && !r.mark.trim().is_empty())
+            .take(MAX_TAGS)
+            .map(|r| TypeSize { mark: r.mark.trim().to_string(), width_in: r.width_in, height_in: r.height_in })
+            .collect(),
+    };
+    let sheet = str_param(p, "sheet").unwrap_or("").chars().take(60).collect::<String>();
+    let want_trace = bool_or(p, "trace", false);
+    let mut trace: Vec<Value> = Vec::new();
+    let (windows, why) = match str_param(p, "path") {
+        Some(path) => {
+            let read_pdf = super::file::io().and_then(|h| h.read_pdf).ok_or_else(|| bad("elev.windows", "no PDF reader in this build"))?;
+            let bytes = crate::readfile::read(path).map_err(|e| bad("elev.windows", format!("{path}: {e}")))?;
+            let page = p.get("page").and_then(Value::as_u64).unwrap_or(1).max(1);
+            let (d, _) = read_pdf(&bytes, &json!({"page": page, "text": true, "images": bool_or(p, "images", true)}))
+                .map_err(|e| bad("elev.windows", format!("{path} page {page}: {e}")))?;
+            read_traced(&d, &sheet, &types, want_trace.then_some(&mut trace))
+        }
+        None => read_traced(s.doc()?, &sheet, &types, want_trace.then_some(&mut trace)),
+    };
+    let apply = bool_or(p, "apply", false);
+    if apply && let Some(mut sp) = spec {
+        let mut trades = if sp.trades.is_object() { sp.trades.clone() } else { json!({}) };
+        trades[KEY] = serde_json::to_value(&windows).unwrap_or(Value::Null);
+        sp.trades = trades;
+        s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    }
+    let mut out = json!({"windows": windows, "why": why, "applied": apply});
+    if want_trace {
+        out["trace"] = json!(trace);
+    }
+    Ok(out)
 }
 
 /// The view's level lines: horizontal lines across half its width or more, each with the label
@@ -659,5 +1087,140 @@ mod tests {
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(facade_of_title("SOUTH ELEVATION"), Some(Side::South));
         assert_eq!(facade_of_title("EAST"), None);
+    }
+
+    /// Pixels per sheet unit of the test pictures.
+    const PX: f64 = 100.0;
+
+    /// Two elevations side by side in one row (the second `dx` feet right of the first), each
+    /// [`north_elevation`] titled `a` and `b`.
+    fn two_elevations(a: &str, b: &str, dx: f64) -> Drawing {
+        let mut d = north_elevation(a, true);
+        let moved = |v: Vec3| Vec3::new(v.x + dx * K, v.y, v.z);
+        for e in north_elevation(b, true).model.iter() {
+            let kind = match &e.kind {
+                EntityKind::Line(l) => EntityKind::Line(Line { a: moved(l.a), b: moved(l.b) }),
+                EntityKind::Text(t) => EntityKind::Text(Text { insert: moved(t.insert), ..t.clone() }),
+                EntityKind::LwPolyline(p) => {
+                    let mut p = p.clone();
+                    for v in &mut p.vertices {
+                        v.p = Vec2::new(v.p.x + dx * K, v.p.y);
+                    }
+                    EntityKind::LwPolyline(p)
+                }
+                k => k.clone(),
+            };
+            push(&mut d, kind);
+        }
+        d
+    }
+
+    /// `d` with its lines drawn into a picture instead (3 px strokes, [`PX`] pixels a sheet unit,
+    /// registered under `path`) placed where they were, its lettering and tags kept as vectors:
+    /// an elevation printed as a picture under its vector lettering.
+    fn as_picture(d: &Drawing, path: &str) -> Drawing {
+        let mut out = Drawing::new_imperial();
+        let mut lines = Vec::new();
+        for e in d.model.iter() {
+            match &e.kind {
+                EntityKind::Line(l) => lines.push((l.a.xy(), l.b.xy())),
+                k => push(&mut out, k.clone()),
+            }
+        }
+        let b = cadaddy_geom::Bounds2::from_points(lines.iter().flat_map(|(a, b)| [*a, *b]));
+        let (x0, y0) = (b.min.x - 1.0, b.min.y - 1.0);
+        let (w, h) = (((b.width() + 2.0) * PX).ceil() as usize, ((b.height() + 2.0) * PX).ceil() as usize);
+        let mut rgba = vec![255u8; w * h * 4];
+        for (a, b) in &lines {
+            let n = (a.dist(*b) * PX).ceil().max(1.0) as usize;
+            for i in 0..=n {
+                let p = *a + (*b - *a) * (i as f64 / n as f64);
+                let (cx, cy) = ((p.x - x0) * PX, (p.y - y0) * PX);
+                for (ox, oy) in (-1i32..=1).flat_map(|ox| (-1i32..=1).map(move |oy| (ox, oy))) {
+                    let (px, py) = ((cx.round() as i64 + i64::from(ox)), (cy.round() as i64 + i64::from(oy)));
+                    if px < 0 || py < 0 || px >= w as i64 || py >= h as i64 {
+                        continue;
+                    }
+                    let row = h - 1 - py as usize;
+                    let at = (row * w + px as usize) * 4;
+                    rgba[at..at + 3].copy_from_slice(&[0, 0, 0]);
+                }
+            }
+        }
+        let raster = cadaddy_render::images::Raster::new(w as u32, h as u32, rgba).expect("pixels");
+        cadaddy_render::images::insert(path, raster);
+        let img = cadaddy_doc::Image {
+            insert: Vec3::new(x0, y0, 0.0),
+            u: Vec3::new(1.0 / PX, 0.0, 0.0),
+            v: Vec3::new(0.0, 1.0 / PX, 0.0),
+            size: Vec2::new(w as f64, h as f64),
+            path: path.into(),
+            name: "elevations".into(),
+            clip: Vec::new(),
+            clipping: false,
+            display: 3,
+            brightness: 50,
+            contrast: 50,
+            fade: 0,
+            pixel_size: Vec2::new(1.0, 1.0),
+            resolution_units: 0,
+        };
+        push(&mut out, EntityKind::Image(Box::new(img)));
+        out
+    }
+
+    /// The windows read, each to the nearest quarter foot (a traced picture's lines stand a
+    /// pixel or so off the drawn ones).
+    fn rounded(w: &[ElevWindow]) -> Vec<(String, Option<Side>, [i64; 5])> {
+        let q = |v: f64| (v * 4.0).round() as i64;
+        let mut v: Vec<_> =
+            w.iter().map(|w| (w.mark.clone(), w.facade, [q(w.from_ft), q(w.to_ft), q(w.sill_ft), q(w.head_ft), q(w.facade_ft)])).collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0).then(format!("{:?}", a.1).cmp(&format!("{:?}", b.1))));
+        v
+    }
+
+    /// Q6929 (R04-like): two exterior elevations in one row of a sheet each read in its own
+    /// cell (the second's linework is not the first's), as drawn: the same windows on each.
+    #[test]
+    fn two_elevations_in_a_row_are_each_read_in_their_own_cell() {
+        let d = two_elevations("FRONT ELEVATION- NORTH", "REAR ELEVATION- SOUTH", 70.0);
+        let (w, why) = read(&d, "QA-201", &types());
+        let one = |side| {
+            vec![
+                ("1".to_string(), Some(side), [26 * 4, 30 * 4, 3 * 4, 27, 40 * 4]),
+                ("4".to_string(), Some(side), [20 * 4, 36 * 4, 8 * 4, 12 * 4, 40 * 4]),
+            ]
+        };
+        let mut want = one(Side::North);
+        want.extend(one(Side::South));
+        want.sort_by(|a, b| a.0.cmp(&b.0).then(format!("{:?}", a.1).cmp(&format!("{:?}", b.1))));
+        assert_eq!(rounded(&w), want, "{why:?}");
+    }
+
+    /// Q6929 (R04): elevations printed as one picture under their vector lettering and tags
+    /// (an approved set's pages): no line of the views is a vector, so the building's ends, its
+    /// floor and its windows come off the picture's traced lines in each view's cell, and the
+    /// same windows are read as off the drawn lines. Without the picture there is nothing to read.
+    #[test]
+    fn elevations_printed_as_a_picture_are_read_off_its_traced_lines() {
+        let drawn = two_elevations("FRONT ELEVATION- NORTH", "REAR ELEVATION- SOUTH", 70.0);
+        let (want, _) = read(&drawn, "QA-201", &types());
+        assert_eq!(want.len(), 4, "{want:?}");
+        let path = "q6929-test://elevations.png";
+        let d = as_picture(&drawn, path);
+        assert!(d.model.iter().all(|e| !matches!(e.kind, EntityKind::Line(_))));
+        let mut trace = Vec::new();
+        let (w, why) = read_traced(&d, "QA-201", &types(), Some(&mut trace));
+        assert_eq!(rounded(&w), rounded(&want), "{why:?} {trace:?}");
+        // The lettering alone (the page read without its pictures) reads no window.
+        let mut bare = d.clone();
+        let pictures: Vec<Handle> = bare.model.iter().filter(|e| matches!(e.kind, EntityKind::Image(_))).map(|e| e.handle).collect();
+        for h in pictures {
+            bare.model.remove(h);
+        }
+        let (w, why) = read(&bare, "QA-201", &types());
+        assert!(w.is_empty(), "{w:?}");
+        assert!(!why.is_empty(), "{why:?}");
+        cadaddy_render::images::forget(path);
     }
 }

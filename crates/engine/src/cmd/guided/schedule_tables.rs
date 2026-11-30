@@ -1278,8 +1278,21 @@ pub(super) fn elevation_windows_step(s: &mut Session, job: &GuidedJob) -> Result
     }
     let mut found: Vec<super::elevwindows::ElevWindow> = Vec::new();
     let mut why: Vec<String> = Vec::new();
+    let mut pictures = 0usize;
     for (number, d) in &pages {
-        let (w, n) = super::elevwindows::read(d, number, &types);
+        let (mut w, mut n) = super::elevwindows::read(d, number, &types);
+        // A view its lines don't read: the page again with its pictures (an elevation printed as
+        // a picture under its vector lettering is read off the picture's traced lines).
+        if !n.is_empty()
+            && let Some((dp, _)) = sheet_page_with_images(job, number)
+            && dp.model.iter().any(|e| matches!(e.kind, cadaddy_doc::EntityKind::Image(_)))
+        {
+            let (wp, np) = super::elevwindows::read(&dp, number, &types);
+            if wp.len() > w.len() {
+                pictures += wp.len() - w.len();
+                (w, n) = (wp, np);
+            }
+        }
         found.extend(w);
         why.extend(n);
     }
@@ -1290,8 +1303,9 @@ pub(super) fn elevation_windows_step(s: &mut Session, job: &GuidedJob) -> Result
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     let marks: BTreeSet<&str> = found.iter().map(|w| w.mark.as_str()).collect();
     progress_line(&format!(
-        "  exterior elevations: {} tagged windows of {} scheduled types read off {} sheet(s) ({}){} ({:.1} s)",
+        "  exterior elevations: {} tagged windows ({} off traced pictures) of {} scheduled types read off {} sheet(s) ({}){} ({:.1} s)",
         found.len(),
+        pictures,
         marks.len(),
         pages.len(),
         pages.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "),
@@ -2036,7 +2050,7 @@ pub(super) const SEAL_STRIP_BOTTOM: f64 = 0.12;
 
 /// Whether a raster image lies wholly in the sheet's title-block strip (its right or bottom
 /// edge, [`SEAL_STRIP_RIGHT`], [`SEAL_STRIP_BOTTOM`]): a seal or a logo, not a table.
-pub(super) fn in_title_strip(i: &cadaddy_doc::Image, sheet: &cadaddy_geom::Bounds2) -> bool {
+pub(crate) fn in_title_strip(i: &cadaddy_doc::Image, sheet: &cadaddy_geom::Bounds2) -> bool {
     let o = i.insert.xy();
     let (u, v) = (i.u.xy() * i.size.x, i.v.xy() * i.size.y);
     let corners = [o, o + u, o + v, o + u + v];
