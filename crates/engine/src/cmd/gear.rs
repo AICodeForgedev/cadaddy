@@ -23,6 +23,7 @@
 //! (raceway sizes, conductor areas, bending space, gutter fill) are data with defaults; a project
 //! gives its own in `mep.gear_rules`.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_walk3d::{BuildingSpec, Feeder, MepEquipment, Termination};
@@ -764,7 +765,7 @@ fn run_list(s: &mut Session, _p: &Value) -> Result<Value> {
             }
             let feeders_out: Vec<&str> = sp.mep.feeders.iter().filter(|f| f.from.eq_ignore_ascii_case(&e.tag)).map(|f| f.tag.as_str()).collect();
             json!({
-                "tag": e.tag, "kind": e.kind, "level": e.level, "properties": e.properties, "terminations": e.terminations.len(),
+                "tag": e.tag, key::KIND: e.kind, key::LEVEL: e.level, "properties": e.properties, "terminations": e.terminations.len(),
                 "enclosure": e.enclosure.is_some(), "feeders_in": feeders_in, "feeders_out": feeders_out, "accepted": e.accepted,
             })
         })

@@ -9,6 +9,7 @@
 //! chain's values between it and the nearest fixed end of the chain (a face, an opening edge, a
 //! casework edge); a chain of devices only fixes no offset.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, HashMap};
 
 use cadaddy_doc::Handle;
@@ -466,7 +467,7 @@ pub(super) fn report(drawn: &Drawn, at: &Attached, devs: &[Dev], cx: &Ctx, confl
                 "stretches_without_value": r.no_value, "chains": r.chains, "baseline_groups": r.baselines, "not_to_scale": r.not_to_scale,
                 "scale_in_per_unit": r.scale_in_per_unit, "registration": r.registration,
                 "attached": {"both_ends": 0, "one_end": 0, "none": 0}, "ends": {}, "unattached_why": {},
-                "symbols_onto_devices": moves.iter().filter(|((sh, _), _)| sh == num).map(|((_, lv), (m, n, of))| json!({"level": lv, "move_in": [r2(m.x / inch), r2(m.y / inch)], "landed": n, "of": of})).collect::<Vec<_>>(),
+                "symbols_onto_devices": moves.iter().filter(|((sh, _), _)| sh == num).map(|((_, lv), (m, n, of))| json!({key::LEVEL: lv, "move_in": [r2(m.x / inch), r2(m.y / inch)], "landed": n, "of": of})).collect::<Vec<_>>(),
             }),
         );
     }
@@ -511,7 +512,7 @@ pub(super) fn report(drawn: &Drawn, at: &Attached, devs: &[Dev], cx: &Ctx, confl
                 }
             };
             listed.push(json!({
-                "sheet": p.sheet, "view": p.view, "level": p.level, "value": p.s.text, "inches": r2(p.s.inches),
+                "sheet": p.sheet, "view": p.view, key::LEVEL: p.level, "value": p.s.text, "inches": r2(p.s.inches),
                 "on_sheet": [[r2(p.s.ends.0.point.x), r2(p.s.ends.0.point.y)], [r2(p.s.ends.1.point.x), r2(p.s.ends.1.point.y)]],
                 "model_ft": [[r2(p.a.x / inch / 12.0), r2(p.a.y / inch / 12.0)], [r2(p.b.x / inch / 12.0), r2(p.b.y / inch / 12.0)]],
                 "value_at": [r2(p.s.text_at.x), r2(p.s.text_at.y)], "registration": p.method, "model_units_per_sheet_unit": (p.scale * 1e4).round() / 1e4,

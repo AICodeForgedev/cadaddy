@@ -2,6 +2,7 @@
 //! each cut into its pieces, the boxes at the devices, and every piece one element with its
 //! properties, its 3D body and what it connects to; then the count index.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::props::{self, Prop, Props, Source, SourceKind};
@@ -1271,7 +1272,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
         // A routed run (Q6152) ends at its box's top: moved onto the box's entry like an estimate.
         let routed = r.height_source == super::super::conduitroute::ROUTED;
         let (circuit, panel) = tag.map_or_else(Default::default, |t| {
-            (field(t, "circuit").map(|v| v.0).unwrap_or_default(), field(t, "panel").map(|v| v.0).unwrap_or_default())
+            (field(t, key::CIRCUIT).map(|v| v.0).unwrap_or_default(), field(t, key::PANEL).map(|v| v.0).unwrap_or_default())
         });
         let circuits = tag
             .and_then(|t| field(t, "circuits"))
@@ -1279,7 +1280,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
             .filter(|l| l.len() > 1)
             .map(|l| l.join(", "))
             .unwrap_or_default();
-        let (conductors, csrc) = tag.and_then(|t| field(t, "conductors")).map_or_else(
+        let (conductors, csrc) = tag.and_then(|t| field(t, key::CONDUCTORS)).map_or_else(
             || {
                 (
                     super::super::printcond::DEFAULT_CONDUCTORS.to_string(),
@@ -1495,7 +1496,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
         .take(MAX_DEVICES)
         .filter_map(|p| {
             let h = Handle(u64::from_str_radix(p["device"].as_str()?, 16).ok()?);
-            let conds: Vec<(u32, String)> = p["conductors"]
+            let conds: Vec<(u32, String)> = p[key::CONDUCTORS]
                 .as_array()?
                 .iter()
                 .take(200)
@@ -1617,7 +1618,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
     // A switch's or sensor's box with no circuit of its own is on the circuit of what it
     // controls (the router joins it to that circuit: its switch leg lands in it).
     let circuit_of: HashMap<Handle, String> =
-        devices.iter().filter_map(|(h, _, ps, ..)| Some((*h, ps.get("circuit").map(Prop::text).filter(|c| !c.trim().is_empty())?))).collect();
+        devices.iter().filter_map(|(h, _, ps, ..)| Some((*h, ps.get(key::CIRCUIT).map(Prop::text).filter(|c| !c.trim().is_empty())?))).collect();
     // Devices side by side in one wall share a box (rules `gang`): by device, its group.
     let ceiling_of = |level: &str| sp.level(level).map(|l| (l.elevation_ft + if l.ceiling_ft > 0.0 { l.ceiling_ft } else { l.height_ft }) * upf);
     let mut spot_devs: Vec<Handle> = Vec::new();
@@ -1627,7 +1628,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
     // Each spot's device's width along its wall.
     let mut spot_width: Vec<f64> = Vec::new();
     for (h, level, ps, layer, plan, z0, z1) in &devices {
-        let kind = ps.get("kind").map(Prop::text).unwrap_or_default();
+        let kind = ps.get(key::KIND).map(Prop::text).unwrap_or_default();
         let Some(family) = box_kind(&kind, layer).and_then(|bk| rl.gang_family(bk)) else { continue };
         let theirs_no_box =
             sr.class_of(&kind, "").and_then(|c| scope.iter().find(|x| x.class == c.class)).filter(|x| x.by_others()).is_some_and(|x| {
@@ -1635,12 +1636,12 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
                 !x.ours_for(&kind, &fa).iter().any(|i| i.item == "box")
             });
         let at_ceiling = ceiling_of(level).is_some_and(|c| *z1 >= c - upf);
-        let wall = face_at(h, ps).filter(|_| !theirs_no_box && !at_ceiling && ps.get("misplaced").is_none() && !brackets.contains_key(h));
+        let wall = face_at(h, ps).filter(|_| !theirs_no_box && !at_ceiling && ps.get(key::MISPLACED).is_none() && !brackets.contains_key(h));
         let Some(normal) = wall else { continue };
         spot_devs.push(*h);
         // A device placed by hand stands where it was put: a keynote never gangs it with others
         // away from it (Q6746); side by side it still gangs.
-        spot_keys.push(if pinned.contains(h) { String::new() } else { ps.get("gang_with").map(Prop::text).unwrap_or_default() });
+        spot_keys.push(if pinned.contains(h) { String::new() } else { ps.get(key::GANG_WITH).map(Prop::text).unwrap_or_default() });
         spot_width.push((plan.max - plan.min).dot(Vec2::new(normal.y.abs(), normal.x.abs())));
         // A device the build moved for the field (Q6252) gangs as where the documents draw it:
         // symbols drawn together gang, a device moved beside another doesn't.
@@ -1742,12 +1743,12 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
             .and_then(|(_, b)| *b)
     };
     for (h, level, ps, layer, plan, z0, z1) in &devices {
-        let kind = ps.get("kind").map(Prop::text).unwrap_or_default();
+        let kind = ps.get(key::KIND).map(Prop::text).unwrap_or_default();
         let Some(bk) = box_kind(&kind, layer) else {
             // A device of a kind that takes no box, on a circuit: its run ends in it.
-            let circuit = ps.get("circuit").map(Prop::text).filter(|c| !c.trim().is_empty());
+            let circuit = ps.get(key::CIRCUIT).map(Prop::text).filter(|c| !c.trim().is_empty());
             if let Some(circuit) = circuit
-                && ps.get("misplaced").is_none()
+                && ps.get(key::MISPLACED).is_none()
                 && bare.len() < MAX_DEVICES
             {
                 let c = plan.center();
@@ -1765,14 +1766,14 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
             continue;
         }
         // A device placed outside its level's footprint is flagged for review: no box with it.
-        if ps.get("misplaced").is_some() {
+        if ps.get(key::MISPLACED).is_some() {
             continue;
         }
         // A luminaire takes an outlet box only when its type needs one: what its schedule and
         // its submittal say of it (rules `luminaire_box`).
         let lum_box = (bk == "luminaire").then(|| luminaire_box(ps, &sp.mep.fixture_schedule));
         if let Some(dec) = &lum_box {
-            let mark = ps.get("type_mark").map(Prop::text).filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "(no type)".into());
+            let mark = ps.get(key::TYPE_MARK).map(Prop::text).filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "(no type)".into());
             let row = lum_boxes.entry(mark).or_insert_with(|| (0, 0, BTreeSet::new()));
             if dec.takes_box {
                 row.0 += 1;
@@ -1782,7 +1783,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
             row.2.insert(why_box(dec));
             if !dec.takes_box {
                 *no_box.entry("luminaire: its type carries its own junction box".into()).or_default() += 1;
-                let circuit = ps.get("circuit").map(Prop::text).filter(|c| !c.trim().is_empty()).unwrap_or_default();
+                let circuit = ps.get(key::CIRCUIT).map(Prop::text).filter(|c| !c.trim().is_empty()).unwrap_or_default();
                 let c = plan.center();
                 if bare.len() < MAX_DEVICES {
                     let back = back_of(plan, face_at(h, ps), *z1);
@@ -1794,7 +1795,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
         // A device of no known kind at the ceiling takes a ceiling box.
         let bk = if matches!(bk, "device" | "low voltage outlet") && ceiling_of(level).is_some_and(|c| *z1 >= c - upf) { "luminaire" } else { bk };
         let circuit = ps
-            .get("circuit")
+            .get(key::CIRCUIT)
             .map(Prop::text)
             .filter(|c| !c.trim().is_empty())
             .or_else(|| super::super::conduitroute::controlled_circuit(&super::super::conduitroute::controls_of(ps), &circuit_of))
@@ -1928,7 +1929,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
                     }
                     let words = |h: &Handle| {
                         let ps = devices.iter().find(|x| x.0 == *h).map(|x| &x.2);
-                        let kind = ps.and_then(|p| p.get("kind").map(Prop::text)).unwrap_or_else(|| "device".into());
+                        let kind = ps.and_then(|p| p.get(key::KIND).map(Prop::text)).unwrap_or_else(|| "device".into());
                         let from = ps.and_then(|p| p.get("mount_height_from").map(Prop::text)).unwrap_or_else(|| "no source".into());
                         (format!("{} {}", kind.replace('_', " "), h.hex()), from)
                     };
@@ -1951,14 +1952,14 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
         // A luminaire set in a wall's face (a sconce): its outlet box is in the wall behind it, as
         // any wall device's (Q6252), not over it.
         let wall_luminaire =
-            bk == "luminaire" && out.is_some() && ps.get("mounting").map(Prop::text).is_none_or(|m| !m.eq_ignore_ascii_case("ceiling"));
+            bk == "luminaire" && out.is_some() && ps.get(key::MOUNTING).map(Prop::text).is_none_or(|m| !m.eq_ignore_ascii_case("ceiling"));
         // A ceiling box (a luminaire's, a fan's) is over the device, its ring through the
         // ceiling's boards (Q6806): the ring's face flush with the finished ceiling (the device's
         // top), the box on the ring, its depth up. The ring is as deep as the ceiling's boards
         // where they are known (a ceiling the trades laid: `boards_in`), else the rules' ring.
         let ceiling_box = matches!(bk, "luminaire" | "fan") && !wall_luminaire;
         let ring_depth: Option<(f64, String)> = (ring && !on_cable).then(|| {
-            let mud = ps.get("mud_ring").map(Prop::text).and_then(|t| t.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0 && *v < 6.0);
+            let mud = ps.get(key::MUD_RING).map(Prop::text).and_then(|t| t.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0 && *v < 6.0);
             match mud {
                 Some(v) => (v, "the box's wall type: the board on its face (partition legend)".to_string()),
                 None => ceiling_box
@@ -2000,7 +2001,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
             system: String::new(),
             circuit: circuit.clone(),
             circuits: String::new(),
-            panel: ps.get("panel").map(Prop::text).unwrap_or_default(),
+            panel: ps.get(key::PANEL).map(Prop::text).unwrap_or_default(),
             run: String::new(),
             feeder: String::new(),
             estimated: false,
@@ -2018,7 +2019,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
         }
         a.extra.push(("depth_in", format!("{}", br.depth_in), br.source.clone()));
         a.extra.push(("material", br.material.clone(), br.source.clone()));
-        a.extra.push(("box_of", h.hex(), "computed".into()));
+        a.extra.push((key::BOX_OF, h.hex(), "computed".into()));
         if let Some(dec) = &lum_box {
             a.extra.push(("box_needed", why_box(dec), dec.source.clone()));
         }
@@ -2238,7 +2239,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
             .get(i)
             .and_then(|(_, _, ds)| ds.first())
             .map(|h| {
-                let kind = devices.iter().find(|x| x.0 == *h).and_then(|x| x.2.get("kind").map(Prop::text)).unwrap_or_else(|| "device".into());
+                let kind = devices.iter().find(|x| x.0 == *h).and_then(|x| x.2.get(key::KIND).map(Prop::text)).unwrap_or_else(|| "device".into());
                 format!("the box of {kind} {}", h.hex())
             })
             .unwrap_or_else(|| "another box".into())
@@ -2960,14 +2961,19 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
                             let ps = devices.iter().find(|x| x.0 == *dv).map(|x| &x.2);
                             let words = ps
                                 .map(|p| {
-                                    ["serves", "feeds", "kind", "type"].iter().filter_map(|k| p.get(k)).map(Prop::text).collect::<Vec<_>>().join(" ")
+                                    [key::SERVES, "feeds", key::KIND, "type"]
+                                        .iter()
+                                        .filter_map(|k| p.get(k))
+                                        .map(Prop::text)
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
                                 })
                                 .unwrap_or_default();
                             if place_rl.whip.none_for(&words) {
                                 return (String::new(), None);
                             }
                             let what = ps
-                                .and_then(|p| p.get("serves").or_else(|| p.get("feeds")).or_else(|| p.get("kind")))
+                                .and_then(|p| p.get(key::SERVES).or_else(|| p.get("feeds")).or_else(|| p.get(key::KIND)))
                                 .map(|p| p.text().split_whitespace().next().unwrap_or_default().to_string())
                                 .filter(|t| !t.is_empty())
                                 .unwrap_or_else(|| dv.hex());
@@ -3598,7 +3604,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
             ps.set("feeder", Prop::new(ctx.feeder.clone(), computed()).with_note("the feeder leg it is part of, as the routing names it"));
         }
         if !ctx.circuit.is_empty() {
-            ps.set("circuit", Prop::new(ctx.circuit.clone(), computed()));
+            ps.set(key::CIRCUIT, Prop::new(ctx.circuit.clone(), computed()));
         }
         // A homerun's or shared raceway's pieces: each circuit they hold, so a circuit's raceway
         // is found by its own label (`bim.props.find` reads the list as the piece's circuits).
@@ -3606,11 +3612,11 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
             ps.set("circuits", Prop::new(ctx.circuits.clone(), computed()).with_note("the circuits it holds, each its own label"));
         }
         if !ctx.panel.is_empty() {
-            ps.set("panel", Prop::new(ctx.panel.clone(), computed()));
+            ps.set(key::PANEL, Prop::new(ctx.panel.clone(), computed()));
         }
-        ps.set("system", Prop::new(ctx.system.clone(), computed()));
+        ps.set(key::SYSTEM, Prop::new(ctx.system.clone(), computed()));
         if !room.is_empty() {
-            ps.set("room", Prop::new(room, computed()));
+            ps.set(key::ROOM, Prop::new(room, computed()));
         }
         if ctx.estimated {
             let mut p = Prop::new("true", Source::from_doc(SourceKind::Default, super::super::printcond::ESTIMATED));
@@ -3624,7 +3630,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
             ps.set(k, Prop::new(v.clone(), if s == "computed" || s.starts_with("computed") { computed() } else { rule_source(s) }));
         }
         if !cn.is_empty() {
-            ps.set("connects", Prop::new(cn.iter().map(|h| h.hex()).collect::<Vec<_>>().join(","), computed()));
+            ps.set(key::CONNECTS, Prop::new(cn.iter().map(|h| h.hex()).collect::<Vec<_>>().join(","), computed()));
         }
         let _ = d.modify_entity(h, |e| {
             let x = props::write(&e.common.xdata, &ps);
@@ -3677,11 +3683,11 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
                 }
                 // Set at its gang's height: its mounting height too.
                 if shift.z.abs() > 1e-9
-                    && let Some(old) = ps.get("mount_height").cloned()
+                    && let Some(old) = ps.get(key::MOUNT_HEIGHT).cloned()
                     && let Ok(v) = old.text().trim().parse::<f64>()
                 {
                     let c = super::super::provenance::Correction {
-                        key: "mount_height".into(),
+                        key: key::MOUNT_HEIGHT.into(),
                         design: old.text(),
                         corrected: format!("{}", ((v + shift.z * 12.0 / upf) * 100.0).round() / 100.0),
                         reason: reason.clone(),
@@ -3699,7 +3705,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
                 );
             }
             ps.set("box", Prop::new(bx.hex(), Source::computed()).with_note("the box it is set in"));
-            ps.set("connects", Prop::new(bx.hex(), Source::computed()));
+            ps.set(key::CONNECTS, Prop::new(bx.hex(), Source::computed()));
             if fed.is_empty() {
                 ps.remove("fed_by");
             } else {
@@ -3743,7 +3749,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
             let mut all: Vec<Handle> = hs.clone();
             all.sort_unstable();
             all.dedup();
-            ps.set("connects", Prop::new(all.iter().take(2000).map(|h| h.hex()).collect::<Vec<_>>().join(","), Source::computed()));
+            ps.set(key::CONNECTS, Prop::new(all.iter().take(2000).map(|h| h.hex()).collect::<Vec<_>>().join(","), Source::computed()));
             if fed_in_own.contains(g) {
                 ps.set(
                     "fed_by",
@@ -3756,7 +3762,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
                 if let Some(f) = feeder {
                     p.note = Some(format!("feeder {}: {} to {}", f.tag, f.from, f.to));
                 }
-                ps.set("fed_from", p);
+                ps.set(key::FED_FROM, p);
             }
             let x = props::write(&e.common.xdata, &ps);
             e.common.xdata = x.into();
@@ -4010,7 +4016,7 @@ fn support_atoms(
         .filter(|(a, _)| a.kind == "rod")
         .filter(|(a, _)| a.extra.iter().any(|x| x.0 == "hangs_from" && !x.1.ends_with(" over it") && !x.1.contains("bridged")))
         .take(40)
-        .map(|(a, c)| json!({"level": c.level, "at": [(a.a.x * 10.0).round() / 10.0, (a.a.y * 10.0).round() / 10.0, (a.a.z * 10.0).round() / 10.0]}))
+        .map(|(a, c)| json!({key::LEVEL: c.level, "at": [(a.a.x * 10.0).round() / 10.0, (a.a.y * 10.0).round() / 10.0, (a.a.z * 10.0).round() / 10.0]}))
         .collect();
     let n = made.len();
     atoms.extend(made);
@@ -4253,7 +4259,7 @@ fn splice_atoms(
                 a.connects = vec![connect];
                 a.extra.push(("splice", c.role.as_str().to_string(), "computed".into()));
                 a.extra.push(("splice_circuit", c.circuit.clone(), "computed".into()));
-                a.extra.push(("conductors", c.conductors.len().to_string(), "computed".into()));
+                a.extra.push((key::CONDUCTORS, c.conductors.len().to_string(), "computed".into()));
                 a.extra.push(("joins", joins, "computed".into()));
                 a.extra.push(("splice_why", c.why, sr.source.clone()));
                 a.extra.push(("connector_rule", sr.connectors_source.clone(), sr.connectors_source.clone()));
@@ -4353,11 +4359,11 @@ fn fa_atoms(sp: &BuildingSpec, upf: f64, boxes: &[DevBox], atoms: &mut Vec<(Atom
     let mut by_system: BTreeMap<String, f64> = BTreeMap::new();
     for t in sp.tags.iter().filter(|t| t.kind == fa::TAG_KIND).take(MAX_RUNS) {
         let f = |k: &str| t.fields.get(k).map(|x| x.value.trim().to_string()).unwrap_or_default();
-        let system = f("system");
+        let system = f(key::SYSTEM);
         if !fa::is_system(&system) {
             continue;
         }
-        let (circuit, source_tag, size) = (f("circuit"), f("source"), f("cable_size"));
+        let (circuit, source_tag, size) = (f(key::CIRCUIT), f("source"), f("cable_size"));
         let ty = format!("{} {size}", f("cable_type")).trim().to_string();
         let item = format!("{}, {ty}", if f("cable_item").is_empty() { "Fire alarm cable".to_string() } else { f("cable_item") });
         let src = Source::from_doc(SourceKind::Rule, &f("cable_source"));
@@ -4408,7 +4414,7 @@ fn fa_atoms(sp: &BuildingSpec, upf: f64, boxes: &[DevBox], atoms: &mut Vec<(Atom
                         extra: vec![
                             ("circuit_role", f("role"), "computed".into()),
                             ("circuit_class", f("class"), f("cable_source")),
-                            ("conductors", format!("2 #{}", f("cable_awg")), f("cable_source")),
+                            (key::CONDUCTORS, format!("2 #{}", f("cable_awg")), f("cable_source")),
                         ],
                         source: f("cable_source"),
                         ..Atom::default()
@@ -4465,7 +4471,7 @@ fn fa_links(d: &mut Drawing, sp: &BuildingSpec) {
     use super::super::conduitroute::fa;
     for t in sp.tags.iter().filter(|t| t.kind == fa::TAG_KIND).take(MAX_RUNS) {
         let f = |k: &str| t.fields.get(k).map(|x| x.value.trim().to_string()).unwrap_or_default();
-        let (circuit, system, source, role) = (f("circuit"), f("system"), f("source"), f("role"));
+        let (circuit, system, source, role) = (f(key::CIRCUIT), f(key::SYSTEM), f("source"), f("role"));
         let from = Handle::parse_hex(&f("source_handle"));
         let why = Source::from_doc(SourceKind::Rule, &f("basis"));
         for h in f("members").split(',').filter_map(|x| Handle::parse_hex(x.trim())).take(MAX_DEVICES) {
@@ -4478,7 +4484,7 @@ fn fa_links(d: &mut Drawing, sp: &BuildingSpec) {
                     && let Some(u) = from
                 {
                     ps.set(
-                        "fed_from",
+                        key::FED_FROM,
                         Prop::new(u.hex(), why.clone())
                             .with_note(&format!("started by {source} over its circuit {circuit} (and powered by its own 120 V branch circuit)")),
                     );
@@ -4503,11 +4509,11 @@ pub(crate) fn sync_rings(d: &mut Drawing) -> usize {
         let device = super::connects_of(e)
             .into_iter()
             .filter_map(|b| d.model.get(b))
-            .find_map(|b| props::read(&b.common.xdata).get("box_of").map(Prop::text).and_then(|h| Handle::parse_hex(h.trim())))
+            .find_map(|b| props::read(&b.common.xdata).get(key::BOX_OF).map(Prop::text).and_then(|h| Handle::parse_hex(h.trim())))
             .and_then(|h| d.model.get(h));
         let Some(dev) = device else { continue };
         let dps = props::read(&dev.common.xdata);
-        let Some(ring) = dps.get("mud_ring") else { continue };
+        let Some(ring) = dps.get(key::MUD_RING) else { continue };
         let Some(depth) = ring.text().trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0 && *v < 6.0) else { continue };
         let now = ps.get("depth_in").map(Prop::text).and_then(|t| t.parse::<f64>().ok());
         if now.is_some_and(|v| (v - depth).abs() < 1e-6) {
@@ -5020,7 +5026,7 @@ pub(crate) fn luminaire_box(ps: &Props, schedule: &[cadaddy_walk3d::FixtureType]
     let lb = &rules().luminaire_box;
     let mut said: Vec<(String, String, String)> =
         lb.fields.iter().filter_map(|k| ps.get(k).map(|p| (k.clone(), p.text(), p.source.doc.clone().unwrap_or_default()))).collect();
-    let mark = ps.get("type_mark").map(Prop::text).unwrap_or_default();
+    let mark = ps.get(key::TYPE_MARK).map(Prop::text).unwrap_or_default();
     if let Some(row) = schedule.iter().find(|r| !mark.trim().is_empty() && r.tag.trim().eq_ignore_ascii_case(mark.trim())) {
         let doc = format!("{} type {}", row.source, row.tag);
         for (k, v) in [("installation", &row.installation), ("fixture_description", &row.description)] {
@@ -5045,10 +5051,10 @@ pub(crate) fn sync_luminaire_boxes(d: &mut Drawing) -> (usize, usize) {
         if ps.get(super::ATOM_KEY).map(Prop::text).as_deref() != Some("box") {
             continue;
         }
-        let Some(dev) = ps.get("box_of").and_then(|p| Handle::parse_hex(p.text().trim())) else { continue };
+        let Some(dev) = ps.get(key::BOX_OF).and_then(|p| Handle::parse_hex(p.text().trim())) else { continue };
         let Some(de) = d.model.get(dev) else { continue };
         let dps = props::read(&de.common.xdata);
-        let kind = dps.get("kind").map(Prop::text).unwrap_or_default();
+        let kind = dps.get(key::KIND).map(Prop::text).unwrap_or_default();
         if box_kind(&kind, &de.common.layer) != Some("luminaire") {
             continue;
         }
@@ -5065,9 +5071,9 @@ pub(crate) fn sync_luminaire_boxes(d: &mut Drawing) -> (usize, usize) {
         .filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("device") && !boxed.contains(&e.handle))
         .filter(|e| {
             let ps = props::read(&e.common.xdata);
-            let kind = ps.get("kind").map(Prop::text).unwrap_or_default();
+            let kind = ps.get(key::KIND).map(Prop::text).unwrap_or_default();
             box_kind(&kind, &e.common.layer) == Some("luminaire")
-                && ps.get("misplaced").is_none()
+                && ps.get(key::MISPLACED).is_none()
                 && ps.get("junction_box").is_some()
                 && luminaire_box(&ps, &schedule).takes_box
         })
@@ -5101,14 +5107,14 @@ pub(crate) fn sync_luminaire_boxes(d: &mut Drawing) -> (usize, usize) {
             ps2.remove("box");
             let fed = ps.get("fed_by").map(Prop::text).unwrap_or_default();
             if fed.trim().is_empty() {
-                ps2.remove("connects");
+                ps2.remove(key::CONNECTS);
             } else {
-                ps2.set("connects", Prop::new(fed, Source::computed()));
+                ps2.set(key::CONNECTS, Prop::new(fed, Source::computed()));
             }
         } else {
             let mut now: Vec<Handle> = cn.iter().map(|h| gone.get(h).copied().unwrap_or(*h)).collect();
             now.dedup();
-            ps2.set("connects", Prop::new(now.iter().map(|h| h.hex()).collect::<Vec<_>>().join(","), Source::computed()));
+            ps2.set(key::CONNECTS, Prop::new(now.iter().map(|h| h.hex()).collect::<Vec<_>>().join(","), Source::computed()));
         }
         changes.push((e.handle, ps2));
     }

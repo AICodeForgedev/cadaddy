@@ -26,6 +26,7 @@
 //! with the library's symbol (`symbol_shown_as`), with the drawing the print used kept beside it
 //! (`symbol_as_drawn`); a kind the library doesn't draw keeps the set's own drawing.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -485,7 +486,7 @@ impl Entry {
 
     fn summary(&self) -> Value {
         json!({
-            "id": self.id, "name": self.name, "kind": self.kind, "origin": self.origin, "status": self.status(),
+            "id": self.id, "name": self.name, key::KIND: self.kind, "origin": self.origin, "status": self.status(),
             "source": self.source, "confirmed": self.confirmed, "off": self.off,
             "off_reason": if self.off_reason.is_empty() { Value::Null } else { json!(self.off_reason) },
             "shown_as": if self.shown_as.is_empty() { Value::Null } else { json!(self.shown_as) },
@@ -909,16 +910,7 @@ fn piece_box(p: &Piece) -> [f64; 4] {
         Piece::Round(c, r) => [c.x - r, c.y - r, c.x + r, c.y + r],
     }
 }
-
-fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let ab = b - a;
-    let l2 = ab.len2();
-    if l2 <= 0.0 {
-        return p.dist(a);
-    }
-    let u = ((p - a).dot(ab) / l2).clamp(0.0, 1.0);
-    p.dist(a + ab * u)
-}
+use crate::cmd::helpers::seg_dist_or_end as seg_dist;
 
 /// The middle of a text's lettering (its point is the start of its baseline).
 pub(crate) fn text_middle(t: &TextItem) -> Vec2 {
@@ -1723,7 +1715,7 @@ fn author_of(p: &Value) -> String {
 }
 
 fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
-    let kind = str_param(p, "kind").map(str::trim).filter(|k| !k.is_empty());
+    let kind = str_param(p, key::KIND).map(str::trim).filter(|k| !k.is_empty());
     let want = |k: &str| kind.is_none_or(|w| w.eq_ignore_ascii_case(k));
     if p.get("library").and_then(Value::as_bool) == Some(true) {
         let lib = library(None);
@@ -1731,7 +1723,7 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
             .iter()
             .filter(|(x, _)| want(&x.kind))
             .map(|(x, learned)| {
-                json!({"name": x.name, "kind": x.kind, "ifc": x.ifc, "origin": if *learned { "learned" } else { "library" }, "universal": x.universal, "sets": x.sets, "strokes": x.strokes, "letters": x.letters})
+                json!({"name": x.name, key::KIND: x.kind, "ifc": x.ifc, "origin": if *learned { "learned" } else { "library" }, "universal": x.universal, "sets": x.sets, "strokes": x.strokes, "letters": x.letters})
             })
             .collect();
         return Ok(json!({"entries": entries, "library": true, "folder": library_folder(None).map(|d| d.display().to_string())}));
@@ -1800,7 +1792,7 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
     let reason = str_param(p, "reason").map(|r| cap(r, MAX_TEXT)).unwrap_or_default();
     let mut t = stored(s.doc()?);
     let id = str_param(p, "id").map(|i| cap(i, MAX_TEXT)).unwrap_or_default();
-    let kind = str_param(p, "kind").map(|k| cap(k, MAX_TEXT)).filter(|k| !k.is_empty());
+    let kind = str_param(p, key::KIND).map(|k| cap(k, MAX_TEXT)).filter(|k| !k.is_empty());
     let change = match action.as_str() {
         "add" => {
             let kind = kind.ok_or_else(|| bad(SET, "`kind` is required to add a symbol"))?;
@@ -1837,12 +1829,12 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
             }
             id
         }
-        "kind" => {
+        key::KIND => {
             let kind = kind.ok_or_else(|| bad(SET, "`kind` is required"))?;
             if t.get(&id).is_none() {
                 return Err(bad(SET, format!("no entry {id} in the table (bim.symbols lists them)")));
             }
-            t.change(&id, &who, if reason.is_empty() { "bim.symbol.set kind" } else { &reason }, "kind", |e| {
+            t.change(&id, &who, if reason.is_empty() { "bim.symbol.set kind" } else { &reason }, key::KIND, |e| {
                 e.kind = kind;
                 e.confirmed = "user".into();
             });
@@ -2010,7 +2002,7 @@ fn run_promote(s: &mut Session, p: &Value) -> Result<Value> {
     let (path, sets) = promote(&dir, &e).map_err(|x| bad(PROMOTE, x))?;
     promoted(&mut t, &id, &author_of(p), &path);
     save(s, &t)?;
-    Ok(json!({"path": path.display().to_string(), "name": e.name, "kind": e.kind, "sets": sets}))
+    Ok(json!({"path": path.display().to_string(), "name": e.name, key::KIND: e.kind, "sets": sets}))
 }
 
 #[cfg(test)]

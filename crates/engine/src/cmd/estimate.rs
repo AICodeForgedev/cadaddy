@@ -38,6 +38,7 @@
 //!   against the current estimate.
 //! - `estimate.export {path, format?, columns?}` and `estimate.bid_summary {}`: the human outputs.
 
+use cadaddy_mepfix::key;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -907,7 +908,7 @@ pub(crate) fn line_prices(s: &Session, lines: &[Value]) -> Vec<LinePrice> {
         // category) is its own grouping, which the BOM's line doesn't carry; matched with it, a
         // family row would differ from the one estimate.query finds.
         if let Some(o) = l.as_object_mut() {
-            o.remove("system");
+            o.remove(key::SYSTEM);
         }
         l
     }).collect::<Vec<_>>()});
@@ -1068,7 +1069,7 @@ pub(super) fn price_lines(st: &Map<String, Value>, bom: &Value) -> (Vec<Priced>,
                 let item = l["item"].as_str().unwrap_or_default();
                 let size = l["size"].as_str().unwrap_or_default();
                 let category = l["category"].as_str().unwrap_or_default();
-                let system = l["system"].as_str().unwrap_or_default();
+                let system = l[key::SYSTEM].as_str().unwrap_or_default();
                 let trade = l["trade"].as_str().unwrap_or_default();
                 // Q6020: check user price mapping first.
                 let mapped_price = price_map.get(&key).and_then(|x| {
@@ -1242,7 +1243,7 @@ pub(super) fn price_job(s: &mut Session, st: &Map<String, Value>, cmd: &str, wit
     // The specification's requirements with no line (the BOM's spec check).
     for c in bom["spec_check"].as_array().into_iter().flatten().take(1_000) {
         findings.push(json!({
-            "kind": "spec_unmatched",
+            key::KIND: "spec_unmatched",
             "message": format!("{}: {} ({})", c["item"].as_str().unwrap_or_default(), c["detail"].as_str().unwrap_or_default(), c["issue"].as_str().unwrap_or_default()),
             "fix": "add the line the specification requires to the model or takeoff, or record why it isn't needed (bim.bom waive)",
         }));
@@ -1255,7 +1256,7 @@ pub(super) fn price_job(s: &mut Session, st: &Map<String, Value>, cmd: &str, wit
         let first: Vec<String> =
             v["failures"].as_array().into_iter().flatten().filter_map(|f| f["rule"].as_str().map(String::from)).take(5).collect();
         findings.push(json!({
-            "kind": "model_validation_open",
+            key::KIND: "model_validation_open",
             "message": format!("{n} model validation failure(s) still open (bim.validate): {}", first.join("; ")),
             "fix": "fix or answer the failures (bim.validate) before the bid: the quantities come from the model",
         }));
@@ -1263,9 +1264,9 @@ pub(super) fn price_job(s: &mut Session, st: &Map<String, Value>, cmd: &str, wit
     findings.extend(ratio_findings(&sp, st, &priced));
     let mut levels: BTreeMap<String, Vec<(String, f64)>> = BTreeMap::new();
     if with_levels {
-        let by = s.execute("bim.bom", &json!({ "group_by": "level" }))?;
+        let by = s.execute("bim.bom", &json!({ "group_by": key::LEVEL }))?;
         for l in by["lines"].as_array().into_iter().flatten() {
-            levels.entry(key_of(l)).or_default().push((l["level"].as_str().unwrap_or_default().to_string(), l["net"].as_f64().unwrap_or(0.0)));
+            levels.entry(key_of(l)).or_default().push((l[key::LEVEL].as_str().unwrap_or_default().to_string(), l["net"].as_f64().unwrap_or(0.0)));
         }
     }
     Ok(Job { priced, crew, findings, levels, level_count: sp.levels.len() })
@@ -1314,7 +1315,7 @@ fn ratio_findings(sp: &cadaddy_walk3d::BuildingSpec, st: &Map<String, Value>, pr
         let (lo, hi) = (r["low"].as_f64().unwrap_or(0.0), r["high"].as_f64().unwrap_or(f64::INFINITY));
         if per < lo || per > hi {
             out.push(json!({
-                "kind": "off_ratio_unit",
+                key::KIND: "off_ratio_unit",
                 "message": format!("{m}: {per:.1} per {ut} unit ({n} in {} units), typical {lo}–{hi} ({})", units.len(), r["source"].as_str().unwrap_or("benchmarks")),
                 "fix": format!("check the {ut} units' takeoff for missed or double-counted items"),
             }));
@@ -1327,7 +1328,7 @@ fn ratio_findings(sp: &cadaddy_walk3d::BuildingSpec, st: &Map<String, Value>, pr
         let (lo, hi) = (h["low"].as_f64().unwrap_or(0.0), h["high"].as_f64().unwrap_or(f64::INFINITY));
         if per < lo || per > hi {
             out.push(json!({
-                "kind": "off_hours_per_sf",
+                key::KIND: "off_hours_per_sf",
                 "message": format!("{hours:.1} h over {sf} SF = {per:.4} h/SF, typical {lo}–{hi} ({})", h["source"].as_str().unwrap_or("benchmarks")),
                 "fix": "check the labor rates, factors and quantities against past jobs",
             }));
@@ -1377,7 +1378,7 @@ fn findings(st: &Map<String, Value>, job: &Job) -> Vec<Value> {
     let mut out: Vec<Value> = priced
         .iter()
         .filter(|p| p.scope.as_deref() != Some("nic") && p.scope.as_deref() != Some("by_others"))
-        .flat_map(|p| p.issues.iter().map(move |(k, m, fix)| json!({ "kind": k, "line": p.key, "message": m, "fix": fix })))
+        .flat_map(|p| p.issues.iter().map(move |(k, m, fix)| json!({ key::KIND: k, "line": p.key, "message": m, "fix": fix })))
         .collect();
     // Benchmarks: quantities per level within the typical range.
     if let Some(ratios) = st.get("baseline").and_then(|b| b["benchmarks"]["ratios"].as_array()) {
@@ -1391,7 +1392,7 @@ fn findings(st: &Map<String, Value>, job: &Job) -> Vec<Value> {
             let per = qty / levels.max(1) as f64;
             let (lo, hi) = (r["per_level_low"].as_f64().unwrap_or(0.0), r["per_level_high"].as_f64().unwrap_or(f64::INFINITY));
             if per < lo || per > hi {
-                out.push(json!({ "kind": "off_ratio", "message": format!("{m}: {per:.1} per level, typical {lo}–{hi} ({})", r["source"].as_str().unwrap_or("benchmarks")), "fix": "check the takeoff for missed or double-counted items" }));
+                out.push(json!({ key::KIND: "off_ratio", "message": format!("{m}: {per:.1} per level, typical {lo}–{hi} ({})", r["source"].as_str().unwrap_or("benchmarks")), "fix": "check the takeoff for missed or double-counted items" }));
             }
         }
     }
@@ -1461,7 +1462,7 @@ fn run_status(s: &mut Session, _p: &Value) -> Result<Value> {
     let total_hours: f64 = job.priced.iter().map(|p| p.labor_hours).sum();
     if crew == 0.0 && total_hours > 0.0 {
         f.push(json!({
-            "kind": "no_crew_rate",
+            key::KIND: "no_crew_rate",
             "message": format!("{total_hours:.0} labor hours are $0 because no crew rate is set"),
             "fix": "estimate.settings {crew_rate: 75} (your crew's loaded hourly rate)",
         }));
@@ -1472,7 +1473,7 @@ fn run_status(s: &mut Session, _p: &Value) -> Result<Value> {
     if !no_labor.is_empty() {
         let n: u64 = no_labor.iter().filter_map(|c| c["lines"].as_u64()).sum();
         f.push(json!({
-            "kind": "no_labor_units",
+            key::KIND: "no_labor_units",
             "message": format!("{n} line(s) in the contract have no labor units: their labor is not in the total"),
             "fix": "give them labor hours (estimate.set_price labor_hours, or estimate.import a labor table)",
         }));
@@ -1496,7 +1497,7 @@ fn run_status(s: &mut Session, _p: &Value) -> Result<Value> {
         out["starter_cost_book"] =
             json!(format!("priced with the starter cost book: {} of {} lines; replace with estimate.import_costs", starter_count, job.priced.len()));
         f.push(json!({
-            "kind": "starter_cost_book",
+            key::KIND: "starter_cost_book",
             "message": format!("{starter_count} line(s) priced with the starter cost book — generic values, not project-specific"),
             "fix": "estimate.import_costs {path: your-costs.csv} to replace starter prices with your own",
         }));

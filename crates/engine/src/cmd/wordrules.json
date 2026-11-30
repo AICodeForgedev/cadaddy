@@ -1668,6 +1668,22 @@
     "SWGR"
    ]
   },
+  "equipment.systems_by_kind": {
+   "source": "trade practice: the systems a kind of equipment is part of, its own first (a water heater makes domestic hot water from the cold water, fired by gas, its recirculation returning to it; an exhaust fan moves exhaust air): its own system where its schedule row names none, and the only drawn runs it is joined to, never the nearest run of another system (a duct or a drain passing it) (Q6876); codes as the readers print them (HW, CW, HWR, G, EA)",
+   "groups": [
+    {"value": "water_heater", "words": ["HW", "CW", "HWR", "G"]},
+    {"value": "exhaust_fan", "words": ["EA"]}
+   ]
+  },
+  "equipment.system_column_words": {
+   "source": "drafting convention: the words of an equipment schedule's column heading that say which system or fluid a unit serves (FLUID PUMPED: DHW; SERVICE: TOILET EXHAUST; SYSTEM): the unit's own system when its words name one system and no other (Q6876)",
+   "words": [
+    "FLUID",
+    "SYSTEM",
+    "SERVICE",
+    "MEDIUM"
+   ]
+  },
   "equipment.kind_by_tag_prefix": {
    "source": "trade practice: an equipment tag's letters and the kind they name (AHU-1: ahu) (moved from equip_reader.rs `kind_from_tag`)",
    "pairs": [
@@ -4219,6 +4235,24 @@
     "APT",
     "APARTMENT",
     "DWELLING"
+   ]
+  },
+  "rooms.exterior_words": {
+   "source": "trade practice: a word of a room's label that makes it a room outside the building (a patio, a deck, a porch): its floor is outside the walls, bounded by its drawn slab edge, railing or fence and the building face it touches, never by the plan's border (Q6855, bspec.rs). Compared word for word, punctuation ignored",
+   "words": [
+    "PATIO",
+    "PATIOS",
+    "DECK",
+    "TERRACE",
+    "PORCH",
+    "VERANDA",
+    "VERANDAH",
+    "BALCONY",
+    "COURTYARD",
+    "PLAZA",
+    "YARD",
+    "LANAI",
+    "OUTDOOR"
    ]
   },
   "rooms.space_kind_words": {

@@ -227,7 +227,7 @@ fn the_devices_stage_reads_the_plan_tags_fixtures_and_a_listed_mark_is_none() {
     let rows: Vec<(&str, &str)> = read.rows.rows.iter().map(|r| (r.tag.as_str(), r.fixture.as_str())).collect();
     assert_eq!(rows, [("WC-4", "WATER CLOSET")]);
     assert_eq!(read.fixtures.len(), 2, "one fixture per tag lettered: {:#?}", read.fixtures);
-    assert!(read.fixtures.iter().all(|f| f.made == "inferred" && f.derived.starts_with(TAG_PREFIX_BASIS) && f.kind == "plumbing fixture"));
+    assert!(read.fixtures.iter().all(|f| f.made == "inferred" && f.derived.starts_with(TAG_PREFIX_BASIS) && f.kind == "plumbing fixture".into()));
     assert!(read.left.is_empty(), "{:?}", read.left);
     // A fixture the census read already is no plan tag's fixture either; another trade's device
     // of that mark is left to the build (the plumbing fixture's mark wins there).

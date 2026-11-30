@@ -21,6 +21,7 @@
 //!
 //! A device the command moved itself is left where the command put it: only its links follow.
 
+use cadaddy_mepfix::key;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -161,7 +162,7 @@ fn same_body(a: &Entity, b: &Entity) -> bool {
 
 /// The wall a device's `host_wall` names.
 fn host_of(ps: &Props) -> Option<Handle> {
-    ps.get("host_wall").and_then(|p| Handle::parse_hex(p.text().trim()))
+    ps.get(key::HOST_WALL).and_then(|p| Handle::parse_hex(p.text().trim()))
 }
 
 /// A device's stored face direction (`face_normal`, older models' `host_face`), unit length.
@@ -617,8 +618,8 @@ fn plan(before: &Drawing, now: &Drawing) -> (Vec<Change>, Kept) {
                 let same_host = old_host == Some(w);
                 let same_face = stored.is_some_and(|v| v.dot(n) > SAME_FACE_COS);
                 if !same_host || !same_face || followed {
-                    let note = store.get("host_wall").and_then(|p| p.note.clone()).unwrap_or_else(|| super::propfill::HOST_NOTE.to_string());
-                    ps.set("host_wall", Prop::new(w.hex(), Source::computed()).with_note(&note));
+                    let note = store.get(key::HOST_WALL).and_then(|p| p.note.clone()).unwrap_or_else(|| super::propfill::HOST_NOTE.to_string());
+                    ps.set(key::HOST_WALL, Prop::new(w.hex(), Source::computed()).with_note(&note));
                     ps.set("face_normal", Prop::new(format!("{:.3},{:.3}", n.x, n.y), Source::computed()).with_note(FACE_NOTE));
                     if !same_host || !same_face {
                         // Its named face (room and side) was the old one's; bim.layout.rehost names it again.
@@ -633,10 +634,10 @@ fn plan(before: &Drawing, now: &Drawing) -> (Vec<Change>, Kept) {
             None => {
                 // Set in a wall by the build (or by this pass), or naming a wall that is gone: no
                 // host now. A host a fill chose as the nearest wall stays while that wall does.
-                let set_in = store.get("host_wall").is_some_and(|p| p.note.as_deref() == Some(super::propfill::HOST_NOTE));
+                let set_in = store.get(key::HOST_WALL).is_some_and(|p| p.note.as_deref() == Some(super::propfill::HOST_NOTE));
                 let gone = old_host.is_some_and(|w| now.model.get(w).is_none_or(|x| !is(x, "wall")));
                 if (old_host.is_some() || stored.is_some()) && (set_in || gone || old_host.is_none()) {
-                    for key in ["host_wall", "host_face", "face_normal"] {
+                    for key in [key::HOST_WALL, "host_face", "face_normal"] {
                         ps.remove(key);
                     }
                     ps.set("placement", Prop::new(UNHOSTED, super::mepatoms::rule_source(RULE)));

@@ -12,6 +12,7 @@
 use cadaddy_doc::props::{Prop, Props, Source};
 use cadaddy_doc::{Common, Drawing, EntityKind, Handle, RawTag, Space};
 use cadaddy_geom::Vec2;
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 
 use crate::cmd::wallgen::{APP, add_box, empty_mesh};
@@ -103,9 +104,9 @@ pub fn bim_building(levels: usize, rooms: usize) -> Drawing {
     let depth = 2.0 * ROOM_D + CORRIDOR;
     let names: Vec<String> = (1..=levels).map(|k| format!("L{k}")).collect();
     let mut equipment: Vec<Value> = vec![
-        json!({"tag": "SWB-1", "kind": "switchboard", "level": "L1", "min": [2.0 * FT, 40.0 * FT], "max": [10.0 * FT, 43.0 * FT], "height_ft": 7.0}),
-        json!({"tag": "ELEV-1 DISC", "kind": "disconnect", "title": "ELEVATOR DISCONNECT", "level": "L1", "min": [12.0 * FT, 0.0], "max": [13.0 * FT, 1.0 * FT], "height_ft": 2.0}),
-        json!({"tag": "ELEV-1", "kind": "elevator", "level": "L1", "min": [12.0 * FT, 2.0 * FT], "max": [15.0 * FT, 4.0 * FT], "height_ft": 6.0}),
+        json!({"tag": "SWB-1", key::KIND: "switchboard", key::LEVEL: "L1", "min": [2.0 * FT, 40.0 * FT], "max": [10.0 * FT, 43.0 * FT], "height_ft": 7.0}),
+        json!({"tag": "ELEV-1 DISC", key::KIND: "disconnect", "title": "ELEVATOR DISCONNECT", key::LEVEL: "L1", "min": [12.0 * FT, 0.0], "max": [13.0 * FT, 1.0 * FT], "height_ft": 2.0}),
+        json!({"tag": "ELEV-1", key::KIND: "elevator", key::LEVEL: "L1", "min": [12.0 * FT, 2.0 * FT], "max": [15.0 * FT, 4.0 * FT], "height_ft": 6.0}),
     ];
     let mut feeders: Vec<Value> = vec![json!({"tag": "F-ELEV", "from": "SWB-1", "to": "ELEV-1 DISC", "conduit_in": 1.5, "size": "#4"})];
     let mut runs: Vec<Value> = Vec::new();
@@ -123,12 +124,12 @@ pub fn bim_building(levels: usize, rooms: usize) -> Drawing {
         b.part("stair", lv, &[], "A-STAIR", [2.0, 50.0], [10.0, 50.0], 4.0, z, z + STOREY);
         // The house panel, fed from the switchboard up a riser.
         let hp = format!("H{}", k + 1);
-        b.equipment(lv, "panel", &hp, "PANEL", [12.0, 40.0], [14.0, 40.0], 0.5, z + 1.0, z + 6.0);
-        equipment.push(json!({"tag": hp, "kind": "panel", "level": lv, "min": [12.0 * FT, 40.0 * FT], "max": [14.0 * FT, 40.5 * FT], "height_ft": 5.0,
-            "circuits": [{"number": "1", "description": "CORRIDOR LIGHTS", "room": "CORRIDOR"}, {"number": "2", "description": "LOBBY RECEPTACLES", "room": "LOBBY"}]}));
+        b.equipment(lv, key::PANEL, &hp, "PANEL", [12.0, 40.0], [14.0, 40.0], 0.5, z + 1.0, z + 6.0);
+        equipment.push(json!({"tag": hp, key::KIND: "panel", key::LEVEL: lv, "min": [12.0 * FT, 40.0 * FT], "max": [14.0 * FT, 40.5 * FT], "height_ft": 5.0,
+            "circuits": [{"number": "1", "description": "CORRIDOR LIGHTS", key::ROOM: "CORRIDOR"}, {"number": "2", "description": "LOBBY RECEPTACLES", key::ROOM: "LOBBY"}]}));
         feeders.push(json!({"tag": format!("F-{hp}"), "from": "SWB-1", "to": hp, "conduit_in": 2.0, "size": "#1"}));
         let rid = format!("FR{}", k + 1);
-        runs.push(json!({"system": "E-FEEDER", "level": lv, "points": [[16.0 * FT, 41.0 * FT]], "size_in": [2.0, 0.0], "bottoms_ft": [0.0], "top_ft": STOREY, "id": rid, "source_sheet": format!("feeder F-{hp} SWB-1→{hp}")}));
+        runs.push(json!({key::SYSTEM: "E-FEEDER", key::LEVEL: lv, "points": [[16.0 * FT, 41.0 * FT]], "size_in": [2.0, 0.0], "bottoms_ft": [0.0], "top_ft": STOREY, "id": rid, "source_sheet": format!("feeder F-{hp} SWB-1→{hp}")}));
         let rmid = format!("mepid:{rid}@{:.2},{:.2}/0", 16.0 * FT, 41.0 * FT);
         b.mep(lv, "conduit", "segment", "E-FEEDER", Some("2"), &[rmid.as_str()], &[], [16.0, 41.0], [16.0, 41.0], 0.2, z, z + STOREY);
         if k == 0 {
@@ -215,12 +216,12 @@ pub fn bim_building(levels: usize, rooms: usize) -> Drawing {
             ];
             let _ = b.d.add(&Space::Model, Common { layer: "A-AREA".into(), xdata: xr.into(), ..Common::default() }, EntityKind::Mesh(m));
             // The unit panel and its feeder from the storey's house panel.
-            b.equipment(lv, "panel", "U", "UNIT PANEL", [x0 + 1.0, yi], [x0 + 2.0, yi], 0.3, z + 4.0, z + 6.0);
-            equipment.push(json!({"tag": "U", "kind": "panel", "level": lv, "min": [(x0 + 1.0) * FT, yc * FT], "max": [(x0 + 2.0) * FT, (yc + 0.3) * FT], "height_ft": 2.0,
-                "circuits": [{"number": "1", "description": "RECEPTACLES", "room": number}, {"number": "2", "description": "LIGHTS", "room": number}]}));
+            b.equipment(lv, key::PANEL, "U", "UNIT PANEL", [x0 + 1.0, yi], [x0 + 2.0, yi], 0.3, z + 4.0, z + 6.0);
+            equipment.push(json!({"tag": "U", key::KIND: "panel", key::LEVEL: lv, "min": [(x0 + 1.0) * FT, yc * FT], "max": [(x0 + 2.0) * FT, (yc + 0.3) * FT], "height_ft": 2.0,
+                "circuits": [{"number": "1", "description": "RECEPTACLES", key::ROOM: number}, {"number": "2", "description": "LIGHTS", key::ROOM: number}]}));
             let fid = format!("FU{}-{}", k + 1, j + 1);
             feeders.push(json!({"tag": format!("F-{fid}"), "from": hp, "to": "U", "conduit_in": 0.75, "size": "#8"}));
-            runs.push(json!({"system": "E-FEEDER", "level": lv, "points": [[14.0 * FT, mid * FT], [(x0 + 1.5) * FT, mid * FT]], "size_in": [0.75, 0.0], "bottoms_ft": [10.0], "id": fid, "source_sheet": format!("feeder F-{fid} {hp}→U")}));
+            runs.push(json!({key::SYSTEM: "E-FEEDER", key::LEVEL: lv, "points": [[14.0 * FT, mid * FT], [(x0 + 1.5) * FT, mid * FT]], "size_in": [0.75, 0.0], "bottoms_ft": [10.0], "id": fid, "source_sheet": format!("feeder F-{fid} {hp}→U")}));
             let fmid = format!("mepid:{fid}@{:.2},{:.2}/0", 14.0 * FT, mid * FT);
             b.mep(
                 lv,
@@ -320,7 +321,7 @@ pub fn bim_building(levels: usize, rooms: usize) -> Drawing {
                 b.put(
                     "E-POWR-DEV",
                     vec!["device".into(), lv.into(), Handle(0).hex()],
-                    &[("kind", "receptacle"), ("room", number.as_str()), ("circuit", "U-1")],
+                    &[(key::KIND, "receptacle"), ("room", number.as_str()), ("circuit", "U-1")],
                     [xa, y0 + 0.5],
                     [xa + 0.3, y0 + 0.5],
                     0.1,
@@ -351,7 +352,7 @@ pub fn bim_building(levels: usize, rooms: usize) -> Drawing {
             b.put(
                 "P-FIXT",
                 vec!["device".into(), lv.into(), Handle(0).hex()],
-                &[("kind", "lavatory"), ("room", number.as_str())],
+                &[(key::KIND, "lavatory"), ("room", number.as_str())],
                 [x0 + 10.0, yc + if north { 1.0 } else { -1.0 }],
                 [x0 + 12.0, yc + if north { 1.0 } else { -1.0 }],
                 1.5,

@@ -10,6 +10,7 @@
 //!   `connections.json` `power` (its type words and marks, or any electrical rating it carries);
 //!   manifolds, hoods, louvers and dampers with no actuator take none.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
@@ -92,7 +93,7 @@ pub(crate) fn needs_power(el: &El) -> (Option<bool>, &'static str) {
     }
     let mark =
         |v: Option<String>| -> String { v.unwrap_or_default().trim().to_ascii_uppercase().chars().take_while(char::is_ascii_alphabetic).collect() };
-    let marks = [mark(el.text("type_mark")), mark(el.tag())];
+    let marks = [mark(el.text(key::TYPE_MARK)), mark(el.tag())];
     if marks.iter().any(|m| !m.is_empty() && r.needs_marks.iter().any(|x| x.eq_ignore_ascii_case(m))) {
         return (Some(true), "its type mark is equipment that takes power");
     }
@@ -101,7 +102,7 @@ pub(crate) fn needs_power(el: &El) -> (Option<bool>, &'static str) {
 
 /// The system an element is on: its `system` (or `service`) property, else the build's.
 pub(crate) fn system_of(el: &El) -> Option<String> {
-    el.first(&["system", "service"]).or_else(|| super::super::bimlook::made_tag(el.e, "system").map(str::to_string)).filter(|s| !s.is_empty())
+    el.first(&[key::SYSTEM, "service"]).or_else(|| super::super::bimlook::made_tag(el.e, key::SYSTEM).map(str::to_string)).filter(|s| !s.is_empty())
 }
 
 /// Whether a system name is fire protection (rules data).
@@ -146,10 +147,10 @@ fn find(root: &mut [usize], mut i: usize) -> usize {
 /// The elements an element names through `connects`, `served_by`, `fed_from` and `unit`.
 fn links(m: &Model, el: &El) -> Vec<usize> {
     let mut out: Vec<usize> = el
-        .text("connects")
+        .text(key::CONNECTS)
         .map(|t| t.split([',', ' ', ';']).filter(|x| !x.trim().is_empty()).take(MAX_LINKS).filter_map(|x| m.resolve(x)).collect())
         .unwrap_or_default();
-    out.extend(["served_by", "fed_from", "unit"].iter().filter_map(|k| el.text(k)).filter_map(|v| m.resolve(&v)));
+    out.extend(["served_by", key::FED_FROM, "unit"].iter().filter_map(|k| el.text(k)).filter_map(|v| m.resolve(&v)));
     out
 }
 

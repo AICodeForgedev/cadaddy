@@ -22,6 +22,8 @@
 //! the side its leaf opens into (Q6765). A door with one room both sides that is no corridor, or
 //! a side with no room (a wall, or outside the building), is reported.
 
+use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::props::{self, Prop, Props, Source, SourceKind};
@@ -170,7 +172,7 @@ fn elements(d: &Drawing, sp: Option<&BuildingSpec>, sheets: &[SheetBox]) -> Vec<
         }
         let Some(at) = centre(d, e) else { continue };
         let store = super::elemprops::effective(e, &kind, upf);
-        let level = prop_text(&store, "level").unwrap_or_default();
+        let level = prop_text(&store, key::LEVEL).unwrap_or_default();
         let number = match kind.as_str() {
             // A wall's identity: its type tag and its run (one type at one centreline is one
             // wall only when it is as long). Untyped walls are never merged.
@@ -180,7 +182,16 @@ fn elements(d: &Drawing, sp: Option<&BuildingSpec>, sheets: &[SheetBox]) -> Vec<
             }),
             _ => prop_text(&store, "number").and_then(|n| tagid::tag_key(&n).or(Some(n.to_ascii_uppercase()))),
         };
-        out.push(Element { handle: Some(e.handle), tag_id: None, kind, level, number, sort: String::new(), at, sheet: sheet_at(sheets, at) });
+        out.push(Element {
+            handle: Some(e.handle),
+            tag_id: None,
+            kind: kind.into(),
+            level,
+            number,
+            sort: String::new(),
+            at,
+            sheet: sheet_at(sheets, at),
+        });
     }
     if let Some(sp) = sp {
         for t in sp.tags.iter().filter(|t| t.id.starts_with("device:")) {
@@ -194,13 +205,13 @@ fn elements(d: &Drawing, sp: Option<&BuildingSpec>, sheets: &[SheetBox]) -> Vec<
             // the type and the spot tell them apart), in its room when it has one: two rooms'
             // devices are two however near (back to back across the wall two guest rooms share,
             // their panels' circuits named alike).
-            let room = field("room");
+            let room = field(key::ROOM);
             let in_room = |v: String| match &room {
                 Some(r) => format!("{v} @{r}"),
                 None => v,
             };
             // What it serves tells apart what a submittal adds with no circuit yet.
-            let number = field("circuit").or_else(|| field("serves")).map(|c| in_room(format!("{ty} {c}")));
+            let number = field(key::CIRCUIT).or_else(|| field(key::SERVES)).map(|c| in_room(format!("{ty} {c}")));
             let ty = in_room(ty);
             let sheet = field("sheet").and_then(|n| sheets.iter().position(|s| s.number.eq_ignore_ascii_case(&n))).or_else(|| sheet_at(sheets, at));
             out.push(Element {
@@ -425,7 +436,7 @@ pub(crate) fn identity(s: &mut Session, apply: bool, room_numbers: Option<&[Stri
             .collect();
         if !missing.is_empty() {
             findings.push(json!({
-                "kind": "room_not_on_plan",
+                key::KIND: "room_not_on_plan",
                 "message": format!("{} room(s) in the finish schedule have no room on the plan", missing.len()),
                 "count": missing.len(),
                 "rooms": missing.iter().take(MAX_LISTED).collect::<Vec<_>>(),
@@ -449,7 +460,7 @@ pub(crate) fn identity(s: &mut Session, apply: bool, room_numbers: Option<&[Stri
         .take(MAX_LISTED)
         .map(|g| {
             json!({
-                "kind": g.kind, "level": g.level, "key": g.key, "kept": label(g.keep),
+                key::KIND: g.kind, key::LEVEL: g.level, "key": g.key, "kept": label(g.keep),
                 "removed": g.merged.iter().map(|i| label(*i)).collect::<Vec<_>>(), "sheets": g.sheets,
             })
         })
@@ -477,9 +488,9 @@ pub(crate) fn identity(s: &mut Session, apply: bool, room_numbers: Option<&[Stri
 
 fn finding_apart(f: &IdFinding) -> Value {
     json!({
-        "kind": "same_tag_apart",
+        key::KIND: "same_tag_apart",
         "message": format!("{} {} is drawn in {} places on level {}", f.kind, f.key, f.places.len(), if f.level.is_empty() { "?" } else { &f.level }),
-        "element": f.kind, "key": f.key, "level": f.level,
+        "element": f.kind, "key": f.key, key::LEVEL: f.level,
         "places": f.places.iter().map(|(at, sh)| json!({"at": [round2(at[0]), round2(at[1])], "sheet": sh})).collect::<Vec<_>>(),
     })
 }
@@ -518,7 +529,7 @@ fn schedule_findings(rows: &[cadaddy_mepfix::arch_reader::DoorRow], doors: &[&El
     let never: Vec<&String> = marks.iter().filter(|m| !placed.contains(*m)).collect();
     if !never.is_empty() {
         out.push(json!({
-            "kind": "schedule_not_placed",
+            key::KIND: "schedule_not_placed",
             "message": format!("{} door(s) in the door schedule are on no plan", never.len()),
             "count": never.len(), "doors": never.iter().take(MAX_LISTED).collect::<Vec<_>>(),
         }));
@@ -526,7 +537,7 @@ fn schedule_findings(rows: &[cadaddy_mepfix::arch_reader::DoorRow], doors: &[&El
     let unlisted: Vec<&String> = placed.iter().filter(|m| !marks.contains(*m)).collect();
     if !unlisted.is_empty() {
         out.push(json!({
-            "kind": "not_in_schedule",
+            key::KIND: "not_in_schedule",
             "message": format!("{} door number(s) on the plans are not in the door schedule", unlisted.len()),
             "count": unlisted.len(), "doors": unlisted.iter().take(MAX_LISTED).collect::<Vec<_>>(),
         }));
@@ -548,9 +559,9 @@ fn schedule_findings(rows: &[cadaddy_mepfix::arch_reader::DoorRow], doors: &[&El
         let off = placed.abs_diff(scheduled);
         if off > 2 && off * 10 > scheduled {
             out.push(json!({
-                "kind": "doors_vs_schedule",
+                key::KIND: "doors_vs_schedule",
                 "message": format!("level {level}: {placed} doors placed, the door schedule lists {scheduled}"),
-                "level": level, "placed": placed, "scheduled": scheduled,
+                key::LEVEL: level, "placed": placed, "scheduled": scheduled,
             }));
         }
     }
@@ -749,11 +760,11 @@ pub(crate) fn graph_with(s: &mut Session, set: bool, built_only: bool) -> Result
     let (mut reported, mut swung) = (0usize, 0usize);
     let mut listed: Vec<Value> = Vec::new();
     for e in d.model.iter() {
-        if super::elemprops::element_kind(e).as_deref() != Some("door") {
+        if super::elemprops::element_kind(e) != Some(Kind::Door) {
             continue;
         }
-        let store = super::elemprops::effective(e, "door", upf);
-        let level = prop_text(&store, "level");
+        let store = super::elemprops::effective(e, &Kind::Door, upf);
+        let level = prop_text(&store, key::LEVEL);
         let Some((sides, swing_known)) = door_sides(d, e, upf) else { continue };
         let room_at = |p: Vec2| {
             rooms
@@ -785,7 +796,7 @@ pub(crate) fn graph_with(s: &mut Session, set: bool, built_only: bool) -> Result
         if let Some(why) = why {
             reported += 1;
             if listed.len() < MAX_DOOR_REPORTS {
-                listed.push(json!({"handle": e.handle.hex(), "number": prop_text(&store, "number"), "level": level, "from_room": from, "to_room": to, "why": why}));
+                listed.push(json!({"handle": e.handle.hex(), "number": prop_text(&store, "number"), key::LEVEL: level, "from_room": from, "to_room": to, "why": why}));
             }
         }
         if swing_known {
@@ -795,7 +806,7 @@ pub(crate) fn graph_with(s: &mut Session, set: bool, built_only: bool) -> Result
             writes.push((e.handle, from.clone(), to.clone()));
         }
         if doors.len() < 10_000 {
-            doors.push(json!({"handle": e.handle.hex(), "number": prop_text(&store, "number"), "level": level, "from_room": from, "to_room": to}));
+            doors.push(json!({"handle": e.handle.hex(), "number": prop_text(&store, "number"), key::LEVEL: level, "from_room": from, "to_room": to}));
         }
     }
     let connected = writes.len();
@@ -821,7 +832,7 @@ pub(crate) fn graph_with(s: &mut Session, set: bool, built_only: bool) -> Result
             });
         }
     }
-    let rooms_json: Vec<Value> = rooms.iter().take(10_000).map(|r| json!({"number": r.number, "name": r.name, "level": r.level})).collect();
+    let rooms_json: Vec<Value> = rooms.iter().take(10_000).map(|r| json!({"number": r.number, "name": r.name, key::LEVEL: r.level})).collect();
     Ok(json!({
         "rooms": rooms_json,
         "doors": doors,

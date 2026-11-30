@@ -18,6 +18,7 @@
 //! breaker's least conductor and the voltage-drop sizes `conduitroute.json`'s; the ground table
 //! `onelinegear.json`'s.
 
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, Feeder};
 use serde_json::{Value, json};
 
@@ -83,7 +84,7 @@ pub(crate) fn branch_of(sp: &BuildingSpec, f: &Feeder) -> Option<Branch> {
     let made = |n: String, how: String| Branch { label: format!("{panel}-{n}"), panel: panel.clone(), how };
     // The load's own circuit, as its element carries it.
     for e in sp.mep.equipment.iter().filter(|e| e.tag.trim().eq_ignore_ascii_case(to)) {
-        let circuit = e.properties.iter().find(|(k, _)| k.eq_ignore_ascii_case("circuit")).map(|(_, v)| v.as_str()).unwrap_or_default();
+        let circuit = e.properties.iter().find(|(k, _)| k.eq_ignore_ascii_case(key::CIRCUIT)).map(|(_, v)| v.as_str()).unwrap_or_default();
         if let Some(n) = circuit.split([',', ';']).find_map(|c| of_panel(c.trim())) {
             return Some(made(n, format!("{to}'s circuit {}", circuit.trim())));
         }
@@ -175,7 +176,7 @@ pub(crate) fn correct(sp: &mut BuildingSpec) -> Vec<Value> {
         let aerial = site && !(f.entry.eq_ignore_ascii_case("bottom") && f.from_entry.eq_ignore_ascii_case("bottom"));
         let mut row = json!({
             "feeder": format!("{} {}→{}", f.tag, f.from, f.to),
-            "circuit": b.label,
+            key::CIRCUIT: b.label,
             "found_by": b.how,
             "breaker": brk.source,
             "needs": need_why,

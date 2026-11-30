@@ -28,6 +28,7 @@
 //! `bim.atoms.build` (and `model.build`'s trade pieces) runs [`settle`] once the boards are laid.
 //! The rule is general: nothing here is a job's value. Nothing here panics; every scan is capped.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -111,7 +112,7 @@ fn sheet_of(e: &Entity) -> Vec<Sheet> {
     if !ps.get("face").map(Prop::text).is_some_and(|f| f.trim().eq_ignore_ascii_case("ceiling")) {
         return Vec::new();
     }
-    let Some(host) = ps.get("host").and_then(|p| Handle::parse_hex(p.text().trim())) else { return Vec::new() };
+    let Some(host) = ps.get(key::HOST).and_then(|p| Handle::parse_hex(p.text().trim())) else { return Vec::new() };
     let layer = ps.get("layer").map(Prop::text).and_then(|t| t.trim().parse::<u32>().ok()).unwrap_or(1).min(64);
     let n = m.vertices.len().min(100_000);
     // The plates: the vertices the faces join (a part's faces use only its own vertices).
@@ -444,7 +445,7 @@ struct Lifted {
 /// Whether a device's properties say it hangs from the ceiling.
 fn ceiling_mounted(ps: &Props) -> bool {
     let says = |k: &str| ps.get(k).map(Prop::text).is_some_and(|t| t.trim().eq_ignore_ascii_case("ceiling"));
-    says("mounting") || says("mount_height_from")
+    says(key::MOUNTING) || says("mount_height_from")
 }
 
 /// The height sources (`mount_height_from`) that set a device at another element: it keeps that
@@ -468,7 +469,8 @@ fn placed_elsewhere(ps: &Props, placed: &[String]) -> bool {
 
 /// Whether a device stands on a wall (its host wall, its wall mounting).
 fn on_wall(ps: &Props) -> bool {
-    ps.get("host_wall").is_some_and(Prop::has_value) || ps.get("mounting").map(Prop::text).is_some_and(|t| t.to_ascii_lowercase().contains("wall"))
+    ps.get(key::HOST_WALL).is_some_and(Prop::has_value)
+        || ps.get(key::MOUNTING).map(Prop::text).is_some_and(|t| t.to_ascii_lowercase().contains("wall"))
 }
 
 /// Each device and light hung from one of the `set` ceilings set with its top flush with its
@@ -539,7 +541,7 @@ fn text(ps: &Props, k: &str) -> String {
 /// The rings joined to a box (its `connects`).
 fn rings_of(d: &Drawing, bx: &Entity) -> Vec<Handle> {
     let ps = props::read(&bx.common.xdata);
-    text(&ps, "connects")
+    text(&ps, key::CONNECTS)
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter_map(|t| Handle::parse_hex(t.trim()))
         .filter(|h| d.model.get(*h).is_some_and(|e| text(&props::read(&e.common.xdata), super::mepatoms::ATOM_KEY) == "ring"))
@@ -769,7 +771,7 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
                 continue;
             }
             let ps = props::read(&e.common.xdata);
-            let Some(c) = ps.get("host").and_then(|p| hexes.get(p.text().trim()).copied()) else { continue };
+            let Some(c) = ps.get(key::HOST).and_then(|p| hexes.get(p.text().trim()).copied()) else { continue };
             if let Some(dz) = alone.get(&c) {
                 lifts.push((e.handle, *dz));
             }
@@ -798,7 +800,7 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
                     continue;
                 }
                 let ps = props::read(&e.common.xdata);
-                if let Some(dz) = ps.get("host").and_then(|p| fix.get(p.text().trim())) {
+                if let Some(dz) = ps.get(key::HOST).and_then(|p| fix.get(p.text().trim())) {
                     lifts.push((e.handle, *dz));
                 }
             }

@@ -69,6 +69,8 @@
 //!   the columns for another estimating tool.
 
 use cadaddy_doc::projrules::{RuleDomain, RuleValue};
+use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -258,11 +260,11 @@ impl Product {
     /// Its fields onto a BOM line's JSON (those known).
     fn put(&self, v: &mut Value) {
         for (k, x) in [
-            ("type_mark", &self.type_mark),
+            (key::TYPE_MARK, &self.type_mark),
             ("manufacturer", &self.manufacturer),
             ("catalog", &self.catalog),
             ("product_source", &self.source),
-            ("dimming", &self.dimming),
+            (key::DIMMING, &self.dimming),
         ] {
             if !x.is_empty() {
                 v[k] = json!(x);
@@ -325,8 +327,9 @@ pub(crate) fn element_product(e: &cadaddy_doc::Entity) -> Product {
     let store = props::read(&e.common.xdata);
     let get = |k: &str| store.get(k).filter(|p| p.has_value());
     let text = |k: &str| get(k).map(|p| p.text().trim().chars().take(200).collect::<String>()).unwrap_or_default();
-    let mut out = Product { type_mark: text("type_mark"), manufacturer: text("manufacturer"), catalog: text("catalog_number"), ..Product::default() };
-    out.dimming = get("dimming").map(|p| dimming_word(&p.text())).unwrap_or_default();
+    let mut out =
+        Product { type_mark: text(key::TYPE_MARK), manufacturer: text("manufacturer"), catalog: text("catalog_number"), ..Product::default() };
+    out.dimming = get(key::DIMMING).map(|p| dimming_word(&p.text())).unwrap_or_default();
     out.source = get("catalog_number").or_else(|| get("manufacturer")).map(|p| source_words(&p.source)).unwrap_or_default();
     // No submittal: the specification section's one maker (`bim.products`' resolved record).
     if out.manufacturer.is_empty()
@@ -406,10 +409,10 @@ fn product_index(d: &cadaddy_doc::Drawing) -> (BTreeMap<String, Product>, BTreeM
     let (mut by_tag, mut by_name) = (BTreeMap::new(), BTreeMap::new());
     // Built elements only, before the cap (a print set's linework comes first).
     for e in d.model.iter().filter(|e| super::bimlook::made_tags(e).is_some()).take(MAX_LINES) {
-        if let Some(id) = super::bimlook::made_tag(e, "devid") {
+        if let Some(id) = super::bimlook::made_tag(e, key::DEVID) {
             by_tag.insert(id.to_string(), element_product(e));
         } else if let Some(name) = super::bimlook::made_name(e)
-            && super::elemprops::element_kind(e).is_some_and(|k| k == "equipment")
+            && super::elemprops::element_kind(e).is_some_and(|k| k == Kind::Equipment)
         {
             let p = element_product(e);
             if !p.is_empty() {
@@ -451,7 +454,7 @@ impl BuiltDevice {
     /// Whether `t` reads as this element: its mark, else its device type, is the element's own.
     fn reads_as(&self, t: &cadaddy_walk3d::tags::ElementTag) -> bool {
         let same = |k: &str, own: &str| !own.is_empty() && t.fields.get(k).is_some_and(|f| f.value.trim().eq_ignore_ascii_case(own));
-        if self.own_mark.is_empty() { same("device_type", &self.own_type) } else { same("type", &self.own_mark) }
+        if self.own_mark.is_empty() { same(key::DEVICE_TYPE, &self.own_type) } else { same("type", &self.own_mark) }
     }
 }
 
@@ -487,14 +490,14 @@ fn built_devices(d: &cadaddy_doc::Drawing) -> Option<BTreeMap<String, Vec<BuiltD
                 handle: e.handle.hex(),
                 level: super::bspec::made_level(e).map(|l| l.trim().to_string()).unwrap_or_default(),
                 product: element_product(e),
-                type_mark: by_person("type_mark").or(assigned),
+                type_mark: by_person(key::TYPE_MARK).or(assigned),
                 device_type: by_person("type"),
-                circuit: by_person("circuit"),
+                circuit: by_person(key::CIRCUIT),
                 devid: id.to_string(),
-                own_kind: own("kind"),
+                own_kind: own(key::KIND),
                 own_type: own("type"),
-                own_mark: own("type_mark"),
-                own_circuit: own("circuit"),
+                own_mark: own(key::TYPE_MARK),
+                own_circuit: own(key::CIRCUIT),
             });
         }
     }
@@ -503,7 +506,7 @@ fn built_devices(d: &cadaddy_doc::Drawing) -> Option<BTreeMap<String, Vec<BuiltD
 
 /// The fields that say what a device is, which a built device whose tag is gone takes from a
 /// tag of the spec that reads as it.
-const WHAT_FIELDS: [&str; 8] = ["device_type", "type", "device_kind", "fa_kind", "fixture", "made", "status", "ifc_class"];
+const WHAT_FIELDS: [&str; 8] = [key::DEVICE_TYPE, "type", key::DEVICE_KIND, "fa_kind", "fixture", "made", "status", key::IFC_CLASS];
 
 /// The kinds whose BOM line is their own (a wall device's box, ring and plate; a plumbing
 /// fixture's trade): a built device of one of these whose tag is gone is counted as one.
@@ -560,7 +563,7 @@ fn device_units<'a>(
 fn orphan_tag(tags: &[cadaddy_walk3d::tags::ElementTag], el: &BuiltDevice) -> cadaddy_walk3d::tags::ElementTag {
     use cadaddy_walk3d::tags::ElementTag;
     let same_type =
-        |t: &ElementTag| el.own_type.is_empty() || t.fields.get("device_type").is_some_and(|f| f.value.trim().eq_ignore_ascii_case(&el.own_type));
+        |t: &ElementTag| el.own_type.is_empty() || t.fields.get(key::DEVICE_TYPE).is_some_and(|f| f.value.trim().eq_ignore_ascii_case(&el.own_type));
     let mut t = match tags.iter().find(|t| t.id.starts_with("device:") && el.reads_as(t) && same_type(t)) {
         Some(like) => ElementTag {
             kind: like.kind.clone(),
@@ -570,7 +573,7 @@ fn orphan_tag(tags: &[cadaddy_walk3d::tags::ElementTag], el: &BuiltDevice) -> ca
         None => {
             let own_line = OWN_LINE_KINDS.iter().any(|k| el.own_kind.eq_ignore_ascii_case(k));
             let mut t = ElementTag { kind: if own_line { el.own_kind.to_ascii_lowercase() } else { "device".into() }, ..ElementTag::default() };
-            for (k, v) in [("device_type", &el.own_type), ("type", &el.own_mark), ("device_kind", &el.own_kind)] {
+            for (k, v) in [(key::DEVICE_TYPE, &el.own_type), ("type", &el.own_mark), (key::DEVICE_KIND, &el.own_kind)] {
                 if !v.is_empty() {
                     t.set(k, v.clone(), "plan");
                 }
@@ -581,7 +584,7 @@ fn orphan_tag(tags: &[cadaddy_walk3d::tags::ElementTag], el: &BuiltDevice) -> ca
     t.id = el.devid.clone();
     t.level = el.level.clone();
     if !el.own_circuit.is_empty() {
-        t.set("circuit", el.own_circuit.clone(), "plan");
+        t.set(key::CIRCUIT, el.own_circuit.clone(), "plan");
     }
     t
 }
@@ -667,7 +670,7 @@ fn others_entry(others: &mut Vec<Value>, dec: &super::scope::Decision, id: &str,
     let r = super::scope::rules();
     let decided = if dec.party_from == "default" { "default" } else { dec.party_from.as_str() };
     others.push(json!({
-        "trade": dec.class, "element": id, "kind": what, "level": level,
+        "trade": dec.class, "element": id, key::KIND: what, key::LEVEL: level,
         "owner": dec.party_label(), "furnish": dec.furnish, "install": dec.install,
         "scope": format!("by others ({})", dec.party_label()),
         "reason": if dec.party_from == "default" { format!("no document says; the default: {}", dec.reason) } else { format!("the documents give {} to {}", dec.label, dec.party_label()) },
@@ -773,15 +776,15 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     // A luminaire type's schedule description, from whichever tag carries it.
     let mut described: BTreeMap<String, String> = BTreeMap::new();
-    for t in sp.tags.iter().filter(|t| t.kind == "luminaire") {
+    for t in sp.tags.iter().filter(|t| Kind::Luminaire.is(&t.kind)) {
         if let (Some(ty), Some(desc)) = (t.fields.get("type"), t.fields.get("luminaire")) {
             described.entry(ty.value.clone()).or_insert_with(|| desc.value.clone());
         }
     }
     // The job's branch circuits (Q6007): label by tag id; their runs carry the id.
     let circuits: BTreeMap<&str, &cadaddy_walk3d::tags::ElementTag> =
-        sp.tags.iter().filter(|t| t.kind == "circuit").map(|t| (t.id.as_str(), t)).collect();
-    let label_of = |t: &cadaddy_walk3d::tags::ElementTag| t.fields.get("circuit").map_or_else(String::new, |f| f.value.clone());
+        sp.tags.iter().filter(|t| Kind::Circuit.is(&t.kind)).map(|t| (t.id.as_str(), t)).collect();
+    let label_of = |t: &cadaddy_walk3d::tags::ElementTag| t.fields.get(key::CIRCUIT).map_or_else(String::new, |f| f.value.clone());
     // The plaster ring each built wall box takes (its wall type's finish on the box's face).
     let rings = s.doc().map(super::propfill::ring_depths).unwrap_or_default();
     // The devices that share a box (the model's gangs): one plate per box.
@@ -806,7 +809,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
         .tags
         .iter()
         .filter(|t| t.kind == lv && t.fields.get("built").is_some_and(|f| f.value == "yes"))
-        .filter_map(|t| t.fields.get("devid").map(|f| f.value.clone()).filter(|v| !v.is_empty()))
+        .filter_map(|t| t.fields.get(key::DEVID).map(|f| f.value.clone()).filter(|v| !v.is_empty()))
         .collect();
     // The device elements as they stand (fix-bom-device-lines-ignore-element-edits): a built
     // device's line counts its tag's elements now in the model, never the tag as read.
@@ -858,7 +861,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
             // Its circuit, when what was read beside it is one (`D-7`, not a sheet number).
             let on = el
                 .and_then(|e| e.circuit.clone())
-                .or_else(|| f("circuit").map(|c| c.0))
+                .or_else(|| f(key::CIRCUIT).map(|c| c.0))
                 .filter(|c| super::printcond::parse_circuit(c).is_some())
                 .unwrap_or_default();
             // The element's handle and level (its tag's, unbuilt).
@@ -869,7 +872,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                 let fa_kind = f("fa_kind").map(|v| v.0).unwrap_or_default();
                 let ours = dec.ours_for(&t.kind, &fa_kind);
                 let what = if fa_kind.is_empty() {
-                    f("device_type").map_or_else(|| t.kind.replace('_', " "), |v| v.0)
+                    f(key::DEVICE_TYPE).map_or_else(|| t.kind.replace('_', " "), |v| v.0)
                 } else {
                     format!("{fa_kind} {}", f("type").map(|v| v.0).unwrap_or_default()).trim().to_string()
                 };
@@ -917,7 +920,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                     // documents' reading (a legend, the plan), else the catalog type a document
                     // gave its mark, else a default reading or a mark nothing resolved.
                     let catalog = mark.as_deref().and_then(|m| s.doc().ok().and_then(|d| catalog_description(d, m)));
-                    let read = f("device_type");
+                    let read = f(key::DEVICE_TYPE);
                     let weak = |r: &(String, String)| r.0.starts_with(super::readers::UNRESOLVED) || matches!(r.1.as_str(), "default" | "rule");
                     let (ty, src) = el
                         .and_then(|e| e.device_type.clone())
@@ -937,7 +940,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                         }
                         None => ty,
                     };
-                    let plumbing = kind == "plumbing_fixture";
+                    let plumbing = Kind::PlumbingFixture.is(kind);
                     // A plumbing fixture row that names equipment (a water heater: MasterFormat's
                     // plumbing equipment, `plumbing.equipment_fixture_words`) is taken off as such.
                     let fixture = f("fixture").map(|v| v.0.to_ascii_uppercase()).unwrap_or_default();
@@ -973,7 +976,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                             measures: None,
                         },
                     );
-                    if matches!(kind, "receptacle" | "switch" | "data_outlet") {
+                    if Kind::text_is_any(kind, &[Kind::Receptacle, Kind::Switch, Kind::DataOutlet]) {
                         let rule = "one box, plaster ring and plate per wall device (company default)".to_string();
                         // The ring its wall needs (the built box's mud_ring), else the default.
                         let ring = rings.get(&t.id).map(|v| format!("1 gang, {} deep", super::walltypes::frac(*v)));
@@ -1167,10 +1170,12 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                 // The homerun this route is for: its tag starts where the route does.
                 let origin = r.points.first().map(|p| [p[0] / upf, p[1] / upf]).unwrap_or([f64::NAN, f64::NAN]);
                 let tag = sp.tags.iter().find(|t| {
-                    t.kind == "homerun" && t.level.eq_ignore_ascii_case(&r.level) && (t.at_ft[0] - origin[0]).hypot(t.at_ft[1] - origin[1]) < 1.0
+                    Kind::Homerun.is(&t.kind)
+                        && t.level.eq_ignore_ascii_case(&r.level)
+                        && (t.at_ft[0] - origin[0]).hypot(t.at_ft[1] - origin[1]) < 1.0
                 });
                 let makeup = tag
-                    .and_then(|t| t.fields.get("conductors"))
+                    .and_then(|t| t.fields.get(key::CONDUCTORS))
                     .map_or_else(|| ("2#12 + 1#12G".to_string(), "rule".to_string()), |f| (f.value.clone(), f.source.clone()));
                 let each = len + 2.0 * MAKEUP_FT;
                 for (n, size, ground) in conductor_parts(&makeup.0) {
@@ -1307,7 +1312,7 @@ fn lv_pathway_lines(s: &Session, lines: &mut Vec<Line>) {
     if lv["raceway_scope"]["ours"].as_bool().unwrap_or(false) {
         let mut sleeves: BTreeMap<(String, String), (f64, Vec<String>, String)> = BTreeMap::new();
         for sl in lv["sleeves"].as_array().into_iter().flatten().take(MAX_LINES) {
-            let e = sleeves.entry((text(&sl["level"]), text(&sl["size"]))).or_insert((0.0, Vec::new(), text(&sl["source"])));
+            let e = sleeves.entry((text(&sl[key::LEVEL]), text(&sl["size"]))).or_insert((0.0, Vec::new(), text(&sl["source"])));
             e.0 += 1.0;
             e.1.push(text(&sl["wall"]));
         }
@@ -1380,7 +1385,7 @@ fn atom_lines(
     // A building trade's pieces are the trade piece lines (Q6527), never these.
     for (k, t) in ix.rows.iter().filter(|(k, _)| k.trade.is_empty()).take(MAX_LINES * 4) {
         let fire_alarm = super::conduitroute::fa::is_system(&k.system);
-        if fire_alarm && fa_theirs.is_some() && (matches!(k.kind.as_str(), "cable" | "wire") || !fa_conduit_ours) {
+        if fire_alarm && fa_theirs.is_some() && (Kind::text_is_any(k.kind.as_str(), &[Kind::Cable, Kind::Wire]) || !fa_conduit_ours) {
             let what = if k.item.is_empty() { k.kind.clone() } else { k.item.clone() };
             *theirs.entry((k.system.clone(), k.level.clone(), what)).or_default() += if t.length_ft > 0.0 { t.length_ft } else { t.count as f64 };
             continue;
@@ -1400,8 +1405,8 @@ fn atom_lines(
         if super::mepatoms::is_labor_item(&k.item) {
             if field.len() < MAX_LINES {
                 field.push(json!({
-                    "trade": if fire_alarm { "fire alarm" } else { "electrical" }, "category": category, "kind": k.kind, "item": k.item,
-                    "size": k.size, "unit": unit, "net": t.count as f64, "status": FIELD_WORK, "level": k.level, "circuit": k.circuit,
+                    "trade": if fire_alarm { "fire alarm" } else { "electrical" }, "category": category, key::KIND: k.kind, "item": k.item,
+                    "size": k.size, "unit": unit, "net": t.count as f64, "status": FIELD_WORK, key::LEVEL: k.level, key::CIRCUIT: k.circuit,
                     "made": made_name(made_of(&k.made)), "elements": handles.get(k).cloned().unwrap_or_default(),
                     "rule": "bent into the stick by the crew (the raceway rules' field bends): labor, nothing bought",
                 }));
@@ -1410,9 +1415,9 @@ fn atom_lines(
         }
         let net = if unit == "ft" { t.length_ft } else { t.count as f64 };
         // A cable's line is by its type (`NM-B cable`, `12/2 w/G`).
-        let size = if k.kind == "cable" { k.ty.split_once(' ').map_or_else(|| k.size.clone(), |(_, r)| r.to_string()) } else { k.size.clone() };
+        let size = if Kind::Cable.is(&k.kind) { k.ty.split_once(' ').map_or_else(|| k.size.clone(), |(_, r)| r.to_string()) } else { k.size.clone() };
         let estimated = t.estimated > 0;
-        let rule = if estimated && k.kind == "conduit" {
+        let rule = if estimated && Kind::Conduit.is(&k.kind) {
             "estimated route: the circuit's devices chained nearest-neighbour, run square just above the ceiling, a drop to each wall box (Q6007); its sticks counted in the model"
         } else if estimated {
             "counted in the model (bim.count), on an estimated route"
@@ -1528,7 +1533,7 @@ fn power_packs(s: &Session, lines: &mut Vec<Line>) -> Vec<Value> {
             );
         }
         report.push(json!({
-            "level": z.level, "room": z.room, "leg": z.leg, "pack": item, "sensors": elements, "beside": z.beside,
+            key::LEVEL: z.level, key::ROOM: z.room, "leg": z.leg, "pack": item, "sensors": elements, "beside": z.beside,
             "at_ft": z.at, "cable_ft": (z.cable_ft * 10.0).round() / 10.0, "made": "inferred", "basis": basis,
         }));
     }
@@ -2418,7 +2423,7 @@ fn board_suspects(lines: &[Line], suspects: &mut Vec<Value>) {
         if super::wallcheck::board_over(board, wall) {
             suspects.push(json!({
                 "category": "drywall",
-                "level": level,
+                key::LEVEL: level,
                 "reason": format!("wall board {board:.0} sq ft on {level} is over its walls' {wall:.0} sq ft × {faces} faces"),
                 "status": "suspect"
             }));
@@ -2584,7 +2589,7 @@ fn devices_from_drawing(s: &Session, lines: &mut Vec<Line>) -> Result<()> {
             },
         );
         // Box, plaster ring and plate for wall-mounted devices.
-        if matches!(kind.as_str(), "receptacle" | "switch" | "data_outlet") {
+        if Kind::text_is_any(kind.as_str(), &[Kind::Receptacle, Kind::Switch, Kind::DataOutlet]) {
             let rule = "one box, plaster ring and plate per wall device (company default)".to_string();
             // The rings by the depth each box's wall needs (its wall type's finish on the box's
             // face: the element's mud_ring); the rest at the company default.
@@ -2592,7 +2597,7 @@ fn devices_from_drawing(s: &Session, lines: &mut Vec<Line>) -> Result<()> {
             for h in handles {
                 let depth = cadaddy_doc::Handle::parse_hex(h)
                     .and_then(|x| d.entity(x))
-                    .and_then(|e| cadaddy_doc::props::read(&e.common.xdata).get("mud_ring").map(cadaddy_doc::props::Prop::text))
+                    .and_then(|e| cadaddy_doc::props::read(&e.common.xdata).get(key::MUD_RING).map(cadaddy_doc::props::Prop::text))
                     .and_then(|t| t.trim().parse::<f64>().ok())
                     .filter(|v| v.is_finite() && *v > 0.0);
                 if let Some(v) = depth {
@@ -2686,9 +2691,9 @@ impl MepEls {
                 p if p.is_empty() || p.starts_with("atom:") => continue,
                 p => p,
             };
-            let id = tag("mepid");
+            let id = tag(key::MEPID);
             let run = id.rsplit_once('/').map_or(id, |(b, _)| b).to_string();
-            let v = out.by.entry((level.trim().to_ascii_lowercase(), tag("system").trim().to_ascii_uppercase())).or_default();
+            let v = out.by.entry((level.trim().to_ascii_lowercase(), tag(key::SYSTEM).trim().to_ascii_uppercase())).or_default();
             if v.len() < MAX_LINES {
                 v.push((part, run, e.handle.hex()));
             }
@@ -2742,7 +2747,7 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
         .unwrap_or_default();
     // A row's system as the spec names it (`CW (inferred)` is `CW`, Q6216).
     let pipe_trade = |v: &Value| -> Option<&'static str> {
-        let sys = v["system"].as_str().unwrap_or_default().trim();
+        let sys = v[key::SYSTEM].as_str().unwrap_or_default().trim();
         let base = sys.rsplit_once(" (").filter(|(_, t)| t.ends_with(')')).map_or(sys, |(b, _)| b.trim_end());
         pipe_systems.get(base).copied()
     };
@@ -2750,25 +2755,25 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
     // The kind of a row's system: its own, else its system's (a drawn, derived or inferred run
     // of it alike: `E-1 (inferred)` is E-1's).
     let kind_of = |v: &Value| -> &'static str {
-        match v["kind"].as_str() {
+        match v[key::KIND].as_str() {
             Some("duct") => "duct",
             Some("pipe") => "pipe",
             Some("conduit") => "conduit",
             Some("tray") => "tray",
             Some("cable") => "cable",
-            _ => kinds.get(super::elemtrade::base_system(v["system"].as_str().unwrap_or_default())).copied().unwrap_or_default(),
+            _ => kinds.get(super::elemtrade::base_system(v[key::SYSTEM].as_str().unwrap_or_default())).copied().unwrap_or_default(),
         }
     };
     // Raceway and cable are taken off above, with their own fittings and supports (the
     // electrical straps): never again here, however their run was made.
-    let ours = |v: &Value| matches!(kind_of(v), "conduit" | "cable");
-    let trade_of = |v: &Value, or: &'static str| super::elemtrade::of_system(kind_of(v), v["system"].as_str().unwrap_or_default()).unwrap_or(or);
+    let ours = |v: &Value| Kind::text_is_any(kind_of(v), &[Kind::Conduit, Kind::Cable]);
+    let trade_of = |v: &Value, or: &'static str| super::elemtrade::of_system(kind_of(v), v[key::SYSTEM].as_str().unwrap_or_default()).unwrap_or(or);
     let arr = |k: &str| q[k].as_array().cloned().unwrap_or_default();
     let st = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
     let num = |v: &Value, k: &str| v[k].as_f64().unwrap_or(0.0);
     // A takeoff row of work no plan draws says so after its system (`CW (inferred)`, Q6216).
     let made = |v: &Value| {
-        let sys = v["system"].as_str().unwrap_or_default().trim_end();
+        let sys = v[key::SYSTEM].as_str().unwrap_or_default().trim_end();
         let tail = sys.rsplit_once('(').map(|(_, t)| t.trim_end_matches(')')).unwrap_or_default();
         made_of(tail)
     };
@@ -2786,17 +2791,17 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
     };
     let segments = |v: &Value| -> Vec<String> {
         let runs = runs_of(v);
-        els.find(&st(v, "level"), &st(v, "system"), |part, run| part == "segment" && (runs.is_empty() || runs.contains(run)))
+        els.find(&st(v, key::LEVEL), &st(v, key::SYSTEM), |part, run| part == "segment" && (runs.is_empty() || runs.contains(run)))
     };
     for d in arr("ducts") {
         let size = format!("{} {}", st(&d, "size"), st(&d, "shape"));
-        let lv = st(&d, "level");
+        let lv = st(&d, key::LEVEL);
         add(
             lines,
             Line {
                 trade: "mechanical",
                 category: "duct".into(),
-                item: format!("Duct {}, {} ga", st(&d, "system"), d["gauge"]),
+                item: format!("Duct {}, {} ga", st(&d, key::SYSTEM), d["gauge"]),
                 size: size.clone(),
                 unit: "ft",
                 net: num(&d, "length_ft"),
@@ -2828,7 +2833,7 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
         // The system kind's trade (Q6528); a plumbing pipe that carries refrigerant, condensate
         // or hydronic water is the mechanical trade's (Q6492).
         let trade = match trade_of(&p, "plumbing") {
-            "plumbing" if pipe_trade(&p).unwrap_or_else(|| cadaddy_walk3d::pipeservice::pipe_trade(&st(&p, "system"), "")) == "mechanical" => {
+            "plumbing" if pipe_trade(&p).unwrap_or_else(|| cadaddy_walk3d::pipeservice::pipe_trade(&st(&p, key::SYSTEM), "")) == "mechanical" => {
                 "mechanical"
             }
             t => t,
@@ -2838,12 +2843,12 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
             Line {
                 trade,
                 category: "pipe".into(),
-                item: format!("{} {}", st(&p, "system"), st(&p, "kind")),
+                item: format!("{} {}", st(&p, key::SYSTEM), st(&p, key::KIND)),
                 size: st(&p, "size"),
                 unit: "ft",
                 net: num(&p, "length_ft"),
                 status: "model",
-                level: st(&p, "level"),
+                level: st(&p, key::LEVEL),
                 made: made(&p),
                 elements: segments(&p),
                 ..Line::default()
@@ -2861,18 +2866,18 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
             Line {
                 trade,
                 category: "fittings".into(),
-                item: format!("{} {}", st(&f, "system"), st(&f, "type")),
+                item: format!("{} {}", st(&f, key::SYSTEM), st(&f, "type")),
                 size: st(&f, "size"),
                 unit: "each",
                 net: num(&f, "count"),
                 status: "model",
-                level: st(&f, "level"),
+                level: st(&f, key::LEVEL),
                 made: made(&f),
                 // The row's fittings of its kind on its level and system (the build tags a
                 // fitting by kind, not angle or size); none built as that kind (the build may
                 // make a size change at a corner its elbow), the system's fittings there.
                 elements: {
-                    let (lv, sys) = (st(&f, "level"), st(&f, "system"));
+                    let (lv, sys) = (st(&f, key::LEVEL), st(&f, key::SYSTEM));
                     let kinds = fitting_parts(&st(&f, "type"));
                     let mine = els.find(&lv, &sys, |part, _| kinds.iter().any(|k| k == part));
                     if mine.is_empty() { els.find(&lv, &sys, |part, _| part.starts_with("fitting:")) } else { mine }
@@ -2887,15 +2892,15 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
             Line {
                 trade: trade_of(&t, "mechanical"),
                 category: "terminals".into(),
-                item: st(&t, "kind"),
+                item: st(&t, key::KIND),
                 size: st(&t, "size"),
                 unit: "each",
                 net: num(&t, "count"),
                 status: "model",
-                level: st(&t, "level"),
+                level: st(&t, key::LEVEL),
                 elements: {
-                    let kind = format!("terminal:{}", st(&t, "kind").to_ascii_lowercase());
-                    els.find(&st(&t, "level"), &st(&t, "system"), |part, _| part == kind)
+                    let kind = format!("terminal:{}", st(&t, key::KIND).to_ascii_lowercase());
+                    els.find(&st(&t, key::LEVEL), &st(&t, key::SYSTEM), |part, _| part == kind)
                 },
                 ..Line::default()
             },
@@ -2906,7 +2911,7 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
     let equipment = arr("equipment");
     for k in arr("lug_kits") {
         let gear = st(&k, "gear");
-        let level = equipment.iter().find(|e| e["tag"].as_str() == Some(gear.as_str())).map(|e| st(e, "level")).unwrap_or_default();
+        let level = equipment.iter().find(|e| e["tag"].as_str() == Some(gear.as_str())).map(|e| st(e, key::LEVEL)).unwrap_or_default();
         let at = format!("{gear} {}", st(&k, "point"));
         let lug = st(&k, "lug");
         let bolt = st(&k, "bolt");
@@ -2937,16 +2942,17 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
     for e in equipment {
         // Another trade's equipment (a fire alarm panel): by others, its circuit ours if so.
         let fa_kind = e["properties"]["FA_KIND"].as_str().unwrap_or_default().to_string();
-        if let Some(dec) = sr.class_of(&st(&e, "kind"), &fa_kind).and_then(|c| scope.iter().find(|d| d.class == c.class)).filter(|d| d.by_others()) {
-            let ours = dec.ours_for(&st(&e, "kind"), &fa_kind);
-            let what = if fa_kind.is_empty() { st(&e, "kind") } else { format!("{fa_kind} {}", st(&e, "tag")) };
-            others_entry(others, dec, &st(&e, "tag"), &what, &st(&e, "level"), &ours);
-            rough_in_lines(lines, dec, &ours, false, &st(&e, "tag"), &st(&e, "level"), "");
+        if let Some(dec) = sr.class_of(&st(&e, key::KIND), &fa_kind).and_then(|c| scope.iter().find(|d| d.class == c.class)).filter(|d| d.by_others())
+        {
+            let ours = dec.ours_for(&st(&e, key::KIND), &fa_kind);
+            let what = if fa_kind.is_empty() { st(&e, key::KIND) } else { format!("{fa_kind} {}", st(&e, "tag")) };
+            others_entry(others, dec, &st(&e, "tag"), &what, &st(&e, key::LEVEL), &ours);
+            rough_in_lines(lines, dec, &ours, false, &st(&e, "tag"), &st(&e, key::LEVEL), "");
             continue;
         }
         // Dampers (Q6182): by kind and duct size, whose work their scope says; their power boxes
         // and fire alarm modules are electrical lines of their own, on their circuit.
-        let kind = st(&e, "kind").to_ascii_lowercase();
+        let kind = st(&e, key::KIND).to_ascii_lowercase();
         let prop = |k: &str| e["properties"][k].as_str().unwrap_or_default().to_string();
         // The documents' other objects (Q6192) and the connections they get: ours on our lines;
         // another trade's in its trade, or by others with our rough-in when the scope split says.
@@ -2957,8 +2963,8 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
                     sr.class_of(&prop("SCOPE_KIND"), &fa_kind).and_then(|c| scope.iter().find(|d| d.class == c.class)).filter(|d| d.by_others())
             {
                 let ours = dec.ours_for(&prop("SCOPE_KIND"), &fa_kind);
-                others_entry(others, dec, &st(&e, "tag"), &format!("{} {}", prop("NAME"), st(&e, "tag")), &st(&e, "level"), &ours);
-                rough_in_lines(lines, dec, &ours, false, &st(&e, "tag"), &st(&e, "level"), "");
+                others_entry(others, dec, &st(&e, "tag"), &format!("{} {}", prop("NAME"), st(&e, "tag")), &st(&e, key::LEVEL), &ours);
+                rough_in_lines(lines, dec, &ours, false, &st(&e, "tag"), &st(&e, key::LEVEL), "");
                 continue;
             }
             let ours = connection || prop("SCOPE").starts_with("ours");
@@ -3001,7 +3007,7 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
                     } else {
                         proposed.then(|| "proposed: only a note names it, its place to confirm".to_string())
                     },
-                    level: st(&e, "level"),
+                    level: st(&e, key::LEVEL),
                     elements: vec![st(&e, "tag")].into_iter().filter(|t| !t.is_empty()).collect(),
                     circuit: match (prop("PANEL"), prop("CIRCUIT")) {
                         (p, c) if !p.is_empty() && !c.is_empty() && c != "not named" => format!("{p}-{c}"),
@@ -3015,7 +3021,10 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
             continue;
         }
         if kind.ends_with("_damper")
-            || matches!(kind.as_str(), "damper_power_box" | "fa_control_module" | "fa_monitor_module" | "fa_tamper_switch" | "fa_flow_switch")
+            || Kind::text_is_any(
+                kind.as_str(),
+                &[Kind::DamperPowerBox, Kind::FaControlModule, Kind::FaMonitorModule, Kind::FaTamperSwitch, Kind::FaFlowSwitch],
+            )
         {
             let damper = kind.ends_with("_damper");
             let ours = prop("SCOPE").starts_with("ours");
@@ -3025,7 +3034,7 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
                     trade: if damper && !ours { "mechanical" } else { "electrical" },
                     category: if damper {
                         "dampers"
-                    } else if kind == "damper_power_box" {
+                    } else if Kind::DamperPowerBox.is(&kind) {
                         "damper power"
                     } else {
                         "fire alarm"
@@ -3045,7 +3054,7 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
                     rule: (!damper).then(|| if prop("RULE").is_empty() { prop("BASIS") } else { prop("RULE") }).filter(|r| !r.is_empty()),
                     // A module the drawings show none of, set by the build (Q6647): inferred work.
                     made: if !damper && prop("STATUS") == "inferred" { "inferred" } else { "" },
-                    level: st(&e, "level"),
+                    level: st(&e, key::LEVEL),
                     elements: vec![st(&e, "tag")].into_iter().filter(|t| !t.is_empty()).collect(),
                     circuit: match (prop("PANEL"), prop("CIRCUIT")) {
                         (p, c) if !p.is_empty() && !c.is_empty() => format!("{p}-{c}"),
@@ -3063,7 +3072,7 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
         if !utility.is_empty() && furnished.trim().to_ascii_lowercase().starts_with(&utility) {
             if others.len() < MAX_LINES {
                 others.push(json!({
-                    "trade": "electrical", "element": st(&e, "tag"), "kind": st(&e, "kind"), "level": st(&e, "level"),
+                    "trade": "electrical", "element": st(&e, "tag"), key::KIND: st(&e, key::KIND), key::LEVEL: st(&e, key::LEVEL),
                     "owner": utility, "furnish": utility, "install": utility,
                     "scope": format!("by others ({utility})"),
                     "reason": furnished,
@@ -3079,7 +3088,7 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
         let oneline = super::onelinegear::rules()
             .kinds
             .iter()
-            .find(|k| k.kind.eq_ignore_ascii_case(&st(&e, "kind")))
+            .find(|k| k.kind.eq_ignore_ascii_case(&st(&e, key::KIND)))
             .filter(|_| e["properties"][super::onelinegear::LABEL_PROPERTY].is_string());
         // Whose it is (Q6528): its own trade, its kind's, else its systems'.
         let systems: Vec<Option<&'static str>> = e["systems"]
@@ -3090,7 +3099,7 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
             .take(32)
             .map(|x| kinds.get(x).and_then(|k| super::elemtrade::of_system(k, x)))
             .collect();
-        let trade = if oneline.is_some() { "electrical" } else { super::elemtrade::of_equipment(&st(&e, "kind"), &prop("TRADE"), &systems) };
+        let trade = if oneline.is_some() { "electrical" } else { super::elemtrade::of_equipment(&st(&e, key::KIND), &prop("TRADE"), &systems) };
         // A room's own panel (each guest room's G, tagged G-<room>): counted together by its
         // letter, each with its flush trim.
         let own = match (e["properties"]["PANEL"].as_str(), e["properties"]["ROOM"].as_str()) {
@@ -3108,7 +3117,7 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
                     net: 1.0,
                     status: "rule",
                     rule: Some("one per recessed panel".into()),
-                    level: st(&e, "level"),
+                    level: st(&e, key::LEVEL),
                     elements: vec![st(&e, "tag")],
                     ..Line::default()
                 },
@@ -3120,9 +3129,9 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
                 trade,
                 category: "equipment".into(),
                 item: match (&own, oneline) {
-                    (Some(p), _) => format!("{} {p}, one per room", st(&e, "kind")),
+                    (Some(p), _) => format!("{} {p}, one per room", st(&e, key::KIND)),
                     (None, Some(k)) => format!("{} {}", k.title, st(&e, "tag")),
-                    (None, None) => format!("{} {}", st(&e, "kind"), st(&e, "tag")),
+                    (None, None) => format!("{} {}", st(&e, key::KIND), st(&e, "tag")),
                 },
                 // One size for all of them (their boxes turn with their walls); the one-line's gear
                 // by its rating.
@@ -3137,7 +3146,7 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
                 unit: "each",
                 net: 1.0,
                 status: "firm",
-                level: st(&e, "level"),
+                level: st(&e, key::LEVEL),
                 elements: vec![st(&e, "tag")].into_iter().filter(|t| !t.is_empty()).collect(),
                 // Its built element's product, else the one its note or schedule row names.
                 product: equipment_products.get(&st(&e, "tag")).cloned().unwrap_or_else(|| Product {
@@ -3158,14 +3167,14 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
                     Line {
                         trade,
                         category: "equipment".into(),
-                        item: format!("{what} for {} {}", st(&e, "kind"), st(&e, "tag")),
+                        item: format!("{what} for {} {}", st(&e, key::KIND), st(&e, "tag")),
                         size: st(tw, key),
                         unit: "each",
                         net: 1.0,
                         status: "rule",
                         rule: Some(format!("{}: a through-wall unit goes through the outside wall in its sleeve", st(tw, "rule"))),
                         made: "derived",
-                        level: st(&e, "level"),
+                        level: st(&e, key::LEVEL),
                         elements: vec![format!("{} {part}", st(&e, "tag"))],
                         ..Line::default()
                     },
@@ -3180,13 +3189,13 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
             Line {
                 trade: trade_of(&h, "mechanical"),
                 category: "hangers".into(),
-                item: format!("Hanger, {}", st(&h, "kind")),
+                item: format!("Hanger, {}", st(&h, key::KIND)),
                 size: st(&h, "size"),
                 unit: "each",
                 net: num(&h, "count"),
                 status: "rule",
                 rule: Some(rule),
-                level: st(&h, "level"),
+                level: st(&h, key::LEVEL),
                 // Spaced along its level's runs of its system: those.
                 elements: segments(&h),
                 ..Line::default()
@@ -3333,7 +3342,7 @@ fn board_pieces(d: &cadaddy_doc::Drawing) -> Option<BoardPieces> {
         let ps = cadaddy_doc::props::read(&e.common.xdata);
         let Some((k, m)) = super::mepatoms::counted_with(e, &ps).filter(|(k, _)| k.trade == "drywall" && k.kind == "sheet") else { continue };
         let ceiling = ps.get("face").map(cadaddy_doc::props::Prop::text).as_deref() == Some("ceiling");
-        if !ceiling && let Some(h) = ps.get("host").and_then(|h| cadaddy_doc::Handle::parse_hex(&h.text())) {
+        if !ceiling && let Some(h) = ps.get(key::HOST).and_then(|h| cadaddy_doc::Handle::parse_hex(&h.text())) {
             out.walls.insert(h);
         }
         let l = out.lines.entry((ceiling, board_key(&k))).or_default();
@@ -3459,7 +3468,7 @@ fn drywall(s: &mut Session, lines: &mut Vec<Line>, trade: &TradePieces) {
         .into_iter()
         .flatten()
         .filter(|c| c["part"] == "ceiling" && c["unit"] == "sf")
-        .map(|c| c["level"].as_str().unwrap_or_default().to_string())
+        .map(|c| c[key::LEVEL].as_str().unwrap_or_default().to_string())
         .collect();
     if let Some(p) = &pieces {
         board_piece_lines(p, &typed, lines);
@@ -3587,7 +3596,7 @@ fn drywall(s: &mut Session, lines: &mut Vec<Line>, trade: &TradePieces) {
             Some(n) => format!("type {assembly}, layer {n}"),
             None => format!("type {assembly}"),
         };
-        let level = c["level"].as_str().unwrap_or_default().to_string();
+        let level = c[key::LEVEL].as_str().unwrap_or_default().to_string();
         let mut elements: Vec<String> = Vec::new();
         if part == "ceiling"
             && sf
@@ -3715,7 +3724,7 @@ fn concrete(s: &Session, lines: &mut Vec<Line>) -> (Vec<Value>, ConcreteTaken) {
         if scope != "ours" {
             if others.len() < MAX_LINES {
                 others.push(json!({
-                    "trade": "concrete", "element": e.id, "kind": e.kind, "level": e.level, "owner": e.owner, "scope": scope,
+                    "trade": "concrete", "element": e.id, key::KIND: e.kind, key::LEVEL: e.level, "owner": e.owner, "scope": scope,
                     "cy": c::r2(q.cy_waste), "cost_to_us": 0.0,
                 }));
             }
@@ -3846,10 +3855,10 @@ fn trade_pieces(d: &cadaddy_doc::Drawing, sp: &cadaddy_walk3d::BuildingSpec) -> 
         let ps = cadaddy_doc::props::read(&e.common.xdata);
         let Some((mut k, m)) = super::mepatoms::counted_with(e, &ps) else { continue };
         let text = |key: &str| ps.get(key).map(Prop::text).unwrap_or_default();
-        let host = Handle::parse_hex(&text("host"));
+        let host = Handle::parse_hex(&text(key::HOST));
         // A room's flooring is bought as the room's finish is now.
         if k.trade == "finishes"
-            && k.kind == "flooring"
+            && Kind::Flooring.is(&k.kind)
             && let Some(h) = host
             && let Some(f) = finishes
                 .get_or_insert_with(|| {
@@ -3874,7 +3883,7 @@ fn trade_pieces(d: &cadaddy_doc::Drawing, sp: &cadaddy_walk3d::BuildingSpec) -> 
         if k.trade == "drywall" && k.kind == "sheet" {
             continue;
         }
-        let run = (k.trade == "framing" && matches!(k.kind.as_str(), "track" | "plate"))
+        let run = (k.trade == "framing" && Kind::text_is_any(k.kind.as_str(), &[Kind::Track, Kind::Plate]))
             .then(|| host.map(|h| (h, text("role") == "bottom")))
             .flatten()
             .filter(|_| matches!(text("role").as_str(), "top" | "bottom"));
@@ -3883,7 +3892,8 @@ fn trade_pieces(d: &cadaddy_doc::Drawing, sp: &cadaddy_walk3d::BuildingSpec) -> 
             if k.kind == "pour" && !element.is_empty() {
                 pours.insert(e.handle, element.clone());
             }
-            let connects = if element.is_empty() { text("connects").split(',').filter_map(Handle::parse_hex).take(64).collect() } else { Vec::new() };
+            let connects =
+                if element.is_empty() { text(key::CONNECTS).split(',').filter_map(Handle::parse_hex).take(64).collect() } else { Vec::new() };
             (element, connects)
         } else {
             (String::new(), Vec::new())
@@ -4085,7 +4095,7 @@ pub(super) fn model_lines(s: &mut Session) -> Result<Vec<Value>> {
     Ok(lines
         .into_iter()
         .map(|l| {
-            let mut v = json!({"trade": l.trade, "category": l.category, "item": l.item, "size": l.size, "unit": l.unit, "net": l.net, "level": l.level, "elements": l.elements});
+            let mut v = json!({"trade": l.trade, "category": l.category, "item": l.item, "size": l.size, "unit": l.unit, "net": l.net, key::LEVEL: l.level, "elements": l.elements});
             l.product.put(&mut v);
             v
         })
@@ -4095,12 +4105,12 @@ pub(super) fn model_lines(s: &mut Session) -> Result<Vec<Value>> {
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     super::exchange::guard_params(s, "bim.bom", p, &["file"])?;
     // By the elements' properties (Q6003): any keys, a filter by kind or property.
-    if super::propuse::by_properties(p, &["job", "level", "trade", "circuit"], &[]) {
+    if super::propuse::by_properties(p, &["job", key::LEVEL, "trade", "circuit"], &[]) {
         return super::propuse::grouped(s, "bim.bom", p);
     }
     let group = str_param(p, "group_by").unwrap_or("job").to_ascii_lowercase();
     let all_elements = p.get("all_elements").and_then(Value::as_bool).unwrap_or(false);
-    if !matches!(group.as_str(), "job" | "level" | "trade" | "circuit") {
+    if !matches!(group.as_str(), "job" | key::LEVEL | "trade" | "circuit") {
         return Err(bad("bim.bom", "`group_by` is job, level, trade or circuit"));
     }
     let mut lines: Vec<Line> = Vec::new();
@@ -4161,7 +4171,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     unlisted_lines(d, &refs, &mut lines);
     // By circuit: each level's lines per branch circuit (Q6007).
     let by_circuit = group == "circuit";
-    let by_level = group == "level" || by_circuit;
+    let by_level = group == key::LEVEL || by_circuit;
     // Group.  Level is always kept on each line (Q5243 MUST 5) even when group_by != "level";
     // lines from different levels merge into one and the level stays (first encountered, or the
     // common one when all lines share a level).
@@ -4215,7 +4225,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 v["measures"] = m.json();
             }
             // Level always included (Q5243 MUST 5).
-            v["level"] = json!(l.level);
+            v[key::LEVEL] = json!(l.level);
             if !l.circuit.is_empty() {
                 v["circuit"] = json!(l.circuit);
             }
@@ -4289,7 +4299,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !framing_bits.is_empty() {
         out["bits"] =
-            json!(framing_bits.iter().map(|b| json!({"kind": bit_words(b.kind), "dia_in": b.dia_in, "holes": b.holes})).collect::<Vec<_>>());
+            json!(framing_bits.iter().map(|b| json!({key::KIND: bit_words(b.kind), "dia_in": b.dia_in, "holes": b.holes})).collect::<Vec<_>>());
     }
     if !built_missing.is_empty() {
         out["missing"] = json!(built_missing);
@@ -4320,11 +4330,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         "total",
         "status",
         "rule",
-        "level",
-        "type_mark",
+        key::LEVEL,
+        key::TYPE_MARK,
         "manufacturer",
         "catalog",
-        "dimming",
+        key::DIMMING,
         "product_source",
     ];
     let header: Vec<String> = cols.iter().map(|c| p["columns"][*c].as_str().map_or_else(|| (*c).to_string(), str::to_string)).collect();
@@ -4377,7 +4387,7 @@ fn changes(prev: &[Value], now: &[Value]) -> Value {
             l["category"].as_str().unwrap_or_default(),
             l["item"].as_str().unwrap_or_default(),
             l["size"].as_str().unwrap_or_default(),
-            l["level"].as_str().unwrap_or_default()
+            l[key::LEVEL].as_str().unwrap_or_default()
         )
     };
     let sum = |ls: &[Value]| {

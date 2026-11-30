@@ -30,6 +30,7 @@
 //! Every scan is capped (hostile models); nothing here panics.
 
 use super::*;
+use cadaddy_mepfix::key;
 use cadaddy_mepfix::sheet_facts::TextItem;
 use serde::{Deserialize, Serialize};
 
@@ -551,7 +552,7 @@ fn things(d: &Drawing) -> Vec<Thing> {
         }
         let ps = props::read(&e.common.xdata);
         if part == "device" {
-            let kind = ps.get("kind").map(Prop::text).unwrap_or_default().to_ascii_lowercase().replace('_', " ");
+            let kind = ps.get(key::KIND).map(Prop::text).unwrap_or_default().to_ascii_lowercase().replace('_', " ");
             if kind != "plumbing fixture" {
                 continue;
             }
@@ -560,7 +561,7 @@ fn things(d: &Drawing) -> Vec<Thing> {
             continue;
         }
         let Some((lo, hi)) = super::super::fieldview::mesh_box(e) else { continue };
-        let what = ["type", "type_mark", "mark", "kind"]
+        let what = ["type", key::TYPE_MARK, "mark", key::KIND]
             .iter()
             .find_map(|k| ps.get(k).map(Prop::text).filter(|t| !t.trim().is_empty()))
             .unwrap_or_else(|| part.clone());
@@ -594,7 +595,7 @@ fn unit_sheets(sp: &BuildingSpec) -> BTreeMap<String, BTreeSet<String>> {
 fn unit_type_of(sp: &BuildingSpec, rm: &RoomEl) -> Option<String> {
     sp.unit_instances.as_array().into_iter().flatten().take(MAX_ELEMENTS).find_map(|u| {
         let t = |k: &str| u.get(k).and_then(Value::as_str).unwrap_or_default().trim().to_string();
-        let lv = t("level");
+        let lv = t(key::LEVEL);
         let ok = t("number").eq_ignore_ascii_case(rm.number.trim())
             && !rm.number.trim().is_empty()
             && (lv.is_empty() || lv.eq_ignore_ascii_case(&rm.level));

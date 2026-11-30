@@ -21,6 +21,7 @@
 
 use cadaddy_doc::{Drawing, Entity, Handle};
 use cadaddy_geom::Vec2;
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::levels::{self, LevelNote, ShaftMark};
 use cadaddy_walk3d::{BuildingSpec, SheetLink, level_at};
 use serde_json::{Value, json};
@@ -113,7 +114,7 @@ impl SiteSheets {
             let number = field(r, "number");
             let title =
                 titles.iter().find(|t| field(t, "number").split('/').next() == Some(number.as_str())).map(|t| field(t, "title")).unwrap_or_default();
-            let site = field(r, "level").eq_ignore_ascii_case("SITE") || levels::site_sheet(&field(r, "discipline"), &title);
+            let site = field(r, key::LEVEL).eq_ignore_ascii_case("SITE") || levels::site_sheet(&field(r, "discipline"), &title);
             let rect: Vec<f64> = r.get("rect").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
             if let (true, Ok(rc)) = (site, <[f64; 4]>::try_from(rect)) {
                 rects.push(rc);
@@ -302,7 +303,7 @@ fn source_of(layout: &Option<String>, text: &str) -> String {
 
 fn note_json(n: &LevelNote, sp: &BuildingSpec) -> Value {
     let kind = serde_json::to_value(n.kind).unwrap_or(Value::Null);
-    let mut v = json!({ "name": n.name, "kind": kind, "elevation_ft": round(n.elevation_ft), "source": n.source });
+    let mut v = json!({ "name": n.name, key::KIND: kind, "elevation_ft": round(n.elevation_ft), "source": n.source });
     if let Some(l) = sp.level_matching(&n.name).and_then(|i| sp.levels.get(i)) {
         v["matches"] = json!(l.name);
         if sp.level_approved(&l.name) {
@@ -582,7 +583,7 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
         let r = sp.restack_report(true);
         changes.extend(r.changes);
         store(s, &sp)?;
-        let mut out = json!({ "level": shown, "changes": changes });
+        let mut out = json!({ key::LEVEL: shown, "changes": changes });
         restack_into(&mut out, r.kept, r.conflicts);
         return Ok(out);
     };
@@ -636,7 +637,7 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("levels.set", format!("{}: {}", e.path, e.message)));
     }
     store(s, &sp)?;
-    out["level"] = json!(current_name);
+    out[key::LEVEL] = json!(current_name);
     out["changes"] = json!(changes);
     restack_into(&mut out, r.kept, r.conflicts);
     Ok(out)
@@ -785,7 +786,7 @@ fn run_shafts(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn run_isolate(s: &mut Session, p: &Value) -> Result<Value> {
     let (sp, _) = current(s, "levels.isolate")?;
-    let want = match str_param(p, "level").map(str::trim).filter(|l| !l.is_empty()) {
+    let want = match str_param(p, key::LEVEL).map(str::trim).filter(|l| !l.is_empty()) {
         Some(l) => {
             let i = sp.level_matching(l).ok_or_else(|| bad("levels.isolate", format!("there is no level named {l}")))?;
             sp.levels.get(i).map(|x| x.name.clone())
@@ -816,7 +817,7 @@ fn run_isolate(s: &mut Session, p: &Value) -> Result<Value> {
     let hidden = super::selecttools::hide(s, hide)?;
     let mut out = json!({ "hidden": hidden, "shown": shown });
     if let Some(w) = want {
-        out["level"] = json!(w);
+        out[key::LEVEL] = json!(w);
     }
     Ok(out)
 }

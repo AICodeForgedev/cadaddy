@@ -22,6 +22,7 @@
 //! `PROVENANCE`, its `status` and `position` sources and its `PLACEMENT`; an item that says
 //! nothing of how it was placed is taken as drawn.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::Drawing;
@@ -80,8 +81,8 @@ impl Unplaced {
     pub(crate) fn to_json(&self) -> Value {
         json!({
             "tag": self.tag,
-            "kind": self.kind,
-            "level": self.level,
+            key::KIND: self.kind,
+            key::LEVEL: self.level,
             "title": self.title,
             "why": self.why,
             "placed_by": self.placed_by,

@@ -12,6 +12,7 @@
 
 use cadaddy_doc::props::{self, Prop, Props, Source};
 use cadaddy_doc::{Drawing, Handle};
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 
 use super::super::propfill::WithNote;
@@ -138,7 +139,7 @@ pub(crate) struct Followed {
 impl Followed {
     pub(crate) fn json(&self) -> Value {
         let v = |ps: &Props| json!({ "type": text(ps, "type"), "item": text(ps, "item") });
-        json!({ "handle": self.handle.hex(), "kind": self.kind, "before": v(&self.before), "after": v(&self.after) })
+        json!({ "handle": self.handle.hex(), key::KIND: self.kind, "before": v(&self.before), "after": v(&self.after) })
     }
 }
 

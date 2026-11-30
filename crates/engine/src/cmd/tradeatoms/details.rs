@@ -20,6 +20,7 @@
 //! `layer_docs`); nothing here names a job.
 
 use super::*;
+use cadaddy_mepfix::key;
 use cadaddy_mepfix::sheet_facts::TextItem;
 use serde::{Deserialize, Serialize};
 
@@ -369,7 +370,7 @@ fn fixtures(d: &Drawing) -> Vec<Fixture> {
         }
         let ps = props::read(&e.common.xdata);
         let text = |k: &str| ps.get(k).map(Prop::text).unwrap_or_default();
-        let kind = text("kind");
+        let kind = text(key::KIND);
         if super::super::fixturebody::class_of_kind(&kind) != Some(super::super::fixturebody::Class::Plumbing) {
             continue;
         }

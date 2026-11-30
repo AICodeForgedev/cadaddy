@@ -6,6 +6,7 @@
 //!   written as CSV or XLSX through the shared output guard (never over the open drawing, never
 //!   over another file without `force`). It reports what the model holds; it does not judge it.
 
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 
 use super::exchange;
@@ -59,7 +60,7 @@ fn has_model(s: &Session) -> Result<bool> {
 }
 
 fn model_table(s: &mut Session) -> Result<Table> {
-    let r = s.execute("bim.takeoff", &json!({"group_by": "level", "keep": false}))?;
+    let r = s.execute("bim.takeoff", &json!({"group_by": key::LEVEL, "keep": false}))?;
     let columns: Vec<String> =
         ["Level", "Trade", "System", "Category", "Type", "Size", "Unit", "Qty", "Elements", "Source"].iter().map(|c| (*c).to_string()).collect();
     let mut by_trade: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -76,9 +77,9 @@ fn model_table(s: &mut Session) -> Result<Table> {
             let mark = crate::cmd::bimwork::takeoff::product_of(l);
             let item = if mark.is_empty() { text(&l["item"]) } else { format!("{} ({mark})", text(&l["item"])) };
             vec![
-                text(&l["level"]),
+                text(&l[key::LEVEL]),
                 trade,
-                text(&l["system"]),
+                text(&l[key::SYSTEM]),
                 text(&l["category"]),
                 item,
                 text(&l["size"]),

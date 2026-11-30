@@ -12,6 +12,7 @@ use cadaddy_cam::toolpath::{self, Move};
 use cadaddy_cam::{CamJob, CutOrder, LeadKind, LeadParams, OffsetSide, TabParams, ToolParams};
 use cadaddy_doc::{Drawing, EntityKind};
 use cadaddy_geom::{PolyVertex, Polyline, Vec2};
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 
 use super::exchange::write_file;
@@ -334,8 +335,8 @@ fn parse_lead(cmd: &str, p: &Value, key: &str) -> Result<LeadParams> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(LeadParams { kind: LeadKind::None, length: 0.0 }),
         Some(v) if v.is_object() => {
-            let kind = match enum_param(cmd, v, "kind", &["arc", "line", "none"]).map_err(|_| {
-                bad(cmd, format!("`{key}.kind`: {} is not one of \"arc\", \"line\", \"none\"", v.get("kind").cloned().unwrap_or(Value::Null)))
+            let kind = match enum_param(cmd, v, key::KIND, &["arc", "line", "none"]).map_err(|_| {
+                bad(cmd, format!("`{key}.kind`: {} is not one of \"arc\", \"line\", \"none\"", v.get(key::KIND).cloned().unwrap_or(Value::Null)))
             })? {
                 Some("arc") => LeadKind::Arc,
                 Some("line") => LeadKind::Line,

@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cadaddy_color::Rgb;
-use cadaddy_doc::{Drawing, Entity, EntityKind, PageSetup, Space};
+#[cfg(test)]
+use cadaddy_doc::Entity;
+use cadaddy_doc::{Drawing, EntityKind, PageSetup, Space};
 use cadaddy_geom::{Bounds2, Mat3, Vec2};
 use cadaddy_render::paper::{self, Sheet};
 use cadaddy_render::raster::{RasterOptions, View};
@@ -1080,28 +1082,7 @@ pub(crate) fn merge_tables(d: &mut Drawing, src: &Drawing) -> (usize, usize) {
 pub(crate) fn block_names(d: &Drawing, src: &Drawing) -> BTreeMap<String, String> {
     crate::cmd::merge::block_renames_with(d, src, None, |upper| upper.starts_with("PDF-SYM-"))
 }
-
-/// A copy of a source entity for this drawing: a fresh handle, block references renamed, and
-/// links to other source objects (associative dimension points) dropped.
-pub(crate) fn adopt(d: &mut Drawing, e: &Entity, renames: &BTreeMap<String, String>) -> Entity {
-    let mut e = e.clone();
-    e.handle = d.new_handle();
-    match &mut e.kind {
-        EntityKind::Insert(i) => {
-            if let Some(n) = renames.get(&i.block) {
-                i.block = n.clone();
-            }
-        }
-        EntityKind::Dimension(dm) => {
-            dm.assoc.clear();
-            if let Some(n) = dm.block.as_ref().and_then(|b| renames.get(b)) {
-                dm.block = Some(n.clone());
-            }
-        }
-        _ => {}
-    }
-    e
-}
+pub(crate) use crate::cmd::helpers::adopt;
 
 // ---------- PREVIEW ----------
 

@@ -1429,6 +1429,37 @@ fn a_room_tag_no_outline_traces_round_is_a_room_of_the_stage() {
     assert_eq!(add_untraced_tags(&mut json!({"untraced": [{"number": "1"}]})), 0);
 }
 
+/// Q6855: a room outside the building by design (a patio traced to its slab edge beside the
+/// shell) stays when the rooms outside the shell are dropped; another room out there goes.
+#[test]
+fn a_patio_beside_the_shell_is_not_dropped_as_outside_it() {
+    let mut s = Session::empty();
+    s.execute("new", &json!({})).unwrap();
+    let sp = cadaddy_walk3d::BuildingSpec::from_json(
+        &json!({"units_per_foot": 12.0, "levels": [{"name": "Level 1", "elevation_ft": 0, "height_ft": 10, "attr": "1"}]}).to_string(),
+    )
+    .unwrap();
+    s.doc_mut().unwrap().building_spec = Some(sp.to_json()).into();
+    let v = cadaddy_geom::Vec2::new;
+    let square = |x: f64, y: f64| vec![v(x, y), v(x + 144.0, y), v(x + 144.0, y + 144.0), v(x, y + 144.0)];
+    let d = s.doc_mut().unwrap();
+    let patio = super::super::bspec::add_room_element(
+        d,
+        &sp,
+        "Level 1",
+        &square(1100.0, 0.0),
+        "PATIO",
+        v(0.0, 0.0),
+        &["number:130".to_string(), "space:exterior".to_string()],
+    );
+    let stray = super::super::bspec::add_room_element(d, &sp, "Level 1", &square(1100.0, 400.0), "NOTES", v(0.0, 0.0), &[]);
+    assert!(patio.is_some() && stray.is_some());
+    let shells = vec![("Level 1".to_string(), vec![[v(0.0, 0.0), v(1000.0, 1000.0)]])];
+    assert_eq!(drop_rooms_outside_shell(&mut s, &shells).unwrap(), 1);
+    let left: Vec<String> = super::super::bspec::room_elements(s.doc().unwrap()).iter().map(|r| r.name.clone()).collect();
+    assert_eq!(left, vec!["PATIO".to_string()]);
+}
+
 /// Q6898: a one-storey building's ceiling plan, 5000" right of its floor plan, five 200" rooms
 /// in a row (101-105), each numbered on both, with its title lettered `title_h` high over its
 /// scale line (4.6). Its height tags: `10' - 0"` with `A.F.F.` beside it in 101 and 102, `8' - 0"`

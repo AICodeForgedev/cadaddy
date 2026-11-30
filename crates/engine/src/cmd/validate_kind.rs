@@ -20,6 +20,7 @@
 //! project's rules say it means. An element none of these name keeps its kind and is listed
 //! as unmatched by the prescreen.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, HashMap};
 
 use cadaddy_doc::projrules::{ProjectRules, RuleDomain};
@@ -147,7 +148,7 @@ impl Resolved {
 /// The kind the element stores, when it says what it is.
 fn stored(e: &Entity) -> Option<String> {
     let props = cadaddy_doc::props::read(&e.common.xdata);
-    for key in ["legend_kind", "kind", "device_kind"] {
+    for key in ["legend_kind", key::KIND, key::DEVICE_KIND] {
         if let Some(p) = props.get(key).filter(|p| p.has_value()) {
             let t = p.text();
             if !is_generic(&t) {
@@ -160,7 +161,7 @@ fn stored(e: &Entity) -> Option<String> {
     if let Some(k) = own.filter(|k| !is_generic(k)) {
         return Some(words(k));
     }
-    if let Some(k) = super::bimlook::made_tag(e, "kind").filter(|k| !is_generic(k)) {
+    if let Some(k) = super::bimlook::made_tag(e, key::KIND).filter(|k| !is_generic(k)) {
         return Some(words(k));
     }
     (part != "mep" && !is_generic(&part)).then(|| words(&part))
@@ -182,7 +183,7 @@ pub fn mark_of(e: &Entity) -> Option<String> {
     let tag = typed.or_else(|| super::bimlook::made_tag(e, "tag").filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_string()));
     tag.or_else(|| {
         let props = cadaddy_doc::props::read(&e.common.xdata);
-        ["type_mark", "mark"].iter().find_map(|k| props.get(k).filter(|p| p.has_value()).map(|p| p.text().trim().to_string()))
+        [key::TYPE_MARK, "mark"].iter().find_map(|k| props.get(k).filter(|p| p.has_value()).map(|p| p.text().trim().to_string()))
     })
     .or_else(|| cadaddy_doc::bimspec::entity_type_mark(&e.common.xdata).map(|m| m.trim().to_string()))
     .filter(|m| !m.is_empty() && m.len() <= MAX_NAME)
@@ -282,9 +283,9 @@ impl Kinds {
         let prints = prints.or(sp.prints.as_deref());
         for t in sp.tags.iter().take(MAX_ROWS).filter(|t| t.id.starts_with("device:")) {
             let field = |k: &str| t.fields.get(k).map(|f| f.value.as_str());
-            let words_of: Vec<&str> = ["legend", "device_type", "description", "fixture"].iter().filter_map(|k| field(k)).collect();
-            let mark = ["type", "type_mark", "mark"].iter().find_map(|k| field(k).and_then(mark_key));
-            let documented: Vec<&str> = ["legend", "device_type", "description", "fixture"]
+            let words_of: Vec<&str> = ["legend", key::DEVICE_TYPE, "description", "fixture"].iter().filter_map(|k| field(k)).collect();
+            let mark = ["type", key::TYPE_MARK, "mark"].iter().find_map(|k| field(k).and_then(mark_key));
+            let documented: Vec<&str> = ["legend", key::DEVICE_TYPE, "description", "fixture"]
                 .iter()
                 .filter_map(|k| t.fields.get(*k).filter(|f| !inferred(&f.source)).map(|f| f.value.as_str()))
                 .collect();
@@ -347,13 +348,13 @@ impl Kinds {
     /// What the job inferred of an element from a rule or a default, not from a document (its
     /// spec device tag's fields of source `rule`/`default`), in words.
     pub fn assumed_of(&self, e: Option<&Entity>) -> Option<&str> {
-        e.and_then(|e| super::bimlook::made_tag(e, "devid")).and_then(|id| self.assumed_devid.get(id)).map(String::as_str)
+        e.and_then(|e| super::bimlook::made_tag(e, key::DEVID)).and_then(|id| self.assumed_devid.get(id)).map(String::as_str)
     }
 
     /// What the job's tables say of an element in words: its spec device tag's (the build's
     /// `devid:`), then its mark's legend rows and schedule rows.
     pub fn said_of(&self, mark: Option<&str>, e: Option<&Entity>) -> Vec<&Said> {
-        let own = e.and_then(|e| super::bimlook::made_tag(e, "devid")).and_then(|id| self.said_devid.get(id));
+        let own = e.and_then(|e| super::bimlook::made_tag(e, key::DEVID)).and_then(|id| self.said_devid.get(id));
         own.into_iter().chain(mark.and_then(mark_key).and_then(|m| self.said.get(&m)).into_iter().flatten()).collect()
     }
 
@@ -400,7 +401,7 @@ impl Kinds {
         if let Some(k) = by(&self.types) {
             return Some((k, "bim_type"));
         }
-        if let Some(k) = e.and_then(|e| super::bimlook::made_tag(e, "devid")).and_then(|id| self.by_devid.get(id)).cloned() {
+        if let Some(k) = e.and_then(|e| super::bimlook::made_tag(e, key::DEVID)).and_then(|id| self.by_devid.get(id)).cloned() {
             return Some((k, "symbol_table"));
         }
         if let Some(k) = by(&self.legend) {

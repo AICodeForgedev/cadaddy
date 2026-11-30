@@ -8,6 +8,7 @@
 //! file Walk mode does (`<drawing>.walk.json` beside the drawing) and, while associative, builds
 //! again whenever an object on a rules layer changes.
 
+use cadaddy_mepfix::key;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -31,7 +32,7 @@ mod swings;
 pub(crate) mod winframe;
 
 pub(crate) use heads::RoomCeiling;
-pub(crate) use outline::Floors;
+pub(crate) use outline::{EXTERIOR_REACH_FT, ExteriorEdges, Floors, OFF_THE_GRID};
 
 /// The extended data application that marks what WALLGEN made (part, level, source object).
 pub const APP: &str = "CADADDY_WALLGEN";
@@ -80,7 +81,7 @@ const MAX_PLAN_LIST: usize = 20_000;
 
 fn run_plan(s: &mut Session, p: &Value) -> Result<Value> {
     let (sp, _) = super::bspec::current(s, "wallgen.plan")?;
-    let name = p.get("level").and_then(Value::as_str).ok_or_else(|| bad("wallgen.plan", "`level` is required"))?;
+    let name = p.get(key::LEVEL).and_then(Value::as_str).ok_or_else(|| bad("wallgen.plan", "`level` is required"))?;
     let g = WallGen { rules: sp.to_rules(), auto: false, slab_ft: 0.0, layers: None, spec: Some(sp.clone()) };
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let level =
@@ -102,7 +103,7 @@ fn run_plan(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let total = walls.len();
     Ok(
-        json!({"level": level.name, "walls": walls.into_iter().take(limit).collect::<Vec<_>>(), "total": total, "truncated": total > limit, "notes": notes}),
+        json!({key::LEVEL: level.name, "walls": walls.into_iter().take(limit).collect::<Vec<_>>(), "total": total, "truncated": total > limit, "notes": notes}),
     )
 }
 
@@ -727,8 +728,8 @@ pub(crate) fn build_with_progress(
         s.event(
             "build.progress",
             json!({
-                "step": "level",
-                "level": level.name,
+                "step": key::LEVEL,
+                key::LEVEL: level.name,
                 "level_num": levels_done + 1,
                 "total_levels": total_levels,
                 "walls_so_far": total_walls,
@@ -1027,7 +1028,7 @@ pub(crate) fn build_with_progress(
         .filter_map(|(si, pl)| {
             let level = scene.levels.get(*si)?;
             let windows = pl.leaves.iter().filter(|l| l.window).count();
-            Some(json!({"level": level.name, "walls": pl.walls.len(), "doors": pl.leaves.len() - windows, "windows": windows}))
+            Some(json!({key::LEVEL: level.name, "walls": pl.walls.len(), "doors": pl.leaves.len() - windows, "windows": windows}))
         })
         .collect();
     // The window types the schedule gives against the windows built (Q6911).
@@ -1604,7 +1605,6 @@ const DIMENSION_FIGURE_OFF_IN: f64 = 18.0;
 /// it) are no edge.
 fn open_below_edges(d: &Drawing, level: &cadaddy_walk3d::Level, pl: &PlanLevel, upf: f64) -> Vec<(Vec2, Vec2)> {
     let Some((lo, hi)) = pl.footprint() else { return Vec::new() };
-    let k = upf / 12.0;
     // The walls' directions (half a degree apart at most).
     let mut dirs: Vec<Vec2> = Vec::new();
     for w in &pl.walls {
@@ -1655,7 +1655,230 @@ fn open_below_edges(d: &Drawing, level: &cadaddy_walk3d::Level, pl: &PlanLevel, 
         })
         .take(MAX_OPEN_BELOW_EDGES)
         .collect();
-    // A dimension string: a figure lettered over the line, within its span.
+    split_dimensions(lines, &figures, upf).1
+}
+
+/// The shortest run (its pieces joined) taken for the edge of a room outside the building, feet:
+/// a table's or a planter's side, a tag's box or a leader is none.
+const EXTERIOR_EDGE_MIN_FT: f64 = 4.0;
+/// The widest break joined in one run of an exterior room's edge, feet: a dashed line's gaps, a
+/// railing's posts.
+const EXTERIOR_RUN_GAP_FT: f64 = 1.0;
+/// How far off one line two pieces of a run may stand, inches (and off a grid line, a run on it).
+const EXTERIOR_RUN_OFF_IN: f64 = 1.0;
+/// How near a grid line's direction a run on it is, radians' sine.
+const EXTERIOR_GRID_PARALLEL: f64 = 0.01;
+/// The shortest piece of a line read for an exterior room's edge, inches (a dashed line's dash).
+const EXTERIOR_PIECE_MIN_IN: f64 = 1.0;
+
+/// The lines of a level's plan (inside its region and `lo`–`hi`) that may bound a room outside the
+/// building (Q6855: a patio's slab edge, a railing, a fence, the dashed outline drawn round it), on
+/// any layer: each straight run of collinear pieces joined (a dashed line's dashes, a rail between
+/// its posts, [`EXTERIOR_RUN_GAP_FT`]), [`EXTERIOR_EDGE_MIN_FT`] or longer. No edge: text,
+/// hatching, what a build made, the level's grid lines (and any run past the building's extents
+/// `shell` at both ends: a reference line across the plan), the dimension strings and their
+/// extension lines. With the level's region ([`outline::ExteriorEdges`]).
+pub(crate) fn exterior_edges(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec, level: &str, lo: Vec2, hi: Vec2, shell: (Vec2, Vec2)) -> ExteriorEdges {
+    let Some(lv) = sp.level(level) else { return ExteriorEdges::default() };
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let grid: Vec<(Vec2, Vec2)> = super::grids::level_grid_lines(d, sp, level).into_iter().map(|(_, a, b)| (a, b)).collect();
+    let drawn = exterior_runs(d, upf, (lo, hi), lv.region, &grid, shell);
+    let region = lv.region.map(|[x0, y0, x1, y1]| (Vec2::new(x0.min(x1), y0.min(y1)), Vec2::new(x0.max(x1), y0.max(y1))));
+    ExteriorEdges { drawn, region }
+}
+
+/// The edges another plan of a level draws round a room outside the building (Q6855: a partial
+/// site or patio plan on a sheet of its own, where the level's plan draws none), read as
+/// [`exterior_edges`] reads the level's plan, inside `lo`–`hi` of the sheet without its grid lines
+/// `grid`, and shifted onto the level's plan by `t` (the sheets are drawn in building units). `upf`
+/// and `shell` (the building's extents) are the level's plan's.
+pub(crate) fn exterior_view_edges(
+    d: &Drawing,
+    upf: f64,
+    (lo, hi): (Vec2, Vec2),
+    t: Vec2,
+    grid: &[(Vec2, Vec2)],
+    shell: (Vec2, Vec2),
+) -> Vec<(Vec2, Vec2)> {
+    if !(upf.is_finite() && upf > 0.0 && t.x.is_finite() && t.y.is_finite()) {
+        return Vec::new();
+    }
+    let shell_here = (shell.0 - t, shell.1 - t);
+    exterior_runs(d, upf, (lo, hi), None, grid, shell_here).into_iter().map(|(a, b)| (a + t, b + t)).collect()
+}
+
+/// [`exterior_edges`]'s runs: the lines inside `lo`–`hi` (and `region`, by their middles) at `upf`
+/// drawing units a foot, without the grid lines `grid`, the runs past `shell` at both ends, and the
+/// dimension strings with their extension lines.
+fn exterior_runs(
+    d: &Drawing,
+    upf: f64,
+    (lo, hi): (Vec2, Vec2),
+    region: Option<[f64; 4]>,
+    grid: &[(Vec2, Vec2)],
+    shell: (Vec2, Vec2),
+) -> Vec<(Vec2, Vec2)> {
+    let k = upf / 12.0;
+    let in_box = |b: &cadaddy_geom::Bounds2| !b.is_empty() && b.max.x >= lo.x && b.min.x <= hi.x && b.max.y >= lo.y && b.min.y <= hi.y;
+    let ents: Vec<&Arc<Entity>> = d
+        .model
+        .iter()
+        .filter(|e| made_as(e).is_none() && super::rooms3d::room_of(&e.common).is_none())
+        .filter(|e| {
+            let b = cadaddy_doc::entity_bounds(d, e, 0);
+            let c = b.center();
+            in_box(&b) && region.is_none_or(|[x0, y0, x1, y1]| c.x >= x0.min(x1) && c.x <= x0.max(x1) && c.y >= y0.min(y1) && c.y <= y0.max(y1))
+        })
+        .take(MAX_OBJECTS)
+        .collect();
+    // Each dimension's figure: where, and the way its text runs (a figure letters the line it runs
+    // along, not one it stands beside).
+    let figures: Vec<(Vec2, f64)> = ents
+        .iter()
+        .filter(|e| is_dimension_figure(e))
+        .filter_map(|e| {
+            let rotation = match &e.kind {
+                EntityKind::Text(t) => t.rotation,
+                EntityKind::MText(t) => t.rotation,
+                _ => return None,
+            };
+            let b = cadaddy_doc::entity_bounds(d, e, 0);
+            (!b.is_empty() && rotation.is_finite()).then(|| (b.center(), rotation))
+        })
+        .take(MAX_OPEN_BELOW_EDGES)
+        .collect();
+    let pieces: Vec<(Vec2, Vec2)> = super::perceive::geometry::segments(&ents)
+        .into_iter()
+        .map(|sg| (sg.a, sg.b))
+        .filter(|(a, b)| a.dist(*b) >= EXTERIOR_PIECE_MIN_IN * k)
+        .take(MAX_OPEN_BELOW_EDGES)
+        .collect();
+    // Dimension strings piece by piece (their extension lines cross one near its end).
+    let (dims, rest) = split_dimension_pieces(pieces, &figures, upf);
+    let on_grid = |(a, b): &(Vec2, Vec2)| {
+        let u = (*b - *a) * (1.0 / a.dist(*b));
+        grid.iter().any(|(c, e)| {
+            let len = c.dist(*e);
+            len > 1e-9 && {
+                let v = (*e - *c) * (1.0 / len);
+                u.cross(v).abs() <= EXTERIOR_GRID_PARALLEL && v.cross(a.mid(*b) - *c).abs() <= EXTERIOR_RUN_OFF_IN * k
+            }
+        })
+    };
+    // Past the building's extents at both ends, along its own direction.
+    let corners = [shell.0, Vec2::new(shell.1.x, shell.0.y), shell.1, Vec2::new(shell.0.x, shell.1.y)];
+    let pad = DOOR_PAD_FT * upf;
+    let across = |(a, b): &(Vec2, Vec2)| {
+        let u = (*b - *a) * (1.0 / a.dist(*b));
+        let (s0, s1) = corners.iter().map(|c| c.dot(u)).fold((f64::INFINITY, f64::NEG_INFINITY), |(x, y), s| (x.min(s), y.max(s)));
+        let (t0, t1) = (a.dot(u).min(b.dot(u)), a.dot(u).max(b.dot(u)));
+        t0 < s0 - pad && t1 > s1 + pad
+    };
+    let drawn: Vec<(Vec2, Vec2)> = collinear_runs(&rest, EXTERIOR_RUN_GAP_FT * upf, EXTERIOR_RUN_OFF_IN * k)
+        .into_iter()
+        .filter(|l| l.0.dist(l.1) >= EXTERIOR_EDGE_MIN_FT * upf && !on_grid(l) && !across(l))
+        .collect();
+    split_extension_lines(drawn, &dims, upf).0
+}
+
+/// How far past the building's extents a reference line runs at both ends to be one, feet.
+const DOOR_PAD_FT: f64 = 2.0;
+/// Most runs a level's lines are joined into.
+const MAX_RUNS: usize = 200_000;
+
+/// The lines (ends) joined into straight runs: pieces in one direction (half a degree) on one line
+/// (`off` apart at most) whose breaks are no wider than `gap` (a dashed line's dashes, a rail
+/// between its posts): each run's ends.
+fn collinear_runs(lines: &[(Vec2, Vec2)], gap: f64, off: f64) -> Vec<(Vec2, Vec2)> {
+    use std::f64::consts::PI;
+    if !(off.is_finite() && off > 0.0 && gap.is_finite() && gap >= 0.0) {
+        return Vec::new();
+    }
+    let mut lines_of: HashMap<(i64, i64), Vec<(f64, f64, f64)>> = HashMap::new();
+    for (a, b) in lines.iter().take(MAX_RUNS) {
+        let v = *b - *a;
+        if !(v.len() > 1e-9 && v.len().is_finite()) {
+            continue;
+        }
+        let bucket = ((v.y.atan2(v.x).rem_euclid(PI).to_degrees() * 2.0).round() as i64).rem_euclid(360);
+        let ang = (bucket as f64 / 2.0).to_radians();
+        let u = Vec2::new(ang.cos(), ang.sin());
+        let o = u.perp().dot(a.mid(*b));
+        let (s0, s1) = (a.dot(u).min(b.dot(u)), a.dot(u).max(b.dot(u)));
+        lines_of.entry((bucket, (o / off).round() as i64)).or_default().push((s0, s1, o));
+    }
+    let mut out = Vec::new();
+    for ((bucket, _), mut pieces) in lines_of {
+        let ang = (bucket as f64 / 2.0).to_radians();
+        let u = Vec2::new(ang.cos(), ang.sin());
+        pieces.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut run: Option<(f64, f64, f64)> = None;
+        for (s0, s1, o) in pieces {
+            run = match run {
+                Some((r0, r1, ro)) if s0 <= r1 + gap => Some((r0, r1.max(s1), ro)),
+                Some((r0, r1, ro)) => {
+                    out.push((u * r0 + u.perp() * ro, u * r1 + u.perp() * ro));
+                    Some((s0, s1, o))
+                }
+                None => Some((s0, s1, o)),
+            };
+        }
+        if let Some((r0, r1, ro)) = run {
+            out.push((u * r0 + u.perp() * ro, u * r1 + u.perp() * ro));
+        }
+    }
+    out
+}
+
+/// How near a line's direction a dimension's figure runs to letter it, sine of the angle.
+const FIGURE_PARALLEL: f64 = 0.1;
+
+/// The pieces of lines that are dimension strings (a dimension's figure lettered over the piece,
+/// within its span, its text running along it: `figures` are (where, rotation)) apart from the
+/// rest: (dimension strings, the rest).
+fn split_dimension_pieces(lines: Vec<(Vec2, Vec2)>, figures: &[(Vec2, f64)], upf: f64) -> (Vec<(Vec2, Vec2)>, Vec<(Vec2, Vec2)>) {
+    let off = DIMENSION_FIGURE_OFF_IN * upf / 12.0;
+    lines.into_iter().partition(|(a, b)| {
+        let len = a.dist(*b);
+        let u = (*b - *a) * (1.0 / len);
+        figures.iter().any(|(f, rot)| {
+            let along = (*f - *a).dot(u);
+            along >= 0.0 && along <= len && u.cross(*f - *a).abs() <= off && u.cross(Vec2::new(rot.cos(), rot.sin())).abs() <= FIGURE_PARALLEL
+        })
+    })
+}
+
+/// `lines` apart from the extension lines of the dimension strings `dims` (a line across a string
+/// near one of its ends, [`OPEN_EDGE_MIN_FT`], ending just past it): (the rest, the extension
+/// lines).
+fn split_extension_lines(lines: Vec<(Vec2, Vec2)>, dims: &[(Vec2, Vec2)], upf: f64) -> (Vec<(Vec2, Vec2)>, Vec<(Vec2, Vec2)>) {
+    let reach = OPEN_EDGE_MIN_FT * upf;
+    let slack = EXTERIOR_RUN_OFF_IN * upf / 12.0;
+    lines.into_iter().partition(|(a, b)| {
+        !dims.iter().any(|(c, e)| {
+            let (u, v) = (*b - *a, *e - *c);
+            let den = u.cross(v);
+            if den.abs() <= 1e-9 * u.len() * v.len() {
+                return false;
+            }
+            let t = (*c - *a).cross(v) / den;
+            let s = (*c - *a).cross(u) / den;
+            let at = *c + v * s;
+            // (Meeting the string at its very end counts: its tick is on the extension line.)
+            let (tt, ts) = (slack / u.len(), slack / v.len());
+            (-tt..=1.0 + tt).contains(&t)
+                && (-ts..=1.0 + ts).contains(&s)
+                && (at.dist(*c) <= reach || at.dist(*e) <= reach)
+                && (at.dist(*a) <= reach || at.dist(*b) <= reach)
+        })
+    })
+}
+
+/// The lines (ends) that are dimension strings (a dimension's figure lettered over the line,
+/// within its span) apart from the rest, less the dimension strings' extension lines (across a
+/// string near one of its ends, ending just past it): (dimension strings, the rest).
+fn split_dimensions(lines: Vec<(Vec2, Vec2)>, figures: &[Vec2], upf: f64) -> (Vec<(Vec2, Vec2)>, Vec<(Vec2, Vec2)>) {
+    let k = upf / 12.0;
     let off = DIMENSION_FIGURE_OFF_IN * k;
     let lettered = |(a, b): &(Vec2, Vec2)| {
         let len = a.dist(*b);
@@ -1667,7 +1890,7 @@ fn open_below_edges(d: &Drawing, level: &cadaddy_walk3d::Level, pl: &PlanLevel, 
     };
     let (dims, rest): (Vec<(Vec2, Vec2)>, Vec<(Vec2, Vec2)>) = lines.into_iter().partition(|l| lettered(l));
     if dims.is_empty() {
-        return rest;
+        return (dims, rest);
     }
     // Its extension lines: across a dimension string near one of its ends, ending just past it.
     let reach = OPEN_EDGE_MIN_FT * upf;
@@ -1689,7 +1912,8 @@ fn open_below_edges(d: &Drawing, level: &cadaddy_walk3d::Level, pl: &PlanLevel, 
                 && (at.dist(*a) <= reach || at.dist(*b) <= reach)
         })
     };
-    rest.into_iter().filter(|l| !crosses(l)).collect()
+    let rest = rest.into_iter().filter(|l| !crosses(l)).collect();
+    (dims, rest)
 }
 
 /// Whether `name` is the roof of a building with storeys under it (`Roof`, `MAIN ROOF`, `LOW
@@ -3155,14 +3379,7 @@ fn join_wall_pieces(walls: &mut Vec<PlanWall>, jambs: &[Vec2], k: f64) -> usize 
     walls.retain(|_| !it.next().copied().unwrap_or(false));
     joined
 }
-
-/// Distance from `p` to the segment `a`–`b`.
-fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let d = b - a;
-    let l2 = d.dot(d);
-    let t = if l2 > 1e-18 { ((p - a).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    p.dist(a + d * t)
-}
+use crate::cmd::helpers::seg_dist;
 
 /// A stretch of a door's gap beside its door shorter than this (inches) is left as it is (the
 /// frame and the gap's jamb a hair apart).
@@ -7162,7 +7379,7 @@ impl WindowTally {
     /// The report row for `level` (positions in sheet units).
     pub(crate) fn to_json(&self, level: &str) -> Value {
         json!({
-            "level": level,
+            key::LEVEL: level,
             "tagged": self.tagged,
             "built": self.built,
             "untyped": self.untyped,
@@ -12996,5 +13213,33 @@ mod tests {
         squat.push(pair([13, 14], 105.0, 2.0));
         assert_eq!(drop_ladders(&mut squat, 1.0), 5);
         assert_eq!(squat.len(), 4);
+    }
+
+    /// Q6855: a dimension's figure letters the line its text runs along, not a line it stands
+    /// beside: a building face's extension line with a short dimension's figure lettered 10"
+    /// from it is no dimension string (it is the extension line the patio's trace drops).
+    #[test]
+    fn a_figure_letters_the_line_it_runs_along_not_one_beside_it() {
+        let figure = (Vec2::new(100.0, 6.0), 0.0);
+        let string = (Vec2::new(60.0, 0.0), Vec2::new(140.0, 0.0));
+        let beside = (Vec2::new(110.0, -40.0), Vec2::new(110.0, 300.0));
+        let (dims, rest) = split_dimension_pieces(vec![string, beside], &[figure], 12.0);
+        assert_eq!(dims, vec![string]);
+        assert_eq!(rest, vec![beside]);
+        // Turned to run up the line, the figure letters it.
+        let (dims, _) = split_dimension_pieces(vec![beside], &[(Vec2::new(104.0, 100.0), std::f64::consts::FRAC_PI_2)], 12.0);
+        assert_eq!(dims, vec![beside]);
+    }
+
+    /// Q6855: a dashed line's dashes, and a rail's pieces between its posts, are one run.
+    #[test]
+    fn collinear_pieces_join_into_one_run() {
+        let dashes: Vec<(Vec2, Vec2)> = (0..10).map(|k| (Vec2::new(13.5 * k as f64, 50.0), Vec2::new(13.5 * k as f64 + 9.0, 50.0))).collect();
+        let runs = collinear_runs(&dashes, 12.0, 1.0);
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert!((runs[0].0.dist(runs[0].1) - (13.5 * 9.0 + 9.0)).abs() < 1e-6, "{runs:?}");
+        // A gap wider than the break joined: two runs.
+        let apart = vec![(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)), (Vec2::new(30.0, 0.0), Vec2::new(40.0, 0.0))];
+        assert_eq!(collinear_runs(&apart, 12.0, 1.0).len(), 2);
     }
 }

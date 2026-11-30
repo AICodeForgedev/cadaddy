@@ -5,6 +5,7 @@
 //! sizes and panel-end fittings. All by rules data with their cites (`verules.json`
 //! `cable_work`); the cable, its staples or straps and their spacing are the atom rules'.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use cadaddy_doc::props::{self, Prop, Props};
@@ -223,7 +224,7 @@ pub(crate) fn work(
                     continue;
                 }
                 let mut into: Option<Option<Handle>> = None;
-                for c in handles(&text(&ps, "connects")) {
+                for c in handles(&text(&ps, key::CONNECTS)) {
                     if design_set.contains(&c) {
                         continue;
                     }
@@ -267,9 +268,9 @@ pub(crate) fn work(
                 if !bs.swap_sizes.iter().any(|s| s.eq_ignore_ascii_case(size.trim())) {
                     continue;
                 }
-                let Some(dev) = handles(&text(&ps, "box_of")).first().and_then(|h| d.model.get(*h)) else { continue };
+                let Some(dev) = handles(&text(&ps, key::BOX_OF)).first().and_then(|h| d.model.get(*h)) else { continue };
                 let dps = props::read(&dev.common.xdata);
-                let Some(bk) = super::super::mepatoms::build::box_kind(&text(&dps, "kind"), &dev.common.layer) else { continue };
+                let Some(bk) = super::super::mepatoms::build::box_kind(&text(&dps, key::KIND), &dev.common.layer) else { continue };
                 let Some((cb, _)) = ar.box_for(bk, true) else { continue };
                 if cb.item == text(&ps, "item") {
                     continue;
@@ -295,14 +296,14 @@ pub(crate) fn work(
                     a.extra.push(("material", br.material.clone(), br.source.clone()));
                     a.extra.push(("gang", gang.to_string(), "computed: the devices of its plate group".into()));
                     a.extra.push(("in_place_of", chunk.iter().map(|(h, ..)| h.hex()).collect::<Vec<_>>().join(","), "computed".into()));
-                    made.push((a, level.clone(), text(ps, "circuit"), String::new()));
+                    made.push((a, level.clone(), text(ps, key::CIRCUIT), String::new()));
                     *by_gang.entry(br.size.clone()).or_default() += 1;
                     for (h, ps, _) in chunk {
                         swapped_boxes.push(*h);
                         new_box.insert(*h, "nonmetallic");
                         *design.entry(("box".into(), text(ps, "item"), text(ps, "size"))).or_default() += 1.0;
                         // Its ring goes with it.
-                        for r in handles(&text(ps, "connects")) {
+                        for r in handles(&text(ps, key::CONNECTS)) {
                             let Some(re) = d.model.get(r) else { continue };
                             let rps = props::read(&re.common.xdata);
                             if text(&rps, mepatoms::ATOM_KEY) == "ring" {
@@ -433,14 +434,14 @@ pub(crate) fn work(
             if text(&ps, mepatoms::ATOM_KEY) != "box" || taken.contains(&e.handle) || design_set.contains(&e.handle) {
                 continue;
             }
-            let Some(dev) = handles(&text(&ps, "box_of")).first().and_then(|h| d.model.get(*h)) else { continue };
+            let Some(dev) = handles(&text(&ps, key::BOX_OF)).first().and_then(|h| d.model.get(*h)) else { continue };
             let dps = props::read(&dev.common.xdata);
-            let Some(bk) = super::super::mepatoms::build::box_kind(&text(&dps, "kind"), &dev.common.layer) else { continue };
+            let Some(bk) = super::super::mepatoms::build::box_kind(&text(&dps, key::KIND), &dev.common.layer) else { continue };
             if !br.box_kinds.iter().any(|k| k.eq_ignore_ascii_case(bk)) {
                 continue;
             }
             let level = super::super::bspec::made_level(e).unwrap_or_default();
-            let room = Some(text(&ps, "room")).filter(|r| !r.is_empty()).unwrap_or_else(|| text(&dps, "room"));
+            let room = Some(text(&ps, key::ROOM)).filter(|r| !r.is_empty()).unwrap_or_else(|| text(&dps, key::ROOM));
             if !rooms.contains(&(level.to_ascii_lowercase(), room.to_ascii_uppercase())) {
                 continue;
             }
@@ -450,7 +451,7 @@ pub(crate) fn work(
             made.push((a, level, String::new(), String::new()));
             replaces.push(e.handle);
             *design.entry(("box".into(), text(&ps, "item"), text(&ps, "size"))).or_default() += 1.0;
-            for r in handles(&text(&ps, "connects")) {
+            for r in handles(&text(&ps, key::CONNECTS)) {
                 let Some(re) = d.model.get(r) else { continue };
                 let rps = props::read(&re.common.xdata);
                 if text(&rps, mepatoms::ATOM_KEY) == "ring" {

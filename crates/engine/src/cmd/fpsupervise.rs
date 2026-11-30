@@ -22,6 +22,7 @@
 //!
 //! Every word, height and limit is rules data with its source; nothing names a job.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_mepfix::sheet_facts::TextItem;
@@ -748,7 +749,7 @@ pub(crate) fn into_equipment(valves: &[Valve], mep: &mut Mep, levels: &[(String,
         let mut s = BTreeMap::new();
         s.insert("sheet".to_string(), v.sources.first().cloned().unwrap_or_default());
         s.insert("position".to_string(), v.position_basis.clone());
-        s.insert("level".to_string(), v.level_basis.clone());
+        s.insert(key::LEVEL.to_string(), v.level_basis.clone());
         let bottom = v.bottom_ft.unwrap_or(r.default_bottom_ft);
         s.insert(
             "height".to_string(),

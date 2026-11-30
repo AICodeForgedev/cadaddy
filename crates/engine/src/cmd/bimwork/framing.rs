@@ -11,6 +11,7 @@
 //! flanges), anything through a header or a beam, and equipment standing in a member are
 //! conflicts. Every verdict carries the rule it was judged by and the rule's source.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -127,7 +128,7 @@ pub(crate) struct Member {
 
 impl Member {
     pub(crate) fn json(&self) -> Value {
-        let mut v = json!({"kind": self.piece, "type": self.ty, "item": self.item});
+        let mut v = json!({key::KIND: self.piece, "type": self.ty, "item": self.item});
         if !self.wall_type.is_empty() {
             v["wall_type"] = json!(self.wall_type);
         }

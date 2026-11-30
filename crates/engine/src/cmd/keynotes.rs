@@ -5,6 +5,7 @@
 //! conduit of a size between each of its boxes (a riser), stubbed into a space, or run to its
 //! system's riser.
 
+use cadaddy_mepfix::key;
 use std::sync::OnceLock;
 
 use cadaddy_geom::Vec2;
@@ -523,10 +524,10 @@ pub(crate) fn apply_to_tag(t: &mut cadaddy_walk3d::tags::ElementTag, kind: &str,
         // A box no branch circuit feeds: a circuit label read by its symbol is not its own. Taken
         // off, the read value kept beside it, with why.
         if q.unpowered
-            && let Some(c) = t.fields.get("circuit").map(|f| f.value.clone()).filter(|v| !v.trim().is_empty())
+            && let Some(c) = t.fields.get(key::CIRCUIT).map(|f| f.value.clone()).filter(|v| !v.trim().is_empty())
         {
             any = true;
-            t.fields.remove("circuit");
+            t.fields.remove(key::CIRCUIT);
             t.set("circuit_read", c.clone(), "plan");
             t.set(
                 "correction",
@@ -554,10 +555,10 @@ pub(crate) fn apply_to_tag(t: &mut cadaddy_walk3d::tags::ElementTag, kind: &str,
         }
     }
     t.set("keynotes", all.join(" | "), "note");
-    if field(t, "keynote").is_empty()
+    if field(t, key::KEYNOTE).is_empty()
         && let Some(c) = taken.first()
     {
-        t.set("keynote", (*c).clone(), "note");
+        t.set(key::KEYNOTE, (*c).clone(), "note");
     }
     if !out.features.is_empty() {
         let mut f: Vec<String> = field(t, "keynote_features").split(", ").filter(|x| !x.trim().is_empty()).map(str::to_string).collect();
@@ -568,28 +569,28 @@ pub(crate) fn apply_to_tag(t: &mut cadaddy_walk3d::tags::ElementTag, kind: &str,
         }
         t.set("keynote_features", f.join(", "), "note");
         // What it is, in words, says them (`duplex receptacle, USB, USB-C`).
-        let mut ty = field(t, "device_type");
+        let mut ty = field(t, key::DEVICE_TYPE);
         for x in &out.features {
             if !ty.to_ascii_lowercase().contains(&x.to_ascii_lowercase()) {
                 ty = if ty.is_empty() { x.clone() } else { format!("{ty}, {x}") };
             }
         }
-        t.set("device_type", ty, "note");
+        t.set(key::DEVICE_TYPE, ty, "note");
     }
     if let Some(m) = &out.mount {
         t.set("mount", m.clone(), "note");
     }
     if let Some(ty) = &out.device_type {
-        let was = field(t, "device_type");
+        let was = field(t, key::DEVICE_TYPE);
         if !was.to_ascii_lowercase().contains(&ty.to_ascii_lowercase()) {
-            t.set("device_type", if was.is_empty() { ty.clone() } else { format!("{ty} {was}") }, "note");
+            t.set(key::DEVICE_TYPE, if was.is_empty() { ty.clone() } else { format!("{ty} {was}") }, "note");
         }
     }
     if let Some(v) = out.lv_conduit_in {
         t.set("lv_conduit_in", format!("{v}"), "note");
     }
     if out.ganged {
-        t.set("gang_with", gang, "note");
+        t.set(key::GANG_WITH, gang, "note");
     }
     out
 }

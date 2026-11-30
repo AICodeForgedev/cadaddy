@@ -26,6 +26,7 @@
 //! A value nothing gives (no submittal, a scanned one with no answer, an answer citing no page) is
 //! `unsure`, never a pass.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_walk3d::{BuildingSpec, EquipmentElectrical, MepEquipment, PanelCircuit};
@@ -38,7 +39,7 @@ pub const RULE: &str = "E-EQUIP-ELEC";
 /// of the build's with no failure behind it.
 pub const VERDICTS: [&str; 5] = ["pass", "fail", "unsure", "missing", "extra"];
 /// The checks, in the order they are reported.
-pub const CHECKS: [&str; 6] = ["protection", "conductors", "conduit_fill", "disconnect", "sccr", "revision"];
+pub const CHECKS: [&str; 6] = ["protection", key::CONDUCTORS, "conduit_fill", "disconnect", "sccr", "revision"];
 /// The RFI kind the build raises for equipment connections.
 const RFI_KIND: &str = "equipment_electrical";
 
@@ -827,7 +828,7 @@ fn check_one(c: &Connection, st: &Settled, rule: &super::coderules::CodeRule, sp
     let unsure_all = |why: &str| why.to_string();
     let Some(data) = st.data.as_ref() else {
         let why = unsure_all(&st.why);
-        for check in ["protection", "conductors", "disconnect", "sccr"] {
+        for check in ["protection", key::CONDUCTORS, "disconnect", "sccr"] {
             out.push(o(check, "unsure", format!("{tag}: {why}"), "the submittal's value".into(), "no value to check against".into(), Value::Null));
         }
         // Conduit fill needs no submittal: the model's conductors in their conduit.
@@ -868,7 +869,7 @@ fn check_one(c: &Connection, st: &Settled, rule: &super::coderules::CodeRule, sp
     });
     out.push(match (&need, &wire) {
         (None, _) => o(
-            "conductors",
+            key::CONDUCTORS,
             "unsure",
             format!("{tag}: its submittal gives no MCA, full-load or nameplate amps"),
             "the submittal's current".into(),
@@ -876,7 +877,7 @@ fn check_one(c: &Connection, st: &Settled, rule: &super::coderules::CodeRule, sp
             Value::Null,
         ),
         (Some((n, why)), None) => o(
-            "conductors",
+            key::CONDUCTORS,
             "unsure",
             format!("{tag}: the model's conductors for it aren't known (its panel schedule row gives no wire)"),
             format!("at least {} ({why})", amps(*n)),
@@ -887,7 +888,7 @@ fn check_one(c: &Connection, st: &Settled, rule: &super::coderules::CodeRule, sp
             let have = rule.ampacity_75c.get(&w.material).and_then(|t| t.get(&size_key(&w.size))).map(|a| a * f64::from(w.sets.max(1)));
             match have {
                 None => o(
-                    "conductors",
+                    key::CONDUCTORS,
                     "unsure",
                     format!("{tag}: no 75 C ampacity in the rules for #{} {}", w.size, w.material),
                     format!("at least {} ({why})", amps(*n)),
@@ -895,7 +896,7 @@ fn check_one(c: &Connection, st: &Settled, rule: &super::coderules::CodeRule, sp
                     json!({"need_a": n}),
                 ),
                 Some(h) if h + 1e-9 < *n => o(
-                    "conductors",
+                    key::CONDUCTORS,
                     "fail",
                     format!("{tag}: the model's {} carry {} (75 C); it needs at least {} ({why})", wire_text(w), amps(h), amps(*n)),
                     format!("at least {}", amps(*n)),
@@ -903,7 +904,7 @@ fn check_one(c: &Connection, st: &Settled, rule: &super::coderules::CodeRule, sp
                     json!({"need_a": n, "have_a": h, "material_assumed": !w.material_given}),
                 ),
                 Some(h) => o(
-                    "conductors",
+                    key::CONDUCTORS,
                     "pass",
                     format!(
                         "{tag}: the model's {} carry {} (75 C), at least the {} it needs ({why}){}",
@@ -1247,17 +1248,17 @@ pub(crate) fn check(cx: &Ctx, r: &Effective) -> Checked {
             "values": st.data.as_ref().map(values_json), "revisions": st.history,
         });
         let model = json!({
-            "panel": c.circuit.map(|(p, _)| p), "circuit": c.circuit.map(|(_, k)| json!({"number": k.number, "description": k.description, "breaker": k.breaker, "poles": k.poles, "wire": k.wire})),
+            key::PANEL: c.circuit.map(|(p, _)| p), key::CIRCUIT: c.circuit.map(|(_, k)| json!({"number": k.number, "description": k.description, "breaker": k.breaker, "poles": k.poles, "wire": k.wire})),
             "record": c.row.map(|r| json!({"source_panel": r.source_panel, "drawing_ocpd": r.drawing_ocpd, "feeder": r.feeder, "source": r.source, "status": r.status})),
             "disconnect": model_disconnect(cx.sp, c).map(|d| json!({"tag": d.tag, "amps": d.amps, "fused": d.fused, "fuse_class": d.fuse_class})),
         });
         for res in results {
             let id = format!("PS-{}", super::validate_run::hash8(&format!("{RULE}|{}|{}|{}", c.tag, res.check, res.verdict)));
             let f = json!({
-                "id": id, "rule": RULE, "handle": Value::Null, "kind": "equipment_connection", "tag": c.tag, "verdict": res.verdict,
+                "id": id, "rule": RULE, "handle": Value::Null, key::KIND: "equipment_connection", "tag": c.tag, "verdict": res.verdict,
                 "issue": res.issue, "expected": res.expected, "found": res.found,
                 "measured": {"check": res.check, "tag": c.tag, "description": c.row.map(|r| r.description.clone()).or_else(|| c.circuit.map(|(_, k)| k.description.clone())), "submittal": submittal, "model": model, "recomputed": res.recomputed},
-                "evidence": [], "confidence": if res.verdict == "unsure" { 0.5 } else { 1.0 }, "severity": sev, "area": Value::Null, "level": level, "at": Value::Null,
+                "evidence": [], key::CONFIDENCE: if res.verdict == "unsure" { 0.5 } else { 1.0 }, "severity": sev, "area": Value::Null, key::LEVEL: level, "at": Value::Null,
                 "source": "prescreen",
             });
             verdicts.insert((c.tag.to_ascii_uppercase(), res.check.to_string()), (res.verdict, res.issue.clone()));
@@ -1304,10 +1305,10 @@ pub(crate) fn check(cx: &Ctx, r: &Effective) -> Checked {
                     "extra",
                     json!({
                         "id": format!("PS-{}", super::validate_run::hash8(&format!("{RULE}|rfi|{}", item.id))), "rule": RULE, "handle": Value::Null,
-                        "kind": "equipment_connection", "tag": tag, "verdict": "extra", "issue": issue,
+                        key::KIND: "equipment_connection", "tag": tag, "verdict": "extra", "issue": issue,
                         "expected": "an RFI only where Validate's recomputation fails", "found": quote(&item.issue),
                         "measured": {"check": check, "tag": tag, "rfi": item.id, "validate": verdict, "working": why, "rfi_issue": quote(&item.issue), "rfi_proposed": item.proposed},
-                        "evidence": [], "confidence": if verdict == "unsure" { 0.5 } else { 1.0 }, "severity": sev, "area": Value::Null, "level": item.level, "at": Value::Null, "source": "prescreen",
+                        "evidence": [], key::CONFIDENCE: if verdict == "unsure" { 0.5 } else { 1.0 }, "severity": sev, "area": Value::Null, key::LEVEL: item.level, "at": Value::Null, "source": "prescreen",
                     }),
                 ));
             }
@@ -1322,11 +1323,11 @@ pub(crate) fn check(cx: &Ctx, r: &Effective) -> Checked {
             "missing",
             json!({
                 "id": format!("PS-{}", super::validate_run::hash8(&format!("{RULE}|nofri|{tag}|{check}"))), "rule": RULE, "handle": Value::Null,
-                "kind": "equipment_connection", "tag": tag, "verdict": "missing",
+                key::KIND: "equipment_connection", "tag": tag, "verdict": "missing",
                 "issue": format!("Validate fails {tag}'s {check} and the build raised no RFI for it: {issue}"),
                 "expected": format!("an `{RFI_KIND}` RFI about {tag} ({check})"), "found": "none",
                 "measured": {"check": check, "tag": tag, "rfi": Value::Null},
-                "evidence": [], "confidence": 1.0, "severity": sev, "area": Value::Null, "level": "", "at": Value::Null, "source": "prescreen",
+                "evidence": [], key::CONFIDENCE: 1.0, "severity": sev, "area": Value::Null, key::LEVEL: "", "at": Value::Null, "source": "prescreen",
             }),
         ));
     }
