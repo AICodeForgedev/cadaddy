@@ -58,7 +58,7 @@ fn building_high(rows: Value, elevations: Value, height_ft: f64) -> (Session, Va
     s.execute("text", &json!({"at": [190.0, 182.0], "text": "S1", "height": 6})).expect("tag");
     let spec = json!({
         "version": 1, "units_per_foot": 12,
-        "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": height_ft, "ceiling_ft": 9, "base": [0, 0]}],
+        "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": height_ft, "ceiling_ft": 10, "base": [0, 0]}],
         "layers": [{"layer": "A-WALL", "role": "wall", "wall_type": "Exterior"}, {"layer": "A-GLAZ", "role": "window"}],
         "wall_types": [{"name": "Exterior", "thickness_in": 6}],
         "schedule": {"rows": rows},
