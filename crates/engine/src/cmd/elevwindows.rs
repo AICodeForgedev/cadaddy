@@ -630,8 +630,8 @@ fn covers_cell(pic: &cadaddy_doc::Image, cell: &Rect) -> bool {
     area > 0.0 && w * h >= PICTURE_COVER * area
 }
 
-/// The lines of the picture `pic` inside the view's cell `cell`, traced
-/// ([`cadaddy_geom::vectorize`]): each traced line, a thick stroke by its middle, on the sheet.
+/// The lines of the picture `pic` inside the view's cell `cell`: its straight strokes across and
+/// up ([`ink_strokes`]; an elevation's edges, floor, sills, heads and jambs), on the sheet.
 /// With the size of the pixel traced on the sheet; none when its pixels can't be read.
 fn picture_segments(pic: &cadaddy_doc::Image, cell: &Rect) -> (Vec<(Vec2, Vec2)>, f64) {
     let mut out = Vec::new();
@@ -682,16 +682,16 @@ fn picture_segments(pic: &cadaddy_doc::Image, cell: &Rect) -> (Vec<(Vec2, Vec2)>
                 }
             }
             pixel = u.x.abs().max(v.y.abs()) * step as f64;
-            let o2 = cadaddy_geom::vectorize::Options { walls: false, ..Default::default() };
-            if let Ok(t) = cadaddy_geom::vectorize::trace(&gray, sw, sh, &o2) {
-                // Crop pixels (y up from its bottom row) back to the sheet.
-                let to = |q: [f64; 2]| o + u * (c0 as f64 + q[0] * step as f64) + v * (b0 as f64 + q[1] * step as f64);
-                for s in &t.shapes {
-                    if let cadaddy_geom::vectorize::Shape::Line { a, b, .. } = s {
-                        let (a, b) = (to(*a), to(*b));
-                        if a.is_finite() && b.is_finite() && out.len() < MAX_SEGS {
-                            out.push((a, b));
-                        }
+            // Ink: darker than the level that best parts the crop's paper from its strokes.
+            let threshold = cadaddy_geom::vectorize::otsu(&gray).clamp(INK_MIN, INK_MAX);
+            let ink: Vec<bool> = gray.iter().map(|&g| g <= threshold).collect();
+            // Crop pixels (`x` from its left column, `y` down from its top row) back to the sheet.
+            let to = |x: f64, y: f64| o + u * (c0 as f64 + x * step as f64) + v * (b1 as f64 - y * step as f64);
+            for vertical in [true, false] {
+                for (across, from, to_) in ink_strokes(&ink, sw, sh, vertical) {
+                    let (a, b) = if vertical { (to(across, from), to(across, to_)) } else { (to(from, across), to(to_, across)) };
+                    if a.is_finite() && b.is_finite() && out.len() < MAX_SEGS {
+                        out.push((a, b));
                     }
                 }
             }
@@ -804,15 +804,146 @@ fn clip(r: Rect, c: &Rect) -> Rect {
 }
 
 /// Lines in line with each other (at one height within `tol`) that meet or overlap, joined.
+/// (Lines a little off one another, as a picture's strokes are: grouped by where they stand,
+/// each next within `tol` of the one before, then joined along.)
 fn joined(runs: &[Run], tol: f64) -> Vec<Run> {
     let mut v: Vec<Run> = runs.to_vec();
     v.sort_by(|a, b| a.at.total_cmp(&b.at).then(a.lo.total_cmp(&b.lo)));
     let mut out: Vec<Run> = Vec::new();
-    for r in v {
-        match out.last_mut() {
-            Some(l) if (l.at - r.at).abs() <= tol && r.lo <= l.hi + tol => l.hi = l.hi.max(r.hi),
-            _ => out.push(r),
+    let mut i = 0;
+    while i < v.len() {
+        let mut j = i + 1;
+        while j < v.len() && v.get(j).zip(v.get(j - 1)).is_some_and(|(b, a)| b.at - a.at <= tol) {
+            j += 1;
         }
+        let mut group: Vec<Run> = v.get(i..j).unwrap_or_default().to_vec();
+        group.sort_by(|a, b| a.lo.total_cmp(&b.lo));
+        let mut cur: Option<(Run, f64)> = None;
+        for r in group {
+            cur = match cur {
+                Some((mut c, len)) if r.lo <= c.hi + tol => {
+                    // (where it stands: its longest piece's place)
+                    if r.hi - r.lo > len {
+                        c.at = r.at;
+                    }
+                    c.hi = c.hi.max(r.hi);
+                    Some((c, len.max(r.hi - r.lo)))
+                }
+                Some((c, _)) => {
+                    out.push(c);
+                    Some((r, r.hi - r.lo))
+                }
+                None => Some((r, r.hi - r.lo)),
+            };
+        }
+        out.extend(cur.map(|(c, _)| c));
+        i = j;
+    }
+    out
+}
+
+/// A picture's ink is at least this dark, and anything this dark is ink (grey levels).
+const INK_MIN: u8 = 96;
+const INK_MAX: u8 = 200;
+/// A stroke is at least this many pixels long.
+const MIN_RUN_PX: usize = 12;
+/// Gaps of this many pixels along a stroke are bridged.
+const GAP_PX: usize = 2;
+/// A stroke is at most this many pixels thick; a thicker band of ink (a filled area) gives its
+/// two sides.
+const MAX_STROKE_PX: usize = 12;
+/// Strokes read off one picture crop, at most.
+const MAX_STROKES: usize = 200_000;
+
+/// The straight strokes of the ink `ink` (`w` × `h` pixels, rows top down) up (`vertical`) or
+/// across: each its middle across it and its two ends along it, in pixels (`x` from the left
+/// column, `y` down from the top row). A stroke is a run of ink along a column (a row) at least
+/// [`MIN_RUN_PX`] long, gaps of [`GAP_PX`] bridged, with the runs beside it in the next columns
+/// (rows) that overlap it most of their length: one stroke by their middle, or the band's two
+/// sides when it is thicker than [`MAX_STROKE_PX`].
+fn ink_strokes(ink: &[bool], w: usize, h: usize, vertical: bool) -> Vec<(f64, f64, f64)> {
+    let (lines, along) = if vertical { (w, h) } else { (h, w) };
+    let at = |line: usize, k: usize| -> bool {
+        let i = if vertical { k * w + line } else { line * w + k };
+        ink.get(i).copied().unwrap_or(false)
+    };
+    // Groups: first and last line, the band's ends along, the last line's run.
+    struct Group {
+        first: usize,
+        last: usize,
+        lo: usize,
+        hi: usize,
+        run: (usize, usize),
+    }
+    let mut out: Vec<(f64, f64, f64)> = Vec::new();
+    let mut open: Vec<Group> = Vec::new();
+    let close = |g: &Group, out: &mut Vec<(f64, f64, f64)>| {
+        if out.len() >= MAX_STROKES {
+            return;
+        }
+        let (lo, hi) = (g.lo as f64, g.hi as f64);
+        if g.last + 1 - g.first <= MAX_STROKE_PX {
+            out.push((0.5 * (g.first + g.last + 1) as f64, lo, hi));
+        } else {
+            out.push((g.first as f64 + 0.5, lo, hi));
+            out.push((g.last as f64 + 0.5, lo, hi));
+        }
+    };
+    for line in 0..lines {
+        // The runs of ink along this line.
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut k = 0;
+        while k < along {
+            if !at(line, k) {
+                k += 1;
+                continue;
+            }
+            let start = k;
+            let mut end = k + 1;
+            let mut gap = 0;
+            k += 1;
+            while k < along && gap <= GAP_PX {
+                if at(line, k) {
+                    end = k + 1;
+                    gap = 0;
+                } else {
+                    gap += 1;
+                }
+                k += 1;
+            }
+            if end - start >= MIN_RUN_PX {
+                runs.push((start, end));
+            }
+        }
+        // Each run carries on the group of the line before it overlapping it most of its length.
+        let mut next: Vec<Group> = Vec::new();
+        let mut taken = vec![false; open.len()];
+        for (s, e) in runs {
+            let found = open.iter().enumerate().position(|(i, g)| {
+                let ov = e.min(g.run.1).saturating_sub(s.max(g.run.0));
+                !taken.get(i).copied().unwrap_or(true) && 5 * ov >= 4 * (e - s).min(g.run.1 - g.run.0)
+            });
+            match found {
+                Some(i) => {
+                    if let Some(t) = taken.get_mut(i) {
+                        *t = true;
+                    }
+                    if let Some(g) = open.get(i) {
+                        next.push(Group { first: g.first, last: line, lo: g.lo.min(s), hi: g.hi.max(e), run: (s, e) });
+                    }
+                }
+                None => next.push(Group { first: line, last: line, lo: s, hi: e, run: (s, e) }),
+            }
+        }
+        for (i, g) in open.iter().enumerate() {
+            if !taken.get(i).copied().unwrap_or(true) {
+                close(g, &mut out);
+            }
+        }
+        open = next;
+    }
+    for g in &open {
+        close(g, &mut out);
     }
     out
 }
