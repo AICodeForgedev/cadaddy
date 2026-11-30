@@ -832,7 +832,7 @@ pub(crate) fn design_lines(d: &Drawing, sp: &BuildingSpec, items: &[&Item], fs_i
         let modelled_wire = feeder.is_some()
             && it.design.iter().take(MAX_PIECES).filter_map(|h| d.model.get(*h)).any(|e| {
                 let ps = props::read(&e.common.xdata);
-                ps.get(mepatoms::ATOM_KEY).map(Prop::text).as_deref() == Some("wire") && ps.get("conductors_of_feeder").is_some()
+                ps.get(mepatoms::ATOM_KEY).map(Prop::text).as_deref() == Some("wire") && ps.get("conductors_of_feeder").is_some_and(Prop::has_value)
             });
         for h in it.design.iter().take(MAX_PIECES) {
             let Some(e) = d.model.get(*h) else { continue };
