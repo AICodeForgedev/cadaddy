@@ -1455,7 +1455,11 @@ pub(super) fn arch_placer(
                 let n = bounds.len();
                 t.1.extend(bounds);
                 let others = t.1.clone();
-                grown_views(&mut t.0, &others, &blocks, reach);
+                // Never grown into most of the sheet's linework (Q6934, [`sheet_cut`]).
+                let all = lines.count(i, None) as f64;
+                let keeps = |r: &[f64; 4]| (lines.count(i, Some(r)) as f64) < VIEW_OF_ITS_SHEET * all;
+                let stopped = grown_views(&mut t.0, &others, &blocks, reach, &keeps);
+                t.1.extend(stopped);
                 if !tables.is_empty() && said.len() < MAX_SHEETS_REPORTED {
                     let views: Vec<String> = t.0.iter().map(|(r, title)| format!("{title:?} {:?}", r.map(f64::round))).collect();
                     said.push(format!(
