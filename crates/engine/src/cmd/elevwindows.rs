@@ -178,7 +178,9 @@ fn segment_boxes(hs: &[Run], vs: &[Run], tol: f64) -> Vec<Rect> {
 
 /// The boxes a sill shuts with the two jambs standing on its ends, or a head with the two jambs
 /// hanging from its ends, the jambs ending level (within twice `tol`): up to (down to) the
-/// nearer jamb's end, at most [`MAX_BOXES`]. A window whose head or sill is no line of its own.
+/// nearer jamb's end; or with the one jamb at one of its ends, the other end open: up to (down
+/// to) that jamb's end. At most [`MAX_BOXES`]. A window whose head or sill (or a jamb) is no
+/// line of its own.
 fn jamb_boxes(hs: &[Run], vs: &[Run], tol: f64) -> Vec<Rect> {
     let mut vs: Vec<Run> = vs.to_vec();
     vs.sort_by(|a, b| a.at.total_cmp(&b.at));
@@ -212,10 +214,19 @@ fn jamb_boxes(hs: &[Run], vs: &[Run], tol: f64) -> Vec<Rect> {
         }
         for up in [true, false] {
             let (l, r) = (reach(a.lo, a.at, up), reach(a.hi, a.at, up));
-            if (l - r).abs() > 2.0 * tol {
-                continue;
-            }
-            let end = if up { l.min(r) } else { l.max(r) };
+            let (l_on, r_on) = ((l - a.at).abs() > tol, (r - a.at).abs() > tol);
+            // Both jambs ending level, or one jamb with the other end open (a window drawn
+            // against a pier or a band that has no jamb line of its own).
+            let end = if l_on && r_on {
+                if (l - r).abs() > 2.0 * tol {
+                    continue;
+                }
+                if up { l.min(r) } else { l.max(r) }
+            } else if l_on {
+                l
+            } else {
+                r
+            };
             if (end - a.at).abs() > tol {
                 out.push(if up { [a.lo, a.at, a.hi, end] } else { [a.lo, end, a.hi, a.at] });
             }
@@ -1436,14 +1447,18 @@ mod tests {
         cadaddy_render::images::forget(path);
         // The band window's head drawn as no line of its own (its glazing meets the band over
         // it): its sill and its two jambs ending level still make its box.
+        // And its right jamb no line of its own either (it meets a pier): its sill and its left
+        // jamb make the box.
         let mut headless = drawn.clone();
-        let head: Vec<Handle> = headless
-            .model
-            .iter()
-            .filter(|e| matches!(&e.kind, EntityKind::Line(l) if (l.a.y - 12.0 * K).abs() < 1e-9 && (l.b.y - 12.0 * K).abs() < 1e-9))
-            .map(|e| e.handle)
-            .collect();
-        assert_eq!(head.len(), 2, "the band window's head, in each view");
+        let is_head = |l: &Line| (l.a.y - 12.0 * K).abs() < 1e-9 && (l.b.y - 12.0 * K).abs() < 1e-9;
+        let is_right_jamb = |l: &Line| {
+            [l.a.x, l.b.x].iter().all(|x| (x - 46.0 * K).abs() < 1e-9 || (x - (46.0 + 70.0) * K).abs() < 1e-9)
+                && (l.a.y.min(l.b.y) - 8.0 * K).abs() < 1e-9
+                && (l.a.y.max(l.b.y) - 12.0 * K).abs() < 1e-9
+        };
+        let head: Vec<Handle> =
+            headless.model.iter().filter(|e| matches!(&e.kind, EntityKind::Line(l) if is_head(l) || is_right_jamb(l))).map(|e| e.handle).collect();
+        assert_eq!(head.len(), 4, "the band window's head and right jamb, in each view");
         for h in head {
             headless.model.remove(h);
         }
