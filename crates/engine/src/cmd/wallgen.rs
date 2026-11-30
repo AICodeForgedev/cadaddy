@@ -7082,6 +7082,9 @@ fn facade_frame(bb: &cadaddy_geom::Bounds2, side: cadaddy_walk3d::Side) -> (Vec2
     }
 }
 
+/// An elevation's window stands at its type's scheduled sill when within this many feet of it.
+const SCHEDULED_SILL_FT: f64 = 1.0;
+
 /// The compass round, a quarter turn at a time.
 const COMPASS: [cadaddy_walk3d::Side; 4] =
     [cadaddy_walk3d::Side::North, cadaddy_walk3d::Side::East, cadaddy_walk3d::Side::South, cadaddy_walk3d::Side::West];
@@ -7264,7 +7267,10 @@ fn place_one(
     if reach < hi - GAP_IN_LINE_IN * k {
         return Err("its wall is not drawn across all of it".into());
     }
-    let sill = ground + w.sill_ft * upf - pl.z0;
+    // Its sill: the schedule's where it gives one the elevation agrees with (a foot; a drawing
+    // read off a picture stands an inch or so off), else the elevation's.
+    let sill_ft = row.and_then(|r| r.sill_ft).filter(|v| v.is_finite() && (v - w.sill_ft).abs() <= SCHEDULED_SILL_FT).unwrap_or(w.sill_ft);
+    let sill = ground + sill_ft * upf - pl.z0;
     let height = row.and_then(|r| r.height_in).filter(|v| *v > 0.0).map_or((w.head_ft - w.sill_ft) * upf, |v| v * k);
     let head = sill + height;
     if !(sill >= -tol && height > 0.0) {
