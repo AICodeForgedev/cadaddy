@@ -1608,6 +1608,214 @@ mod tests {
         );
     }
 
+    /// A body's box: least and most x, y, z.
+    fn box_of(e: &cadaddy_doc::Entity) -> Option<([f64; 3], [f64; 3])> {
+        let EntityKind::Mesh(m) = &e.kind else { return None };
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for v in &m.vertices {
+            for (i, c) in [v.x, v.y, v.z].into_iter().enumerate() {
+                lo[i] = lo[i].min(c);
+                hi[i] = hi[i].max(c);
+            }
+        }
+        lo[0].is_finite().then_some((lo, hi))
+    }
+
+    /// What a level's shear wall on the line y = 0 is built with: its panels' handles and their
+    /// area (sq ft, along x by up z), the pack studs at each hold-down (by the rod's x), the
+    /// hold-downs' handles, and the field studs' centres along x (no pack), each once.
+    struct ShearSet {
+        panels: BTreeSet<Handle>,
+        panel_sf: f64,
+        packs: BTreeSet<Handle>,
+        per_rod: Vec<usize>,
+        holdowns: BTreeSet<Handle>,
+        field: Vec<f64>,
+    }
+
+    fn shear_set(d: &Drawing, level: &str) -> ShearSet {
+        let on_line = |e: &cadaddy_doc::Entity| box_of(e).is_some_and(|(lo, hi)| ((lo[1] + hi[1]) / 2.0).abs() < 8.0 && hi[0] - lo[0] < 200.0);
+        let panels: Vec<&cadaddy_doc::Entity> = pieces(d, "sheathing", level).into_iter().filter(|e| prop(e, "shear_wall").is_some()).collect();
+        let panel_sf = panels.iter().filter_map(|e| box_of(e)).map(|(lo, hi)| (hi[0] - lo[0]) * (hi[2] - lo[2]) / 144.0).sum::<f64>();
+        let studs = pieces(d, "stud", level);
+        let packs: Vec<&&cadaddy_doc::Entity> = studs.iter().filter(|e| prop(e, "pack").is_some()).collect();
+        let hds: Vec<&cadaddy_doc::Entity> = pieces(d, "holdown", level).into_iter().filter(|e| on_line(e)).collect();
+        let cx = |e: &cadaddy_doc::Entity| box_of(e).map(|(lo, hi)| (lo[0] + hi[0]) / 2.0);
+        let per_rod: Vec<usize> =
+            hds.iter().filter_map(|h| cx(h)).map(|x| packs.iter().filter(|p| cx(p).is_some_and(|px| (px - x).abs() < 4.0)).count()).collect();
+        let mut field: Vec<f64> = studs
+            .iter()
+            .filter(|e| prop(e, "pack").is_none())
+            .filter_map(|e| box_of(e).filter(|(lo, hi)| ((lo[1] + hi[1]) / 2.0).abs() < 6.0 && hi[0] - lo[0] < 3.0 && hi[1] - lo[1] > 3.0))
+            .map(|(lo, hi)| (lo[0] + hi[0]) / 2.0)
+            .collect();
+        field.sort_by(f64::total_cmp);
+        field.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        ShearSet {
+            panels: panels.iter().map(|e| e.handle).collect(),
+            panel_sf,
+            packs: packs.iter().map(|e| e.handle).collect(),
+            per_rod,
+            holdowns: hds.iter().map(|e| e.handle).collect(),
+            field,
+        }
+    }
+
+    fn widest_bay(xs: &[f64]) -> f64 {
+        xs.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max)
+    }
+
+    /// A 20' shear wall line SW2 on two storeys (the schedule's row: 1/2" panel one side, (3) 2x6
+    /// at each hold-down, Q-3), tagged on level 1 and carried up: one wall on level 1, two 10'
+    /// pieces in line on level 2; a cross wall at each end. Types P9 (2x6, a board each side),
+    /// P10 (P9 and a 5/8" type X board more on side 1) and P11 (P9 with structural sheathing on
+    /// side 1). Built; the walls: level 1's, level 2's first and second piece.
+    fn retype_building() -> (Drawing, BuildingSpec, [Handle; 3]) {
+        let r = Rules::default();
+        let (mut docs, _) = read_sheets(&[("S-7".into(), schedule_texts())], &r);
+        let tag = |level: &str, mark: &str, x: f64, y: f64| Tag { level: level.into(), mark: mark.into(), at: [x, y], sheet: "S-2".into() };
+        docs.tags.push(tag("Level 1", "SW2", 110.0, 14.0));
+        docs.holdowns.extend([tag("Level 1", "Q-3", 2.0, -16.0), tag("Level 1", "Q-3", 238.0, -16.0)]);
+        let mut d = Drawing::default();
+        let one = wall_el(&mut d, "Level 1", Vec2::new(0.0, 0.0), Vec2::new(240.0, 0.0), 0.0);
+        let two_a = wall_el(&mut d, "Level 2", Vec2::new(0.0, 0.0), Vec2::new(120.0, 0.0), 130.0);
+        let two_b = wall_el(&mut d, "Level 2", Vec2::new(120.0, 0.0), Vec2::new(240.0, 0.0), 130.0);
+        for (level, z) in [("Level 1", 0.0), ("Level 2", 130.0)] {
+            wall_el(&mut d, level, Vec2::new(-3.25, -60.0), Vec2::new(-3.25, 60.0), z);
+            wall_el(&mut d, level, Vec2::new(243.25, -60.0), Vec2::new(243.25, 60.0), z);
+        }
+        let variant = |name: &str, layer: (&str, f64, &str)| {
+            let mut t = wood_2x6();
+            t.name = name.into();
+            t.thickness_in += layer.1;
+            if let Some(a) = t.assembly.as_mut() {
+                a.tag = name.into();
+                a.source = format!("sample legend, mark {name}");
+                let mut extra = a.layers.first().cloned().unwrap_or_default();
+                extra.material = layer.0.into();
+                extra.thickness_in = layer.1;
+                extra.category = layer.2.into();
+                a.layers.insert(0, extra);
+            }
+            t
+        };
+        let p10 = variant("P10", ("5/8\" type X gypsum board", 0.625, "board"));
+        let p11 = variant("P11", ("1/2\" wood structural panel sheathing", 0.5, "sheathing"));
+        let mut sp = BuildingSpec { units_per_foot: 12.0, wall_types: vec![wood_2x6(), p10, p11], ..BuildingSpec::default() };
+        docs.store(&mut sp);
+        build(&mut d, &sp, None);
+        (d, sp, [one, two_a, two_b])
+    }
+
+    /// The walls' type set as a property (as `bim.props.set` stores it); the walls to re-lay.
+    fn retype(d: &mut Drawing, walls: &[Handle], ty: &str) -> BTreeMap<Handle, String> {
+        let mut out = BTreeMap::new();
+        for h in walls {
+            let _ = d.modify_entity(*h, |e| {
+                let mut ps = props::read(&e.common.xdata);
+                ps.set("type", Prop::new(ty, Source::user()));
+                e.common.xdata = props::write(&e.common.xdata, &ps).into();
+            });
+            out.insert(*h, ty.to_string());
+        }
+        out
+    }
+
+    /// Q6925: a shear wall retyped (its type property set) to another 2x6 type with one more
+    /// board layer keeps the shear wall schedule's pieces as they are: the same sheathing panels
+    /// (handles, area), the (3) 2x6 pack at each hold-down, the hold-downs. Only the old type's
+    /// layers are laid again: the new board is there. The piece of the level 2 line beside the
+    /// retyped one is laid again with it (the joint is framed by both), so no stud bay at the
+    /// boundary is wider than the type's 16" o.c. plus 3".
+    #[test]
+    fn a_retyped_shear_wall_keeps_its_schedule_pieces() {
+        let (mut d, sp, [one, two_a, _]) = retype_building();
+        let before = [shear_set(&d, "Level 1"), shear_set(&d, "Level 2")];
+        for b in &before {
+            assert!(b.panels.len() >= 10 && b.per_rod == vec![3, 3] && b.holdowns.len() == 2, "{:?} {:?}", b.per_rod, b.holdowns);
+        }
+        let walls = retype(&mut d, &[one, two_a], "P10");
+        let out = super::super::relay_walls(&mut d, &sp, &walls);
+        eprintln!("{out}");
+        let after = [shear_set(&d, "Level 1"), shear_set(&d, "Level 2")];
+        for (b, a) in before.iter().zip(&after) {
+            assert_eq!(a.panels, b.panels, "the same shear panels stay: {out}");
+            assert!((a.panel_sf - b.panel_sf).abs() < 0.01, "their area: {} vs {}", a.panel_sf, b.panel_sf);
+            assert_eq!((&a.packs, &a.per_rod), (&b.packs, &b.per_rod), "the stud packs at each rod stay: {out}");
+            assert_eq!(a.holdowns, b.holdowns, "the hold-downs stay");
+            assert!(widest_bay(&a.field) <= 16.0 + 3.0 + 0.01, "no stud bay wider than the o.c. plus 3\": {:?}", a.field);
+        }
+        assert_eq!(out["wallsBeside"], 1, "level 2's other piece is laid again with the retyped one: {out}");
+        assert_eq!(out["otherSources"]["conflicts"], 0, "{out}");
+        assert!(out["otherSources"]["kept"].as_u64().unwrap_or(0) >= 30, "{out}");
+        // The board layers are the new type's.
+        let items: Vec<String> =
+            d.model.iter().filter(|e| prop(e, "host").as_deref() == Some(&one.hex()[..])).filter_map(|e| prop(e, "item")).collect();
+        assert!(items.iter().any(|i| i.to_ascii_lowercase().contains("type x")), "{items:?}");
+        // Retyped back: as built again.
+        let walls = retype(&mut d, &[one, two_a], "P9");
+        super::super::relay_walls(&mut d, &sp, &walls);
+        let back = [shear_set(&d, "Level 1"), shear_set(&d, "Level 2")];
+        for (b, a) in before.iter().zip(&back) {
+            assert_eq!((&a.panels, &a.packs, &a.holdowns), (&b.panels, &b.packs, &b.holdowns));
+        }
+    }
+
+    /// Q6925: what the new layout can't lay again stays, reported. A piece a person placed on the
+    /// wall stays as it is; the shear pieces stay when the documents' tags are gone from the spec
+    /// at the retype (the layout no longer places them) and are listed as conflicts, never
+    /// removed silently.
+    #[test]
+    fn a_retype_keeps_what_its_layout_cannot_lay_again_and_reports_it() {
+        let (mut d, mut sp, [one, ..]) = retype_building();
+        // A block a person placed on the wall: a copy of one of its studs, renamed.
+        let stud = pieces(&d, "stud", "Level 1")
+            .into_iter()
+            .find(|e| prop(e, "host").as_deref() == Some(&one.hex()[..]) && prop(e, "pack").is_none())
+            .cloned()
+            .expect("a field stud");
+        let mut x: Vec<RawTag> = stud.common.xdata.to_vec();
+        let app = x.iter().position(|t| t.code == 1001 && t.value.trim().eq_ignore_ascii_case(super::super::super::wallgen::APP)).unwrap_or(0);
+        let end = x.iter().skip(app + 1).position(|t| t.code == 1001).map_or(x.len(), |n| app + 1 + n);
+        x.insert(end, RawTag { code: 1000, value: "hand:copy".into() });
+        let mut ps = props::read(&x);
+        ps.set("item", Prop::new("2x6 flat blocking, by hand", Source::computed()));
+        let xd = props::write(&x, &ps);
+        let hand = d.add(&Space::Model, Common { xdata: xd.into(), ..stud.common.clone() }, stud.kind.clone()).unwrap_or_default();
+        let before = shear_set(&d, "Level 1");
+        Docs::default().store(&mut sp);
+        let walls = retype(&mut d, &[one], "P10");
+        let out = super::super::relay_walls(&mut d, &sp, &walls);
+        let after = shear_set(&d, "Level 1");
+        assert!(d.model.get(hand).is_some(), "the hand-placed piece stays: {out}");
+        assert_eq!((&after.panels, &after.packs, &after.holdowns), (&before.panels, &before.packs, &before.holdowns), "{out}");
+        let n = before.panels.len() + before.packs.len() + before.holdowns.len();
+        let conflicts = out["otherSources"]["conflicts"].as_u64().unwrap_or(0) as usize;
+        assert!(conflicts >= n, "every shear piece the layout no longer lays is reported: {conflicts} of {n}: {out}");
+        assert!(out["otherSources"]["handPlacedKept"].as_u64() >= Some(1), "{out}");
+        let listed: Vec<String> =
+            out["otherSources"]["conflictHandles"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+        assert!(before.panels.iter().all(|h| listed.contains(&h.hex())), "the panels are listed by handle: {out}");
+    }
+
+    /// Q6925: a new type that sheathes the shear wall's face itself truly conflicts with the
+    /// schedule's panels there: they stay, reported (count and handles), and the type's own
+    /// sheathing is laid.
+    #[test]
+    fn a_retype_that_sheathes_the_shear_face_reports_the_panels_it_meets() {
+        let (mut d, sp, [one, ..]) = retype_building();
+        let before = shear_set(&d, "Level 1");
+        let walls = retype(&mut d, &[one], "P11");
+        let out = super::super::relay_walls(&mut d, &sp, &walls);
+        let after = shear_set(&d, "Level 1");
+        assert!(after.panels.is_superset(&before.panels), "the schedule's panels stay: {out}");
+        assert_eq!((&after.packs, &after.holdowns), (&before.packs, &before.holdowns));
+        let listed: Vec<String> =
+            out["otherSources"]["conflictHandles"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+        assert!(!listed.is_empty() && before.panels.iter().all(|h| listed.contains(&h.hex())), "the panels the type's sheathing meets: {out}");
+        assert!(listed.iter().all(|h| before.panels.iter().any(|p| p.hex() == *h)), "only them: {out}");
+    }
+
     #[test]
     fn the_documents_shear_walls_keep_in_the_spec() {
         let r = Rules::default();
