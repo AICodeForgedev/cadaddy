@@ -163,7 +163,7 @@ fn follow_changes(d: &mut Drawing, sp: &BuildingSpec, ch: &Changed, reindex: boo
     let rules = Rules::of(d, sp);
     let focus = Focus { walls: walls.clone(), skip_floors: !from_floors, ..Focus::default() };
     let (batch, _) = lay_focused(d, sp, &rules, Some(&trades), Some(focus));
-    let of_piece = |p: &Piece| if own_pass(p.trade) { None } else { owner_of_piece(p, &walls, &by_hex) };
+    let of_piece = |_: usize, p: &Piece| if own_pass(p.trade) { None } else { owner_of_piece(p, &walls, &by_hex) };
     let of_element = |e: &cadaddy_doc::Entity, ps: &Props| {
         if trade_of(e).is_none_or(|t| own_pass(&t)) {
             return None;

@@ -7548,12 +7548,12 @@ pub(crate) fn reroute_feeders(s: &mut Session, all_feeders: bool, ask: Ask) -> R
     let routed = route(s.doc()?, &sp);
     let replaced = apply(&mut sp, &routed);
     let d = s.doc_mut()?;
-    let cut = cut_pieces(d, &sp, &routed.report);
+    let cut = cut_pieces(d, &sp, &routed.report, &[]);
     store_cable(d, &routed);
     store_base(d, &replaced);
     d.building_spec = Some(sp.to_json()).into();
     s.touch();
-    Ok(json!({
+    let mut out = json!({
         "routed": true, "removed": cut.removed, "atoms": cut.atoms["atoms"], "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         "boxes": {"made": cut.atoms["boxesMade"], "by_reason": cut.atoms["boxesByReason"], "no_box": cut.atoms["noBox"], "gang_boxes": cut.atoms["gangBoxes"],
             "ganged_devices": cut.atoms["gangedDevices"], "ends_at_equipment": cut.atoms["endsAtEquipment"], "open_ends": cut.atoms["openEnds"]},
@@ -7569,21 +7569,34 @@ pub(crate) fn reroute_feeders(s: &mut Session, all_feeders: bool, ask: Ask) -> R
         "clashes": routed.report["clashes"].as_array().map_or(0, Vec::len), "unrouted": routed.report["unrouted"].as_array().map_or(0, Vec::len),
         "fire_alarm": {"equipment": fa_equipment, "circuits": routed.report["fire_alarm"]["circuits"], "routed_devices": routed.report["fire_alarm"]["routed_devices"],
             "unrouted": routed.report["fire_alarm"]["unrouted"], "ft_by_system": routed.report["fire_alarm"]["ft_by_system"]},
-    }))
+    });
+    // The legs erased by hand the cut left out (Q6926).
+    if !cut.left_out.is_null() {
+        out["erased_legs_left_out"] = cut.left_out;
+    }
+    Ok(out)
 }
 
 /// What cutting the pieces again did: the pieces removed, the atom build's report.
 pub(crate) struct Cut {
     pub removed: usize,
     pub atoms: Value,
+    /// The legs erased by hand the cut left out (Q6926): `{sticks, pieces, rule}`, none: null.
+    pub left_out: Value,
 }
 
 /// The electrical pieces cut again from the spec's runs as they stand (each level's stacking move
 /// kept on them): the pieces there are now go, their systems' runs (and the feeders' routed runs,
 /// and the buried work once the model has pieces) are cut again, the breakers built again, the
 /// box fill checked; `report` (the routing's) is stored with the box fill's findings. A run's
-/// pieces come out where its spec points are: a run whose points didn't change is cut as it was.
-pub(crate) fn cut_pieces(d: &mut Drawing, sp: &BuildingSpec, report: &Value) -> Cut {
+/// pieces come out where its spec points are: a run whose points didn't change is cut as it was,
+/// less the legs whose sticks were erased by hand (Q6926: only its current sticks are laid
+/// again); a piece made by hand stays as it stands. The runs `laid` (laid again by name) are cut
+/// whole.
+pub(crate) fn cut_pieces(d: &mut Drawing, sp: &BuildingSpec, report: &Value, laid: &[String]) -> Cut {
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    // The legs erased by hand, as the model's sticks stand before they go.
+    let erased = super::mepatoms::erasedlegs::current(d, laid, upf);
     // Each level's stacking move (a level's built objects all moved by the same).
     let mut offsets: BTreeMap<String, Vec2> = BTreeMap::new();
     for e in d.model.iter().filter(|e| super::wallgen::made_as(e).is_some()) {
@@ -7613,6 +7626,9 @@ pub(crate) fn cut_pieces(d: &mut Drawing, sp: &BuildingSpec, report: &Value) -> 
                 systems.insert(sy.to_string());
             }
         })
+        // A piece made by hand (a copy, `element.add`) is the person's: it stays as it stands
+        // (Q6722, Q6926), and the cut lays nothing again where it is.
+        .filter(|e| !super::overrides::hand_made(e))
         .map(|e| e.handle)
         .collect();
     if !old.is_empty() {
@@ -7656,7 +7672,7 @@ pub(crate) fn cut_pieces(d: &mut Drawing, sp: &BuildingSpec, report: &Value) -> 
     store_report(d, report);
     let before: BTreeSet<Handle> = d.model.handles().into_iter().collect();
     let atoms = super::mepatoms::build::build_named(d, &shifted, &names);
-    let made: Vec<Handle> = d.model.handles().into_iter().filter(|h| !before.contains(h)).collect();
+    let mut made: Vec<Handle> = d.model.handles().into_iter().filter(|h| !before.contains(h)).collect();
     for &h in &made {
         let level = d.model.get(h).and_then(|e| super::bspec::made_level(e)).unwrap_or_default();
         let o = off_of(&level);
@@ -7664,6 +7680,14 @@ pub(crate) fn cut_pieces(d: &mut Drawing, sp: &BuildingSpec, report: &Value) -> 
             let _ = d.modify_entity(h, |e| e.common.xdata = super::bspec::with_stacked(&e.common.xdata, o).into());
         }
     }
+    // A leg erased by hand is not laid again from the stored path (Q6926).
+    let left = super::mepatoms::erasedlegs::leave_out(d, &erased, &made, upf);
+    let left_out = if left.sticks > 0 {
+        made.retain(|h| !left.handles.contains(h));
+        json!({"sticks": left.sticks, "pieces": left.pieces, "rule": super::mepatoms::erasedlegs::RULE})
+    } else {
+        Value::Null
+    };
     // The firestops at the crossings of the pieces cut again, none left on the pieces that went
     // (Q6781).
     let gone: Vec<Handle> = old.iter().chain(&feeder_whole).copied().collect();
@@ -7673,7 +7697,7 @@ pub(crate) fn cut_pieces(d: &mut Drawing, sp: &BuildingSpec, report: &Value) -> 
     let mut report = report.clone();
     check_box_fill(d, &mut report);
     store_report(d, &report);
-    Cut { removed: old.len(), atoms }
+    Cut { removed: old.len(), atoms, left_out }
 }
 
 /// Whether a model element is in the way of a branch route.
