@@ -943,12 +943,43 @@ pub fn transposed(t: &Table) -> Option<Table> {
 }
 
 /// Whether a table lists plumbing fixtures: a fixture schedule that isn't a light's
-/// (`PLUMBING FIXTURE SCHEDULE`), or a table whose rows a `FIXTURE` column names (a sanitary
-/// sizing table's `WATER CLOSET | P-1 | 4 DFU`).
+/// (`PLUMBING FIXTURE SCHEDULE`), a table whose rows a `FIXTURE` column names (a sanitary
+/// sizing table's `WATER CLOSET | P-1 | 4 DFU`), or a table under a title naming no equipment
+/// whose columns are a fixture schedule's ([`fixture_columns`]: `PLUMBING SCHEDULE`, `MARK |
+/// DESCRIPTION | CW | HW | W | V`).
 fn lists_fixtures(t: &Table) -> bool {
     let title = t.title.to_ascii_uppercase();
     let schedule = title.contains("FIXTURE") && !title.contains("LIGHT") && !title.contains("LUMINAIRE");
-    schedule || t.columns.iter().any(|c| c.trim().eq_ignore_ascii_case("FIXTURE"))
+    schedule || t.columns.iter().any(|c| c.trim().eq_ignore_ascii_case("FIXTURE")) || (kind_from_title(&t.title).is_none() && fixture_columns(t))
+}
+
+/// Whether a table's columns are a plumbing fixture schedule's (Q6928): two or more of a
+/// fixture's rough-in connections (`CW`, `HW`, `WASTE`, `VENT`: rules data
+/// `equipment.fixture_rough_in_columns`) and none of what a unit does (`HEAD`, `HP`, `FLUID
+/// PUMPED`, `MBH`: `equipment.duty_columns`). A pump schedule prints a pump's duty, a fixture
+/// schedule its rough-ins: a `P-1` there is a fixture, never a pump by its letters.
+fn fixture_columns(t: &Table) -> bool {
+    let words_of = |c: &str| -> Vec<String> {
+        c.to_ascii_uppercase().split(|ch: char| !ch.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
+    };
+    // A rule's words in a column's, whole words in order; a rule of one letter (`W`, `V`) only as
+    // the whole column's name.
+    let names = |col: &[String], rule: &str| {
+        let r = words_of(rule);
+        match r.as_slice() {
+            [] => false,
+            [one] if one.len() == 1 => col == r.as_slice(),
+            _ => col.windows(r.len()).any(|w| w == r.as_slice()),
+        }
+    };
+    let columns: Vec<Vec<String>> = t.columns.iter().map(|c| words_of(c)).collect();
+    let any_of = |col: &[String], rules: &[&str]| rules.iter().any(|r| names(col, r));
+    let duty = crate::wordrules::words("equipment.duty_columns");
+    if columns.iter().any(|c| any_of(c, duty)) {
+        return false;
+    }
+    let rough_in = crate::wordrules::words("equipment.fixture_rough_in_columns");
+    columns.iter().filter(|c| any_of(c, rough_in)).count() >= 2
 }
 
 /// The tags the tables list as plumbing fixtures (Q6894): each row of a table that lists them
