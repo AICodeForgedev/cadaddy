@@ -4979,23 +4979,71 @@ fn plan_level_with(
     // onto the plan (Q6730), as a door's is.
     // A tag the schedules read is a window's only in the set's window tag symbol, when the
     // schedule draws its marks in one (Q6910).
+    // A tag another plan of the level prints (Q6930) types the opening the plan draws by it; its
+    // symbol is looked for where it is printed, on its own sheet.
     let tag_symbol = g.spec.as_ref().and_then(|sp| sp.schedule.window_tag.clone());
+    // A build before the sheets are registered (the job's first): registered by their tags here,
+    // as the identity pass registers them after it.
+    let registered_now = g
+        .spec
+        .as_ref()
+        .filter(|sp| {
+            sp.sheets.iter().all(|l| l.registration.is_none())
+                && sp.schedule.rows.iter().any(|r| r.kind == cadaddy_walk3d::FamilyKind::Window)
+                && !sp.schedule.tags.is_empty()
+        })
+        .and_then(|sp| super::identity::registered_now(d, sp, upf));
+    let level_tags: Vec<doortags::TagPoint> = match &registered_now {
+        Some(sp) => doortags::level_tag_points_by(sp, level, cadaddy_walk3d::FamilyKind::Window, true),
+        None => g.spec.iter().flat_map(|sp| doortags::level_tag_points(sp, level, cadaddy_walk3d::FamilyKind::Window)).collect(),
+    };
     let symbol_shapes = tag_symbol.as_ref().map(|_| super::windowtypes::TagShapes::of(d, &ents));
-    let window_tags: Vec<WindowTag> = g
+    // Each other plan's tag outlines and the symbol it draws window marks in: the schedule's,
+    // else the one the plan itself draws only window marks in (Q6930: its keynotes, section
+    // bubbles and door numbers stand in others).
+    let window_marks: Vec<String> = g
         .spec
         .iter()
-        .flat_map(|sp| doortags::level_tag_points(sp, level, cadaddy_walk3d::FamilyKind::Window))
-        .map(|(at, tag)| (at, tag.mark.clone()))
-        .filter(|(at, mark)| {
-            window_mark_by_prefix(mark)
+        .flat_map(|sp| sp.schedule.rows.iter().filter(|r| r.kind == cadaddy_walk3d::FamilyKind::Window).map(|r| r.mark.trim().to_ascii_uppercase()))
+        .collect();
+    let mut other_sheets: Vec<([f64; 4], super::windowtypes::TagShapes, Option<String>)> = Vec::new();
+    for rect in level_tags.iter().filter(|t| t.types_only).filter_map(|t| t.printed_on) {
+        if other_sheets.iter().any(|(r, ..)| *r == rect) || other_sheets.len() >= MAX_OTHER_PLANS {
+            continue;
+        }
+        let on: Vec<&Arc<Entity>> = d
+            .model
+            .iter()
+            .filter(|e| {
+                let c = cadaddy_doc::entity_bounds(d, e, 0).center();
+                c.x >= rect[0].min(rect[2]) && c.x <= rect[0].max(rect[2]) && c.y >= rect[1].min(rect[3]) && c.y <= rect[1].max(rect[3])
+            })
+            .take(MAX_OBJECTS)
+            .collect();
+        let symbol = tag_symbol.clone().or_else(|| super::windowtypes::plan_window_symbol(d, &on, &|t| window_marks.iter().any(|m| m == t)));
+        other_sheets.push((rect, super::windowtypes::TagShapes::of(d, &on), symbol));
+    }
+    let window_tags: Vec<WindowTag> = level_tags
+        .iter()
+        .filter(|t| {
+            // Another plan's mark is a window's only in the symbol it draws window marks in: a
+            // finish plan's wall code (W-1) or a keynote is another of its marks.
+            if t.types_only {
+                let printed = Vec2::new(t.tag.at[0], t.tag.at[1]);
+                return other_sheets.iter().find(|(r, ..)| Some(*r) == t.printed_on).is_some_and(|(_, shapes, symbol)| {
+                    symbol.as_deref().is_some_and(|sym| shapes.in_symbol(printed, 0.0, &t.tag.mark, sym, MAX_TAG_RADIUS_IN * k))
+                });
+            }
+            window_mark_by_prefix(&t.tag.mark)
                 || tag_symbol
                     .as_deref()
-                    .is_none_or(|sym| symbol_shapes.as_ref().is_some_and(|s| s.in_symbol(*at, 0.0, mark, sym, MAX_TAG_RADIUS_IN * k)))
+                    .is_none_or(|sym| symbol_shapes.as_ref().is_some_and(|s| s.in_symbol(t.at, 0.0, &t.tag.mark, sym, MAX_TAG_RADIUS_IN * k)))
         })
-        .chain(window_marks_drawn(d, g.spec.as_ref(), &ents))
-        .filter(|(p, _)| p.is_finite())
+        .map(|t| (t.at, t.tag.mark.clone(), t.types_only))
+        .chain(window_marks_drawn(d, g.spec.as_ref(), &ents).into_iter().map(|(at, mark)| (at, mark, false)))
+        .filter(|(p, ..)| p.is_finite())
         .take(MAX_WINDOW_TAGS)
-        .map(|(at, mark)| WindowTag { at, width: row_width(&mark), mark: mark.to_ascii_uppercase() })
+        .map(|(at, mark, types_only)| WindowTag { at, width: row_width(&mark), mark: mark.to_ascii_uppercase(), types_only })
         .fold(Vec::new(), |mut acc: Vec<WindowTag>, t| {
             // One tag read twice (its text and its symbol block's attribute, Q6910) is one tag.
             if !acc.iter().any(|o| o.mark == t.mark && o.at.dist(t.at) <= SAME_TAG_IN * k) {
@@ -5039,7 +5087,7 @@ fn plan_level_with(
     for n in &crossing_out {
         let Some(gap) = gaps.get_mut(*n) else { continue };
         let (_, g0, g1, t, _, in_air) = gap;
-        let tagged = window_tags.iter().any(|tag| tag_in_gap(tag.at, *g0, *g1, TAG_REACH_IN * k));
+        let tagged = window_tags.iter().any(|tag| !tag.types_only && tag_in_gap(tag.at, *g0, *g1, TAG_REACH_IN * k));
         if tagged || glazed(&glaze_segs, *g0, *g1, *t, k) {
             *in_air = false;
             crossing_gaps.retain(|c| !same_gap(*c, (*g0, *g1), k));
@@ -5064,7 +5112,12 @@ fn plan_level_with(
             same_gap((*a, *b), (g0, g1), k).then(|| (tag.mark.clone(), f.width))
         })
     };
-    let gap_tagged = |g0: Vec2, g1: Vec2| gap_fit(g0, g1).is_some();
+    // A gap is a window by a tag the plan prints by it; another plan's tag only types it.
+    let gap_tagged = |g0: Vec2, g1: Vec2| {
+        window_tags.iter().zip(&fits.per_tag).any(|(tag, f)| {
+            !tag.types_only && f.as_ref().and_then(|f| outside_gaps.get(f.gap)).is_some_and(|(a, b, _)| same_gap((*a, *b), (g0, g1), k))
+        })
+    };
     // The outside openings the plan draws or tags a window in: a window drawn or tagged once
     // stands for the openings of its width in the level's outside walls (a typical window), of
     // its type and width (the opening's width, glazing; gap width, mark, window width).
@@ -5072,9 +5125,10 @@ fn plan_level_with(
         .iter()
         .filter_map(|(g0, g1, t)| {
             let gw = g0.dist(*g1);
+            let glazing = || glazed(&glaze_segs, *g0, *g1, *t, k);
             match gap_fit(*g0, *g1) {
-                Some((mark, w)) => Some((gw, Some(mark), w)),
-                None => glazed(&glaze_segs, *g0, *g1, *t, k).then_some((gw, None, gw)),
+                Some((mark, w)) if gap_tagged(*g0, *g1) || glazing() => Some((gw, Some(mark), w)),
+                _ => glazing().then_some((gw, None, gw)),
             }
         })
         .take(64)
@@ -5318,13 +5372,15 @@ fn plan_level_with(
                 // width, else the scheduled type of its width (Q6711); glazing alone gives none.
                 // A window unit drawn in the span (Q6911) is the window: its own width, where it
                 // stands in the opening.
-                let unit = if matches!(by, WindowBy::Drawn) && gap_fit(g0, g1).is_none() { unit_in(a, b, t) } else { None };
+                // (Tagged on another plan of the level only, Q6930: the unit is where it stands.)
+                let unit = if matches!(by, WindowBy::Drawn) && (gap_fit(g0, g1).is_none() || !gap_tagged(g0, g1)) { unit_in(a, b, t) } else { None };
                 // Of the types scheduled at one width, one no window of the level has yet before
                 // any repeats (Q6911): each scheduled type is a window at least once.
                 let built = |m: &str| pl.leaves.iter().filter(|l| l.window && l.mark.as_deref() == Some(m)).count();
                 let (mark, width, basis) = match by {
                     WindowBy::Drawn => match (gap_fit(g0, g1), unit) {
-                        (Some((m, w)), _) => (Some(m), w, WindowBasis::Tag),
+                        (Some((m, _)), Some((u0, u1))) => (Some(m), u1 - u0, WindowBasis::Tag),
+                        (Some((m, w)), None) => (Some(m), w, WindowBasis::Tag),
                         (None, unit) => {
                             let w = unit.map_or(s1 - s0, |(u0, u1)| u1 - u0);
                             match type_of_width_spread(&types, w, k, &built) {
@@ -5556,6 +5612,7 @@ fn plan_level_with(
         most_common_width(&ws, MARK_WIDTH_TOL_IN * k)
     };
     let mut no_host: Vec<(String, Vec2, &'static str)> = Vec::new();
+    let mut other_plan_unused = 0usize;
     let mut open_ends = 0usize;
     let (mut in_drawn_openings, mut inside_windows) = (0usize, 0usize);
     for (tag, f) in window_tags.iter().zip(&fits.per_tag) {
@@ -5563,7 +5620,11 @@ fn plan_level_with(
             continue;
         }
         let near = |l: &Leaf| l.window && seg_dist(tag.at, l.a, l.b) <= reach;
-        if pl.leaves.iter().any(|l| near(l) && l.mark.as_deref() == Some(tag.mark.as_str())) {
+        // A window of its mark by it: the tag is its basis, over the type its width gave (Q6930).
+        if let Some(l) = pl.leaves.iter_mut().find(|l| near(l) && l.mark.as_deref() == Some(tag.mark.as_str())) {
+            if l.basis == Some(WindowBasis::GlazingType) {
+                l.basis = Some(WindowBasis::Tag);
+            }
             continue;
         }
         let untyped = pl
@@ -5588,6 +5649,11 @@ fn plan_level_with(
         if let Some(l) = untyped.and_then(|i| pl.leaves.get_mut(i)) {
             l.mark = Some(tag.mark.clone());
             l.basis = Some(WindowBasis::Tag);
+            continue;
+        }
+        // Printed on another plan of the level (Q6930): no window the plan draws by it to type.
+        if tag.types_only {
+            other_plan_unused += 1;
             continue;
         }
         let on_outside = |p: Vec2, nrm: Vec2, t: f64| outside(p, nrm, t, &pl.walls);
@@ -5791,6 +5857,12 @@ fn plan_level_with(
             "{}: {} window tags with no window built (no opening, no outside wall to hold them).",
             level.name,
             pl.window_tally.no_host.len()
+        ));
+    }
+    if other_plan_unused > 0 {
+        notes.push(format!(
+            "{}: {other_plan_unused} window marks printed on another plan of the level by no window this plan draws: nothing built at them (another plan's mark only types the window drawn by it).",
+            level.name
         ));
     }
     let doors = doors.saturating_sub(one_door_per_opening(&mut pl.leaves, 6.0 * k, &mut same));
@@ -6106,6 +6178,8 @@ enum WindowBy {
 /// A window tag's outline is at most this many inches across its middle on the plan's scale
 /// (a tag read with no lettering height of its own, Q6910).
 const MAX_TAG_RADIUS_IN: f64 = 36.0;
+/// Other plans of a level whose window tags are looked at, at most (hostile specs).
+const MAX_OTHER_PLANS: usize = 16;
 
 /// A window mark read again within this many inches of the plan of itself is the same tag.
 const SAME_TAG_IN: f64 = 6.0;
@@ -7121,6 +7195,9 @@ struct WindowTag {
     at: Vec2,
     mark: String,
     width: Option<f64>,
+    /// Printed on another plan of the level ([`doortags::TagPoint::types_only`]): it types the
+    /// window the plan draws by it, never makes one.
+    types_only: bool,
 }
 
 /// Whether two gaps are one (the same ends, either way round).
@@ -9973,6 +10050,18 @@ mod tests {
         setup: &dyn Fn(&mut Drawing),
         spec: Option<cadaddy_walk3d::BuildingSpec>,
     ) -> (PlanLevel, Vec<String>) {
+        plan_room_in(None, south, north, extra, setup, spec)
+    }
+
+    /// [`plan_room_with`] on a level whose plan is the `region` of the sheets (inches).
+    fn plan_room_in(
+        region: Option<[f64; 4]>,
+        south: &[(f64, f64)],
+        north: &[(f64, f64)],
+        extra: Vec<(&str, EntityKind)>,
+        setup: &dyn Fn(&mut Drawing),
+        spec: Option<cadaddy_walk3d::BuildingSpec>,
+    ) -> (PlanLevel, Vec<String>) {
         let mut d = Drawing::new_imperial();
         setup(&mut d);
         let mut push = |d: &mut Drawing, layer: &str, kind: EntityKind| {
@@ -10010,7 +10099,8 @@ mod tests {
             "layers": [{"layer": "A-WALL", "kind": "wall"}]
         }))
         .unwrap();
-        let level = rules.levels[0].clone();
+        let mut level = rules.levels[0].clone();
+        level.region = region;
         let g = WallGen { rules, auto: false, slab_ft: 0.0, layers: None, spec };
         let mut notes = Vec::new();
         let pl = plan_level(&d, &g, &level, 12.0, &mut notes);
@@ -10345,6 +10435,79 @@ mod tests {
         assert_eq!(built, ["1", "2", "5", "1"]);
         assert_eq!(type_of_width_spread(&types, 95.0, 1.0, &|_| 0).as_deref(), Some("FX-9"));
         assert_eq!(type_of_width_spread(&types, 70.0, 1.0, &|_| 0), None);
+    }
+
+    /// Q6930: the level's plan is read off one sheet (a dimension plan), its window tags printed on
+    /// another of its plans (the reference floor plan): each tag is put onto the plan through the
+    /// two sheets' registrations and types the window drawn by it (two 4' types, each tag printed
+    /// by another opening than the width spread gives it), never by width. The plan draws its
+    /// window marks in diamonds: a keynote's circled number printed nearer an opening is no tag,
+    /// nor are numbers in no symbol the plan draws window marks in.
+    /// Before, the tags never reached the plan and the openings were typed in schedule order.
+    #[test]
+    fn window_tags_printed_on_another_plan_of_the_level_type_its_openings() {
+        let mut sp = window_spec(&[("1", 48.0, ""), ("2", 48.0, "")]);
+        // The plan sheet P-2 put onto the reference P-1 1000" to its right.
+        sp.sheets = vec![
+            serde_json::from_value(json!({
+                "number": "P-1", "level": "L1", "discipline": "A", "rect": [800.0, -200.0, 1_500.0, 300.0],
+                "registration": {"reference": "P-1", "method": "reference", "a": 1.0, "b": 0.0, "tx": 0.0, "ty": 0.0, "matched": 0},
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "number": "P-2", "level": "L1", "discipline": "A", "rect": [-200.0, -200.0, 500.0, 300.0],
+                "registration": {"reference": "P-1", "method": "tags", "a": 1.0, "b": 0.0, "tx": 1_000.0, "ty": 0.0, "matched": 4},
+            }))
+            .unwrap(),
+        ];
+        let mark = |mark: &str, at: [f64; 2]| cadaddy_walk3d::OpeningTag { mark: mark.into(), at, ..Default::default() };
+        // On P-1: "1" by the west opening and "2" by the east one, each in a diamond; a keynote's
+        // circled 1 (with its 7) nearer the east opening.
+        let (west, east) = (1_072.0, 1_168.0);
+        sp.schedule.tags = vec![mark("1", [west, -24.0]), mark("2", [east, -24.0]), mark("1", [east - 4.0, -10.0])];
+        let diamond = |c: (f64, f64)| {
+            let v = |x: f64, y: f64| cadaddy_geom::PolyVertex { p: Vec2::new(c.0 + x, c.1 + y), ..Default::default() };
+            EntityKind::LwPolyline(cadaddy_doc::LwPolyline {
+                vertices: vec![v(6.0, 0.0), v(0.0, 6.0), v(-6.0, 0.0), v(0.0, -6.0)],
+                closed: true,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            })
+        };
+        let circle = |c: (f64, f64)| EntityKind::Circle(cadaddy_doc::Circle { center: Vec3::new(c.0, c.1, 0.0), radius: 5.0 });
+        // Lettering 4" high: its middle 1.4" right of and 2" over its insertion.
+        let text_in = |at: (f64, f64), value: &str| text_ft(((at.0 - 1.4) / 12.0, (at.1 - 2.0) / 12.0), value);
+        let mut ents = vec![
+            ("A-ANNO", diamond((west, -24.0))),
+            ("A-ANNO", text_in((west, -24.0), "1")),
+            ("A-ANNO", diamond((east, -24.0))),
+            ("A-ANNO", text_in((east, -24.0), "2")),
+            ("A-ANNO", circle((east - 4.0, -10.0))),
+            ("A-ANNO", text_in((east - 4.0, -10.0), "1")),
+            ("A-ANNO", circle((east + 8.0, -10.0))),
+            ("A-ANNO", text_in((east + 8.0, -10.0), "7")),
+        ];
+        // The openings drawn on P-2, glazed: 4'-8' and 12'-16' of the south wall.
+        for (g0, g1) in [(4.0, 8.0), (12.0, 16.0)] {
+            ents.push(("A-GLAZ", line_ft((g0, 0.2), (g1, 0.2))));
+            ents.push(("A-GLAZ", line_ft((g0, 0.3), (g1, 0.3))));
+        }
+        let region = Some([-60.0, -60.0, 300.0, 180.0]);
+        let (pl, notes) = plan_room_in(region, &[(4.0, 8.0), (12.0, 16.0)], &[], ents.clone(), &|_| {}, Some(sp.clone()));
+        let got = window_spans_x(&pl);
+        assert_eq!(got, [(48.0, 96.0, Some("1".into()), Some("tag")), (144.0, 192.0, Some("2".into()), Some("tag"))], "{notes:?}");
+        // Another discipline's plan prints the same numbers (its keynotes): they type nothing.
+        let mut other = sp.clone();
+        if let Some(l) = other.sheets.first_mut() {
+            l.discipline = Some("E".into());
+        }
+        let (pl, notes) = plan_room_in(region, &[(4.0, 8.0), (12.0, 16.0)], &[], ents.clone(), &|_| {}, Some(other));
+        assert_eq!(window_spans_x(&pl).iter().map(|w| w.3).collect::<Vec<_>>(), [Some("glazing_type"); 2], "{notes:?}");
+        // Its marks in no symbol it draws window marks in (a finish plan's codes): no tags either.
+        let bare: Vec<(&str, EntityKind)> = ents.into_iter().filter(|(_, e)| matches!(e, EntityKind::Text(_) | EntityKind::Line(_))).collect();
+        let (pl, notes) = plan_room_in(region, &[(4.0, 8.0), (12.0, 16.0)], &[], bare, &|_| {}, Some(sp));
+        assert_eq!(window_spans_x(&pl).iter().map(|w| w.3).collect::<Vec<_>>(), [Some("glazing_type"); 2], "{notes:?}");
     }
 
     /// Q6711: a storefront type with no sill stands on the floor and is its height tall (its head
@@ -11668,7 +11831,7 @@ mod tests {
             (Vec2::new(200.0, 0.0), Vec2::new(272.0, 0.0), 6.0),
             (Vec2::new(400.0, 0.0), Vec2::new(508.0, 0.0), 6.0),
         ];
-        let tag = |x: f64, mark: &str, width: Option<f64>| WindowTag { at: Vec2::new(x, -30.0), mark: mark.into(), width };
+        let tag = |x: f64, mark: &str, width: Option<f64>| WindowTag { at: Vec2::new(x, -30.0), mark: mark.into(), width, types_only: false };
         let fit = |gap: usize, width: f64| Some(TagFit { gap, width });
         // W5 by each 72" gap, and one by the 108" gap: W5 is the 72" window, and the wider gap
         // holds a 72" W5 in its middle (Q6311: the plan's opening wider than its window).
@@ -11687,7 +11850,7 @@ mod tests {
         let f = window_tag_fits(&[tag(420.0, "W7", Some(108.0)), tag(430.0, "W5", Some(72.0))], &gaps, k);
         assert_eq!(f.per_tag, vec![fit(2, 108.0), None]);
         // Out of reach of every gap: none, and no width read for its mark.
-        let far = window_tag_fits(&[WindowTag { at: Vec2::new(36.0, -200.0), mark: "W5".into(), width: None }], &gaps, k);
+        let far = window_tag_fits(&[WindowTag { at: Vec2::new(36.0, -200.0), mark: "W5".into(), width: None, types_only: false }], &gaps, k);
         assert_eq!((far.width_of("W5"), far.per_tag), (None, vec![None]));
         assert!(window_tag_fits(&tags, &[], k).per_tag.iter().all(Option::is_none));
     }

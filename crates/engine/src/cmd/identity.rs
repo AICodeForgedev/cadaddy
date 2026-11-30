@@ -564,6 +564,26 @@ fn write_registrations(s: &mut Session, transforms: &[SheetTransform]) -> Result
     }
     let d = s.doc_mut()?;
     let Some(mut sp) = spec_of(d) else { return Ok(()) };
+    put_registrations(&mut sp, transforms);
+    d.building_spec = Some(sp.to_json()).into();
+    Ok(())
+}
+
+/// The spec `sp` with each of its sheets registered by its tags onto its level's reference plan
+/// as the identity pass registers them (Q6930: a build before that pass, its sheets not yet
+/// registered); `None` when no sheet registers.
+pub(crate) fn registered_now(d: &Drawing, sp: &BuildingSpec, upf: f64) -> Option<BuildingSpec> {
+    let transforms = register(d, &sheets_of(Some(sp)), upf).transforms;
+    if !transforms.iter().any(|t| t.registered) {
+        return None;
+    }
+    let mut out = sp.clone();
+    put_registrations(&mut out, &transforms);
+    Some(out)
+}
+
+/// Each sheet of `sp` takes its registered transform (none when it has none).
+fn put_registrations(sp: &mut BuildingSpec, transforms: &[SheetTransform]) {
     for sh in sp.sheets.iter_mut() {
         sh.registration = transforms.iter().find(|t| t.registered && t.sheet == sh.number).map(|t| cadaddy_walk3d::levels::SheetRegistration {
             reference: t.reference.clone(),
@@ -576,8 +596,6 @@ fn write_registrations(s: &mut Session, transforms: &[SheetTransform]) -> Result
             residual: t.residual,
         });
     }
-    d.building_spec = Some(sp.to_json()).into();
-    Ok(())
 }
 
 /// Write the merges: the kept element takes the others' values it lacks and lists its sheets;

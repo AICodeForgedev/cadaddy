@@ -3326,7 +3326,7 @@ fn ceiling_tag_form(x: &cadaddy_mepfix::sheet_facts::TextItem, texts: &[&cadaddy
 }
 
 /// A title naming a reflected ceiling plan (`REFLECTED CEILING PLAN`, `UNIT RCP`).
-fn is_rcp_title(title: &str) -> bool {
+pub(crate) fn is_rcp_title(title: &str) -> bool {
     let t = title.to_ascii_uppercase();
     t.contains("REFLECTED CEILING") || t.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "RCP")
 }
