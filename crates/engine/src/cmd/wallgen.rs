@@ -7087,8 +7087,9 @@ fn turned(side: cadaddy_walk3d::Side, t: usize) -> cadaddy_walk3d::Side {
     COMPASS.get((i + t) % 4).copied().unwrap_or(side)
 }
 
-/// A window the plan places stands where an elevation draws one of its type within this many
-/// feet along the facade (or this share of the facade), and this deep in from the facade's face.
+/// A window the plan places stands where an elevation draws one (over its span or within this
+/// many feet of it along the facade, or this share of the facade), and this deep in from the
+/// facade's face.
 const ANCHOR_FT: f64 = 3.0;
 const ANCHOR_SHARE: f64 = 0.1;
 const ANCHOR_DEPTH_FT: f64 = 3.0;
@@ -7097,9 +7098,9 @@ const ANCHOR_DEPTH_FT: f64 = 3.0;
 /// by the compass, and a plan drawn turned (its north arrow not up the sheet) has its north
 /// facade along another side. The quarter turns `t` from an elevation's facade to the plan's
 /// side ([`turned`]) under which the most elevations' facades (`wins`' sides and lengths) are as
-/// long as the plan's side, then the most windows the plan places stand where the elevations
-/// draw their types; no turn on a tie with none, and none when turns tie without it (the
-/// plan's north not settled, noted). With what shows it.
+/// long as the plan's side, then the most windows the elevations draw stand where the plan places
+/// a window (of any type: a plan's types may be guesses); no turn on a tie with none, and none
+/// when turns tie without it (the plan's north not settled, noted). With what shows it.
 fn plan_turn(pl: &PlanLevel, wins: &[super::elevwindows::ElevWindow], upf: f64) -> (usize, String) {
     let Some(bb) = facade_box(pl) else { return (0, String::new()) };
     let mut sides: Vec<(cadaddy_walk3d::Side, f64)> = Vec::new();
@@ -7122,14 +7123,15 @@ fn plan_turn(pl: &PlanLevel, wins: &[super::elevwindows::ElevWindow], upf: f64) 
             if !(w.facade_ft > 0.0 && plan_ft > 0.0) {
                 continue;
             }
-            let want = 0.5 * (w.from_ft + w.to_ft) * plan_ft / w.facade_ft;
-            let near =
-                pl.leaves.iter().filter(|l| l.window && l.mark.as_deref().is_some_and(|m| m.trim().eq_ignore_ascii_case(w.mark.trim()))).any(|l| {
-                    let c = (l.a + l.b) * 0.5;
-                    let along = (c - start).dot(axis) / upf;
-                    let depth = (start - c).dot(out_dir) / upf;
-                    (along - want).abs() <= ANCHOR_FT.max(ANCHOR_SHARE * plan_ft) && depth >= -0.5 && depth <= ANCHOR_DEPTH_FT
-                });
+            // (any window of the plan's: a plan's types may be guessed by their widths)
+            let (lo, hi) = (w.from_ft * plan_ft / w.facade_ft, w.to_ft * plan_ft / w.facade_ft);
+            let reach = ANCHOR_FT.max(ANCHOR_SHARE * plan_ft);
+            let near = pl.leaves.iter().filter(|l| l.window).any(|l| {
+                let c = (l.a + l.b) * 0.5;
+                let along = (c - start).dot(axis) / upf;
+                let depth = (start - c).dot(out_dir) / upf;
+                along >= lo.min(hi) - reach && along <= lo.max(hi) + reach && depth >= -0.5 && depth <= ANCHOR_DEPTH_FT
+            });
             anchors += usize::from(near);
         }
         (lengths, anchors)
@@ -7142,7 +7144,7 @@ fn plan_turn(pl: &PlanLevel, wins: &[super::elevwindows::ElevWindow], upf: f64) 
         [t] if *t != 0 => (
             *t,
             format!(
-                "the elevations' north facade is the plan's {} side ({} of {} facades as long as the plan's sides that way, {} window(s) the plan places where the elevations draw their types)",
+                "the elevations' north facade is the plan's {} side ({} of {} facades as long as the plan's sides that way, {} window(s) the elevations draw where the plan places one)",
                 north(*t),
                 best.0,
                 sides.len(),

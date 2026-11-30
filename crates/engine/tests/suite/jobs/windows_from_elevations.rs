@@ -167,8 +167,9 @@ fn an_elevation_of_another_facade_length_or_a_type_built_already_places_nothing(
 /// The plan drawn turned a quarter (R04-like): the elevations name the plan's north wall their
 /// east facade (the north elevation is the plan's west end). The facades' lengths fit the plan
 /// turned either way round; the service window the plan places where the east elevation draws
-/// its type settles which, and the clerestory is cut into the plan's north wall. With no such
-/// window the turn is not settled: nothing is placed and the note says so.
+/// windows settles which, and the clerestory is cut into the plan's north wall. With no window of
+/// the plan's where the elevations draw one the turn is not settled: nothing is placed and the
+/// note says so.
 #[test]
 fn a_plan_drawn_turned_is_registered_by_the_facades_and_the_windows_it_places() {
     let east = |mark: &str, from: f64, to: f64, sill: f64, head: f64| {
@@ -194,8 +195,11 @@ fn a_plan_drawn_turned_is_registered_by_the_facades_and_the_windows_it_places() 
     assert!(w.min.y > 160.0 && w.max.y < 172.0, "in the north wall: y {} - {}", w.min.y, w.max.y);
     let notes = built["notes"].as_array().expect("notes").iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
     assert!(notes.contains("the elevations' north facade is the plan's west side"), "{notes}");
-    // No window of the plan's where the elevations draw one: turned east or west alike.
-    let (mut s, built) = building(rows(), json!([east("C4", 6.0, 22.0, 8.0, 12.0)]));
+    // Drawn on the 14' facades only, where the plan places no window: turned east or west
+    // alike, so not settled.
+    let end = json!({"mark": "C4", "facade": "north", "sheet": "QA-201", "view": "NORTH ELEVATION", "from_ft": 1.0, "to_ft": 13.0,
+                     "facade_ft": 14.0, "sill_ft": 8.0, "head_ft": 12.0, "scale": "level lines"});
+    let (mut s, built) = building(rows(), json!([end]));
     assert_eq!(windows(&mut s).len(), 1, "{built}");
     assert_eq!(built["elevation_windows"], json!([]), "{built}");
     let notes = built["notes"].as_array().expect("notes").iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
