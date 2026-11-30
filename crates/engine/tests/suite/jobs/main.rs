@@ -148,6 +148,7 @@ mod roomsmodel;
 mod routerframing;
 mod routeunbuilt;
 mod rulemodel;
+mod runrecut;
 mod schedule_doors;
 mod scheduled_accessories;
 mod scopesplit;
