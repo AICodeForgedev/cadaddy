@@ -163,3 +163,41 @@ fn an_elevation_of_another_facade_length_or_a_type_built_already_places_nothing(
     assert_eq!(windows(&mut s).len(), 1, "{built}");
     assert_eq!(built["elevation_windows"], json!([]), "{built}");
 }
+
+/// The plan drawn turned a quarter (R04-like): the elevations name the plan's north wall their
+/// east facade (the north elevation is the plan's west end). The facades' lengths fit the plan
+/// turned either way round; the service window the plan places where the east elevation draws
+/// its type settles which, and the clerestory is cut into the plan's north wall. With no such
+/// window the turn is not settled: nothing is placed and the note says so.
+#[test]
+fn a_plan_drawn_turned_is_registered_by_the_facades_and_the_windows_it_places() {
+    let east = |mark: &str, from: f64, to: f64, sill: f64, head: f64| {
+        json!({"mark": mark, "facade": "east", "sheet": "QA-201", "view": "EAST ELEVATION", "from_ft": from, "to_ft": to,
+               "facade_ft": 30.0, "sill_ft": sill, "head_ft": head, "scale": "level lines"})
+    };
+    let end = json!({"mark": "S1", "facade": "north", "sheet": "QA-201", "view": "NORTH ELEVATION", "from_ft": 5.0, "to_ft": 9.0,
+                     "facade_ft": 14.0, "sill_ft": 3.0, "head_ft": 6.67, "scale": "level lines"});
+    let (mut s, built) = building(rows(), json!([east("C4", 6.0, 22.0, 8.0, 12.0), east("S1", 12.0, 16.0, 3.0, 6.67), end]));
+    let ws = windows(&mut s);
+    assert_eq!(ws.len(), 2, "{built}");
+    let row = &built["elevation_windows"][0];
+    assert_eq!((row["mark"].clone(), row["facade"].clone(), row["plan_side"].clone()), (json!("C4"), json!("east"), json!("north")), "{built}");
+    let w = s
+        .doc()
+        .unwrap()
+        .model
+        .iter()
+        .find(|e| made_as(e).as_deref() == Some("window") && cadaddy_engine::doc::entity_bounds(s.doc().unwrap(), e, 0).width() > 150.0)
+        .map(|e| cadaddy_engine::doc::entity_bounds(s.doc().unwrap(), e, 0))
+        .expect("the clerestory's body");
+    assert!((w.min.x - 96.0).abs() < 1.0 && (w.max.x - 288.0).abs() < 1.0, "x {} - {}", w.min.x, w.max.x);
+    assert!(w.min.y > 160.0 && w.max.y < 172.0, "in the north wall: y {} - {}", w.min.y, w.max.y);
+    let notes = built["notes"].as_array().expect("notes").iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+    assert!(notes.contains("the elevations' north facade is the plan's west side"), "{notes}");
+    // No window of the plan's where the elevations draw one: turned east or west alike.
+    let (mut s, built) = building(rows(), json!([east("C4", 6.0, 22.0, 8.0, 12.0)]));
+    assert_eq!(windows(&mut s).len(), 1, "{built}");
+    assert_eq!(built["elevation_windows"], json!([]), "{built}");
+    let notes = built["notes"].as_array().expect("notes").iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+    assert!(notes.contains("the plan's north is not settled"), "{notes}");
+}

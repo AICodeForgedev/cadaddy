@@ -6991,6 +6991,8 @@ fn place_from_elevations(
     if short.is_empty() || !ground.is_finite() {
         return out;
     }
+    // Each level's turn from the elevations' compass to its plan's sides, found once.
+    let mut turns: HashMap<usize, usize> = HashMap::new();
     for (mark, built, scheduled) in short {
         let mut need = scheduled.saturating_sub(built);
         let row = window_row(sp, &mark);
@@ -7012,15 +7014,23 @@ fn place_from_elevations(
             };
             let level = level_names.get(li).cloned().unwrap_or_default();
             let Some((_, pl)) = planned.get_mut(li) else { continue };
+            let t = *turns.entry(li).or_insert_with(|| {
+                let (t, why) = plan_turn(pl, &wins, upf);
+                if !why.is_empty() {
+                    notes.push(format!("{level}: {why}."));
+                }
+                t
+            });
             let facade = side.name().to_ascii_lowercase();
-            match place_one(pl, w, side, row, &mark, ground, upf) {
+            let plan_side = turned(side, t).name().to_ascii_lowercase();
+            match place_one(pl, w, turned(side, t), row, &mark, ground, upf) {
                 Ok(Placed::Cut) => {
                     need -= 1;
-                    out.push(json!({"mark": mark, "level": level, "facade": facade, "sheet": w.sheet, "view": w.view, "from_ft": w.from_ft, "to_ft": w.to_ft, "sill_ft": w.sill_ft, "head_ft": w.head_ft, "placed": "cut"}));
+                    out.push(json!({"mark": mark, "level": level, "facade": facade, "plan_side": plan_side, "sheet": w.sheet, "view": w.view, "from_ft": w.from_ft, "to_ft": w.to_ft, "sill_ft": w.sill_ft, "head_ft": w.head_ft, "placed": "cut"}));
                 }
                 Ok(Placed::Typed) => {
                     need -= 1;
-                    out.push(json!({"mark": mark, "level": level, "facade": facade, "sheet": w.sheet, "view": w.view, "from_ft": w.from_ft, "to_ft": w.to_ft, "sill_ft": w.sill_ft, "head_ft": w.head_ft, "placed": "typed"}));
+                    out.push(json!({"mark": mark, "level": level, "facade": facade, "plan_side": plan_side, "sheet": w.sheet, "view": w.view, "from_ft": w.from_ft, "to_ft": w.to_ft, "sill_ft": w.sill_ft, "head_ft": w.head_ft, "placed": "typed"}));
                 }
                 Ok(Placed::Already) => {}
                 Err(why) => notes.push(format!(
@@ -7039,6 +7049,115 @@ fn place_from_elevations(
         ));
     }
     out
+}
+
+/// The plan's facades' box: its walls' outer extent (`None`: no walls).
+fn facade_box(pl: &PlanLevel) -> Option<cadaddy_geom::Bounds2> {
+    let mut bb = cadaddy_geom::Bounds2::EMPTY;
+    for wall in &pl.walls {
+        let len = wall.a.dist(wall.b);
+        if len <= 1e-9 {
+            continue;
+        }
+        let n = ((wall.b - wall.a) * (1.0 / len)).perp() * (wall.thickness / 2.0);
+        bb = bb.union(&cadaddy_geom::Bounds2::from_points([wall.a + n, wall.a - n, wall.b + n, wall.b - n]));
+    }
+    (!bb.is_empty()).then_some(bb)
+}
+
+/// The plan's facade `side` on its box `bb`: the direction along it (left to right as seen from
+/// outside), outward, its left end, its length (the plan's units).
+fn facade_frame(bb: &cadaddy_geom::Bounds2, side: cadaddy_walk3d::Side) -> (Vec2, Vec2, Vec2, f64) {
+    use cadaddy_walk3d::Side;
+    match side {
+        Side::South => (Vec2::new(1.0, 0.0), Vec2::new(0.0, -1.0), Vec2::new(bb.min.x, bb.min.y), bb.width()),
+        Side::North => (Vec2::new(-1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(bb.max.x, bb.max.y), bb.width()),
+        Side::East => (Vec2::new(0.0, 1.0), Vec2::new(1.0, 0.0), Vec2::new(bb.max.x, bb.min.y), bb.height()),
+        Side::West => (Vec2::new(0.0, -1.0), Vec2::new(-1.0, 0.0), Vec2::new(bb.min.x, bb.max.y), bb.height()),
+    }
+}
+
+/// The compass round, a quarter turn at a time.
+const COMPASS: [cadaddy_walk3d::Side; 4] =
+    [cadaddy_walk3d::Side::North, cadaddy_walk3d::Side::East, cadaddy_walk3d::Side::South, cadaddy_walk3d::Side::West];
+
+/// `side` turned `t` quarter turns clockwise.
+fn turned(side: cadaddy_walk3d::Side, t: usize) -> cadaddy_walk3d::Side {
+    let i = COMPASS.iter().position(|s| *s == side).unwrap_or(0);
+    COMPASS.get((i + t) % 4).copied().unwrap_or(side)
+}
+
+/// A window the plan places stands where an elevation draws one of its type within this many
+/// feet along the facade (or this share of the facade), and this deep in from the facade's face.
+const ANCHOR_FT: f64 = 3.0;
+const ANCHOR_SHARE: f64 = 0.1;
+const ANCHOR_DEPTH_FT: f64 = 3.0;
+
+/// Which side of the plan `pl` each elevation draws (Q6929): the elevations name their facades
+/// by the compass, and a plan drawn turned (its north arrow not up the sheet) has its north
+/// facade along another side. The quarter turns `t` from an elevation's facade to the plan's
+/// side ([`turned`]) under which the most elevations' facades (`wins`' sides and lengths) are as
+/// long as the plan's side, then the most windows the plan places stand where the elevations
+/// draw their types; no turn on a tie with none, and none when turns tie without it (the
+/// plan's north not settled, noted). With what shows it.
+fn plan_turn(pl: &PlanLevel, wins: &[super::elevwindows::ElevWindow], upf: f64) -> (usize, String) {
+    let Some(bb) = facade_box(pl) else { return (0, String::new()) };
+    let mut sides: Vec<(cadaddy_walk3d::Side, f64)> = Vec::new();
+    for w in wins {
+        if let Some(sd) = w.facade
+            && w.facade_ft > 0.0
+            && !sides.iter().any(|(s, _)| *s == sd)
+        {
+            sides.push((sd, w.facade_ft));
+        }
+    }
+    let fits = |elev_ft: f64, plan_ft: f64| (elev_ft - plan_ft).abs() <= FACADE_TOL_FT.max(FACADE_TOL_SHARE * plan_ft);
+    let score = |t: usize| {
+        let lengths = sides.iter().filter(|(sd, ft)| fits(*ft, facade_frame(&bb, turned(*sd, t)).3 / upf)).count();
+        let mut anchors = 0usize;
+        for w in wins.iter().take(MAX_ELEVATION_WINDOWS) {
+            let Some(sd) = w.facade else { continue };
+            let (axis, out_dir, start, len) = facade_frame(&bb, turned(sd, t));
+            let plan_ft = len / upf;
+            if !(w.facade_ft > 0.0 && plan_ft > 0.0) {
+                continue;
+            }
+            let want = 0.5 * (w.from_ft + w.to_ft) * plan_ft / w.facade_ft;
+            let near =
+                pl.leaves.iter().filter(|l| l.window && l.mark.as_deref().is_some_and(|m| m.trim().eq_ignore_ascii_case(w.mark.trim()))).any(|l| {
+                    let c = (l.a + l.b) * 0.5;
+                    let along = (c - start).dot(axis) / upf;
+                    let depth = (start - c).dot(out_dir) / upf;
+                    (along - want).abs() <= ANCHOR_FT.max(ANCHOR_SHARE * plan_ft) && depth >= -0.5 && depth <= ANCHOR_DEPTH_FT
+                });
+            anchors += usize::from(near);
+        }
+        (lengths, anchors)
+    };
+    let scores: Vec<(usize, (usize, usize))> = (0..4).map(|t| (t, score(t))).collect();
+    let best = scores.iter().map(|(_, s)| *s).max().unwrap_or((0, 0));
+    let tops: Vec<usize> = scores.iter().filter(|(_, s)| *s == best).map(|(t, _)| *t).collect();
+    let north = |t: usize| turned(cadaddy_walk3d::Side::North, t).name().to_ascii_lowercase();
+    match tops.as_slice() {
+        [t] if *t != 0 => (
+            *t,
+            format!(
+                "the elevations' north facade is the plan's {} side ({} of {} facades as long as the plan's sides that way, {} window(s) the plan places where the elevations draw their types)",
+                north(*t),
+                best.0,
+                sides.len(),
+                best.1
+            ),
+        ),
+        many if many.len() > 1 && !many.contains(&0) => (
+            0,
+            format!(
+                "the plan's north is not settled: the elevations' facades fit it turned to {} alike (no window the plan places tells them apart)",
+                many.iter().map(|t| north(*t)).collect::<Vec<_>>().join(" or ")
+            ),
+        ),
+        _ => (0, String::new()),
+    }
 }
 
 /// What [`place_one`] did with an elevation's window.
@@ -7069,35 +7188,12 @@ fn place_one(
     ground: f64,
     upf: f64,
 ) -> std::result::Result<Placed, String> {
-    use cadaddy_walk3d::Side;
     let k = pl.k;
     // The plan's facade: its walls' outer extent.
-    let mut bb = cadaddy_geom::Bounds2::EMPTY;
-    for wall in &pl.walls {
-        let len = wall.a.dist(wall.b);
-        if len <= 1e-9 {
-            continue;
-        }
-        let n = ((wall.b - wall.a) * (1.0 / len)).perp() * (wall.thickness / 2.0);
-        bb = bb.union(&cadaddy_geom::Bounds2::from_points([wall.a + n, wall.a - n, wall.b + n, wall.b - n]));
-    }
-    if bb.is_empty() {
-        return Err("the level has no walls".into());
-    }
-    let (axis, out_dir) = match side {
-        Side::South => (Vec2::new(1.0, 0.0), Vec2::new(0.0, -1.0)),
-        Side::North => (Vec2::new(-1.0, 0.0), Vec2::new(0.0, 1.0)),
-        Side::East => (Vec2::new(0.0, 1.0), Vec2::new(1.0, 0.0)),
-        Side::West => (Vec2::new(0.0, -1.0), Vec2::new(-1.0, 0.0)),
-    };
-    // The facade's left end as seen from outside, and its length (feet).
-    let start = match side {
-        Side::South => Vec2::new(bb.min.x, bb.min.y),
-        Side::North => Vec2::new(bb.max.x, bb.max.y),
-        Side::East => Vec2::new(bb.max.x, bb.min.y),
-        Side::West => Vec2::new(bb.min.x, bb.max.y),
-    };
-    let plan_ft = if matches!(side, Side::South | Side::North) { bb.width() } else { bb.height() } / upf;
+    let bb = facade_box(pl).ok_or_else(|| "the level has no walls".to_string())?;
+    // The facade's direction, its left end as seen from outside, and its length (feet).
+    let (axis, out_dir, start, len) = facade_frame(&bb, side);
+    let plan_ft = len / upf;
     if !(w.facade_ft > 0.0 && (w.facade_ft - plan_ft).abs() <= FACADE_TOL_FT.max(FACADE_TOL_SHARE * plan_ft)) {
         return Err(format!("the elevation's facade is {:.1} ft long, the plan's {:.1} ft (not the same facade)", w.facade_ft, plan_ft));
     }
