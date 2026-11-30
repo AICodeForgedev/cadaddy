@@ -329,12 +329,16 @@ fn dimensions(texts: &[Txt], segs: &[(Vec2, Vec2)]) -> Vec<Dim> {
 }
 
 /// The boxes an across dimension (just above or below) and an up dimension (just beside) bound,
-/// each dimension on the side of the box its extension lines run toward.
-fn type_boxes(dims: &[Dim]) -> Vec<TypeBox> {
+/// each dimension on the side of the box its extension lines run toward. An across dimension no
+/// up one bounds (Q6931: a storefront elevation dimensioned only across, its height the same as
+/// its neighbours') bounds the outline whose jambs stand at its two ends, its height measured at
+/// the scale the dimension itself gives ([`measured_box`]).
+fn type_boxes(dims: &[Dim], segs: &[(Vec2, Vec2)]) -> Vec<TypeBox> {
     let mut out = Vec::new();
     let across: Vec<&Dim> = dims.iter().filter(|d| d.across).collect();
     let up: Vec<&Dim> = dims.iter().filter(|d| !d.across).collect();
     for h in &across {
+        let before = out.len();
         let (x0, x1, yh) = (h.a.x.min(h.b.x), h.a.x.max(h.b.x), 0.5 * (h.a.y + h.b.y));
         let w = x1 - x0;
         for v in &up {
@@ -350,11 +354,68 @@ fn type_boxes(dims: &[Dim]) -> Vec<TypeBox> {
                 out.push(TypeBox { x0, x1, y0, y1, width_in: h.value, height_in: v.value, text_h: h.text_h.max(v.text_h), sill_in: None, up_x: xv });
             }
         }
+        if out.len() == before
+            && let Some(b) = measured_box(h, segs)
+        {
+            out.push(b);
+        }
         if out.len() >= MAX_DIMS * 4 {
             break;
         }
     }
     out
+}
+
+/// A jamb under an across dimension stands within this share of its length of the dimension's end.
+const JAMB_END_SHARE: f64 = 0.02;
+/// The two jambs of one outline are as long as each other within this share.
+const JAMB_MATCH: f64 = 0.05;
+/// A jamb starts within this many of the dimension's letter heights of its line, at most
+/// (its extension lines between).
+const JAMB_REACH_TEXT: f64 = 15.0;
+
+/// The outline an across dimension `h` bounds with no up dimension of its own (Q6931): the
+/// longest line running up the sheet, on the side its extension lines run toward, at each of its
+/// ends; both as long within [`JAMB_MATCH`], the height theirs at the dimension's own scale
+/// (its line's length over its figure). None when either end has no such line.
+fn measured_box(h: &Dim, segs: &[(Vec2, Vec2)]) -> Option<TypeBox> {
+    let (x0, x1, yh) = (h.a.x.min(h.b.x), h.a.x.max(h.b.x), 0.5 * (h.a.y + h.b.y));
+    let w = x1 - x0;
+    let per_in = w / h.value;
+    if !(per_in.is_finite() && per_in > 0.0 && w > 0.0) {
+        return None;
+    }
+    let side = if h.toward.y < 0.0 {
+        -1.0
+    } else if h.toward.y > 0.0 {
+        1.0
+    } else {
+        return None;
+    };
+    let reach = JAMB_REACH_TEXT * h.text_h;
+    // The longest up line at `x`: its near end (to the dimension) and far end, as heights.
+    let jamb = |x: f64| -> Option<(f64, f64)> {
+        segs.iter()
+            .filter(|(a, b)| (a.x - b.x).abs() <= 1e-6 * w.max(1.0) + 0.01 * h.text_h && (0.5 * (a.x + b.x) - x).abs() <= JAMB_END_SHARE * w)
+            .map(|(a, b)| {
+                let (n, f) = if side < 0.0 { (a.y.max(b.y), a.y.min(b.y)) } else { (a.y.min(b.y), a.y.max(b.y)) };
+                (n, f)
+            })
+            .filter(|(n, f)| (side * (n - yh)) >= -0.5 * h.text_h && side * (n - yh) <= reach && side * (f - n) > 0.0)
+            .max_by(|a, b| (a.1 - a.0).abs().total_cmp(&(b.1 - b.0).abs()))
+    };
+    let (l, r) = (jamb(x0)?, jamb(x1)?);
+    let (ll, rl) = ((l.1 - l.0).abs(), (r.1 - r.0).abs());
+    if ll.min(rl) <= 0.0 || (ll - rl).abs() > JAMB_MATCH * ll.max(rl) {
+        return None;
+    }
+    let ht = ll.min(rl);
+    let height_in = ht / per_in;
+    if !(MIN_TYPE_IN..=MAX_TYPE_IN).contains(&height_in) {
+        return None;
+    }
+    let (near, far) = if ll <= rl { l } else { r };
+    Some(TypeBox { x0, x1, y0: near.min(far), y1: near.max(far), width_in: h.value, height_in, text_h: h.text_h, sill_in: None, up_x: x0 })
 }
 
 /// A type mark a title names: `WINDOW TYPE 3` → `3` (rule data `openings.type_title_words`).
@@ -964,7 +1025,7 @@ fn region_types(
     title: &str,
 ) -> Vec<(ScheduleRow, Option<String>)> {
     let dims = dimensions(texts, segs);
-    let all_boxes = type_boxes(&dims);
+    let all_boxes = type_boxes(&dims, segs);
     if all_boxes.is_empty() {
         return Vec::new();
     }
@@ -1060,6 +1121,30 @@ fn region_types(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Q6931: a type dimensioned only across (its height its neighbours', left off) bounds the
+    /// outline whose jambs stand at the dimension's ends, its height theirs at the dimension's
+    /// own scale; with an up dimension beside it, that one gives the height; with a jamb missing
+    /// or the two jambs unlike, no box.
+    #[test]
+    fn a_type_dimensioned_only_across_takes_its_jambs_height() {
+        let v = |x: f64, y: f64| Vec2::new(x, y);
+        // 200" across drawn 100 long (0.5 a inch), its extension lines running down to the frame.
+        let across = Dim { value: 200.0, a: v(0.0, 110.0), b: v(100.0, 110.0), across: true, text_h: 2.0, toward: v(0.0, -1.0) };
+        let jambs =
+            vec![(v(0.0, 108.0), v(0.0, 101.0)), (v(0.0, 100.0), v(0.0, 40.0)), (v(100.0, 40.0), v(100.0, 100.0)), (v(50.0, 100.0), v(50.0, 40.0))];
+        let boxes = type_boxes(std::slice::from_ref(&across), &jambs);
+        let got: Vec<(f64, f64, f64, f64)> = boxes.iter().map(|b| (b.width_in, b.height_in.round(), b.y0, b.y1)).collect();
+        assert_eq!(got, vec![(200.0, 120.0, 40.0, 100.0)]);
+        // One jamb missing, or the two unlike: no box.
+        assert!(type_boxes(std::slice::from_ref(&across), &jambs[..2]).is_empty());
+        let unlike = vec![(v(0.0, 100.0), v(0.0, 40.0)), (v(100.0, 100.0), v(100.0, 70.0))];
+        assert!(type_boxes(std::slice::from_ref(&across), &unlike).is_empty());
+        // An up dimension beside it gives the height, not the jambs.
+        let up = Dim { value: 96.0, a: v(-8.0, 40.0), b: v(-8.0, 100.0), across: false, text_h: 2.0, toward: v(1.0, 0.0) };
+        let got: Vec<f64> = type_boxes(&[across, up], &jambs).iter().map(|b| b.height_in).collect();
+        assert_eq!(got, vec![96.0]);
+    }
 
     #[test]
     fn dimension_figures() {

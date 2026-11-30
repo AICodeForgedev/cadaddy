@@ -841,6 +841,34 @@ pub(crate) fn tags(d: &Drawing, ents: &[&Arc<Entity>], skip: &[Handle]) -> Vec<(
     out
 }
 
+/// The attribute name a print's tag symbol holds its mark in: an imported page's repeated
+/// symbol arrives as a block whose visible `TAG` attribute is the lettering drawn in it (Q6311).
+const SYMBOL_TAG_ATTRIBUTE: &str = "TAG";
+
+/// Marks drawn in a print's tag symbols (Q6931): the short visible `TAG` attribute of each block
+/// [`tags`] does not read already (its name names no tag), with where the block stands. A
+/// window tag drawn so (a diamond or hexagon symbol) is as much the window's tag as one drawn
+/// as text in an outline; [`read_back`] keeps those of window rows.
+pub(crate) fn symbol_tags(ents: &[&Arc<Entity>], skip: &[Handle]) -> Vec<(String, Vec2, Handle)> {
+    let short = |t: &str| {
+        let t = t.trim();
+        !t.is_empty() && t.len() <= 6 && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+    };
+    ents.iter()
+        .filter(|e| !skip.contains(&e.handle))
+        .filter_map(|e| {
+            let EntityKind::Insert(i) = &e.kind else { return None };
+            if i.block.to_ascii_uppercase().contains("TAG") {
+                return None;
+            }
+            let a = i.attribs.iter().find(|a| !a.invisible && a.tag.eq_ignore_ascii_case(SYMBOL_TAG_ATTRIBUTE) && short(&a.text.value))?;
+            let at = i.insert.xy();
+            at.is_finite().then(|| (a.text.value.trim().to_string(), at, e.handle))
+        })
+        .take(MAX_ROWS)
+        .collect()
+}
+
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut sp, _) = current(s, "schedules.read")?;
     let sheets = frames(s, p)?;
@@ -872,6 +900,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let has_row = |m: &str| rows.iter().any(|r| r.mark.trim().eq_ignore_ascii_case(m));
     let tags_json: Vec<Value> =
         tag_list.iter().map(|(m, at, h)| json!({"mark": m, "at": [at.x, at.y], "handle": h.hex(), "row": has_row(m)})).collect();
+    // Marks drawn in tag symbol blocks (Q6931): a window's tags, once the window types (read
+    // later, some off other sheets) give their marks.
+    let symbol_json: Vec<Value> =
+        symbol_tags(&ents, &used).iter().map(|(m, at, h)| json!({"mark": m, "at": [at.x, at.y], "handle": h.hex()})).collect();
     let tags_without_row: Vec<Value> =
         tag_list.iter().filter(|(m, _, _)| !has_row(m)).map(|(m, _, h)| json!({"mark": m, "handle": h.hex()})).collect();
     let rows_without_tag: Vec<Value> = rows
@@ -903,6 +935,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({
         "schedules": schedules,
         "tags": tags_json,
+        "symbol_tags": symbol_json,
         "flags": {
             "tags_without_row": tags_without_row,
             "rows_without_tag": rows_without_tag,
@@ -961,6 +994,30 @@ pub(crate) fn read_back(v: &Value) -> Option<cadaddy_walk3d::Schedule> {
         })
         .take(MAX_ROWS)
         .collect();
+    // The marks drawn in tag symbol blocks that are window types' (Q6931): those windows' tags.
+    let window_row = |m: &str| rows.iter().any(|r| r.kind == FamilyKind::Window && r.mark.trim().eq_ignore_ascii_case(m.trim()));
+    let mut tags = tags;
+    let symbol: Vec<OpeningTag> = v
+        .get("symbol_tags")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|t| {
+            let mark = t.get("mark")?.as_str()?.trim().to_string();
+            let at = t.get("at")?.as_array()?;
+            let at = [at.first()?.as_f64()?, at.get(1)?.as_f64()?];
+            (window_row(&mark) && at.iter().all(|c| c.is_finite())).then(|| OpeningTag { mark, at, ..OpeningTag::default() })
+        })
+        .take(MAX_ROWS)
+        .collect();
+    for t in symbol {
+        if tags.len() >= MAX_ROWS {
+            break;
+        }
+        if !tags.iter().any(|o| o.mark.eq_ignore_ascii_case(&t.mark) && o.at == t.at) {
+            tags.push(t);
+        }
+    }
     // The set's window tag symbol, as its window types' marks are drawn (Q6910).
     let window_tag = v
         .get("schedules")?
@@ -1184,5 +1241,84 @@ mod tests {
         assert_eq!(sc.rows.first().and_then(|r| r.fire_rating.as_deref()), Some("20 MIN"));
         assert_eq!(sc.tags.iter().map(|t| (t.mark.as_str(), t.at)).collect::<Vec<_>>(), vec![("101", [10.0, 20.0])]);
         assert!(read_back(&json!({"schedules": [], "tags": [{"mark": "101", "at": [0.0, 0.0]}]})).is_none());
+    }
+
+    /// A print's tag symbol arrives as a block whose visible `TAG` attribute holds the mark
+    /// (Q6931: a window type's diamond on a shell plan): its mark and where the symbol stands
+    /// are read, as is a mark drawn as text in an outline; an invisible one, a long one, and a
+    /// block named for a tag (read by [`tags`]) are not read again.
+    #[test]
+    fn marks_in_tag_symbol_blocks_are_read() {
+        use cadaddy_doc::{Attrib, AttribModes, AttribProps, Common, HAlign, Insert, VAlign};
+        use cadaddy_geom::Vec3;
+        let mut d = Drawing::default();
+        let attr = |v: &str, invisible: bool| Attrib {
+            tag: "TAG".into(),
+            text: cadaddy_doc::Text {
+                insert: Vec3::new(0.0, 0.0, 0.0),
+                align_pt: None,
+                height: 4.0,
+                value: v.into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: String::new(),
+                halign: HAlign::default(),
+                valign: VAlign::default(),
+            },
+            invisible,
+            constant: false,
+            prompt: String::new(),
+            props: AttribProps::default(),
+            multiline: None,
+            modes: AttribModes::default(),
+        };
+        for (block, x, v, invisible) in [
+            ("SYM-7", 10.0, "W-2", false),
+            ("SYM-7", 50.0, "W-3", false),
+            ("SYM-7", 90.0, "W-4", true),
+            ("SYM-7", 130.0, "A NOTE TOO LONG", false),
+            ("WINTAG", 170.0, "W-5", false),
+        ] {
+            let ins = Insert {
+                block: block.into(),
+                insert: Vec3::new(x, 20.0, 0.0),
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: vec![attr(v, invisible)],
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            };
+            d.add(&cadaddy_doc::Space::Model, Common::default(), EntityKind::Insert(ins)).ok();
+        }
+        let ents = plan_objects(&d);
+        let got: Vec<(String, f64)> = symbol_tags(&ents, &[]).into_iter().map(|(m, at, _)| (m, at.x)).collect();
+        assert_eq!(got, vec![("W-2".to_string(), 10.0), ("W-3".to_string(), 50.0)]);
+    }
+
+    /// The symbol tags of an answer go back as the window types' tags (Q6931), never as a
+    /// door's (a door tag's own reader is [`tags`]), and one already read as text is not two.
+    #[test]
+    fn read_back_keeps_symbol_tags_of_window_rows() {
+        let v = json!({
+            "schedules": [
+                {"kind": "door", "rows": [{"kind": "door", "mark": "101", "width_in": 36.0}]},
+                {"kind": "window", "rows": [{"kind": "window", "mark": "W-2", "width_in": 120.0}, {"kind": "window", "mark": "W-3", "width_in": 96.0}]}
+            ],
+            "tags": [{"mark": "W-3", "at": [50.0, 20.0], "handle": "1A", "row": true}],
+            "symbol_tags": [
+                {"mark": "W-2", "at": [10.0, 20.0], "handle": "1B"},
+                {"mark": "W-3", "at": [50.0, 20.0], "handle": "1C"},
+                {"mark": "101", "at": [90.0, 20.0], "handle": "1D"},
+                {"mark": "W-9", "at": [130.0, 20.0], "handle": "1E"}
+            ]
+        });
+        let sc = read_back(&v).unwrap_or_default();
+        let mut got: Vec<(&str, [f64; 2])> = sc.tags.iter().map(|t| (t.mark.as_str(), t.at)).collect();
+        got.sort_by(|a, b| a.0.cmp(b.0));
+        assert_eq!(got, vec![("W-2", [10.0, 20.0]), ("W-3", [50.0, 20.0])]);
     }
 }

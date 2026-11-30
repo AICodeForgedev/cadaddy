@@ -10509,6 +10509,34 @@ mod tests {
         assert_eq!(pl.window_tally.tagged.get("W4"), Some(&1), "the other tag is another level's");
     }
 
+    /// Q6931: a window's mark printed on a finish plan registered onto the level (a wall finish
+    /// `W-1` beside its finish schedule) is that plan's code, never the window's tag: the same
+    /// tag on an enlarged plan is put onto the plan and builds its window; on the finish plan it
+    /// tags nothing.
+    #[test]
+    fn a_window_mark_on_a_finish_plan_tags_no_window() {
+        let part = |x: f64| ("A-WALL", line_ft((x / 12.0, 0.5), (x / 12.0, 9.5)));
+        let across = |y: f64| ("A-WALL", line_ft((117.5 / 12.0, y / 12.0), (122.5 / 12.0, y / 12.0)));
+        let ents = vec![part(117.5), part(122.5), across(40.0), across(76.0)];
+        let tagged_on = |title: &str| {
+            let mut sp = window_spec(&[("W4", 36.0, "")]);
+            sp.schedule.tags = vec![cadaddy_walk3d::OpeningTag { mark: "W4".into(), at: [5_280.0, 116.0], ..Default::default() }];
+            sp.sheets = vec![
+                serde_json::from_value(json!({
+                    "number": "X-5", "title": title, "level": "L1", "rect": [5_000.0, 0.0, 6_000.0, 1_000.0],
+                    "registration": {"reference": "X-1", "method": "tags", "a": 0.5, "b": 0.0, "tx": -2_510.0, "ty": 0.0, "matched": 6},
+                }))
+                .unwrap(),
+            ];
+            let (pl, notes) = plan_room_with(&[], &[], ents.clone(), &|_| {}, Some(sp));
+            (pl.window_tally.tagged.get("W4").copied(), pl.leaves.iter().filter(|l| l.window).count(), notes)
+        };
+        let (tagged, windows, notes) = tagged_on("ENLARGED PLAN");
+        assert_eq!((tagged, windows), (Some(1), 1), "{notes:?}");
+        let (tagged, windows, notes) = tagged_on("FLOOR FINISH PLAN");
+        assert_eq!((tagged, windows), (None, 0), "{notes:?}");
+    }
+
     /// Q6730: a storefront the plan tags (its schedule row's type says storefront) between jambs
     /// drawn across the wall is built there, at the floor, its tag printed well off-centre.
     #[test]
