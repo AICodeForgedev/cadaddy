@@ -1238,21 +1238,22 @@ pub(super) fn devices_placed_by_registration<'d>(
     };
     // The plan view of its sheet a plumbing fixture's tag is read in (Q6927): two tags
     // of one view are two fixtures, however near.
-    let plan_view_of = |dv: &super::readers::ReadDevice| -> String {
-        let mut titled = titled.borrow_mut();
-        let views = titled.entry(sheet_key(&dv.sheet)).or_insert_with(|| {
-            sheet_boxes
-                .iter()
-                .find(|b| sheet_key(&b.number) == sheet_key(&dv.sheet))
-                .map_or_else(TitledViews::default, |b| own_views_titled(sheet_views, doc_now, &b.rect))
-        });
-        let inside =
-            |r: &[f64; 4]| dv.at[0] >= r[0].min(r[2]) && dv.at[0] <= r[0].max(r[2]) && dv.at[1] >= r[1].min(r[3]) && dv.at[1] <= r[1].max(r[3]);
-        let area = |r: &[f64; 4]| ((r[2] - r[0]) * (r[3] - r[1])).abs();
-        views.0.iter().filter(|(r, _)| inside(r)).min_by(|a, b| area(&a.0).total_cmp(&area(&b.0))).map_or_else(String::new, |(r, t)| {
-            format!("{} {} [{:.0}, {:.0}, {:.0}, {:.0}]", sheet_key(&dv.sheet), t.trim(), r[0], r[1], r[2], r[3])
-        })
-    };
+    let plan_view_of =
+        |dv: &super::readers::ReadDevice| -> String {
+            let mut titled = titled.borrow_mut();
+            let views = titled.entry(sheet_key(&dv.sheet)).or_insert_with(|| {
+                sheet_boxes
+                    .iter()
+                    .find(|b| sheet_key(&b.number) == sheet_key(&dv.sheet))
+                    .map_or_else(TitledViews::default, |b| own_views_titled(sheet_views, doc_now, &b.rect))
+            });
+            let inside =
+                |r: &[f64; 4]| dv.at[0] >= r[0].min(r[2]) && dv.at[0] <= r[0].max(r[2]) && dv.at[1] >= r[1].min(r[3]) && dv.at[1] <= r[1].max(r[3]);
+            let area = |r: &[f64; 4]| ((r[2] - r[0]) * (r[3] - r[1])).abs();
+            views.0.iter().filter(|(r, _)| inside(r)).min_by(|a, b| area(&a.0).total_cmp(&area(&b.0))).map_or_else(String::new, |(r, t)| {
+                format!("{} {} [{:.0}, {:.0}, {:.0}, {:.0}]", sheet_key(&dv.sheet), t.trim(), r[0], r[1], r[2], r[3])
+            })
+        };
     let from_photometric = |dv: &super::readers::ReadDevice| {
         super::devices_marks::read_luminaire(dv) && (photometric_sheets.contains(&sheet_key(&dv.sheet)) || photometric_view(dv))
     };
