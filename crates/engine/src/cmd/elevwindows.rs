@@ -59,8 +59,11 @@ const SIZE_TOL_IN: f64 = 6.0;
 const SIZE_TOL_SHARE: f64 = 0.05;
 /// A box's width and height give one scale within this share (its type's shape).
 const SCALE_AGREE: f64 = 0.03;
-/// A building's edge rises at least this many feet off its floor.
+/// A building's facade is at least this many feet long.
 const TALL_FT: f64 = 8.0;
+/// A building's edge rises at least this many feet off its floor (a storefront's wall under a
+/// canopy band stands little more than its doors' height).
+const EDGE_FT: f64 = 6.0;
 /// An edge stands on the floor when its foot is within this many feet of it.
 const BASE_REACH_FT: f64 = 2.0;
 /// A tag names a box within this many of the box's larger sides from it.
@@ -167,6 +170,54 @@ fn segment_boxes(hs: &[Run], vs: &[Run], tol: f64) -> Vec<Rect> {
             let (x0, x1) = (a.lo.min(b.lo), a.hi.max(b.hi));
             if covered(vs, x0, y0, y1, tol) && covered(vs, x1, y0, y1, tol) {
                 out.push([x0, y0, x1, y1]);
+            }
+        }
+    }
+    out
+}
+
+/// The boxes a sill shuts with the two jambs standing on its ends, or a head with the two jambs
+/// hanging from its ends, the jambs ending level (within twice `tol`): up to (down to) the
+/// nearer jamb's end, at most [`MAX_BOXES`]. A window whose head or sill is no line of its own.
+fn jamb_boxes(hs: &[Run], vs: &[Run], tol: f64) -> Vec<Rect> {
+    let mut vs: Vec<Run> = vs.to_vec();
+    vs.sort_by(|a, b| a.at.total_cmp(&b.at));
+    // How far the jamb lines at `x` reach on from `y`, up or down (gaps of `tol` bridged).
+    let reach = |x: f64, y: f64, up: bool| -> f64 {
+        let i0 = vs.partition_point(|v| v.at < x - tol);
+        let mut spans: Vec<(f64, f64)> =
+            vs.get(i0..).unwrap_or_default().iter().take_while(|v| v.at <= x + tol).take(MAX_TAGS).map(|v| (v.lo, v.hi)).collect();
+        let mut r = y;
+        if up {
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (lo, hi) in spans {
+                if lo <= r + tol && hi > r {
+                    r = hi;
+                }
+            }
+        } else {
+            spans.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (lo, hi) in spans {
+                if hi >= r - tol && lo < r {
+                    r = lo;
+                }
+            }
+        }
+        r
+    };
+    let mut out = Vec::new();
+    for a in hs.iter().take(MAX_SEGS) {
+        if out.len() >= MAX_BOXES {
+            break;
+        }
+        for up in [true, false] {
+            let (l, r) = (reach(a.lo, a.at, up), reach(a.hi, a.at, up));
+            if (l - r).abs() > 2.0 * tol {
+                continue;
+            }
+            let end = if up { l.min(r) } else { l.max(r) };
+            if (end - a.at).abs() > tol {
+                out.push(if up { [a.lo, a.at, a.hi, end] } else { [a.lo, end, a.hi, a.at] });
             }
         }
     }
@@ -330,6 +381,7 @@ fn read_traced(d: &Drawing, sheet: &str, types: &[TypeSize], mut trace: Option<&
                 (traced, pixel) = picture_segments(pic, &cell);
                 if traced.is_empty() {
                     why.extend(first_why.take());
+                    why.push(format!("{sheet} {title}: its picture traced to no lines"));
                     continue 'view;
                 }
             }
@@ -348,7 +400,9 @@ fn read_traced(d: &Drawing, sheet: &str, types: &[TypeSize], mut trace: Option<&
                     continue 'view;
                 }};
             }
-            let pool = || all_segs.iter().chain(traced.iter());
+            // The view's lines: a picture's traced ones alone (the vector lines over it are its
+            // dimensions and leaders).
+            let pool = || all_segs.iter().filter(|_| pass == 0).chain(traced.iter());
             // Its linework: the block just over the title with the blocks beside it in the cell (the
             // cell itself for a view read off its picture).
             // (a view read off its picture: all of its cell, its lines are the picture's)
@@ -401,7 +455,8 @@ fn read_traced(d: &Drawing, sheet: &str, types: &[TypeSize], mut trace: Option<&
             // never a line the cell cuts at both its ends (the sheet's frame, a rule between views).
             let (mut h_runs, mut v_runs) = (joined(&hs, tol), joined(&vs, tol));
             h_runs.retain(|r| !(r.lo <= cell[0] + tol && r.hi >= cell[2] - tol));
-            v_runs.retain(|r| !(r.lo <= cell[1] + tol && r.hi >= cell[3] - tol));
+            // Nor a building's edge reaching down past its view's title (the sheet's frame).
+            v_runs.retain(|r| r.lo > cell[1] + tol);
             let levels = level_lines(&h_runs, &flat, &r, tol);
             let mut scale = levels_scale(&levels).map(|k| (k, "level lines".to_string())).or_else(|| {
                 let k = scale_text.as_deref().filter(|_| on_paper).and_then(cadaddy_mepfix::sheet_reader::parse_scale)?;
@@ -435,6 +490,9 @@ fn read_traced(d: &Drawing, sheet: &str, types: &[TypeSize], mut trace: Option<&
                 .take(MAX_TAGS)
                 .collect();
             if tags.is_empty() {
+                if pass == 1 {
+                    why.push(format!("{sheet} {title}: no tag of a scheduled window type"));
+                }
                 continue 'view;
             }
             let mut boxes = outline_boxes(d, &grown, tol);
@@ -442,6 +500,8 @@ fn read_traced(d: &Drawing, sheet: &str, types: &[TypeSize], mut trace: Option<&
             if pass == 1 {
                 // (a traced window's head and sill part at each mullion)
                 boxes.extend(segment_boxes(&h_runs, &v_runs, tol));
+                // (and its head may be no line of its own: glazing meeting a hatched band)
+                boxes.extend(jamb_boxes(&h_runs, &v_runs, tol));
             }
             boxes.sort_by(|a, b| a.iter().zip(b.iter()).fold(std::cmp::Ordering::Equal, |o, (x, y)| o.then(x.total_cmp(y))));
             boxes.dedup_by(|a, b| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() <= tol));
@@ -466,7 +526,7 @@ fn read_traced(d: &Drawing, sheet: &str, types: &[TypeSize], mut trace: Option<&
                 continue 'view;
             }
             // The floor and the building's ends: its tall edges standing on it.
-            let tall: Vec<&Run> = v_runs.iter().filter(|v| v.hi - v.lo >= TALL_FT * k).collect();
+            let tall: Vec<&Run> = v_runs.iter().filter(|v| v.hi - v.lo >= EDGE_FT * k).collect();
             let floor = if labelled_floor.is_finite() { labelled_floor } else { tall.iter().map(|v| v.lo).fold(f64::INFINITY, f64::min) };
             if !floor.is_finite() {
                 give_up!(format!("{sheet} {title}: no floor line and no building edges"))
@@ -1221,6 +1281,23 @@ mod tests {
         let (w, why) = read(&bare, "QA-201", &types());
         assert!(w.is_empty(), "{w:?}");
         assert!(!why.is_empty(), "{why:?}");
+        cadaddy_render::images::forget(path);
+        // The band window's head drawn as no line of its own (its glazing meets the band over
+        // it): its sill and its two jambs ending level still make its box.
+        let mut headless = drawn.clone();
+        let head: Vec<Handle> = headless
+            .model
+            .iter()
+            .filter(|e| matches!(&e.kind, EntityKind::Line(l) if (l.a.y - 12.0 * K).abs() < 1e-9 && (l.b.y - 12.0 * K).abs() < 1e-9))
+            .map(|e| e.handle)
+            .collect();
+        assert_eq!(head.len(), 2, "the band window's head, in each view");
+        for h in head {
+            headless.model.remove(h);
+        }
+        let d = as_picture(&headless, path);
+        let (w, why) = read(&d, "QA-201", &types());
+        assert_eq!(rounded(&w), rounded(&want), "{why:?}");
         cadaddy_render::images::forget(path);
     }
 }
