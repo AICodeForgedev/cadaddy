@@ -70,6 +70,8 @@ const BASE_REACH_FT: f64 = 2.0;
 const TAG_REACH: f64 = 1.5;
 /// A level line's label is lettered within this many of its letter heights past the line's end.
 const LABEL_REACH: f64 = 3.0;
+/// A window read off an elevation stands within this many feet of its type's scheduled sill.
+const SILL_TOL_FT: f64 = 1.0;
 /// A window's sill stands at least this many feet below the floor line, at most (rounding).
 const BELOW_FLOOR_FT: f64 = 0.5;
 
@@ -95,12 +97,15 @@ pub(crate) struct ElevWindow {
     pub scale: String,
 }
 
-/// A scheduled window type: its mark and size (inches) when the schedule gives one.
+/// A scheduled window type: its mark and size (inches), and its sill, when the schedule gives
+/// them.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TypeSize {
     pub mark: String,
     pub width_in: Option<f64>,
     pub height_in: Option<f64>,
+    /// Its sill over the floor (feet) when the schedule gives one.
+    pub sill_ft: Option<f64>,
 }
 
 /// The facade an exterior elevation's title names (`None`: no exterior elevation's title).
@@ -236,13 +241,16 @@ fn jamb_boxes(hs: &[Run], vs: &[Run], tol: f64) -> Vec<Rect> {
 }
 
 /// The boxes of each tagged type's scheduled size (at the view's scale `k`, sheet units a foot)
-/// round its tag (`tags`) that lines draw three or four sides of, whatever runs on past their
-/// corners: two lines up its width apart and two across its height apart. At most
+/// round its tag (`tags`) that lines draw all four sides of (else three, a sill or head among
+/// them), whatever runs on past their corners: two lines up its width apart and two across its
+/// height apart. At most
 /// [`MAX_BOXES`], [`MAX_PAIRS`] corners tried.
 fn sized_boxes(hs: &[Run], vs: &[Run], tags: &[(&TypeSize, Vec2)], k: f64, tol: f64) -> Vec<Rect> {
     let mut out: Vec<Rect> = Vec::new();
     let mut tried = 0usize;
     for (ty, m) in tags {
+        // (all four sides drawn first: three only where no box of its has four)
+        let (mut four, mut three): (Vec<Rect>, Vec<Rect>) = (Vec::new(), Vec::new());
         let (Some(w), Some(h)) = (ty.width_in.filter(|w| *w > 0.0), ty.height_in.filter(|h| *h > 0.0)) else { continue };
         let (bw, bh) = (w / 12.0 * k, h / 12.0 * k);
         let (tw, th) = (SIZE_TOL_IN.max(SIZE_TOL_SHARE * w) / 12.0 * k, SIZE_TOL_IN.max(SIZE_TOL_SHARE * h) / 12.0 * k);
@@ -255,20 +263,25 @@ fn sized_boxes(hs: &[Run], vs: &[Run], tags: &[(&TypeSize, Vec2)], k: f64, tol: 
                 for b in &acrosses {
                     for t in acrosses.iter().filter(|t| ((t.at - b.at) - bh).abs() <= th) {
                         tried += 1;
-                        if tried > MAX_PAIRS || out.len() >= MAX_BOXES {
+                        if tried > MAX_PAIRS || out.len() + four.len() + three.len() >= MAX_BOXES {
+                            out.extend(if four.is_empty() { three } else { four });
                             return out;
                         }
                         let (x0, x1, y0, y1) = (l.at, r.at, b.at, t.at);
                         let sides =
                             [covered(vs, x0, y0, y1, tol), covered(vs, x1, y0, y1, tol), covered(hs, y0, x0, x1, tol), covered(hs, y1, x0, x1, tol)];
                         // (three sides: a sill or a head among them)
-                        if sides.iter().filter(|s| **s).count() >= 3 && (sides[2] || sides[3]) {
-                            out.push([x0, y0, x1, y1]);
+                        let n = sides.iter().filter(|s| **s).count();
+                        if n == 4 {
+                            four.push([x0, y0, x1, y1]);
+                        } else if n == 3 && (sides[2] || sides[3]) {
+                            three.push([x0, y0, x1, y1]);
                         }
                     }
                 }
             }
         }
+        out.extend(if four.is_empty() { three } else { four });
     }
     out
 }
@@ -628,6 +641,13 @@ fn read_traced(d: &Drawing, sheet: &str, types: &[TypeSize], mut trace: Option<&
             for (ty, b) in found {
                 let sill = (b[1] - floor) / k;
                 if sill < -BELOW_FLOOR_FT || b[0] < left - tol || b[2] > right + tol || out.len() >= MAX_WINDOWS {
+                    continue;
+                }
+                // A type the schedule gives a sill stands at it: a box elsewhere is another thing.
+                if let Some(want) = ty.sill_ft.filter(|v| v.is_finite())
+                    && (sill - want).abs() > SILL_TOL_FT
+                {
+                    why.push(format!("{sheet} {title}: type {} drawn at sill {sill:.1} ft, scheduled {want:.1} ft: not taken", ty.mark.trim()));
                     continue;
                 }
                 let round = |v: f64| (v * 96.0).round() / 96.0;
@@ -1051,7 +1071,7 @@ fn view_rect(blocks: &[Rect], at: Vec2, h: f64, width: f64, cell: &Rect) -> Opti
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec::new("elev.windows", "Windows", run_windows).params(
-        "{path?: a PDF (else the open drawing), page?: its page (default 1), images?: bool (default true: its pictures read too, a view drawn as a picture read off its traced lines), sheet?: the sheet's name for the report, types?: [{mark, width_in?, height_in?}] (default: the building spec's window schedule rows), apply?: bool (into the spec's trades.elevation_windows, which model.build places the scheduled types no plan places by), trace?: bool (each view's cell, region, level lines, scale, floor, ends, tags and boxes)} → {windows: [{mark, facade, sheet, view, from_ft, to_ft (along the facade from its left end as seen from outside), facade_ft, sill_ft, head_ft (over the floor line), scale}], why: [a view that gave none, and why], trace?, applied}",
+        "{path?: a PDF (else the open drawing), page?: its page (default 1), images?: bool (default true: its pictures read too, a view drawn as a picture read off its traced lines), sheet?: the sheet's name for the report, types?: [{mark, width_in?, height_in?, sill_ft? (a box at another sill is not taken)}] (default: the building spec's window schedule rows), apply?: bool (into the spec's trades.elevation_windows, which model.build places the scheduled types no plan places by), trace?: bool (each view's cell, region, level lines, scale, floor, ends, tags and boxes)} → {windows: [{mark, facade, sheet, view, from_ft, to_ft (along the facade from its left end as seen from outside), facade_ft, sill_ft, head_ft (over the floor line), scale}], why: [a view that gave none, and why], trace?, applied}",
     )]
 }
 
@@ -1068,6 +1088,7 @@ fn run_windows(s: &mut Session, p: &Value) -> Result<Value> {
                     mark: t.get("mark").and_then(Value::as_str)?.trim().to_string(),
                     width_in: t.get("width_in").and_then(Value::as_f64),
                     height_in: t.get("height_in").and_then(Value::as_f64),
+                    sill_ft: t.get("sill_ft").and_then(Value::as_f64),
                 })
             })
             .collect(),
@@ -1076,7 +1097,7 @@ fn run_windows(s: &mut Session, p: &Value) -> Result<Value> {
             .flat_map(|sp| sp.schedule.rows.iter())
             .filter(|r| r.kind == cadaddy_walk3d::FamilyKind::Window && !r.mark.trim().is_empty())
             .take(MAX_TAGS)
-            .map(|r| TypeSize { mark: r.mark.trim().to_string(), width_in: r.width_in, height_in: r.height_in })
+            .map(|r| TypeSize { mark: r.mark.trim().to_string(), width_in: r.width_in, height_in: r.height_in, sill_ft: r.sill_ft })
             .collect(),
     };
     let sheet = str_param(p, "sheet").unwrap_or("").chars().take(60).collect::<String>();
@@ -1171,13 +1192,15 @@ fn tag_box(boxes: &[Rect], ty: &TypeSize, m: Vec2, k: Option<f64>, tol: f64) -> 
         })
     };
     match (k, ty.width_in.filter(|w| *w > 0.0), ty.height_in.filter(|h| *h > 0.0)) {
-        (Some(k), Some(w), h) => pick(
-            boxes
-                .iter()
-                .filter(|b| near(b) && size_fits((b[2] - b[0]) / k, w) && h.is_none_or(|h| size_fits((b[3] - b[1]) / k, h)))
-                .map(|b| (*b, None))
-                .collect(),
-        ),
+        // (boxes of its size holding the tag alike: the one centred nearest it)
+        (Some(k), Some(w), h) => boxes
+            .iter()
+            .filter(|b| near(b) && size_fits((b[2] - b[0]) / k, w) && h.is_none_or(|h| size_fits((b[3] - b[1]) / k, h)))
+            .min_by(|a, b| {
+                let centre = |r: &Rect| Vec2::new(0.5 * (r[0] + r[2]), 0.5 * (r[1] + r[3])).dist(m);
+                rect_dist(a, m).total_cmp(&rect_dist(b, m)).then(centre(a).total_cmp(&centre(b)))
+            })
+            .map(|b| (*b, None)),
         (None, Some(w), Some(h)) => pick(
             boxes
                 .iter()
@@ -1293,8 +1316,8 @@ mod tests {
 
     fn types() -> Vec<TypeSize> {
         vec![
-            TypeSize { mark: "1".into(), width_in: Some(48.0), height_in: Some(44.0) },
-            TypeSize { mark: "4".into(), width_in: Some(192.0), height_in: Some(48.0) },
+            TypeSize { mark: "1".into(), width_in: Some(48.0), height_in: Some(44.0), sill_ft: None },
+            TypeSize { mark: "4".into(), width_in: Some(192.0), height_in: Some(48.0), sill_ft: None },
         ]
     }
 
@@ -1348,11 +1371,29 @@ mod tests {
             let (w, _) = read(&north_elevation(title, true), "QA-201", &types());
             assert!(w.is_empty(), "{title}: {w:?}");
         }
-        let wide = vec![TypeSize { mark: "4".into(), width_in: Some(240.0), height_in: Some(48.0) }];
+        let wide = vec![TypeSize { mark: "4".into(), width_in: Some(240.0), height_in: Some(48.0), sill_ft: None }];
         let (w, _) = read(&north_elevation("NORTH ELEVATION", true), "QA-201", &wide);
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(facade_of_title("SOUTH ELEVATION"), Some(Side::South));
         assert_eq!(facade_of_title("EAST"), None);
+    }
+
+    /// Q6929 (R04): a type the schedule gives a sill is read only where the elevation draws it
+    /// at that sill (within a foot): a box of its size at another height is another thing.
+    #[test]
+    fn a_scheduled_sill_keeps_boxes_at_other_heights_out() {
+        let d = north_elevation("FRONT ELEVATION - NORTH", true);
+        let at = |sill: f64| {
+            let t = vec![TypeSize { mark: "4".into(), width_in: Some(192.0), height_in: Some(48.0), sill_ft: Some(sill) }];
+            read(&d, "QA-201", &t)
+        };
+        let (w, why) = at(8.0);
+        assert_eq!(summary(&w), vec![("4".into(), Some(Side::North), 20.0, 36.0, 8.0, 12.0, 40.0)], "{why:?}");
+        let (w, why) = at(8.75);
+        assert_eq!(w.len(), 1, "within a foot: {why:?}");
+        let (w, why) = at(3.0);
+        assert!(w.is_empty(), "{w:?}");
+        assert!(why.iter().any(|y| y.contains("scheduled 3.0 ft")), "{why:?}");
     }
 
     /// Pixels per sheet unit of the test pictures.

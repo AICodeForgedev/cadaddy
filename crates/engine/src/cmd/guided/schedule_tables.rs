@@ -1259,7 +1259,12 @@ pub(super) fn elevation_windows_step(s: &mut Session, job: &GuidedJob) -> Result
     let mut types: Vec<super::elevwindows::TypeSize> = Vec::new();
     for r in sp.schedule.rows.iter().filter(|r| r.kind == cadaddy_walk3d::FamilyKind::Window) {
         if !r.mark.trim().is_empty() && !types.iter().any(|t| t.mark.eq_ignore_ascii_case(r.mark.trim())) {
-            types.push(super::elevwindows::TypeSize { mark: r.mark.trim().to_string(), width_in: r.width_in, height_in: r.height_in });
+            types.push(super::elevwindows::TypeSize {
+                mark: r.mark.trim().to_string(),
+                width_in: r.width_in,
+                height_in: r.height_in,
+                sill_ft: r.sill_ft,
+            });
         }
     }
     let had = sp.trades.get(super::elevwindows::KEY).is_some();
