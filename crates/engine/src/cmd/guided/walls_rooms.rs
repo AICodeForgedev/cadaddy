@@ -581,16 +581,38 @@ pub(super) fn tags_read_vs_built(s: &Session, job: &GuidedJob) -> BTreeMap<Strin
     let sp = d.building_spec.as_deref().and_then(|t| cadaddy_walk3d::BuildingSpec::from_json(t).ok());
     let model = super::bspec::room_elements(d);
     let read = job.stage(StageName::Rooms).and_then(|st| st.result.as_ref()).and_then(|r| r.get("rooms")).and_then(Value::as_array);
-    for r in read.into_iter().flatten().filter(|r| r.get("other_trade").and_then(Value::as_bool) != Some(true)) {
-        let Some(number) = r.get("number").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else { continue };
-        let level = r.get(key::LEVEL).and_then(Value::as_str).unwrap_or("?").to_string();
-        let spec_level = sp.as_ref().and_then(|sp| sp.level(&level)).map_or_else(|| level.clone(), |l| l.name.clone());
-        let built = model
-            .iter()
-            .any(|m| m.level.eq_ignore_ascii_case(&spec_level) && m.number.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(number)));
-        let e = out.entry(level).or_default();
+    // Each room element answers one tag (two tags of one number are two rooms, Q6941): the one
+    // of its name first, then any of its number.
+    let read: Vec<&Value> = read.into_iter().flatten().filter(|r| r.get("other_trade").and_then(Value::as_bool) != Some(true)).collect();
+    let mut used = vec![false; model.len()];
+    let mut answered = vec![false; read.len()];
+    for by_name in [true, false] {
+        for (r, done) in read.iter().zip(answered.iter_mut()) {
+            let Some(number) = r.get("number").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else { continue };
+            if *done {
+                continue;
+            }
+            let name = r.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            let level = r.get(key::LEVEL).and_then(Value::as_str).unwrap_or("?").to_string();
+            let spec_level = sp.as_ref().and_then(|sp| sp.level(&level)).map_or_else(|| level.clone(), |l| l.name.clone());
+            let found = model.iter().zip(used.iter()).position(|(m, u)| {
+                !*u && m.level.eq_ignore_ascii_case(&spec_level)
+                    && m.number.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(number))
+                    && (!by_name || (!name.is_empty() && m.name.trim().eq_ignore_ascii_case(name)))
+            });
+            if let Some(u) = found.and_then(|i| used.get_mut(i)) {
+                *u = true;
+                *done = true;
+            }
+        }
+    }
+    for (r, done) in read.iter().zip(answered.iter()) {
+        if r.get("number").and_then(Value::as_str).is_none_or(|n| n.trim().is_empty()) {
+            continue;
+        }
+        let e = out.entry(r.get(key::LEVEL).and_then(Value::as_str).unwrap_or("?").to_string()).or_default();
         e.0 += 1;
-        e.1 += usize::from(built);
+        e.1 += usize::from(*done);
     }
     out
 }

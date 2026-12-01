@@ -1690,8 +1690,11 @@ fn a_kept_room_sharing_its_number_with_a_built_room_is_built() {
             &["number:207".to_string()],
         );
         assert!(first.is_some());
+        // Two tags of the number read, one room built: the one room answers one tag only.
+        assert_eq!(tags_read_vs_built(&s, &job).get("1"), Some(&(2, 1)), "{built_name}");
         let (n, not_built) = build_kept_rooms(&mut s, &job, Some(&shells)).unwrap();
         assert_eq!(n, 1, "{built_name}: ALCOVE built from its trace ({not_built:?})");
+        assert_eq!(tags_read_vs_built(&s, &job).get("1"), Some(&(2, 2)), "{built_name}");
         let mut got: Vec<(String, Option<String>)> =
             super::super::bspec::room_elements(s.doc().unwrap()).iter().map(|r| (r.name.clone(), r.number.clone())).collect();
         got.sort();
