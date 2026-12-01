@@ -4718,6 +4718,11 @@ fn window_props(
                 Source::print(&sheet, None),
                 "the tag printed by an outside wall drawn through, its type with no width given: the window's place is inferred, its width the jambs drawn there",
             ),
+            // Typed by its width alone (Q6911): no tag is printed by it (Q6930).
+            Some("glazing_type") => (
+                Source::from_doc(SourceKind::Rule, "the window type the set schedules at the opening's width"),
+                "derived: glazing drawn with no window tag by it; of the types scheduled at its width, one no window of the level had yet",
+            ),
             Some("tag_typical_width") => (
                 Source::print(&sheet, None),
                 "the tag printed by an outside wall drawn through, its type with no width given: the window's place and width are inferred (the level's typical window)",

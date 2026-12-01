@@ -501,8 +501,28 @@ fn polyline_symbol(p: &cadaddy_doc::LwPolyline) -> Option<String> {
         return None;
     }
     let n = if shut { pts.len() - 1 } else { pts.len() };
+    // Four sides (Q6930): not alike, a box longer than it is high (a room number's, a wall
+    // type's); alike and slanting across the sheet's lettering, a diamond (a window type's); else
+    // a square (a keynote's).
+    if n == 4 {
+        let sides: Vec<Vec2> = (0..4).filter_map(|i| Some(*pts.get((i + 1) % 4)? - *pts.get(i)?)).collect();
+        let (lo, hi) = sides.iter().fold((f64::INFINITY, 0.0f64), |(lo, hi), s| (lo.min(s.len()), hi.max(s.len())));
+        if sides.len() == 4 && hi > OBLONG_SIDES * lo {
+            return Some("oblong".into());
+        }
+        let slanting = |v: &Vec2| (v.x.abs() - v.y.abs()).abs() <= DIAMOND_SLANT * v.len();
+        if sides.len() == 4 && sides.iter().all(slanting) {
+            return Some("diamond".into());
+        }
+    }
     (n >= 3).then(|| format!("sides:{n}"))
 }
+
+/// Four sides this much longer than the shortest is a box, not a diamond or square.
+const OBLONG_SIDES: f64 = 1.25;
+/// A side this close to 45° across the sheet's lettering (|dx| − |dy| over its length) slants as
+/// a diamond's.
+const DIAMOND_SLANT: f64 = 0.25;
 
 /// The tag symbol a block draws: its largest closed outline's shape ([`polyline_symbol`], a
 /// circle's `circle`); the lettering and fills in it are smaller.
@@ -625,6 +645,45 @@ impl TagShapes {
         self.round(at, h, value, max_r).is_some_and(|(_, _, s)| s.as_deref() == Some(symbol))
     }
 }
+
+/// The tag symbol a plan draws its window marks in, read off the plan's own objects `ents`
+/// (Q6930: a set whose schedule names none): of the outlines its lettering stands in, the shape
+/// whose lettering is window marks (`is_mark`) [`WINDOW_SYMBOL_SHARE`] of the time or more, two
+/// different marks at least, the most different marks. A shape keynotes, sections' sheet numbers
+/// or doors' numbers stand in is another symbol's. None when no shape is, or two tie.
+pub(crate) fn plan_window_symbol(d: &Drawing, ents: &[&std::sync::Arc<cadaddy_doc::Entity>], is_mark: &dyn Fn(&str) -> bool) -> Option<String> {
+    let shapes = TagShapes::of(d, ents);
+    // Each shape's different marks, the marks it holds and the other lettering it holds.
+    let mut by_symbol: std::collections::BTreeMap<String, (std::collections::BTreeSet<String>, usize, usize)> = std::collections::BTreeMap::new();
+    for (_, text, at, h) in super::perceive::texts(ents).into_iter().take(MAX_SHAPES) {
+        let text = text.trim().to_ascii_uppercase();
+        if text.is_empty() || !(h.is_finite() && h > 0.0) {
+            continue;
+        }
+        let Some((_, _, Some(sym))) = shapes.round(at, h, &text, 0.0) else { continue };
+        let entry = by_symbol.entry(sym.clone()).or_default();
+        if is_mark(&text) {
+            entry.0.insert(text);
+            entry.1 += 1;
+        } else {
+            entry.2 += 1;
+        }
+    }
+    let held: Vec<(&String, usize)> = by_symbol
+        .iter()
+        .filter(|(_, (marks, n, other))| marks.len() >= 2 && *n as f64 >= WINDOW_SYMBOL_SHARE * (*n + *other) as f64)
+        .map(|(s, (m, ..))| (s, m.len()))
+        .collect();
+    let most = held.iter().map(|(_, n)| *n).max()?;
+    let mut best = held.into_iter().filter(|(_, n)| *n == most);
+    match (best.next(), best.next()) {
+        (Some((s, _)), None) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// The share of a shape's lettering that window marks are when it is the window tag symbol.
+const WINDOW_SYMBOL_SHARE: f64 = 0.75;
 
 /// The symbol a block insert draws (its largest closed outline's shape), for a tag given by its
 /// attribute.
@@ -1119,7 +1178,12 @@ mod tests {
         back.push(hex[0]);
         assert_eq!(polyline_symbol(&poly(&hex, true, 0.0)).as_deref(), Some("sides:6"));
         assert_eq!(polyline_symbol(&poly(&back, false, 0.0)).as_deref(), Some("sides:6"));
-        assert_eq!(polyline_symbol(&poly(&[(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)], true, 0.0)).as_deref(), Some("sides:4"));
+        // Four sides alike: a diamond slants across the lettering, a square stands with it; a box
+        // longer than it is high is another symbol, however it is turned (Q6930).
+        assert_eq!(polyline_symbol(&poly(&[(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)], true, 0.0)).as_deref(), Some("diamond"));
+        assert_eq!(polyline_symbol(&poly(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)], true, 0.0)).as_deref(), Some("sides:4"));
+        assert_eq!(polyline_symbol(&poly(&[(0.0, 0.0), (3.0, 0.0), (3.0, 1.0), (0.0, 1.0)], true, 0.0)).as_deref(), Some("oblong"));
+        assert_eq!(polyline_symbol(&poly(&[(0.0, 0.0), (2.0, 2.0), (1.5, 2.5), (-0.5, 0.5)], true, 0.0)).as_deref(), Some("oblong"));
         assert_eq!(polyline_symbol(&poly(&[(0.0, 0.0), (1.0, 0.0)], true, 1.0)).as_deref(), Some("circle"));
         assert_eq!(polyline_symbol(&poly(&hex, false, 0.0)), None, "an open outline is no tag's");
     }
