@@ -937,10 +937,11 @@ pub(super) fn layer_documents_step(s: &mut Session, job: &GuidedJob) -> Result<(
 /// CORRIDOR`), read off the plans of the disciplines the rules name (each plan's note covers its
 /// levels; a finish plan's general notes also the floors no finish plan is drawn for) and off
 /// their sheets that aren't plans (a general sheet's covers every level), and kept in the spec
-/// (`trades.corner_notes`, `trades.wall_notes`) for the specialties' layout. Read every run (a
+/// (`trades.corner_notes`, `trades.wall_notes`; Q6937 the blocking notes, `trades.blocking_notes`, for
+/// the framing) for the specialties' layout. Read every run (a
 /// resumed job's spec may predate the reader).
 pub(super) fn corner_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
-    use super::tradeatoms::{corners, wallnotes};
+    use super::tradeatoms::{corners, mountblock, wallnotes};
     let t = web_time::Instant::now();
     let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
     let r = super::tradeatoms::Rules::default();
@@ -953,6 +954,8 @@ pub(super) fn corner_documents_step(s: &mut Session, job: &GuidedJob) -> Result<
     };
     let mut docs = corners::Docs::default();
     let mut rails = wallnotes::Docs::default();
+    // And the notes calling for blocking behind what hangs on the walls (Q6937).
+    let mut blocking = mountblock::Notes::default();
     // The levels the set's finish plans are of.
     let mut finish_levels: Vec<String> = Vec::new();
     let (mut plans, mut others) = (0usize, 0usize);
@@ -996,6 +999,7 @@ pub(super) fn corner_documents_step(s: &mut Session, job: &GuidedJob) -> Result<
                 }
             }
             rails.extend(wallnotes::read_notes(&x.number, &levels, finish_plan, &texts, &r));
+            blocking.extend(mountblock::read_notes(&x.number, &levels, &texts, &r));
         }
     }
     // The general sheets and the disciplines' other sheets: every level.
@@ -1006,18 +1010,21 @@ pub(super) fn corner_documents_step(s: &mut Session, job: &GuidedJob) -> Result<
         let texts = cadaddy_mepfix::sheet_facts::texts(&d);
         docs.extend(corners::read_notes(&number, &[], &texts, &r));
         rails.extend(wallnotes::read_notes(&number, &[], false, &texts, &r));
+        blocking.extend(mountblock::read_notes(&number, &[], &texts, &r));
     }
     // A finish plan's general notes cover the floors no finish plan is drawn for.
     let building: Vec<String> = sp.levels.iter().filter(|l| !super::wallgen::roof_level(&sp.levels, &l.name)).map(|l| l.name.clone()).collect();
     rails.cover_undrawn_floors(&building, &finish_levels, &r.source_text("specialties.wall_rail_finish_plan_source"));
     progress_line(&format!(
-        "  notes for every exposed corner and on the walls of a room type ({plans} plans, {others} other sheets read): {}; {} ({:.1} s)",
+        "  notes for every exposed corner and on the walls of a room type ({plans} plans, {others} other sheets read): {}; {}; {} ({:.1} s)",
         docs.summary(),
         rails.summary(),
+        blocking.summary(),
         t.elapsed().as_secs_f64()
     ));
     docs.store(&mut sp);
     rails.store(&mut sp);
+    blocking.store(&mut sp);
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     Ok(())
 }
