@@ -55,6 +55,7 @@ mod draw;
 mod draw2;
 mod draworder;
 pub(crate) mod ductcaps;
+pub(crate) mod ductflex;
 pub(crate) mod ductrisers;
 mod edit;
 mod edit3d;
