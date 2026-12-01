@@ -726,7 +726,7 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
                 let near = walls.into_iter().flatten().filter_map(|wi| framed.get(*wi)).map(|fw| face_gap(m, &fw.wall)).fold(f64::INFINITY, f64::min);
                 let (z0, z1) = m.pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.z), b.max(p.z)));
                 unblocked.push(json!({
-                    "kind": cls.class, "item": m.item.chars().take(80).collect::<String>(), "level": m.level, "room": m.room,
+                    key::KIND: cls.class, "item": m.item.chars().take(80).collect::<String>(), key::LEVEL: m.level, key::ROOM: m.room,
                     "framedWallsOnLevel": walls.map_or(0, Vec::len),
                     "nearestFaceIn": if near.is_finite() { json!((near / k * 10.0).round() / 10.0) } else { Value::Null },
                     "heightIn": [(z0 / k * 10.0).round() / 10.0, (z1 / k * 10.0).round() / 10.0],
