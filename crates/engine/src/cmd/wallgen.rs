@@ -9170,8 +9170,9 @@ pub(crate) fn drop_stair_treads(
 
 /// Keep the building on a plan drawn in `region` (sheet units, `upf` per foot). The building is
 /// the walls that touch one another (within 4'), in clusters of at least a tenth of the largest's
-/// length, found among the walls shorter than 40% of the region (a grid line or the border runs
-/// the sheet's length). Every wall reaching more than 2' (and its thickness) out of those
+/// length (its walls', at most its extents' perimeter: the partitions inside it add none), found
+/// among the walls shorter than 40% of the region (a grid line or the border runs the sheet's
+/// length). Every wall reaching more than 2' (and its thickness) out of those
 /// clusters' extents goes: grid lines out to their bubbles, dimension strings and match lines
 /// beside the building, the border and the title block. A stack of walls side by side all
 /// running one way (rows of a table, stripes: no corner) is no building either. A cluster drawn at a larger scale (its
@@ -9235,7 +9236,27 @@ fn keep_building(walls: &mut Vec<PlanWall>, region: [f64; 4], upf: f64, shell: &
         let r = roots.get(k).copied().unwrap_or(k);
         *length.entry(r).or_insert(0.0) += walls.get(i).map_or(0.0, |w| w.a.dist(w.b));
     }
-    let largest = length.values().copied().fold(0.0, f64::max);
+    // The largest cluster's size is its walls' length, at most the perimeter of its extents: the
+    // partitions inside a building make it no bigger an outline, so they raise no bar for the
+    // pieces of its outside walls standing apart across an opening (Q6939: drawn partitions found
+    // beside a dimension string dropped the building's west wall, the shell short 217 sf).
+    let largest = {
+        let (mut top, mut len) = (None, 0.0);
+        for (r, l) in &length {
+            if *l > len {
+                (top, len) = (Some(*r), *l);
+            }
+        }
+        let mut b = cadaddy_geom::Bounds2::EMPTY;
+        for (k, &i) in short.iter().enumerate() {
+            if top.is_some_and(|t| roots.get(k) == Some(&t))
+                && let Some(w) = walls.get(i)
+            {
+                b = b.union(&cadaddy_geom::Bounds2::from_points([w.a, w.b]));
+            }
+        }
+        if b.is_empty() { len } else { len.min(2.0 * (b.width() + b.height())) }
+    };
     if largest <= 0.0 {
         return;
     }
@@ -12784,6 +12805,48 @@ mod tests {
         assert!(before >= 3, "{before}");
         let n = crate::cmd::perceive::geometry::drop_casework_pairs(&segs, &mut found, std::slice::from_ref(&pts), 1.0);
         assert_eq!((n, found.len()), (0, before));
+    }
+
+    /// Q6939: a piece of the building's outside wall standing apart from the rest across
+    /// openings wider than the walls' link (a 15' west wall between storefront gaps) stays
+    /// however many partitions the rest holds: they add nothing to the building's outline, so
+    /// they raise no bar for it. A short piece far off still goes.
+    #[test]
+    fn an_outside_wall_piece_apart_stays_however_many_partitions_inside() {
+        let w = |a: (f64, f64), b: (f64, f64)| PlanWall {
+            a: Vec2::new(a.0, a.1),
+            b: Vec2::new(b.0, b.1),
+            thickness: 6.0,
+            top: 0.0,
+            source: Handle(0),
+            cuts: Vec::new(),
+            extra: Vec::new(),
+            wall_type: None,
+            fixed_top: false,
+            head: None,
+            basis: None,
+            edit: None,
+            faces: [0, 0],
+            fit: None,
+        };
+        // A 50' x 20' building (inches), its west 10' open but for a 15' piece of wall.
+        let mut walls = vec![w((120.0, 0.0), (600.0, 0.0)), w((120.0, 240.0), (600.0, 240.0)), w((600.0, 0.0), (600.0, 240.0))];
+        let west = w((0.0, 30.0), (0.0, 210.0));
+        walls.push(west.clone());
+        let stray = w((1500.0, 1500.0), (1600.0, 1500.0));
+        walls.push(stray.clone());
+        for partitions in [0u32, 6] {
+            let mut plan = walls.clone();
+            for i in 0..partitions {
+                let x = 180.0 + 60.0 * f64::from(i);
+                plan.push(w((x, 0.0), (x, 240.0)));
+            }
+            keep_building(&mut plan, [-500.0, -500.0, 2000.0, 2000.0], 12.0, &[]);
+            let has = |p: &PlanWall| plan.iter().any(|x| x.a == p.a && x.b == p.b);
+            assert!(has(&west), "{partitions} partitions: the west wall stays: {:?}", plan.iter().map(|x| (x.a, x.b)).collect::<Vec<_>>());
+            assert!(!has(&stray), "{partitions} partitions: the stray goes");
+            assert_eq!(plan.len(), 4 + partitions as usize, "{partitions} partitions");
+        }
     }
 
     #[test]
