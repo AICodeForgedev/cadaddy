@@ -131,6 +131,19 @@ impl Raster {
         let stride = pts.len().div_ceil(MAX_OUTLINE_POINTS).max(1);
         Outline { pts: pts.into_iter().step_by(stride).collect(), cell: self.cell }
     }
+
+    /// Every marked cell's middle (the drawing's lines, inside and out, none left out: what
+    /// another outline is laid on, Q6940).
+    pub(crate) fn lines(&self) -> Outline {
+        let pts = self
+            .bits
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| **b)
+            .map(|(i, _)| Vec2::new(self.origin.x + ((i % self.w) as f64 + 0.5) * self.cell, self.origin.y + ((i / self.w) as f64 + 0.5) * self.cell))
+            .collect();
+        Outline { pts, cell: self.cell }
+    }
 }
 
 /// A drawing's outline: the middles of its cells that face the outside ([`Raster::outline`]).

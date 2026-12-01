@@ -385,8 +385,21 @@ pub(super) fn arch_placer(
     // A point in a view titled for another level is never placed onto this one; on a sheet of
     // this level's view beside another level's plan, the view's own fit alone places it, and
     // nothing else on that sheet goes onto this level (Q6887, [`view_level`]).
-    let placed =
-        placed_on_plans(inside, level_key, lands_at, on_plan_at, place, view_fit, by_outline, view_level_of, enlarged, grid_v, lines_pl, sheet_rects, shelled);
+    let placed = placed_on_plans(
+        inside,
+        level_key,
+        lands_at,
+        on_plan_at,
+        place,
+        view_fit,
+        by_outline,
+        view_level_of,
+        enlarged,
+        grid_v,
+        lines_pl,
+        sheet_rects,
+        shelled,
+    );
     // A point is placed once: the build asks again (to place it, to say why not, to stamp).
     let memo: std::sync::Mutex<std::collections::HashMap<(u64, u64, String), Option<cadaddy_mepfix::tagid::Sim>>> = Default::default();
     let place = move |p: [f64; 2], level: &str| {
