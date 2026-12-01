@@ -56,12 +56,12 @@ pub fn specs() -> Vec<CommandSpec> {
             .params("{handle? | handles?: [string] (default: the selection)} → {elements: [{handle, kind, props: {key: {value, unit?, source: {kind: print|legend|schedule|spec|submittal|note|rule|default|user|computed, doc?, at?}, confidence?, note?, stored}}, order: [key], standard: [key], missing: [key]}]}")
             .noundo(),
         CommandSpec::new(SET, "Set Element Property (BIM)", run_set)
-            .params("{handle? | handles? | filter?: {kind?, where?: {key: value | \"exists\" | \"missing\"}} (default: the selection), key?: string, value?: string | number | bool | null (null clears), unit?, note?, props?: {key: value} (several at once; with or instead of key)} → {set, elements: [{handle, kind, override?}], skipped, room_followed?, notes?}: source user; refused, nothing set, when a value is one the element's form cannot hold (a number field: a finite number, 0 or more unless signed, up to 1e8; an enum field: an allowed value), a `level` is not one of the model's, or text is over 1000 characters or has control characters; kept through rebuilds; a room's number or name set is its number everywhere: the elements in it take it as their room (room_followed: how many)"),
+            .params("{handle? | handles? | filter?: {kind?, where?: {key: value | \"exists\" | \"missing\"}} (default: the selection), key?: string, value?: string | number | bool | null (null clears), unit?, note?, props?: {key: value} (several at once; with or instead of key), unset?: [key] (keys taken off the elements: a blank value still carries its key), replace?: bool (the values given are all each element keeps: every other key of its store comes off, as unset)} → {set, elements: [{handle, kind, override?}], skipped, removed? (keys taken off), room_followed?, notes?}: source user; refused, nothing set, when a value is one the element's form cannot hold (a number field: a finite number, 0 or more unless signed, up to 1e8; an enum field: an allowed value), a `level` is not one of the model's, or text is over 1000 characters or has control characters; kept through rebuilds; a room's number or name set is its number everywhere: the elements in it take it as their room (room_followed: how many)"),
         CommandSpec::new(FIND, "Find Elements by Property", run_find)
             .params("{kind?: string (wall, door, window, room, floor, ceiling, roof, device, light_fixture, plumbing_fixture, fixture, equipment, duct, pipe, conduit, or a build part such as column), where?: {key: value | \"exists\" | \"missing\"}, select?: bool, limit? (default 200)} → {count, handles, elements: [{handle, kind, level?}], more}")
             .noundo(),
         CommandSpec::new(BATCH, "Correct Elements by Property (BIM)", run_batch)
-            .params("{steps: [{kind?, where?: {key: value | \"exists\" | \"missing\"}, delta?: [dx, dy, dz?] (move the elements found), props?: {key: value} (set them as the user's), unit?, note?}], select?: bool (select every element changed)} → {steps: [{found, moved, set}], found, moved, set}: the steps in turn, one undo step; every step's params are checked before the first runs"),
+            .params("{steps: [{kind?, where?: {key: value | \"exists\" | \"missing\"}, delta?: [dx, dy, dz?] (move the elements found), props?: {key: value} (set them as the user's), unset?: [key] (take these keys off them), unit?, note?}], select?: bool (select every element changed)} → {steps: [{found, moved, set}], found, moved, set}: the steps in turn, one undo step; every step's params are checked before the first runs"),
         CommandSpec::new(SUMMARY, "Element Property Summary", run_summary)
             .params("{kind?} → {kinds: {kind: {count, filled: {key: n_with_value}, sources: {key: {source: n}}, standard: [key]}}, elements}")
             .noundo(),
@@ -714,6 +714,146 @@ fn value_param(cmd: &str, key: &str, v: &Value) -> Result<Value> {
     }
 }
 
+/// A `props: {key: value}` param's values, checked (none given: empty).
+fn props_object(cmd: &str, p: &Value) -> Result<Vec<(String, Value)>> {
+    let mut edits = Vec::new();
+    match p.get("props") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(m)) => {
+            for (k, v) in m.iter().take(props::MAX_PROPS) {
+                if k.trim().is_empty() {
+                    return Err(bad(cmd, "`props`: keys must not be empty"));
+                }
+                edits.push((k.trim().to_string(), value_param(cmd, k, v)?));
+            }
+        }
+        Some(_) => return Err(bad(cmd, "`props` must be an object {key: value}")),
+    }
+    Ok(edits)
+}
+
+/// The keys an `unset: [key]` param takes off (Q6936), checked.
+fn unset_param(cmd: &str, p: &Value) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    match p.get("unset") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(a)) => {
+            if a.len() > props::MAX_PROPS {
+                return Err(bad(cmd, format!("`unset`: at most {} keys", props::MAX_PROPS)));
+            }
+            for k in a {
+                let k = k.as_str().map(str::trim).filter(|k| !k.is_empty()).ok_or_else(|| bad(cmd, "`unset`: each key is a non-empty string"))?;
+                if !out.iter().any(|o| o.eq_ignore_ascii_case(k)) {
+                    out.push(k.to_string());
+                }
+            }
+        }
+        Some(_) => return Err(bad(cmd, "`unset` must be a list of keys [key]")),
+    }
+    Ok(out)
+}
+
+/// Keys longer than a store keeps: refused.
+fn keys_refused<'a>(cmd: &str, keys: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    match keys.into_iter().find(|k| k.chars().count() > props::MAX_KEY) {
+        Some(k) => Err(bad(cmd, format!("`{}…`: keys are at most {} characters", k.chars().take(20).collect::<String>(), props::MAX_KEY))),
+        None => Ok(()),
+    }
+}
+
+/// The keys of an element's store that `keep` doesn't name: the ones a replacing set takes off.
+fn not_kept(e: &Entity, keep: &[Entry]) -> Vec<String> {
+    props::read(&e.common.xdata).keys().filter(|k| !keep.iter().any(|en| en.key.eq_ignore_ascii_case(k))).map(str::to_string).collect()
+}
+
+/// An element's own store with `entries` set and `unset` taken off (a piece re-typed takes its
+/// new type's item, its build record follows its type or size).
+fn write_own(e: &mut Entity, entries: &[Entry], unset: &[String]) {
+    let mut store: Props = props::read(&e.common.xdata);
+    let old_ty = store.get("type").map(Prop::text).unwrap_or_default();
+    for en in entries {
+        store.set(&en.key, en.prop.clone());
+    }
+    for k in unset {
+        store.remove(k);
+    }
+    // A piece of a run re-typed takes its new type's item (Q6848).
+    let followed = if entries.iter().any(|en| en.key.eq_ignore_ascii_case("type")) {
+        super::mepatoms::retype::follow_type(&mut store, &old_ty, super::mepatoms::rules())
+    } else {
+        Vec::new()
+    };
+    // A type or size set re-types its build record: what it is reported as (Q6842).
+    let x = props::write(&e.common.xdata, &store);
+    let rec = super::bimlook::followed_edits(entries, &store, &followed);
+    e.common.xdata = super::bimlook::retype_record(&x, &rec).into();
+}
+
+/// Every value of `entries` one each element can hold (Q6384), checked before anything is set: a
+/// number field of its form takes a finite number in range, an enum field an allowed value, and a
+/// level is one of the model's. Returns a note when the model has no levels to check one against.
+fn values_refused(d: &Drawing, cmd: &str, hs: &[(Handle, Kind)], entries: &[Entry]) -> Result<Option<String>> {
+    let mut check = super::forms::ValueCheck::of(d);
+    for (h, kind) in hs {
+        let Some(e) = d.model.get(*h) else { continue };
+        for en in entries {
+            if let Some(why) = check.refuses(e, kind, &en.key, &en.prop.value) {
+                return Err(bad(cmd, format!("{}: {why}", h.hex())));
+            }
+        }
+    }
+    let mut level_note = None;
+    if let Some(en) = entries.iter().find(|en| en.key.eq_ignore_ascii_case(key::LEVEL) && en.prop.has_value()) {
+        let want = en.prop.text();
+        let known = model_levels(d);
+        if known.is_empty() {
+            level_note = Some(format!("the model has no levels yet to check `{}` against", want.trim()));
+        } else if !known.iter().any(|l| l.trim().eq_ignore_ascii_case(want.trim())) {
+            let list: Vec<&str> = known.iter().take(20).map(String::as_str).collect();
+            return Err(bad(cmd, format!("`level`: the model has no level `{}` (its levels: {})", want.trim(), list.join(", "))));
+        }
+    }
+    Ok(level_note)
+}
+
+/// What `copy {props}` gives its copies (Q6936): the values, checked against the elements copied
+/// (a copy is what its source is). None: no `props` given.
+pub(crate) fn copy_props(s: &Session, cmd: &str, p: &Value, sources: &[Handle]) -> Result<Option<Vec<Entry>>> {
+    if matches!(p.get("props"), None | Some(Value::Null)) {
+        return Ok(None);
+    }
+    let edits = props_object(cmd, p)?;
+    keys_refused(cmd, edits.iter().map(|(k, _)| k.as_str()))?;
+    let entries: Vec<Entry> = edits.into_iter().map(|(key, value)| Entry { key, prop: Prop::new(value, Source::user()) }).collect();
+    let d = s.doc()?;
+    let elements: Vec<(Handle, Kind)> = sources.iter().filter_map(|h| Some((*h, element_kind(d.model.get(*h)?)?))).collect();
+    if elements.is_empty() {
+        return Err(bad(cmd, "`props`: none of the objects copied is an element of the model (bim.props.get lists an element's properties)"));
+    }
+    values_refused(d, cmd, &elements, &entries)?;
+    Ok(Some(entries))
+}
+
+/// The copies `copies` (just made) carry exactly `entries` as their properties: the keys their
+/// source gave them that `entries` doesn't name come off (Q6936). Returns how many copies.
+pub(crate) fn put_on_copies(s: &mut Session, copies: &[Handle], entries: &[Entry]) -> Result<usize> {
+    let d = s.doc_mut()?;
+    let mut touched = Vec::new();
+    for h in copies {
+        let Some(e) = d.model.get(*h) else { continue };
+        if element_kind(e).is_none() {
+            continue;
+        }
+        let unset = not_kept(e, entries);
+        if d.modify_entity(*h, |e| write_own(e, entries, &unset)).is_ok() {
+            touched.push(*h);
+        }
+    }
+    // The circuit links follow the copies' circuits (Q6501): their source's are not theirs.
+    super::circuitlinks::relink(d, &touched);
+    Ok(touched.len())
+}
+
 fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
     let unit = p.get("unit").and_then(Value::as_str);
     let note = p.get("note").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
@@ -726,23 +866,24 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
         let v = p.get("value").ok_or_else(|| bad(SET, "`value` is required with `key` (null clears the value)"))?;
         edits.push((k.to_string(), value_param(SET, k, v)?));
     }
-    match p.get("props") {
-        None | Some(Value::Null) => {}
-        Some(Value::Object(m)) => {
-            for (k, v) in m.iter().take(props::MAX_PROPS) {
-                if k.trim().is_empty() {
-                    return Err(bad(SET, "`props`: keys must not be empty"));
-                }
-                edits.push((k.trim().to_string(), value_param(SET, k, v)?));
-            }
-        }
-        Some(_) => return Err(bad(SET, "`props` must be an object {key: value}")),
+    edits.extend(props_object(SET, p)?);
+    // Keys taken off (Q6936): a blank value still carries its key into reports and group-bys.
+    let unset = unset_param(SET, p)?;
+    // Replace: the values given are all the element keeps; every other key of its store comes off.
+    let replace = match p.get("replace") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(SET, "`replace` is true or false")),
+    };
+    if edits.is_empty() && unset.is_empty() {
+        return Err(bad(SET, "give `key` and `value`, `props: {key: value}`, or `unset: [key]`"));
     }
-    if edits.is_empty() {
-        return Err(bad(SET, "give `key` and `value`, or `props: {key: value}`"));
+    if replace && edits.is_empty() {
+        return Err(bad(SET, "`replace` keeps only the values given: give `props` (to take keys off, list them in `unset`)"));
     }
-    if let Some((k, _)) = edits.iter().find(|(k, _)| k.chars().count() > props::MAX_KEY) {
-        return Err(bad(SET, format!("`{}…`: keys are at most {} characters", k.chars().take(20).collect::<String>(), props::MAX_KEY)));
+    keys_refused(SET, edits.iter().map(|(k, _)| k.as_str()).chain(unset.iter().map(String::as_str)))?;
+    if let Some((k, _)) = edits.iter().find(|(k, _)| unset.iter().any(|u| u.eq_ignore_ascii_case(k))) {
+        return Err(bad(SET, format!("`{k}` is both set and in `unset`: give it one or the other")));
     }
     let entries: Vec<Entry> = edits
         .into_iter()
@@ -777,34 +918,39 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
     if hs.len() > SET_MAX {
         return Err(bad(SET, format!("{} elements match: at most {SET_MAX} at a time", hs.len())));
     }
-    // Every value is one the element can hold (Q6384), checked before anything is set: a number
-    // field of its form takes a finite number in range, an enum field an allowed value, and a
-    // level is one of the model's.
     let d = s.doc()?;
-    let mut check = super::forms::ValueCheck::of(d);
-    for (h, kind) in &hs {
-        let Some(e) = d.model.get(*h) else { continue };
-        for en in &entries {
-            if let Some(why) = check.refuses(e, kind, &en.key, &en.prop.value) {
-                return Err(bad(SET, format!("{}: {why}", h.hex())));
+    let level_note = values_refused(d, SET, &hs, &entries)?;
+    // Each element's keys to take off: the ones named, and in replace mode every other key of
+    // its store. `removed`: how many keys the elements held of them.
+    let mut removed = 0usize;
+    let unsets: Vec<Vec<String>> = hs
+        .iter()
+        .map(|(h, _)| {
+            let Some(e) = d.model.get(*h) else { return Vec::new() };
+            let mut off = unset.clone();
+            if replace {
+                for k in not_kept(e, &entries) {
+                    if !off.iter().any(|o| o.eq_ignore_ascii_case(&k)) {
+                        off.push(k);
+                    }
+                }
             }
-        }
-    }
-    let mut level_note = None;
-    if let Some(en) = entries.iter().find(|en| en.key.eq_ignore_ascii_case(key::LEVEL) && en.prop.has_value()) {
-        let want = en.prop.text();
-        let known = model_levels(d);
-        if known.is_empty() {
-            level_note = Some(format!("the model has no levels yet to check `{}` against", want.trim()));
-        } else if !known.iter().any(|l| l.trim().eq_ignore_ascii_case(want.trim())) {
-            let list: Vec<&str> = known.iter().take(20).map(String::as_str).collect();
-            return Err(bad(SET, format!("`level`: the model has no level `{}` (its levels: {})", want.trim(), list.join(", "))));
-        }
-    }
+            let store = props::read(&e.common.xdata);
+            removed += off.iter().filter(|k| store.get(k).is_some()).count();
+            off
+        })
+        .collect();
+    let unset_of = |h: &Handle| hs.iter().position(|(x, _)| x == h).and_then(|i| unsets.get(i)).cloned().unwrap_or_default();
+    let names = |k: &[&str]| {
+        entries
+            .iter()
+            .map(|en| en.key.as_str())
+            .chain(unsets.iter().flatten().map(String::as_str))
+            .any(|q| k.iter().any(|k| q.eq_ignore_ascii_case(k)))
+    };
     // Generated elements: as overrides, so rebuilds keep them. The others: straight into their store.
-    let d = s.doc()?;
     // A room's number or name set: the label each room gave its elements before (Q6593).
-    let room_labels: Vec<(Handle, (String, String))> = if entries.iter().any(|en| ["number", "name"].iter().any(|k| en.key.eq_ignore_ascii_case(k))) {
+    let room_labels: Vec<(Handle, (String, String))> = if names(&["number", "name"]) {
         hs.iter()
             .filter_map(|(h, _)| {
                 let e = d.model.get(*h).filter(|e| super::wallgen::made_as(e).as_deref() == Some("room"))?;
@@ -816,37 +962,19 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (generated, own): (Vec<&(Handle, Kind)>, Vec<&(Handle, Kind)>) =
         hs.iter().partition(|(h, _)| d.model.get(*h).is_some_and(|e| super::revise3d::tag_key(e).is_some()));
-    let batch: Vec<(Handle, Vec<Entry>)> = generated.iter().map(|(h, _)| (*h, entries.clone())).collect();
-    let labels = super::overrides::set_props(s, SET, &batch, cadaddy_doc::overrides::Author::User)?;
+    let batch: Vec<super::overrides::PropEdit> = generated.iter().map(|(h, _)| (*h, entries.clone(), unset_of(h))).collect();
+    let labels = super::overrides::edit_props(s, SET, &batch, cadaddy_doc::overrides::Author::User)?;
+    let own: Vec<(Handle, Vec<String>)> = own.iter().map(|(h, _)| (*h, unset_of(h))).collect();
     let d = s.doc_mut()?;
     let mut touched = Vec::new();
-    for (h, _) in &own {
-        let ok = d
-            .modify_entity(*h, |e| {
-                let mut store: Props = props::read(&e.common.xdata);
-                let old_ty = store.get("type").map(Prop::text).unwrap_or_default();
-                for en in &entries {
-                    store.set(&en.key, en.prop.clone());
-                }
-                // A piece of a run re-typed takes its new type's item (Q6848).
-                let followed = if entries.iter().any(|en| en.key.eq_ignore_ascii_case("type")) {
-                    super::mepatoms::retype::follow_type(&mut store, &old_ty, super::mepatoms::rules())
-                } else {
-                    Vec::new()
-                };
-                // A type or size set re-types its build record: what it is reported as (Q6842).
-                let x = props::write(&e.common.xdata, &store);
-                let rec = super::bimlook::followed_edits(&entries, &store, &followed);
-                e.common.xdata = super::bimlook::retype_record(&x, &rec).into();
-            })
-            .is_ok();
-        if ok {
+    for (h, off) in &own {
+        if d.modify_entity(*h, |e| write_own(e, &entries, off)).is_ok() {
             touched.push(*h);
         }
     }
-    // A circuit or panel set: the links derived from them follow (Q6501; a generated element's
-    // when its override is applied).
-    if entries.iter().any(|en| super::circuitlinks::is_input(&en.key)) {
+    // A circuit or panel set or taken off: the links derived from them follow (Q6501; a
+    // generated element's when its override is applied).
+    if entries.iter().map(|en| en.key.as_str()).chain(unsets.iter().flatten().map(String::as_str)).any(super::circuitlinks::is_input) {
         super::circuitlinks::relink(d, &touched);
     }
     // A room renumbered (or renamed): one room identity, the elements in it take its new label
@@ -858,11 +986,12 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let label = |h: Handle| labels.iter().find(|(x, _)| *x == h).map(|(_, l)| l.clone());
     // A wall retyped: its layers are its new type's (Q6782), re-laid on that wall only.
-    let retyped: BTreeSet<Handle> = if entries.iter().any(|en| super::tradeatoms::sets_wall_type(&en.key)) {
-        hs.iter().filter(|(h, k)| *k == Kind::Wall && (label(*h).is_some() || touched.contains(h))).map(|(h, _)| *h).collect()
-    } else {
-        BTreeSet::new()
-    };
+    let retyped: BTreeSet<Handle> =
+        if entries.iter().map(|en| en.key.as_str()).chain(unsets.iter().flatten().map(String::as_str)).any(super::tradeatoms::sets_wall_type) {
+            hs.iter().filter(|(h, k)| *k == Kind::Wall && (label(*h).is_some() || touched.contains(h))).map(|(h, _)| *h).collect()
+        } else {
+            BTreeSet::new()
+        };
     let relaid = if retyped.is_empty() { None } else { super::tradeatoms::follow_wall_types(s, SET, Some(&retyped)) };
     let done: Vec<Value> = hs
         .iter()
@@ -878,8 +1007,16 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let set = labels.len() + touched.len();
     s.touch();
-    s.echo(format!("Set {} on {set} element(s).", entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>().join(", ")));
+    let keys = entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>().join(", ");
+    s.echo(match (entries.is_empty(), removed) {
+        (false, 0) => format!("Set {keys} on {set} element(s)."),
+        (false, n) => format!("Set {keys} on {set} element(s); took off {n} key(s)."),
+        (true, n) => format!("Took off {n} key(s) on {set} element(s)."),
+    });
     let mut out = json!({ "set": set, "elements": done, "skipped": hs.len().saturating_sub(set) });
+    if !unset.is_empty() || replace {
+        out["removed"] = json!(removed);
+    }
     if followed > 0 {
         out["room_followed"] = json!(followed);
     }
@@ -937,6 +1074,7 @@ struct BatchStep {
     filter: Filter,
     delta: Option<[f64; 3]>,
     props: Option<Value>,
+    unset: Vec<String>,
     unit: Option<String>,
     note: Option<String>,
 }
@@ -971,11 +1109,18 @@ fn batch_step(i: usize, p: &Value) -> Result<BatchStep> {
         }
         Some(_) => return Err(at("`props` must be a non-empty object {key: value}".into())),
     };
-    if delta.is_none() && props.is_none() {
-        return Err(at("give `delta` (a move), `props` (values to set) or both".into()));
+    let unset = unset_param(BATCH, p).map_err(|e| at(e.to_string()))?;
+    keys_refused(BATCH, unset.iter().map(String::as_str)).map_err(|e| at(e.to_string()))?;
+    if let Some(k) =
+        unset.iter().find(|k| props.as_ref().and_then(|m| m.as_object()).is_some_and(|m| m.keys().any(|q| q.trim().eq_ignore_ascii_case(k))))
+    {
+        return Err(at(format!("`{k}` is both set and in `unset`: give it one or the other")));
+    }
+    if delta.is_none() && props.is_none() && unset.is_empty() {
+        return Err(at("give `delta` (a move), `props` (values to set), `unset` (keys to take off) or several".into()));
     }
     let text = |k: &str| p.get(k).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
-    Ok(BatchStep { filter, delta, props, unit: text("unit"), note: text("note") })
+    Ok(BatchStep { filter, delta, props, unset, unit: text("unit"), note: text("note") })
 }
 
 /// Many corrections in one call (Q6438): each step finds elements by kind and property, then
@@ -1007,8 +1152,14 @@ fn run_batch(s: &mut Session, p: &Value) -> Result<Value> {
                 s.execute("3dmove", &json!({"handles": handles, "delta": d})).map_err(|e| bad(BATCH, format!("step {}: {e}", i + 1)))?;
                 moved = hits.len();
             }
-            if let Some(props) = &st.props {
-                let mut q = json!({"handles": handles, "props": props});
+            if st.props.is_some() || !st.unset.is_empty() {
+                let mut q = json!({"handles": handles});
+                if let Some(props) = &st.props {
+                    q["props"] = props.clone();
+                }
+                if !st.unset.is_empty() {
+                    q["unset"] = json!(st.unset);
+                }
                 if let Some(u) = &st.unit {
                     q["unit"] = json!(u);
                 }
