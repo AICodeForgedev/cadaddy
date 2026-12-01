@@ -340,7 +340,7 @@ fn light(e: &MepEquipment) -> bool {
     kind_in(&e.kind, &r.light_kinds) && (has_any(&spaced(&unit_text(e)), &r.light_words) || cfm(e).is_some_and(|c| c <= r.light_cfm_max))
 }
 
-/// A unit's airflow as its schedule row prints it (`CFM: 1,225`), the first number of the first
+/// A unit's airflow as its schedule row prints it (`CFM: 2,000`), the first number of the first
 /// airflow column.
 fn cfm(e: &MepEquipment) -> Option<f64> {
     let keys: Vec<String> = rules().cfm_keys.iter().map(|k| spaced(k)).collect();
