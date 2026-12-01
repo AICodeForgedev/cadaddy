@@ -36,6 +36,8 @@ const TEMPLATE_SHARE: f64 = 0.7;
 const MAX_SHEET_POINTS: usize = 200_000;
 /// Fewest points (after the template is left out) on each side for a judgement or a fit.
 pub(crate) const MIN_POINTS: usize = 200;
+/// Points a sheet's plan block ([`SheetLines::plan_block`]) holds at least.
+const MIN_BLOCK_POINTS: usize = 12;
 /// Points of a sheet's whole drawing kept for where a placement lands it (Q6801).
 const MAX_LAND_POINTS: usize = 4_000;
 /// A frame placement holds when this share of each side's linework lies on the other's: the
@@ -360,6 +362,14 @@ impl SheetLines {
     /// The side of the cells a sheet's blocks of linework are grouped by (4'): [`Self::view_blocks`].
     pub(crate) fn block_cell(&self) -> f64 {
         48.0 * self.k_in
+    }
+
+    /// The rectangle of sheet `i`'s biggest block of linework (its plan: its legend, notes and
+    /// title stand apart), however few its lines (Q6933: a trade's roof plan drawing the roof's
+    /// edge alone is its outline all the same); `None` with next to nothing drawn.
+    pub(crate) fn plan_block(&self, i: usize) -> Option<[f64; 4]> {
+        let pts = self.pts.get(i)?;
+        blocks(pts, 48.0 * self.k_in).into_iter().next().filter(|(n, _)| *n >= MIN_BLOCK_POINTS).map(|(_, r)| r)
     }
 
     /// [`Self::fit_why`] of the points `src` (a sheet's, or one view's).
