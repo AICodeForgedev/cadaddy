@@ -1621,3 +1621,156 @@ fn a_ceiling_plan_the_room_numbers_dont_register_is_laid_by_its_linework() {
     assert_eq!(rcp_heights(&areas), [(Some("101"), 10.0), (Some("102"), 10.0), (Some("103"), 8.0), (Some("104"), 9.0 + 10.0 / 12.0)], "{read:?}");
     assert!(read.iter().any(|l| l.contains("laid on the plan by its linework")), "{read:?}");
 }
+
+#[test]
+fn two_rooms_sharing_a_number_on_one_plan_are_two_rooms() {
+    // Q6941: a plan tags two rooms side by side with one number and two names, each in its own
+    // closed loop. A shared number is no copy: both are kept.
+    let mut job = GuidedJob::new("/tmp/prints", JobGoal::Bim);
+    job.sheet_regions = vec![region("A-201", "2", "A", "plan", 0.0), region("E-201", "2", "E", "plan", 200.0)];
+    let square = |x: f64| json!([[x, 0.0], [x + 60.0, 0.0], [x + 60.0, 60.0], [x, 60.0]]);
+    let mut rooms = json!({"rooms": [
+        {"name": "SERVING", "number": "207", "level": "2", "sheet": "A-201", "at": [30.0, 30.0], "outline": square(0.0)},
+        {"name": "ALCOVE", "number": "207", "level": "2", "sheet": "A-201", "at": [90.0, 30.0], "outline": square(60.0)},
+        // The same tag read again (no name, or its own name): a copy.
+        {"name": "", "number": "207", "level": "2", "sheet": "A-201", "at": [30.0, 30.0]},
+        {"name": "ALCOVE", "number": "207", "level": "2", "sheet": "A-201", "at": [91.0, 31.0]},
+        // Another trade's plan tagging one of them: a copy.
+        {"name": "STORAGE", "number": "207", "level": "2", "sheet": "E-201", "at": [230.0, 30.0]}
+    ]});
+    assert_eq!(one_room_per_number(&job, &mut rooms), 3);
+    let list = rooms["rooms"].as_array().cloned().unwrap_or_default();
+    let names: Vec<&str> = list.iter().filter_map(|r| r["name"].as_str()).collect();
+    assert_eq!(names, ["SERVING", "ALCOVE"], "{list:?}");
+
+    // Two names whose labels sit in one loop (a room's name and a second line of it): one room.
+    let mut rooms = json!({"rooms": [
+        {"name": "SERVING", "number": "207", "level": "2", "sheet": "A-201", "at": [30.0, 30.0], "outline": square(0.0)},
+        {"name": "LINE", "number": "207", "level": "2", "sheet": "A-201", "at": [30.0, 20.0]}
+    ]});
+    assert_eq!(one_room_per_number(&job, &mut rooms), 1);
+    // Two untraced tags of one number and two names at two places on one plan: two rooms.
+    let mut rooms = json!({"rooms": [
+        {"name": "SERVING", "number": "207", "level": "2", "sheet": "A-201", "at": [30.0, 30.0]},
+        {"name": "ALCOVE", "number": "207", "level": "2", "sheet": "A-201", "at": [90.0, 30.0]}
+    ]});
+    assert_eq!(one_room_per_number(&job, &mut rooms), 0);
+}
+
+/// Q6941: the stage traced two rooms of one number (two names, two loops); the build made only
+/// the first. The second is built from its trace: a shared number is no duplicate.
+#[test]
+fn a_kept_room_sharing_its_number_with_a_built_room_is_built() {
+    let sp = cadaddy_walk3d::BuildingSpec::from_json(
+        &json!({"units_per_foot": 12.0, "levels": [{"name": "Level 1", "elevation_ft": 0, "height_ft": 10, "attr": "1"}]}).to_string(),
+    )
+    .unwrap();
+    let v = cadaddy_geom::Vec2::new;
+    let square = |x: f64| vec![v(x, 0.0), v(x + 144.0, 0.0), v(x + 144.0, 144.0), v(x, 144.0)];
+    let pts = |o: &[cadaddy_geom::Vec2]| -> Vec<[f64; 2]> { o.iter().map(|p| [p.x, p.y]).collect() };
+    let room =
+        |name: &str, x: f64| json!({"name": name, "number": "207", "level": "1", "sheet": "A-1", "at": [x + 72.0, 72.0], "outline": pts(&square(x))});
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    if let Some(st) = job.stage_mut(StageName::Rooms) {
+        st.result = Some(json!({"rooms": [room("SERVING", 0.0), room("ALCOVE", 144.0)]}));
+    }
+    let shells = vec![("Level 1".to_string(), vec![[v(-10.0, -10.0), v(400.0, 400.0)]])];
+    // The build's room of the number: by the first room's name, or by its number alone.
+    for built_name in ["SERVING", "Room 207"] {
+        let mut s = Session::empty();
+        s.execute("new", &json!({})).unwrap();
+        s.doc_mut().unwrap().building_spec = Some(sp.to_json()).into();
+        let first = super::super::bspec::add_room_element(
+            s.doc_mut().unwrap(),
+            &sp,
+            "Level 1",
+            &square(0.0),
+            built_name,
+            v(0.0, 0.0),
+            &["number:207".to_string()],
+        );
+        assert!(first.is_some());
+        let (n, not_built) = build_kept_rooms(&mut s, &job, Some(&shells)).unwrap();
+        assert_eq!(n, 1, "{built_name}: ALCOVE built from its trace ({not_built:?})");
+        let mut got: Vec<(String, Option<String>)> =
+            super::super::bspec::room_elements(s.doc().unwrap()).iter().map(|r| (r.name.clone(), r.number.clone())).collect();
+        got.sort();
+        assert_eq!(got, vec![("ALCOVE".to_string(), Some("207".to_string())), (built_name.to_string(), Some("207".to_string()))]);
+        // Asked again: nothing more to build.
+        assert_eq!(build_kept_rooms(&mut s, &job, Some(&shells)).unwrap().0, 0);
+    }
+}
+
+/// Q6941: a kept room in a corner of a built room whose own stage trace is a scrap (a loop
+/// through the plan's clutter): the built room is not laid on the scrap; the kept room's loop is
+/// cut out of it, and both are built.
+#[test]
+fn a_kept_room_in_a_corner_of_a_built_room_is_cut_out_of_it_not_laid_on_a_scrap() {
+    let sp = cadaddy_walk3d::BuildingSpec::from_json(
+        &json!({"units_per_foot": 12.0, "levels": [{"name": "Level 1", "elevation_ft": 0, "height_ft": 10, "attr": "1"}]}).to_string(),
+    )
+    .unwrap();
+    let v = cadaddy_geom::Vec2::new;
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y1)];
+    let pts = |o: &[cadaddy_geom::Vec2]| -> Vec<[f64; 2]> { o.iter().map(|p| [p.x, p.y]).collect() };
+    let mut s = Session::empty();
+    s.execute("new", &json!({})).unwrap();
+    s.doc_mut().unwrap().building_spec = Some(sp.to_json()).into();
+    // The build's dining room ran on into the alcove in its corner (800 sf).
+    let dining = rect(0.0, 0.0, 480.0, 240.0);
+    let built =
+        super::super::bspec::add_room_element(s.doc_mut().unwrap(), &sp, "Level 1", &dining, "DINING", v(0.0, 0.0), &["number:100".to_string()]);
+    assert!(built.is_some());
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    if let Some(st) = job.stage_mut(StageName::Rooms) {
+        st.result = Some(json!({"rooms": [
+            // The stage's trace of the dining room: a 25 sf scrap round its label.
+            {"name": "DINING", "number": "100", "level": "1", "sheet": "A-1", "at": [30.0, 30.0], "outline": pts(&rect(0.0, 0.0, 60.0, 60.0))},
+            {"name": "ALCOVE", "number": "107", "level": "1", "sheet": "A-1", "at": [440.0, 36.0], "outline": pts(&rect(400.0, 0.0, 480.0, 72.0))}
+        ]}));
+    }
+    let shells = vec![("Level 1".to_string(), vec![[v(-10.0, -10.0), v(500.0, 300.0)]])];
+    let (n, not_built) = build_kept_rooms(&mut s, &job, Some(&shells)).unwrap();
+    assert_eq!(n, 1, "ALCOVE built ({not_built:?})");
+    let rooms = super::super::bspec::room_elements(s.doc().unwrap());
+    let sf = |name: &str| rooms.iter().find(|r| r.name == name).map(|r| (cadaddy_geom::shoelace(&r.outline).abs() / 144.0).round());
+    assert_eq!(sf("ALCOVE"), Some(40.0));
+    // 800 sf less the alcove's 40: the dining room keeps its floor, not the scrap's 25 sf.
+    assert_eq!(sf("DINING"), Some(760.0), "{:?}", rooms.iter().map(|r| (&r.name, &r.outline)).collect::<Vec<_>>());
+}
+
+/// Q6941: a room cut out of the floor it lies in, the floor going round another room (a hole
+/// joined to its outline) and round a column in the cut room: the floor keeps its hole and
+/// leaves the column's bit out; a room beside the floor, or one that would split it, is not cut.
+#[test]
+fn a_room_is_cut_out_of_a_floor_with_a_hole_as_one_outline() {
+    let v = cadaddy_geom::Vec2::new;
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y1)];
+    // 0..480 x 0..240 round the room at 100..160 (joined at its corner), the alcove in its corner
+    // with a column's box its trace went round (a slit in to it and back).
+    let mut host = rect(0.0, 0.0, 480.0, 240.0);
+    let hole: Vec<_> = rect(100.0, 100.0, 160.0, 160.0).into_iter().rev().collect();
+    host = keyhole(host, &[hole]);
+    let alcove = vec![
+        v(400.0, 0.0),
+        v(480.0, 0.0),
+        v(480.0, 72.0),
+        v(440.0, 72.0),
+        v(440.0, 40.0),
+        v(430.0, 40.0),
+        v(430.0, 30.0),
+        v(440.0, 30.0),
+        v(440.0, 72.0),
+        v(400.0, 72.0),
+    ];
+    let cut = carve_room(&host, &alcove).unwrap_or_default();
+    let sf = cadaddy_geom::shoelace(&cut).abs() / 144.0;
+    // 800 sf less the other room's 25 and the alcove's 40 (the column's bit, under 1 sf, not kept).
+    assert!((sf - 735.0).abs() < 1.0, "{sf} {cut:?}");
+    assert!(!cadaddy_geom::point_in_polygon(&cut, v(130.0, 130.0)), "the other room stays out");
+    assert!(!cadaddy_geom::point_in_polygon(&cut, v(460.0, 36.0)), "the alcove is cut out");
+    assert!(cadaddy_geom::point_in_polygon(&cut, v(240.0, 200.0)));
+    // Beside the floor (not in it), or across it (two pieces left): not cut.
+    assert!(carve_room(&host, &rect(480.0, 0.0, 560.0, 72.0)).is_none());
+    assert!(carve_room(&host, &rect(200.0, -10.0, 260.0, 250.0)).is_none());
+}

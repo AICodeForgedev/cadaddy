@@ -599,6 +599,12 @@ pub(super) fn tags_read_vs_built(s: &Session, job: &GuidedJob) -> BTreeMap<Strin
 pub(super) const MAX_KEPT_ROOMS: usize = 5_000;
 /// The share of the smaller box two rooms' boxes must overlap to be one room.
 pub(super) const SAME_ROOM_OVERLAP: f64 = 0.5;
+/// A room element laid again on its own trace only when that trace is at least this share of
+/// what is left of it once the room it ran over is out (a smaller trace is a scrap of it, Q6941).
+pub(super) const RELAY_KEEPS: f64 = 0.5;
+/// The least share of a room's outline inside the room it is cut out of (else it is beside it,
+/// not in it).
+pub(super) const CARVE_INSIDE: f64 = 0.9;
 
 /// Each room the rooms stage kept with an outline (not another trade's, not one taken from the
 /// model) that no room element of its level is. A numbered room is in the model when a room
@@ -699,11 +705,18 @@ pub(super) fn build_kept_rooms(
         // (Q6856).
         let middle = Some(b.center()).filter(|c| cadaddy_geom::point_in_polygon(&outline, *c));
         let inside = |o: &[cadaddy_geom::Vec2]| cadaddy_geom::point_in_polygon(o, at) || middle.is_some_and(|c| cadaddy_geom::point_in_polygon(o, c));
-        let same_number = |m: &ModelRoom| !number.is_empty() && m.number.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(&number));
         // Over it: holding its label's point or its middle, or (an unnumbered element: the same
         // room traced again) overlapping its box; another number's room only by holding it (a
         // small room inside its box is beside it, not over it).
         let holds = |m: &ModelRoom| inside(&m.outline);
+        // Its number's room. Where the stage traced two rooms of its number on its level (two
+        // names, two loops: Q6941), the one of its name or holding its label, never the other.
+        let shared = traced.iter().filter(|(l, n, _, _)| l.eq_ignore_ascii_case(&spec_level) && n.eq_ignore_ascii_case(&number)).count() > 1;
+        let same_number = |m: &ModelRoom| {
+            !number.is_empty()
+                && m.number.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(&number))
+                && (!shared || (!name.is_empty() && m.name.trim().eq_ignore_ascii_case(&name)) || holds(m))
+        };
         let over = |m: &ModelRoom| holds(m) || overlap(&bounds(&m.outline), &b);
         let on_level: Vec<usize> = (0..model.len()).filter(|i| model.get(*i).is_some_and(|m| m.level.eq_ignore_ascii_case(&spec_level))).collect();
         let have = on_level
@@ -714,24 +727,47 @@ pub(super) fn build_kept_rooms(
             continue;
         }
         // Room elements of another number over it: each laid again on its own trace when that
-        // trace leaves this room's label out; any left over it, this room is not built.
+        // trace leaves this room's label out and is the room's size (what is left of it once this
+        // room is out: a trace through the plan's clutter is a scrap of it, Q6941); else, this
+        // room's outline cut out of it (its floor ran on into this room's loop); any left over
+        // it, this room is not built.
         let mut blocked: Option<String> = None;
+        let area = |o: &[cadaddy_geom::Vec2]| cadaddy_geom::shoelace(o).abs();
         let overs: Vec<usize> = on_level.iter().copied().filter(|i| model.get(*i).is_some_and(holds)).collect();
         for i in overs {
             let Some(m) = model.get(i) else { continue };
             let (m_name, other) = (m.name.clone(), m.number.clone().unwrap_or_default());
-            let own = traced.iter().find(|(l, n, o, _)| l.eq_ignore_ascii_case(&spec_level) && n.eq_ignore_ascii_case(other.trim()) && !inside(o));
-            let relaid = match own {
-                Some((_, _, o, own_sheet)) => relay_room(s, &sp, m, o, off, own_sheet, &number)?,
-                None => false,
+            let rest = (area(&m.outline) - area(&outline)).max(0.0);
+            let own = traced.iter().find(|(l, n, o, _)| {
+                l.eq_ignore_ascii_case(&spec_level) && n.eq_ignore_ascii_case(other.trim()) && !inside(o) && area(o) >= RELAY_KEEPS * rest
+            });
+            let laid_on = match own {
+                Some((_, _, o, own_sheet)) => {
+                    let why = format!(
+                        "basis:drawn: the closed outline round the room's label on {own_sheet}; the build's own trace ran over room {number} beside it"
+                    );
+                    relay_room(s, &sp, m, o, off, &why)?.then(|| o.clone())
+                }
+                None => None,
             };
-            match (relaid, own) {
-                (true, Some((_, _, o, _))) => {
+            let laid_on = match laid_on {
+                Some(o) => Some(o),
+                None => match carve_room(&m.outline, &outline) {
+                    Some(o) => {
+                        let why =
+                            format!("basis:derived: its floor less room {number}'s closed outline on {sheet} (the build's trace ran on into it)");
+                        relay_room(s, &sp, m, &o, off, &why)?.then_some(o)
+                    }
+                    None => None,
+                },
+            };
+            match laid_on {
+                Some(o) => {
                     if let Some(m) = model.get_mut(i) {
-                        m.outline = o.clone();
+                        m.outline = o;
                     }
                 }
-                _ => blocked = Some(format!("inside room {m_name} {} (its outline runs over this room's)", other.trim())),
+                None => blocked = Some(format!("inside room {m_name} {} (its outline runs over this room's)", other.trim())),
             }
         }
         if let Some(why) = blocked {
@@ -765,6 +801,55 @@ pub(super) fn build_kept_rooms(
     Ok((built, not_built))
 }
 
+/// `host` less `room` (both on one plan): the room's loop cut out of the floor it lies in (Q6941:
+/// an alcove the build's trace took into the dining room beside it). None unless the room lies
+/// in it ([`CARVE_INSIDE`] of its area) and what is left is one piece bigger than the room. The
+/// host's holes (the rooms its floor goes round) are joined to its outline again as the build's
+/// outlines carry them, and bits left inside the room's loop smaller than it (a column's box
+/// its trace went round) are no floor of the host's.
+pub(super) fn carve_room(host: &[cadaddy_geom::Vec2], room: &[cadaddy_geom::Vec2]) -> Option<Vec<cadaddy_geom::Vec2>> {
+    use cadaddy_geom::boolean::BoolOp;
+    let area = |o: &[cadaddy_geom::Vec2]| cadaddy_geom::shoelace(o).abs();
+    let (host_a, room_a) = (area(host), area(room));
+    if host.len() < 3 || room.len() < 3 || !(room_a > 0.0 && host_a > room_a) {
+        return None;
+    }
+    let scale = cadaddy_geom::Bounds2::from_points(host.iter().copied()).width().max(1.0);
+    let tol = scale * 1e-6;
+    let common = crate::cmd::ceilings::boolean_loops(&[host.to_vec()], &[room.to_vec()], BoolOp::Intersection, tol)?;
+    if common.iter().map(|l| cadaddy_geom::shoelace(l)).sum::<f64>().abs() < CARVE_INSIDE * room_a {
+        return None;
+    }
+    let left = crate::cmd::ceilings::boolean_loops(&[host.to_vec()], &[room.to_vec()], BoolOp::Difference, tol)?;
+    let (outer, holes): (Vec<Vec<cadaddy_geom::Vec2>>, Vec<Vec<cadaddy_geom::Vec2>>) =
+        left.into_iter().partition(|l| cadaddy_geom::shoelace(l) > 0.0);
+    let mut big = outer.into_iter().filter(|l| area(l) >= room_a);
+    let (Some(main), None) = (big.next(), big.next()) else { return None };
+    let holes: Vec<Vec<cadaddy_geom::Vec2>> =
+        holes.into_iter().filter(|h| h.first().is_some_and(|p| cadaddy_geom::point_in_polygon(&main, *p))).collect();
+    let kept = area(&main) - holes.iter().map(|h| area(h)).sum::<f64>();
+    (kept > room_a).then(|| keyhole(main, &holes))
+}
+
+/// One loop of `outer` and the `holes` inside it, each hole joined to the outline at its
+/// nearest corners (out along the join, round the hole, back the same way): the area and the
+/// inside (even-odd) of the outline with its holes.
+pub(super) fn keyhole(outer: Vec<cadaddy_geom::Vec2>, holes: &[Vec<cadaddy_geom::Vec2>]) -> Vec<cadaddy_geom::Vec2> {
+    let mut out = outer;
+    for h in holes.iter().filter(|h| h.len() >= 3) {
+        let best =
+            out.iter().enumerate().flat_map(|(i, p)| h.iter().enumerate().map(move |(j, q)| (i, j, p.dist(*q)))).min_by(|a, b| a.2.total_cmp(&b.2));
+        let Some((i, j, _)) = best else { continue };
+        let Some(at) = out.get(i).copied() else { continue };
+        let ring: Vec<cadaddy_geom::Vec2> = h.iter().skip(j).chain(h.iter().take(j + 1)).copied().collect();
+        let tail = out.split_off(i + 1);
+        out.extend(ring);
+        out.push(at);
+        out.extend(tail);
+    }
+    out
+}
+
 /// A room element as [`build_kept_rooms`] compares it: back on its level's plan.
 pub(super) struct ModelRoom {
     pub(super) handle: cadaddy_doc::Handle,
@@ -776,15 +861,15 @@ pub(super) struct ModelRoom {
 
 /// Lay room element `m` again on `outline` (its own trace on the floor plan, on its level's plan;
 /// `off` stacks it): the element is replaced by one of the same name, number and tags on that
-/// outline, its basis saying why. False when the new outline makes no floor (the old one kept).
+/// outline, `basis` (its `basis:` tag) saying why. False when the new outline makes no floor (the
+/// old one kept).
 pub(super) fn relay_room(
     s: &mut Session,
     sp: &cadaddy_walk3d::BuildingSpec,
     m: &ModelRoom,
     outline: &[cadaddy_geom::Vec2],
     off: cadaddy_geom::Vec2,
-    sheet: &str,
-    over: &str,
+    basis: &str,
 ) -> Result<bool> {
     // Its own tags but the ones the new outline gives (name, area, the fixed ones).
     let old: Vec<String> = s
@@ -802,8 +887,7 @@ pub(super) fn relay_room(
                 .collect()
         })
         .unwrap_or_default();
-    let basis = format!("basis:drawn: the closed outline round the room's label on {sheet}; the build's own trace ran over room {over} beside it");
-    let Some(h) = super::bspec::add_room_element(s.doc_mut()?, sp, &m.level, outline, &m.name, off, &[basis]) else { return Ok(false) };
+    let Some(h) = super::bspec::add_room_element(s.doc_mut()?, sp, &m.level, outline, &m.name, off, &[basis.to_string()]) else { return Ok(false) };
     // Its number, ceiling, finish and the rest as they were (the new element's defaults replaced).
     let _ = s.doc_mut()?.modify_entity(h, |e| {
         let mut x = e.common.xdata.to_vec();
