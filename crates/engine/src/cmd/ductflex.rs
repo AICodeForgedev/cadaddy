@@ -12,9 +12,10 @@
 //!   (`call_words`, none of `not_words`: a pipe's braided connector, a flue's vent connector). Kept
 //!   in the spec ([`store_call`], its `kept` data [`KEPT`]).
 //! - [`connect`] (the build): every duct joint to a fan-driven unit (`fan_kinds`; a ceiling or
-//!   cabinet exhaust fan excepted, `light_words`) gets its connector: a duct end on the unit's
-//!   casing or within `reach_ft` of it (its stand or curb counted as its body), joined to no other
-//!   run of its system, and a riser standing on the unit. The connector is the duct's size and
+//!   cabinet exhaust fan excepted: `light_words`, or a small fan's airflow `light_cfm_max`) gets its
+//!   connector: a duct end on the unit's casing or within `reach_ft` of it (its stand or curb
+//!   counted as its body), of the unit's systems (any duct when it names only untyped ones), joined
+//!   to no other run of its system and at no air terminal, and a riser standing on the unit. The connector is the duct's size and
 //!   `length_in` long, and the duct stops at it: a duct drawn into the unit's body or stand is cut
 //!   back to the connector's far face, one drawn short is carried on to it, a riser stands on it,
 //!   a duct over the unit drops to it (the drop an inferred vertical piece), each change kept on
@@ -73,6 +74,8 @@ pub(crate) struct Rules {
     pub infer_basis: String,
     pub light_kinds: Vec<String>,
     pub light_words: Vec<String>,
+    pub light_cfm_max: f64,
+    pub cfm_keys: Vec<String>,
     pub part_kinds: Vec<String>,
     pub length_in: f64,
     pub min_length_in: f64,
@@ -105,7 +108,7 @@ fn kind_in(kind: &str, list: &[String]) -> bool {
 
 // ---- What the documents say ---------------------------------------------------------------------
 
-/// The documents' call for flexible connectors: where (`M-501`, `spec 23 33 00 ...`) and the text.
+/// The documents' call for flexible connectors: where (a sheet's number, `spec 23 33 00 ...`) and the text.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Call {
@@ -316,9 +319,30 @@ fn fan_units(sp: &BuildingSpec) -> Vec<usize> {
         .enumerate()
         .take(MAX_EQUIPMENT)
         .filter(|(_, e)| kind_in(&e.kind, &r.fan_kinds) && !by_mark(e))
-        .filter(|(_, e)| !(kind_in(&e.kind, &r.light_kinds) && has_any(&spaced(&unit_text(e)), &r.light_words)))
+        .filter(|(_, e)| !light(e))
         .map(|(i, _)| i)
         .collect()
+}
+
+/// A ceiling or cabinet exhaust fan: its row says so, or its airflow is a small fan's.
+fn light(e: &MepEquipment) -> bool {
+    let r = rules();
+    kind_in(&e.kind, &r.light_kinds) && (has_any(&spaced(&unit_text(e)), &r.light_words) || cfm(e).is_some_and(|c| c <= r.light_cfm_max))
+}
+
+/// A unit's airflow as its schedule row prints it (`CFM: 1,225`), the first number of the first
+/// airflow column.
+fn cfm(e: &MepEquipment) -> Option<f64> {
+    let keys: Vec<String> = rules().cfm_keys.iter().map(|k| spaced(k)).collect();
+    e.properties.iter().take(64).filter(|(k, _)| keys.contains(&spaced(k))).find_map(|(_, v)| {
+        let digits: String = v
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '.')
+            .filter(|c| *c != ',')
+            .collect();
+        digits.parse::<f64>().ok().filter(|c| c.is_finite() && *c > 0.0)
+    })
 }
 
 fn by_mark(e: &MepEquipment) -> bool {
@@ -363,6 +387,10 @@ fn joints(sp: &BuildingSpec, units: &[usize], upf: f64) -> Vec<Joint> {
     let r = rules();
     let ducts: BTreeSet<String> = sp.mep.systems.iter().filter(|s| s.kind == MepKind::Duct).map(|s| s.name.to_ascii_uppercase()).collect();
     let is_duct = |x: &MepRun| ducts.contains(&x.system.to_ascii_uppercase()) && x.shape_ok();
+    // The duct systems that say what they carry: a unit named only by others (the plans' generic
+    // duct layer) takes any duct ending at it.
+    let typed: BTreeSet<String> =
+        sp.mep.systems.iter().filter(|s| s.kind == MepKind::Duct && s.duct_type.is_some()).map(|s| s.name.to_ascii_uppercase()).collect();
     let reach = r.reach_ft.max(0.0) * upf;
     let joint = r.joint_ft.max(0.0) * upf;
     let level_runs = |level: &str| -> Vec<usize> {
@@ -392,7 +420,17 @@ fn joints(sp: &BuildingSpec, units: &[usize], upf: f64) -> Vec<Joint> {
         let top = own.z1;
         let centre = mul(add(own.lo, own.hi), 0.5);
         let runs: &[usize] = by_level.entry(u.level.trim().to_ascii_uppercase()).or_insert_with(|| level_runs(&u.level));
-        let of_unit = |name: &str| u.systems.is_empty() || u.systems.iter().any(|s| s.eq_ignore_ascii_case(name));
+        let named: Vec<&String> = u.systems.iter().filter(|s| typed.contains(&s.to_ascii_uppercase())).collect();
+        let of_unit = |name: &str| named.is_empty() || named.iter().any(|s| s.eq_ignore_ascii_case(name));
+        // An end at an air terminal (a grille, a diffuser) feeds it, not the unit.
+        let terminals: Vec<P> = sp
+            .mep
+            .terminals
+            .iter()
+            .take(MAX_EQUIPMENT)
+            .filter(|t| t.level.trim().eq_ignore_ascii_case(u.level.trim()) && ducts.contains(&t.system.to_ascii_uppercase()))
+            .map(|t| t.at)
+            .collect();
         for i in runs {
             let Some(x) = sp.mep.runs.get(*i).filter(|x| of_unit(&x.system)) else { continue };
             if let Some(rt) = x.top_ft {
@@ -409,7 +447,7 @@ fn joints(sp: &BuildingSpec, units: &[usize], upf: f64) -> Vec<Joint> {
             for (first, p, z) in [(true, x.points.first(), x.bottoms_ft.first()), (false, x.points.last(), x.bottoms_ft.last())] {
                 let (Some(p), Some(z)) = (p.copied(), z.copied()) else { continue };
                 let gap = body.iter().map(|b| b.plan_dist(p)).fold(f64::INFINITY, f64::min);
-                if gap.is_nan() || gap > reach || met(runs, *i, p, &x.system) {
+                if gap.is_nan() || gap > reach || met(runs, *i, p, &x.system) || terminals.iter().any(|t| dist(*t, p) <= reach) {
                     continue;
                 }
                 let way = if z >= top - EPS_FT && own.plan_dist(p) <= reach {
@@ -1139,6 +1177,53 @@ mod tests {
         connect(&mut sp);
         assert_eq!(sp.mep.runs, once.mep.runs);
         assert_eq!(connectors(&sp).len(), 2);
+    }
+
+    /// A small direct-drive exhaust fan (a ceiling cabinet fan by its airflow, its row naming no
+    /// mounting) takes its duct straight; a large one gets its connector.
+    #[test]
+    fn small_exhaust_fans_take_their_duct_straight() {
+        let mut sp = storey();
+        let mut small = unit("EF-2", "exhaust_fan", [600.0, 100.0], [612.0, 112.0], 8.0, 0.75);
+        small.properties.insert("CFM".into(), "75".into());
+        let mut big = unit("EF-3", "exhaust_fan", [700.0, 100.0], [730.0, 130.0], 8.0, 2.0);
+        big.properties.insert("CFM".into(), "2,400".into());
+        sp.mep.equipment = vec![small, big];
+        sp.mep.runs = vec![
+            duct("EA", [6.0, 0.0], vec![[660.0, 106.0], [606.0, 106.0]], 8.1),
+            duct("EA", [12.0, 12.0], vec![[800.0, 115.0], [715.0, 115.0]], 8.5),
+        ];
+        store_call(&mut sp, Some(&detail_call()));
+        let v = connect(&mut sp);
+        assert_eq!((v["units"].clone(), v["joints"].clone(), v["connectors"].clone()), (json!(1), json!(1), json!(1)), "{v}");
+        assert!(connectors(&sp).iter().all(|e| e.properties.get("UNIT").map(String::as_str) == Some("EF-3")));
+        assert_eq!(sp.mep.runs.first().map(|x| x.points.clone()), Some(vec![[660.0, 106.0], [606.0, 106.0]]), "the small fan's duct as drawn");
+        assert_eq!(sp.mep.runs.get(1).and_then(|x| x.points.last().copied()), Some([734.0, 115.0]), "4 in off the fan's face at 730");
+    }
+
+    /// A unit the build gave only the plans' generic duct layer takes the supply ending at it; a
+    /// duct ending at a grille beside the unit feeds the grille.
+    #[test]
+    fn a_unit_named_by_the_generic_duct_layer_takes_any_duct_and_a_grille_end_is_none() {
+        let mut sp = storey();
+        sp.mep.systems.push(MepSystem { duct_type: None, ..system("M-DUCT", DuctType::Other) });
+        let mut ahu = unit("AHU-1", "ahu", [300.0, 100.0], [360.0, 148.0], 8.0, 2.5);
+        ahu.systems = vec!["M-DUCT".into()];
+        sp.mep.equipment = vec![ahu];
+        sp.mep.runs = vec![
+            duct("SA", [12.0, 10.0], vec![[460.0, 124.0], [366.0, 124.0]], 8.5),
+            duct("RA", [12.0, 10.0], vec![[330.0, 40.0], [330.0, 94.0]], 8.25),
+        ];
+        sp.mep.terminals = vec![
+            serde_json::from_value(
+                json!({"system": "RA", "level": "L1", "at": [330.0, 92.0], "size_in": [12.0, 12.0], "bottom_ft": 9.0, "terminal_kind": "grille"}),
+            )
+            .expect("terminal"),
+        ];
+        let v = connect(&mut sp);
+        assert_eq!((v["joints"].clone(), v["connectors"].clone()), (json!(1), json!(1)), "{v}");
+        assert!(connectors(&sp).iter().all(|e| e.systems == vec!["SA".to_string()]), "{:?}", connectors(&sp));
+        assert_eq!(sp.mep.runs.get(1).map(|x| x.points.clone()), Some(vec![[330.0, 40.0], [330.0, 94.0]]), "the grille's duct as drawn");
     }
 
     /// The connectors reach the model and the takeoff: a mechanical equipment line each, derived.
