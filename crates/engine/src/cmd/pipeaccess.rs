@@ -61,7 +61,7 @@ const MAX_NOTES: usize = 40;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec::new(CMD, "Read Insulation and Hanger Specifications", run_read).params(
-        "{files?: path or [path] (specification PDFs or text files, a whole project manual, or folders of them: the Division 21, 22 and 23 files), text?: string (a specification's text), store?: bool (default true: kept in the drawing, model.build lays the insulation, hangers and riser clamps from it)} → {sections: [section read], insulation: [{kind: pipe|duct, services, min_in, max_in, thickness_in, material, exposed, alternatives, source}], local: [{heading, source}] (schedule lines for part of a service, not laid service-wide), hanger_tables: [{material, services, rows: [{min_in, max_in, spacing_ft, rod_in}], vertical_ft, source}], materials: [{service, material, source}], riser_each_floor (the text that says so, or empty), unread: [{file, error}], stored}: the specifications' insulation schedules, hanger spacing tables and pipe materials, which model.build builds every pipe's and duct's insulation, the pipe hangers and the riser clamps by",
+        "{files?: path or [path] (specification PDFs or text files, a whole project manual, or folders of them: the Division 21, 22 and 23 files), text?: string (a specification's text), store?: bool (default true: kept in the drawing, model.build lays the insulation, hangers and riser clamps from it)} → {sections: [section read], insulation: [{kind: pipe|duct, services, min_in, max_in, thickness_in, material, exposed, alternatives, source}], local: [{heading, source}] (schedule lines for part of a service, not laid service-wide), hanger_tables: [{material, services, rows: [{min_in, max_in, spacing_ft, rod_in}], vertical_ft, source}], materials: [{service, material, source}], riser_each_floor (the text that says so, or empty), flex_connectors (the duct or air equipment section's paragraph calling flexible duct connectors at equipment, or empty), unread: [{file, error}], stored}: the specifications' insulation schedules, hanger spacing tables and pipe materials, which model.build builds every pipe's and duct's insulation, the pipe hangers and the riser clamps by",
     )]
 }
 
@@ -246,6 +246,9 @@ pub(crate) struct DocRules {
     pub hanger_tables: Vec<HangTable>,
     pub materials: Vec<ServiceMaterial>,
     pub riser_each_floor: String,
+    /// The paragraph of a duct or air equipment section calling flexible connectors at the ducts'
+    /// connections to equipment (Q6938, [`super::ductflex`]), or empty.
+    pub flex_connectors: String,
 }
 
 impl DocRules {
@@ -583,6 +586,19 @@ fn heading_services(heading: &str) -> Vec<String> {
 fn read_section(s: &Section, r: &Rules, out: &mut DocRules) {
     let title_low = s.title.to_ascii_lowercase();
     let src = |what: &str| format!("spec {} {}: {}", s.number, s.title, what).chars().take(300).collect::<String>();
+    // -- Flexible duct connectors at equipment (Q6938): the first call of a duct or air
+    // equipment section. --
+    if out.flex_connectors.is_empty()
+        && super::ductflex::section_calls(&s.title)
+        && let Some(t) = s
+            .articles
+            .iter()
+            .flat_map(|a| a.paras.iter().map(|p| p.text.as_str()))
+            .chain(s.articles.iter().map(|a| a.title.as_str()))
+            .find(|t| super::ductflex::calls(t))
+    {
+        out.flex_connectors = src(t.trim());
+    }
     let ins = &r.insulation;
     // -- Insulation schedules. --
     if title_low.contains("insulation") {
@@ -760,9 +776,11 @@ fn set_material(out: &mut DocRules, services: &[String], m: &str, source: &str) 
 pub(crate) fn read_text(text: &str, name: &str, out: &mut DocRules) {
     let r = rules();
     for s in sections(text, name) {
-        let before = (out.insulation.len(), out.hanger_tables.len(), out.materials.len(), out.riser_each_floor.is_empty());
+        let before =
+            (out.insulation.len(), out.hanger_tables.len(), out.materials.len(), out.riser_each_floor.is_empty(), out.flex_connectors.is_empty());
         read_section(&s, r, out);
-        let after = (out.insulation.len(), out.hanger_tables.len(), out.materials.len(), out.riser_each_floor.is_empty());
+        let after =
+            (out.insulation.len(), out.hanger_tables.len(), out.materials.len(), out.riser_each_floor.is_empty(), out.flex_connectors.is_empty());
         if before != after && out.sections.len() < MAX_ROWS {
             out.sections.push(format!("{} {}", s.number, s.title).trim().to_string());
         }
@@ -852,6 +870,7 @@ fn doc_json(doc: &DocRules) -> Value {
         "hanger_tables": doc.hanger_tables,
         "materials": doc.materials,
         "riser_each_floor": doc.riser_each_floor,
+        "flex_connectors": doc.flex_connectors,
     })
 }
 
@@ -900,8 +919,11 @@ pub(crate) fn job_step(s: &mut Session, specs: &[String]) {
         doc.hanger_tables.len(),
         doc.materials.len(),
         files.len(),
-        if doc.riser_each_floor.is_empty() { "" } else { "; risers supported at each floor" }
+        if doc.riser_each_floor.is_empty() { "" } else { "; risers supported at each floor" },
     ));
+    if !doc.flex_connectors.is_empty() {
+        super::guided::progress_line(&format!("  flexible duct connectors called: {}", doc.flex_connectors));
+    }
 }
 
 // ---- Building -----------------------------------------------------------------------------------
@@ -1646,6 +1668,34 @@ diameters:
 3. NPS 1-1/2 and NPS 2: 8 feet with 3/8-inch (10-mm) rod.
 F. Install supports for vertical copper tubing every 9 feet.
 ";
+
+    const DUCT_ACCESSORIES: &str = "SECTION 23 33 00 - AIR DUCT ACCESSORIES
+2.4 FLEXIBLE CONNECTORS
+A. Materials: Flame-retardant or noncombustible fabrics.
+3.1 INSTALLATION
+A. Install duct accessories according to applicable details.
+B. Install flexible connectors to connect ducts to equipment.
+END OF SECTION 23 33 00
+";
+
+    const HYDRONIC: &str = "SECTION 23 21 13 - HYDRONIC PIPING
+3.2 INSTALLATION
+A. Install flexible connectors at the pumps' suction and discharge.
+END OF SECTION 23 21 13
+";
+
+    /// Q6938: the duct accessories section's call for flexible connectors at equipment, never a
+    /// piping section's.
+    #[test]
+    fn a_duct_accessories_section_calls_flexible_connectors() {
+        let mut d = DocRules::default();
+        read_text(DUCT_ACCESSORIES, "x", &mut d);
+        assert_eq!(d.flex_connectors, "spec 23 33 00 AIR DUCT ACCESSORIES: Install flexible connectors to connect ducts to equipment.", "{d:?}");
+        assert!(d.sections.iter().any(|s| s.contains("AIR DUCT ACCESSORIES")), "{d:?}");
+        let mut h = DocRules::default();
+        read_text(HYDRONIC, "x", &mut h);
+        assert!(h.flex_connectors.is_empty(), "{h:?}");
+    }
 
     #[test]
     fn the_rules_load() {

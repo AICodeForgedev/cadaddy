@@ -587,6 +587,10 @@ pub(super) fn step_model_built(
     // The specifications' insulation schedules and hanger tables (Q6868): what the build lays
     // on every pipe and duct.
     crate::cmd::pipeaccess::job_step(s, &job_specs(job));
+    // Flexible connectors at the units' duct joints (Q6938): what the documents call (a
+    // mechanical sheet's detail or note, else the duct accessories section just read), then every
+    // duct joint to a fan-driven unit gets its connector and the duct stops at it.
+    duct_flex_step(s, job);
     // The documents' low-voltage pathways (Q6203): what the build routes each outlet's by.
     lv_pathways_step(s, job, scope_docs);
     documents_before_model(s, job, drain_slope)?;
@@ -603,6 +607,95 @@ pub(super) fn step_model_built(
     window_types_short_finding(job, &result["window_types_short"]);
     bim_step(s, job, "model built", t);
     Ok(schedule_no_subs)
+}
+
+/// Flexible duct connectors (Q6938, a step of [`step_model_built`]): the documents' call, then a
+/// connector at every duct joint to a fan-driven unit ([`super::ductflex`]); what is inferred, left
+/// unbuilt or left to the documents are findings.
+fn duct_flex_step(s: &mut Session, job: &mut GuidedJob) {
+    use super::ductflex;
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return };
+    let t = web_time::Instant::now();
+    let mut call: Option<ductflex::Call> = None;
+    let mut looked = 0usize;
+    if let Ok(d) = s.doc() {
+        // The details and schedules before the plans: a typical unit detail labels them.
+        let mut refs: Vec<super::printmep::SheetRef> =
+            job_sheet_refs(job).into_iter().filter(|x| ductflex::sheet_discipline(&x.discipline)).collect();
+        refs.sort_by_key(super::printmep::SheetRef::is_plan);
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for x in &refs {
+            if seen.len() >= ductflex::rules().max_sheets.max(1) {
+                break;
+            }
+            if !seen.insert(x.number.trim().to_ascii_uppercase()) {
+                continue;
+            }
+            looked += 1;
+            let whole = super::printmep::SheetRef { view: None, ..x.clone() };
+            let sub = super::printmep::sheet_drawing(d, &whole);
+            if let Some(c) = ductflex::sheet_call(&x.number, &cadaddy_mepfix::sheet_facts::texts(&sub)) {
+                call = Some(c);
+                break;
+            }
+        }
+        if call.is_none() {
+            call = crate::cmd::pipeaccess::DocRules::load(d).map(|doc| doc.flex_connectors).filter(|c| !c.trim().is_empty()).map(|c| {
+                let (source, text) = c.split_once(": ").map_or(("specifications", c.as_str()), |(a, b)| (a, b));
+                ductflex::Call { source: source.to_string(), text: text.to_string() }
+            });
+        }
+    }
+    ductflex::store_call(&mut sp, call.as_ref());
+    let v = ductflex::connect(&mut sp);
+    if let Ok(d) = s.doc_mut() {
+        d.building_spec = Some(sp.to_json()).into();
+    }
+    progress_line(&format!("  flexible duct connectors ({looked} mechanical sheet(s) looked at, {:.1} s): {v}", t.elapsed().as_secs_f64()));
+    let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let list = |k: &str| -> Vec<String> {
+        v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+    };
+    if n("inferred") > 0 {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("Flexible duct connectors inferred: {} of {} duct joint(s) to fan-driven units", n("inferred"), n("joints")),
+            "No document read calls flexible connectors at the equipment's duct connections; the units the trade always isolates (air handlers, rooftop and outdoor-air units, supply, return and relief fans) get one at each duct joint, the duct's size, marked inferred with its basis",
+            1,
+            vec!["Check the typical equipment details and the duct accessories section for flexible connectors".into()],
+            None,
+            false,
+        );
+    }
+    let silent = list("units_documents_silent");
+    if !silent.is_empty() {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} fan-driven unit(s) joined to ducts with no flexible connector: the documents call none", silent.len()),
+            &format!(
+                "{}. The usual alternative is a flexible connector at each duct joint (to keep the fan's vibration out of the ductwork)",
+                silent.join(", ")
+            ),
+            2,
+            vec![
+                "Confirm whether these units' duct connections take flexible connectors (typical unit details, the duct accessories section)".into(),
+            ],
+            None,
+            false,
+        );
+    }
+    let not_built = list("not_built");
+    if !not_built.is_empty() {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} duct joint(s) to units left without a flexible connector", not_built.len()),
+            &not_built.join("; "),
+            2,
+            vec!["Check where each duct meets its unit on the mechanical plans".into()],
+            None,
+            false,
+        );
+    }
 }
 
 /// The spec completed before the model is built: circulation and shells, the storeys stacked, the
