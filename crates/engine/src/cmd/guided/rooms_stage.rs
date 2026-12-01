@@ -1133,8 +1133,8 @@ pub(super) fn apply_room_answers(job: &GuidedJob, rooms_result: &mut Value) -> (
 /// rooms as the architectural plan of their level, so a numbered room read on several sheets of
 /// one level is one room (the architectural sheet's reading, else the first). Rooms with no
 /// number or no level are kept as read. A shared number alone is no copy (Q6941): two tags of one
-/// number on one sheet that name two rooms (each its own name, each in its own loop: `107
-/// SERVING` and `107 ALCOVE`) are two rooms, both kept. How many copies were dropped.
+/// number on one sheet that name two rooms (each its own name, each in its own loop: `207
+/// SERVING` and `207 ALCOVE`) are two rooms, both kept. How many copies were dropped.
 pub(super) fn one_room_per_number(job: &GuidedJob, rooms_result: &mut Value) -> usize {
     let Some(list) = rooms_result.get_mut("rooms").and_then(Value::as_array_mut) else { return 0 };
     let text = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(|v| v.trim().to_ascii_uppercase()).unwrap_or_default();

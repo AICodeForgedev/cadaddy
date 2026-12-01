@@ -1719,14 +1719,14 @@ fn a_kept_room_in_a_corner_of_a_built_room_is_cut_out_of_it_not_laid_on_a_scrap(
     // The build's dining room ran on into the alcove in its corner (800 sf).
     let dining = rect(0.0, 0.0, 480.0, 240.0);
     let built =
-        super::super::bspec::add_room_element(s.doc_mut().unwrap(), &sp, "Level 1", &dining, "DINING", v(0.0, 0.0), &["number:100".to_string()]);
+        super::super::bspec::add_room_element(s.doc_mut().unwrap(), &sp, "Level 1", &dining, "DINING", v(0.0, 0.0), &["number:300".to_string()]);
     assert!(built.is_some());
     let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
     if let Some(st) = job.stage_mut(StageName::Rooms) {
         st.result = Some(json!({"rooms": [
             // The stage's trace of the dining room: a 25 sf scrap round its label.
-            {"name": "DINING", "number": "100", "level": "1", "sheet": "A-1", "at": [30.0, 30.0], "outline": pts(&rect(0.0, 0.0, 60.0, 60.0))},
-            {"name": "ALCOVE", "number": "107", "level": "1", "sheet": "A-1", "at": [440.0, 36.0], "outline": pts(&rect(400.0, 0.0, 480.0, 72.0))}
+            {"name": "DINING", "number": "300", "level": "1", "sheet": "A-1", "at": [30.0, 30.0], "outline": pts(&rect(0.0, 0.0, 60.0, 60.0))},
+            {"name": "ALCOVE", "number": "307", "level": "1", "sheet": "A-1", "at": [440.0, 36.0], "outline": pts(&rect(400.0, 0.0, 480.0, 72.0))}
         ]}));
     }
     let shells = vec![("Level 1".to_string(), vec![[v(-10.0, -10.0), v(500.0, 300.0)]])];
