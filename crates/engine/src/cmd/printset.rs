@@ -20,6 +20,7 @@
 //! - `printset.links`: the sheet map: callouts and references resolved, enlarged plans
 //!   registered on their overall plans, match lines, detail facts.
 
+use cadaddy_mepfix::key;
 use cadaddy_mepfix::printlinks::{self, LinkPage, SetSheet, SheetLinks};
 use cadaddy_mepfix::printset::{self as mep_printset, PrintSetProject};
 use serde_json::{Value, json};
@@ -274,7 +275,7 @@ fn run_dashboard(s: &mut Session, _p: &Value) -> Result<Value> {
 fn run_sheets(s: &mut Session, p: &Value) -> Result<Value> {
     let project = get_project(s)?;
     let filter_discipline = str_param(p, "discipline");
-    let filter_level = str_param(p, "level");
+    let filter_level = str_param(p, key::LEVEL);
     let current = bool_or(p, "current", false);
 
     let sheets: Vec<Value> = project
@@ -286,7 +287,7 @@ fn run_sheets(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|sh| {
             json!({
                 "number": sh.number, "title": sh.title, "discipline": sh.discipline,
-                "type": sh.sheet_type, "level": sh.level, "levels": sh.levels, "scale": sh.scale_text,
+                "type": sh.sheet_type, key::LEVEL: sh.level, "levels": sh.levels, "scale": sh.scale_text,
                 "scale_factor": sh.scale, "file": sh.file, "page": sh.page, "dirty": sh.dirty,
                 "superseded_by": sh.superseded_by,
                 "stages": sh.stage_results.keys().collect::<Vec<_>>(),

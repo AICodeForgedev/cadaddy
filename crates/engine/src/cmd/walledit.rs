@@ -14,6 +14,7 @@
 
 use cadaddy_doc::{Drawing, Entity, EntityKind, Handle};
 use cadaddy_geom::Vec2;
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::BuildingSpec;
 use cadaddy_walk3d::walledits::{self, WallEdit};
 use serde_json::{Value, json};
@@ -148,7 +149,7 @@ fn target(cmd: &str, d: &Drawing, sp: &BuildingSpec, p: &Value) -> Result<(Strin
 }
 
 fn level_named(cmd: &str, sp: &BuildingSpec, p: &Value) -> Result<String> {
-    let l = text(cmd, p, "level")?.filter(|l| !l.is_empty()).ok_or_else(|| bad(cmd, "`level` is required"))?;
+    let l = text(cmd, p, key::LEVEL)?.filter(|l| !l.is_empty()).ok_or_else(|| bad(cmd, "`level` is required"))?;
     sp.levels.iter().find(|x| x.name.eq_ignore_ascii_case(&l)).map(|x| x.name.clone()).ok_or_else(|| {
         let names: Vec<&str> = sp.levels.iter().take(20).map(|x| x.name.as_str()).collect();
         bad(cmd, format!("no level {l:?} in the spec ({})", names.join(", ")))
@@ -280,7 +281,7 @@ fn run_edits(s: &mut Session, p: &Value) -> Result<Value> {
         rebuild(CMD, s, p, &mut r)?;
         s.echo(format!("{} taken back: the wall as the plan gives it.", e.id));
     }
-    let level = text(CMD, p, "level")?.filter(|l| !l.is_empty());
+    let level = text(CMD, p, key::LEVEL)?.filter(|l| !l.is_empty());
     let list: Vec<Value> =
         sp.wall_edits.iter().filter(|e| level.as_ref().is_none_or(|l| e.level.eq_ignore_ascii_case(l))).take(MAX_LIST).map(edit_json).collect();
     r["total"] = json!(list.len());

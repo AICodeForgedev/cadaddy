@@ -16,6 +16,7 @@
 //! is one of these tags: kept in the spec, every build builds its door again.
 
 use cadaddy_geom::Vec2;
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, Family, FamilyKind, Level, ScheduleRow};
 use serde_json::Value;
 
@@ -196,10 +197,11 @@ fn inside(r: [f64; 4], p: [f64; 2]) -> bool {
 /// The level's door schedule tags: the spec's tags of door rows, each on another sheet that is
 /// registered onto the level's plan put onto it; a tag naming its level is that level's, one
 /// naming none is the level's when it lies in the level's region (every level's without one).
-/// Tags of one mark within `connect` (sheet units) of each other are one door.
+/// Tags of one mark within `connect` (sheet units) of each other are one door. A tag another
+/// plan of the level prints ([`TagPoint::types_only`]) builds no door where the plan draws none.
 pub(crate) fn level_tags(sp: &BuildingSpec, level: &Level, connect: f64) -> Vec<DoorTag> {
     let mut out: Vec<DoorTag> = Vec::new();
-    for (at, tag) in level_tag_points(sp, level, FamilyKind::Door) {
+    for TagPoint { at, tag, .. } in level_tag_points(sp, level, FamilyKind::Door).into_iter().filter(|t| !t.types_only) {
         let Some(row) = sp.schedule.row(&tag.mark) else { continue };
         let mark = tag.mark.trim().to_string();
         if out.iter().any(|t| t.mark.eq_ignore_ascii_case(&mark) && t.at.dist(at) <= connect) {
@@ -214,9 +216,38 @@ pub(crate) fn level_tags(sp: &BuildingSpec, level: &Level, connect: f64) -> Vec<
 /// level's plan: a tag on another sheet registered onto the plan (an enlarged plan) put onto it;
 /// a tag naming its level is that level's, one naming none is the level's when it lies in the
 /// level's region (every level's without one).
-pub(crate) fn level_tag_points<'a>(sp: &'a BuildingSpec, level: &Level, kind: FamilyKind) -> Vec<(Vec2, &'a cadaddy_walk3d::OpeningTag)> {
+///
+/// A registration puts a sheet onto the level's reference plan. The level's plan (its region)
+/// may be read off another of its registered sheets (a dimension plan, the reference a floor plan
+/// printing the tags, Q6930): a tag goes onto the reference, then from there onto the sheet the
+/// plan is read off, so the tags of every registered plan of the level land in its frame. An
+/// opening's tag is the plan's discipline's (the architect's): the bare numbers another
+/// discipline's plan or a ceiling plan prints there are its keynotes and types, never door or
+/// window tags.
+pub(crate) fn level_tag_points<'a>(sp: &'a BuildingSpec, level: &Level, kind: FamilyKind) -> Vec<TagPoint<'a>> {
+    level_tag_points_by(sp, level, kind, false)
+}
+
+/// [`level_tag_points`] with the sheets' registrations the build made itself (`made`: the spec
+/// stores none yet, [`super::super::identity::registered_now`]): every tag another sheet prints
+/// only types what the plan draws by it.
+pub(crate) fn level_tag_points_by<'a>(sp: &'a BuildingSpec, level: &Level, kind: FamilyKind, made: bool) -> Vec<TagPoint<'a>> {
     let covers = |l: &cadaddy_walk3d::SheetLink| {
         l.level.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&level.name)) || l.levels.iter().any(|n| n.eq_ignore_ascii_case(&level.name))
+    };
+    let covering: Vec<&cadaddy_walk3d::SheetLink> = sp.sheets.iter().filter(|l| covers(l)).collect();
+    // The sheet a point is printed on: one registered onto the reference before one that isn't.
+    let sheet_at = |p: [f64; 2]| {
+        let on = || covering.iter().copied().filter(|l| l.rect.is_some_and(|rect| inside(rect, p)));
+        on().find(|l| l.registration.is_some()).or_else(|| on().next())
+    };
+    // The sheet the level's plan is read off, and its registration when it isn't the reference.
+    let plan_sheet = level.region.and_then(|r| sheet_at([(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0]));
+    let plan_reg = plan_sheet.and_then(|l| l.registration.as_ref()).filter(|r| !r.method.eq_ignore_ascii_case("reference"));
+    let discipline = plan_sheet.and_then(|l| l.discipline.as_deref());
+    let tags_openings = |l: &cadaddy_walk3d::SheetLink| {
+        discipline.is_none_or(|d| l.discipline.as_deref().is_none_or(|o| o.eq_ignore_ascii_case(d)))
+            && !l.view.as_ref().is_some_and(|v| crate::cmd::guided::is_rcp_title(&v.title))
     };
     let mut out = Vec::new();
     for tag in sp.schedule.tags.iter().take(MAX_TAGS) {
@@ -227,18 +258,45 @@ pub(crate) fn level_tag_points<'a>(sp: &'a BuildingSpec, level: &Level, kind: Fa
         if named == Some(false) {
             continue;
         }
-        // Printed on another sheet registered onto this level's plan: put onto the plan.
-        let reg = sp.sheets.iter().filter(|l| covers(l)).find_map(|l| {
-            let r = l.registration.as_ref().filter(|r| !r.method.eq_ignore_ascii_case("reference"))?;
-            l.rect.filter(|rect| inside(*rect, tag.at)).map(|_| r)
-        });
-        let at = reg.map_or(tag.at, |r| r.to_project(tag.at));
-        if !at.iter().all(|c| c.is_finite()) || (named.is_none() && level.region.is_some_and(|r| !inside(r, at))) {
+        let sheet = sheet_at(tag.at);
+        let (at, types_only) = match (sheet, sheet.and_then(|l| l.registration.as_ref())) {
+            // Printed on the sheet the plan is read off: where it is.
+            (Some(l), _) if plan_sheet.is_some_and(|p| std::ptr::eq(p, l)) => (Some(tag.at), false),
+            // Another discipline's plan or a ceiling plan: no opening's tag.
+            (Some(l), Some(_)) if !tags_openings(l) => (None, false),
+            // Printed on another registered sheet: onto the reference, then onto the plan's sheet.
+            (Some(_), Some(r)) => {
+                let on_reference = if r.method.eq_ignore_ascii_case("reference") { tag.at } else { r.to_project(tag.at) };
+                match plan_reg {
+                    Some(pr) => (pr.to_sheet(on_reference), true),
+                    None => (Some(on_reference), made),
+                }
+            }
+            // On no registered sheet: where it is.
+            _ => (Some(tag.at), false),
+        };
+        let Some(at) = at.filter(|a| a.iter().all(|c| c.is_finite())) else { continue };
+        if named.is_none() && level.region.is_some_and(|r| !inside(r, at)) {
             continue;
         }
-        out.push((Vec2::new(at[0], at[1]), tag));
+        out.push(TagPoint { at: Vec2::new(at[0], at[1]), tag, types_only, printed_on: sheet.and_then(|l| l.rect) });
     }
     out
+}
+
+/// A schedule tag where it stands on its level's plan ([`level_tag_points`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TagPoint<'a> {
+    pub at: Vec2,
+    pub tag: &'a cadaddy_walk3d::OpeningTag,
+    /// Printed on another plan of the level than the one its walls are read off, put onto it
+    /// through that plan's own registration, or through registrations the build made itself
+    /// (Q6930): it names the opening the plan draws by it (its type), and builds none where the
+    /// plan draws none (the two plans' fit is a registration's, inches off, and that plan's other
+    /// numbers are its keynotes and codes).
+    pub types_only: bool,
+    /// The sheet it is printed on (its rectangle), when one is.
+    pub printed_on: Option<[f64; 4]>,
 }
 
 /// How a door built at its tag was placed.
@@ -301,7 +359,7 @@ impl DoorTagReport {
     /// The report row for `level` (positions in sheet units).
     pub(crate) fn to_json(&self, level: &str) -> Value {
         serde_json::json!({
-            "level": level,
+            key::LEVEL: level,
             "built": self.built.iter().take(MAX_LISTED).map(|(m, at, p)| serde_json::json!({"mark": m, "at": [at.x, at.y], "placed": p.as_str()})).collect::<Vec<_>>(),
             "built_count": self.built.len(),
             "answered": self.answered,
@@ -569,5 +627,42 @@ mod tests {
         // D1 from the enlarged sheet onto the plan; D2 once (two prints 4 units apart); the tag
         // off the level's region (another level's plan) and the window mark are not its doors.
         assert_eq!(got, vec![("D1".to_string(), [250.0, 250.0]), ("D2".to_string(), [200.0, 200.0])]);
+    }
+
+    /// Q6930: the level's plan read off a sheet registered onto the reference (a dimension plan):
+    /// a tag on the reference goes onto the plan through the plan sheet's registration (only to
+    /// type what the plan draws by it), one on the plan sheet stays where it is; the numbers
+    /// another discipline's plan or a ceiling plan prints are no opening's tags.
+    #[test]
+    fn a_tag_on_the_reference_reaches_a_plan_read_off_another_sheet() {
+        let mut sp = BuildingSpec::default();
+        sp.schedule.rows = vec![row("D1", Some(36.0), Some(84.0), ""), row("D2", Some(36.0), Some(84.0), "")];
+        let tag = |mark: &str, at: [f64; 2]| cadaddy_walk3d::OpeningTag { mark: mark.into(), at, ..Default::default() };
+        sp.schedule.tags = vec![tag("D1", [5_100.0, 300.0]), tag("D2", [200.0, 200.0]), tag("D2", [7_100.0, 300.0]), tag("D1", [9_100.0, 300.0])];
+        let sheet = |number: &str, discipline: &str, x0: f64, view: &str, method: &str, tx: f64| -> cadaddy_walk3d::SheetLink {
+            serde_json::from_value(serde_json::json!({
+                "number": number, "level": "Level 1", "discipline": discipline, "rect": [x0, 0.0, x0 + 1_000.0, 1_000.0],
+                "view": {"title": view, "rect": [x0, 0.0, x0 + 1_000.0, 1_000.0]},
+                "registration": {"reference": "X-1", "method": method, "a": 1.0, "b": 0.0, "tx": tx, "ty": 0.0, "matched": 4},
+            }))
+            .unwrap()
+        };
+        sp.sheets = vec![
+            sheet("X-1", "A", 5_000.0, "FLOOR PLAN", "reference", 0.0),
+            sheet("X-2", "A", 0.0, "DIMENSION PLAN", "tags", 5_000.0),
+            sheet("E-1", "E", 7_000.0, "POWER PLAN", "tags", -2_000.0),
+            sheet("X-3", "A", 9_000.0, "REFLECTED CEILING PLAN", "tags", -4_000.0),
+        ];
+        let level = Level {
+            name: "Level 1".into(),
+            region: Some([0.0, 0.0, 1_000.0, 1_000.0]),
+            ..serde_json::from_value(serde_json::json!({"name": "", "elevation_ft": 0.0, "height_ft": 10.0})).unwrap()
+        };
+        let got: Vec<(String, [f64; 2], bool)> =
+            level_tag_points(&sp, &level, FamilyKind::Door).iter().map(|t| (t.tag.mark.clone(), [t.at.x, t.at.y], t.types_only)).collect();
+        assert_eq!(got, vec![("D1".to_string(), [100.0, 300.0], true), ("D2".to_string(), [200.0, 200.0], false)]);
+        // A door is built only at a tag the plan prints.
+        let marks: Vec<String> = level_tags(&sp, &level, 72.0).into_iter().map(|t| t.mark).collect();
+        assert_eq!(marks, ["D2"]);
     }
 }

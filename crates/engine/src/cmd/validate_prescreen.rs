@@ -99,6 +99,8 @@
 //! pre-screen counts. The tolerances, severities and on/off of G-HOST, G-HEIGHT and G-PRESENT
 //! are the project's (`validate.rules.set`).
 
+use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::projrules::{ProjectRules, RuleDomain};
@@ -549,7 +551,7 @@ impl Units {
         let text = |v: &Value, k: &str| v.get(k).map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_string)).unwrap_or_default();
         let types: Vec<&Value> = spec.get("unit_types").and_then(Value::as_array).into_iter().flatten().take(1_000).collect();
         for inst in spec.get("unit_instances").and_then(Value::as_array).into_iter().flatten().take(100_000) {
-            let number = Some(text(inst, "number")).filter(|n| !n.is_empty()).unwrap_or_else(|| text(inst, "room"));
+            let number = Some(text(inst, "number")).filter(|n| !n.is_empty()).unwrap_or_else(|| text(inst, key::ROOM));
             let id = Some(text(inst, "type")).filter(|t| !t.is_empty()).unwrap_or_else(|| text(inst, "unit_type"));
             if number.trim().is_empty() || id.is_empty() {
                 continue;
@@ -560,7 +562,7 @@ impl Units {
                 .map_or(Value::Null, |t| (*t).clone());
             let name = Some(text(&ty, "name")).filter(|n| !n.is_empty()).unwrap_or_else(|| id.clone());
             let hand = if text(inst, "hand").eq_ignore_ascii_case("mirrored") { "mirrored" } else { "normal" }.to_string();
-            let key = (text(inst, "level").trim().to_ascii_lowercase(), number.trim().to_ascii_lowercase());
+            let key = (text(inst, key::LEVEL).trim().to_ascii_lowercase(), number.trim().to_ascii_lowercase());
             let fit = inst.get("fit").cloned().unwrap_or(Value::Null);
             out.entry(key).or_insert(UnitOf { id, name, hand, ty, fit });
         }
@@ -771,7 +773,7 @@ fn items(d: &Drawing, sp: &BuildingSpec, model: &Model, frame: &Frame, kinds: &K
         }
         let Some(kind) = super::elemprops::element_kind(e).filter(|k| MEP_KINDS.contains(&k.as_str())) else { continue };
         // (A built luminaire or plumbing fixture is a device the build made too.)
-        let device = matches!(kind.as_str(), "device" | "light_fixture" | "plumbing_fixture");
+        let device = Kind::text_is_any(kind.as_str(), &[Kind::Device, Kind::LightFixture, Kind::PlumbingFixture]);
         let kind = super::elemprops::reported_kind(e, kind);
         let Some(level) = super::elemprops::level_of(e) else { continue };
         let b = cadaddy_doc::entity_bounds(d, e, 0);
@@ -808,7 +810,7 @@ fn items(d: &Drawing, sp: &BuildingSpec, model: &Model, frame: &Frame, kinds: &K
             || (mounting == Mounting::Floor && device && record.as_ref().is_some_and(|r| !r.assumed));
         let c = super::bimlook::classify(d, e);
         let mark = super::validate_kind::mark_of(e);
-        let r = kinds.resolve(&kind, mark.as_deref(), Some(e));
+        let r = kinds.resolve(kind.as_str(), mark.as_deref(), Some(e));
         out.push(Item {
             handle: e.handle.hex(),
             kind: r.kind,
@@ -1167,7 +1169,7 @@ pub(crate) fn screen(sc: &Scope) -> Screened {
             "id": id,
             "rule": r.rule.id,
             "handle": it.handle,
-            "kind": it.kind,
+            key::KIND: it.kind,
             "kind_from": it.kind_from,
             "mark": it.mark,
             "built": it.built,
@@ -1177,10 +1179,10 @@ pub(crate) fn screen(sc: &Scope) -> Screened {
             "found": found,
             "measured": measured,
             "evidence": [],
-            "confidence": 1.0,
+            key::CONFIDENCE: 1.0,
             "severity": r.rule.severity,
             "area": a.map(|a| a.id.clone()),
-            "level": it.level,
+            key::LEVEL: it.level,
             "at": pt([r2(it.at[0]), r2(it.at[1])]),
             "source": "prescreen",
         })
@@ -1197,7 +1199,7 @@ pub(crate) fn screen(sc: &Scope) -> Screened {
         } else {
             sc.d.model
                 .iter()
-                .filter(|e| super::bimlook::made_tag(e, "kind") == Some("equipment"))
+                .filter(|e| super::bimlook::made_tag(e, key::KIND) == Some("equipment"))
                 .filter(|e| super::bimlook::made_tag(e, "tag").is_some_and(|t| site.contains(&t.trim().to_ascii_uppercase())))
                 .map(|e| e.handle.hex().to_ascii_uppercase())
                 .collect()
@@ -1504,7 +1506,7 @@ pub(crate) fn screen(sc: &Scope) -> Screened {
             if let Some((sheet, d)) = gov.defer_of(sheet_of(sc.d, it).as_deref()).filter(|(_, d)| d.heights) {
                 let governing = gov.height(&it.handle).is_some() || want.from == "elevation";
                 measured["authority"] = json!({
-                    "level": if governing { "governing" } else { "reference" },
+                    key::LEVEL: if governing { "governing" } else { "reference" },
                     "why": format!("{sheet} sends its devices' heights to the architecture's drawings: \"{}\"", d.note),
                     "governing_spot": gov.spot(&it.handle).map(vg::Spot::to_json),
                 });
@@ -1881,8 +1883,8 @@ pub(crate) fn screen(sc: &Scope) -> Screened {
             proposed_skipped += held_all.iter().filter(|it| it.proposed).count() as u64;
             let held_own: Vec<&Item> = held_all.iter().copied().filter(|it| !it.proposed).collect();
             let held: &[&Item] = &held_own;
-            let room_label = a.number.as_deref().map_or_else(|| room_id.clone(), |n| format!("{} {n}", a.name.as_deref().unwrap_or("room")));
-            let room_type = unit.map(|u| u.name.clone()).or_else(|| a.name.clone()).unwrap_or_else(|| "room".into()).trim().to_ascii_lowercase();
+            let room_label = a.number.as_deref().map_or_else(|| room_id.clone(), |n| format!("{} {n}", a.name.as_deref().unwrap_or(key::ROOM)));
+            let room_type = unit.map(|u| u.name.clone()).or_else(|| a.name.clone()).unwrap_or_else(|| key::ROOM.into()).trim().to_ascii_lowercase();
             let mut counted = false;
             // 1. What the prints show in the room.
             let printed = if symbols.is_empty() {
@@ -1950,7 +1952,7 @@ pub(crate) fn screen(sc: &Scope) -> Screened {
                     let id = format!("PS-{}", hash8(&format!("G-PRESENT|{room_id}|{}|{:.1},{:.1}|{verdict}", ex.sheet, key[0], key[1])));
                     let mut measured = json!({
                         "basis": set.basis, "room_type": room_type, "unit_type": unit.map(|u| u.id.clone()), "symbol": what,
-                        "kind": sym.kind, "kind_from": sym.kind_from, "mark": sym.mark, "sheet": ex.sheet, "view": ex.view, "sheet_at": sheet_at,
+                        key::KIND: sym.kind, "kind_from": sym.kind_from, "mark": sym.mark, "sheet": ex.sheet, "view": ex.view, "sheet_at": sheet_at,
                         "expected_at": pt([r2(ex.at[0]), r2(ex.at[1])]), "tolerance_in": tol_in,
                     });
                     if !sym.sheet.trim().is_empty() && !sym.sheet.eq_ignore_ascii_case(&ex.sheet) {
@@ -2045,7 +2047,7 @@ pub(crate) fn screen(sc: &Scope) -> Screened {
                         "id": id,
                         "rule": r.rule.id,
                         "handle": handle,
-                        "kind": sym.kind,
+                        key::KIND: sym.kind,
                         "mark": sym.mark,
                         "verdict": verdict,
                         "issue": issue,
@@ -2054,10 +2056,10 @@ pub(crate) fn screen(sc: &Scope) -> Screened {
                         "measured": measured,
                         "expected_source": source,
                         "evidence": [],
-                        "confidence": 1.0,
+                        key::CONFIDENCE: 1.0,
                         "severity": r.rule.severity,
                         "area": room_id,
-                        "level": a.level,
+                        key::LEVEL: a.level,
                         "at": pt([r2(ex.at[0]), r2(ex.at[1])]),
                         "source": "prescreen",
                     });
@@ -2114,7 +2116,7 @@ pub(crate) fn screen(sc: &Scope) -> Screened {
                         format!("{room_label} has the {what} {} shows there ({} of {})", st.sheet, st.how, st.what),
                         format!("a {what} where {} marks it", st.sheet),
                         format!("{} {:.1} ft from the mark", it.kind, dd),
-                        json!({"basis": "plan_mark", "room_type": room_type, "unit_type": unit.map(|u| u.id.clone()), "mark": {"sheet": st.sheet, "sheet_at": pt(st.sheet_at), "how": st.how, "kind": st.what, "at": pt([r2(st.at[0]), r2(st.at[1])])}, "off_ft": r2(*dd), "reach_ft": r2(mark_ft), "read_by": "G-COVERAGE's reading of the plans"}),
+                        json!({"basis": "plan_mark", "room_type": room_type, "unit_type": unit.map(|u| u.id.clone()), "mark": {"sheet": st.sheet, "sheet_at": pt(st.sheet_at), "how": st.how, key::KIND: st.what, "at": pt([r2(st.at[0]), r2(st.at[1])])}, "off_ft": r2(*dd), "reach_ft": r2(mark_ft), "read_by": "G-COVERAGE's reading of the plans"}),
                     );
                     f["id"] = json!(format!("PS-{}", hash8(&format!("G-PRESENT|{}|pass", it.handle))));
                     f["area"] = json!(room_id);
@@ -2211,10 +2213,10 @@ pub(crate) fn screen(sc: &Scope) -> Screened {
                             "note": {"text": l.note.text, "in": r2(l.note.inches), "by": l.note.by}, "reference_sheets": l.from},
                         "expected_source": {"sheet": l.sheet, "view": l.view, "at": pt([r2(l.sheet_at[0]), r2(l.sheet_at[1])]), "from": "governing_plan"},
                         "evidence": [],
-                        "confidence": 1.0,
+                        key::CONFIDENCE: 1.0,
                         "severity": r.rule.severity,
                         "area": room_id,
-                        "level": a.level,
+                        key::LEVEL: a.level,
                         "at": pt([r2(l.at[0]), r2(l.at[1])]),
                         "source": "prescreen",
                     }),
@@ -2254,10 +2256,10 @@ pub(crate) fn screen(sc: &Scope) -> Screened {
                         "found": format!("{n}"),
                         "measured": {"basis": "project_rule", "room_type": ty.replace('_', " "), "item": ex.text, "count": n, "handles": handles, "unit_type": unit.map(|u| u.id.clone())},
                         "evidence": [],
-                        "confidence": 1.0,
+                        key::CONFIDENCE: 1.0,
                         "severity": if verdict == "extra" { "low".to_string() } else { r.rule.severity.clone() },
                         "area": room_id,
-                        "level": a.level,
+                        key::LEVEL: a.level,
                         "at": pt([r2(centre[0]), r2(centre[1])]),
                         "source": "prescreen",
                     });
@@ -2551,7 +2553,7 @@ fn coverage_brief(t: &Value) -> Value {
         .iter()
         .filter(|k| k["verdict"] != "not_marked")
         .take(COVERAGE_ROWS)
-        .map(|k| json!({"kind": k["kind"], "name": k["name"], "plan_marks": k["plan_marks"], "by_sheet": k["by_sheet"], "model": k["model"], "verdict": k["verdict"]}))
+        .map(|k| json!({key::KIND: k[key::KIND], "name": k["name"], "plan_marks": k["plan_marks"], "by_sheet": k["by_sheet"], "model": k["model"], "verdict": k["verdict"]}))
         .collect();
     json!({
         "kinds_defined": t["kinds_defined"],
@@ -2591,8 +2593,8 @@ fn no_room_list(mine: &[(&Item, Option<&Area>)], by_level: &HashMap<String, Vec<
             let off = nearest.map_or(f64::INFINITY, |(_, d)| d);
             let v = json!({
                 "handle": it.handle,
-                "kind": it.kind,
-                "level": it.level,
+                key::KIND: it.kind,
+                key::LEVEL: it.level,
                 "at": pt([r2(it.at[0]), r2(it.at[1])]),
                 "nearest_area": nearest.map(|(a, _)| a.id.clone()),
                 "off_ft": nearest.map(|(_, d)| r2(d)),
@@ -2682,7 +2684,7 @@ pub(crate) fn screen_session(s: &mut Session, p: &Value, only: &[String]) -> Res
     let (model, frame) = model_of(d, &sp);
     // The scope: as `validate` takes it, inferred from what is given.
     let (key, areas) = super::validate_run::scope_areas(s, CMD, p, d, &sp, &model, &frame)?;
-    let whole = matches!(key["scope"].as_str(), Some("building" | "level"));
+    let whole = matches!(key["scope"].as_str(), Some("building" | key::LEVEL));
     let (rules, _) = vr::effective(&d.project_rules).map_err(|e| bad(CMD, e))?;
     let prints: Option<Prints> = prints_of(&sp).cloned().or_else(|| super::validate::prints_from_job(s, &frame));
     let gear_docs = if super::validate_gear::wanted(&rules, only) { super::validate_gear::read_docs(s, &sp) } else { None };
@@ -2764,7 +2766,7 @@ pub(crate) fn prescreen(s: &mut Session, p: &Value, keep: bool) -> Result<(Value
         .filter(|o| levels_in.contains(&o.level.to_ascii_lowercase()))
         .map(|o| {
             let mut v = o.to_json();
-            let flagged = d.model.get(o.handle).and_then(|e| cadaddy_doc::props::read(&e.common.xdata).get("misplaced").map(|p| p.text()));
+            let flagged = d.model.get(o.handle).and_then(|e| cadaddy_doc::props::read(&e.common.xdata).get(key::MISPLACED).map(|p| p.text()));
             v["flagged"] = json!(flagged);
             v
         })
@@ -2852,7 +2854,7 @@ fn walls_summary(model: &Model, areas: &[Area]) -> Value {
     for u in model.unmeasured_walls.iter().filter(|u| on(&u.level)) {
         *why.entry(u.why.as_str()).or_default() += 1;
         if first.len() < 10 {
-            first.push(json!({"handle": u.id, "level": u.level, "at": pt([r2(u.at[0]), r2(u.at[1])]), "why": u.why}));
+            first.push(json!({"handle": u.id, key::LEVEL: u.level, "at": pt([r2(u.at[0]), r2(u.at[1])]), "why": u.why}));
         }
     }
     let elements: BTreeSet<&str> = model

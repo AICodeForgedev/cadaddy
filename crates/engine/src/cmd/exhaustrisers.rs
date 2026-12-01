@@ -37,6 +37,7 @@
 //! reported, with how far each storey and the roof were moved to line up (and, where another
 //! registration seats nearly as many, that the fit is uncertain and what the other was).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::Drawing;
@@ -375,7 +376,7 @@ fn obstacles(sp: &BuildingSpec, upf: f64, fixture_top_ft: f64, pass_kinds: &[Str
         if !c.iter().all(|v| v.is_finite()) {
             continue;
         }
-        let name = ["fixture", "description", "device_type"].iter().find_map(|k| field(t, k)).unwrap_or_else(|| "plumbing fixture".into());
+        let name = ["fixture", "description", key::DEVICE_TYPE].iter().find_map(|k| field(t, k)).unwrap_or_else(|| "plumbing fixture".into());
         let top = super::fixturebody::family_of(super::fixturebody::Class::Plumbing, &name)
             .map(|f| f.size_in[2] / 12.0)
             .filter(|h| h.is_finite() && *h > 0.0)
@@ -677,7 +678,7 @@ pub(crate) fn stack_fan_ducts(sp: &mut BuildingSpec, details: &[RiserDetail], co
         let fit = if n >= 2 { [-fit[0], -fit[1]] } else { [0.0, 0.0] };
         roof_onto.insert(level.to_string(), add(placed, fit));
         roof_fit.push(json!({
-            "level": level, "matched": n, "chases": chase_points.len(), "terminals": here.len(), "moved_ft": feet(fit, upf),
+            key::LEVEL: level, "matched": n, "chases": chase_points.len(), "terminals": here.len(), "moved_ft": feet(fit, upf),
             "uncertain": other.filter(|_| n >= 2).map(|(m, t)| uncertain(m, [-t[0], -t[1]], upf)),
         }));
     }
@@ -760,7 +761,7 @@ pub(crate) fn stack_fan_ducts(sp: &mut BuildingSpec, details: &[RiserDetail], co
         let source = format!("{RISER_SOURCE} {what}: up the chase to {clear_ft:.1} ft under the roof deck, then to the roof terminal {}", t.tag);
         let piece = |level: &str, points: Vec<[f64; 2]>, bottom: f64, top: Option<f64>, size: f64, made: Made, basis: &str| {
             let mut r = serde_json::from_value::<MepRun>(json!({
-                "system": "EA", "level": level, "bottoms_ft": vec![bottom; points.len().saturating_sub(1).max(1)], "points": points,
+                key::SYSTEM: "EA", key::LEVEL: level, "bottoms_ft": vec![bottom; points.len().saturating_sub(1).max(1)], "points": points,
                 "size_in": [size, 0.0], "top_ft": top, "height_source": source, "size_source": "the fan's duct", "source_sheet": detail.sheet,
             }))
             .ok()?;

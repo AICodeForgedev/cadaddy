@@ -7,6 +7,7 @@
 
 use cadaddy_doc::geo::{CoordSystem, GeoLocation, utm_forward, utm_inverse};
 use cadaddy_geom::{Vec2, Vec3};
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 
 use super::*;
@@ -31,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
 fn geo_json(g: &GeoLocation) -> Value {
     let mut v = json!({
         "latitude": g.latitude, "longitude": g.longitude, "elevation": g.elevation,
-        "point": [g.design_point.x, g.design_point.y], "north": g.north, "unit": g.unit_m, "system": g.system.code(),
+        "point": [g.design_point.x, g.design_point.y], "north": g.north, "unit": g.unit_m, key::SYSTEM: g.system.code(),
     });
     if let CoordSystem::Utm { zone, north } = g.system {
         let (e, n) = utm_forward(g.latitude, g.longitude, zone, north);
@@ -55,7 +56,7 @@ fn num(cmd: &str, p: &Value, key: &str, lo: f64, hi: f64) -> Result<Option<f64>>
 fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "geographiclocation";
     let has = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
-    if !["latitude", "longitude", "point", "north", "northDirection", "unit", "system", "elevation"].iter().any(|k| has(k)) {
+    if !["latitude", "longitude", "point", "north", "northDirection", "unit", key::SYSTEM, "elevation"].iter().any(|k| has(k)) {
         return Ok(s.doc()?.geo.as_ref().map_or(Value::Null, geo_json));
     }
     let d = s.doc()?;
@@ -90,7 +91,7 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = num(CMD, p, "unit", 1e-12, 1e12)? {
         g.unit_m = v;
     }
-    if let Some(t) = str_param(p, "system") {
+    if let Some(t) = str_param(p, key::SYSTEM) {
         g.system = if t.trim().eq_ignore_ascii_case("utm") {
             CoordSystem::utm_for(g.latitude, g.longitude)
         } else {

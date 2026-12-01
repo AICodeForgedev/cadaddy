@@ -17,6 +17,7 @@
 //!   the notes, in the project's title block when the drawing has one; optionally exported to
 //!   PDF and DWG.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_walk3d::{BuildingSpec, MepEquipment, MepKind, Service};
@@ -226,7 +227,7 @@ struct Finding {
 
 impl Finding {
     fn json(&self) -> Value {
-        let mut v = json!({ "check": self.check, "severity": self.severity, "about": self.about, "level": self.level, "at": self.at, "message": self.message, "fix": self.fix });
+        let mut v = json!({ "check": self.check, "severity": self.severity, "about": self.about, key::LEVEL: self.level, "at": self.at, "message": self.message, "fix": self.fix });
         if let (Some(o), Value::Object(more)) = (v.as_object_mut(), &self.data) {
             o.extend(more.iter().map(|(k, x)| (k.clone(), x.clone())));
         }
@@ -814,7 +815,7 @@ fn study(sp: &BuildingSpec, types: &cadaddy_doc::bimspec::BimTypes, today: Optio
             circuit_kind: super::ugcircuit::kind_of(r),
             circuit: super::printcond::circuit_of_run(r)
                 .and_then(|id| sp.tags.iter().find(|t| t.id == id))
-                .and_then(|t| t.fields.get("circuit"))
+                .and_then(|t| t.fields.get(key::CIRCUIT))
                 .map(|f| f.value.clone())
                 .unwrap_or_default(),
         });
@@ -830,7 +831,7 @@ fn study(sp: &BuildingSpec, types: &cadaddy_doc::bimspec::BimTypes, today: Optio
             _ => "no location",
         };
         services.push(
-            json!({ "kind": svc.kind, "tag": svc.tag, "status": status, "to": svc.to, "at": svc.at, "level": svc.level, "encased": svc.encased }),
+            json!({ key::KIND: svc.kind, "tag": svc.tag, "status": status, "to": svc.to, "at": svc.at, key::LEVEL: svc.level, "encased": svc.encased }),
         );
         let (Some(at), true) = (svc.at, svc.shown) else { continue };
         // The route as drawn, else straight from where it starts.
@@ -1325,33 +1326,33 @@ fn ug_json(ug: &Ug) -> Value {
         "reviews": reviews,
         "warnings": ug.findings.len() - errors - reviews,
         "runs": ug.runs.iter().map(|r| json!({
-            "id": r.id, "kind": r.kind, "system": r.system, "level": r.level, "from": r.from, "to": r.to, "size_in": r.size_in,
+            "id": r.id, key::KIND: r.kind, key::SYSTEM: r.system, key::LEVEL: r.level, "from": r.from, "to": r.to, "size_in": r.size_in,
             "conduits": r.conduits, "material": r.material, "depth_in": r2(r.depth_in), "length_ft": r2(r.length_ft),
             "bends_deg": r.bends_deg, "encased": r.encased, "proposed": r.proposed, "basis": r.basis,
-            "circuit_kind": r.circuit_kind, "circuit": r.circuit,
+            "circuit_kind": r.circuit_kind, key::CIRCUIT: r.circuit,
         })).collect::<Vec<_>>(),
         "stubups": ug.stubs.iter().map(|s| json!({
-            "tag": s.tag, "trade": s.trade, "level": s.level, "at": s.at, "feeds": s.feeds, "run": s.run, "size_in": s.size_in, "conduits": s.conduits,
+            "tag": s.tag, "trade": s.trade, key::LEVEL: s.level, "at": s.at, "feeds": s.feeds, "run": s.run, "size_in": s.size_in, "conduits": s.conduits,
             "mix": s.mix.iter().map(|(n, size)| json!({ "count": n, "size_in": size })).collect::<Vec<_>>(), "material": s.material, "height_in": r2(s.height_in), "x": dim(&s.x), "y": dim(&s.y), "coords_ft": [r2(s.at[0] - ox), r2(s.at[1] - oy)],
         })).collect::<Vec<_>>(),
         "pipes": ug.pipes.iter().map(|r| json!({
-            "id": r.id, "system": r.system, "level": r.level, "size_in": r.size_in, "depth_in": r2(r.depth_in), "length_ft": r2(r.length_ft), "proposed": r.proposed, "basis": r.basis,
+            "id": r.id, key::SYSTEM: r.system, key::LEVEL: r.level, "size_in": r.size_in, "depth_in": r2(r.depth_in), "length_ft": r2(r.length_ft), "proposed": r.proposed, "basis": r.basis,
         })).collect::<Vec<_>>(),
-        "sleeves": ug.sleeves.iter().map(|x| json!({ "tag": x.tag, "trade": x.trade, "level": x.level, "at": x.at, "run": x.run, "through": x.through, "size_in": x.size_in })).collect::<Vec<_>>(),
+        "sleeves": ug.sleeves.iter().map(|x| json!({ "tag": x.tag, "trade": x.trade, key::LEVEL: x.level, "at": x.at, "run": x.run, "through": x.through, "size_in": x.size_in })).collect::<Vec<_>>(),
         "takeoff": takeoff_json(ug),
         "services": ug.services,
-        "other_trade": ug.other_trade.iter().map(|o| json!({ "id": o.id, "label": o.label, "level": o.level, "depth_in": o.depth_in.map(r2) })).collect::<Vec<_>>(),
+        "other_trade": ug.other_trade.iter().map(|o| json!({ "id": o.id, "label": o.label, key::LEVEL: o.level, "depth_in": o.depth_in.map(r2) })).collect::<Vec<_>>(),
         "crossings": ug.crossings.iter().map(|x| json!({
-            "id": x.id, "level": x.level, "at": x.at, "electrical": x.electrical, "other": x.other, "how": x.how,
+            "id": x.id, key::LEVEL: x.level, "at": x.at, "electrical": x.electrical, "other": x.other, "how": x.how,
             "distance_ft": r2(x.distance_ft), "vertical_separation_in": x.separation_in.map(r2),
         })).collect::<Vec<_>>(),
         "routes": ug.routes.iter().map(|r| json!({
-            "feeder": r.feeder, "from": r.from, "to": r.to, "level": r.level,
+            "feeder": r.feeder, "from": r.from, "to": r.to, key::LEVEL: r.level,
             "under_slab": { "length_ft": r2(r.under.length_ft), "cost": r.under.cost.map(r2) },
             "overhead": { "length_ft": r2(r.over.length_ft), "cost": r.over.cost.map(r2) },
             "basis": r.basis, "suggest": r.suggest,
         })).collect::<Vec<_>>(),
-        "holds": ug.holds.iter().map(|h| json!({ "pour": h.pour, "item": h.key, "element": h.element, "level": h.level, "kind": h.kind, "size": h.size, "count": h.count, "status": h.status })).collect::<Vec<_>>(),
+        "holds": ug.holds.iter().map(|h| json!({ "pour": h.pour, "item": h.key, "element": h.element, key::LEVEL: h.level, key::KIND: h.kind, "size": h.size, "count": h.count, "status": h.status })).collect::<Vec<_>>(),
         "findings": ug.findings.iter().map(Finding::json).collect::<Vec<_>>(),
     })
 }
@@ -1826,7 +1827,7 @@ fn run_build_inner(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let pre = format!("{trade}-UG");
     let lay = |what: &str| format!("{pre}-{what}");
-    let only = str_param(p, "level").map(str::trim).filter(|l| !l.is_empty());
+    let only = str_param(p, key::LEVEL).map(str::trim).filter(|l| !l.is_empty());
     let mine: Vec<&Buried> = if trade == "E" { ug.runs.iter().collect() } else { ug.pipes.iter().collect() };
     let mut levels: Vec<String> = Vec::new();
     for l in mine.iter().map(|r| r.level.clone()).chain(ug.stubs.iter().filter(|st| st.trade == trade).map(|s| s.level.clone())) {
@@ -1851,7 +1852,7 @@ fn run_build_inner(s: &mut Session, p: &Value) -> Result<Value> {
                         let text = c.get("text")?.as_str()?.trim();
                         (!text.is_empty()).then(|| Called {
                             sheet: c.get("sheet").and_then(Value::as_str).unwrap_or_default().to_string(),
-                            level: c.get("level").and_then(Value::as_str).unwrap_or_default().to_string(),
+                            level: c.get(key::LEVEL).and_then(Value::as_str).unwrap_or_default().to_string(),
                             text: text.chars().take(400).collect(),
                         })
                     })
@@ -2371,7 +2372,7 @@ fn run_build_inner(s: &mut Session, p: &Value) -> Result<Value> {
             });
         }
         sheets.push(json!({
-            "layout": layout, "number": number, "title": title, "trade": trade, "level": level, "runs": runs.len(), "run_labels": run_labels, "labels_skipped": labels.skipped, "stubups": stubs.len(), "dimensions": stub_dims,
+            "layout": layout, "number": number, "title": title, "trade": trade, key::LEVEL: level, "runs": runs.len(), "run_labels": run_labels, "labels_skipped": labels.skipped, "stubups": stubs.len(), "dimensions": stub_dims,
             "section_dimensions": pen.dims - stub_dims, "crossings": xings.len(), "sleeves": sleeves.len(), "alternatives": if trade == "E" { alternatives.len() } else { 0 },
             "sources": sources.len(), "sections": sections, "replaced": existing.is_some(), "scale": f.scale, "registered": !links.is_empty(),
         }));

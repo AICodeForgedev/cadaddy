@@ -14,6 +14,7 @@
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Handle, Mesh, MeshFace, RawTag, Space};
 use cadaddy_geom::{Vec2, Vec3};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::stairs::StairRun;
 use cadaddy_walk3d::{BuildingSpec, Role, Stair, level_at};
 use serde_json::{Value, json};
@@ -438,7 +439,7 @@ fn detect_with(s: &Session, sp: &BuildingSpec, pick: Option<&dyn Fn(Vec2) -> boo
         };
         read_build(&mut st, &notes, &lines, k, &reading);
         let confidence = 0.5 + if known { 0.25 } else { 0.0 } + if stringers { 0.15 } else { 0.0 } + if has_roles { 0.1 } else { 0.0 };
-        out.push((st, json!({ "direction": if known { "text" } else { "assumed" }, "confidence": confidence })));
+        out.push((st, json!({ "direction": if known { "text" } else { "assumed" }, key::CONFIDENCE: confidence })));
     }
     // Ramps: a closed outline holding a ramp note, its long side the run.
     let mut r = 0;
@@ -489,7 +490,7 @@ fn detect_with(s: &Session, sp: &BuildingSpec, pick: Option<&dyn Fn(Vec2) -> boo
             soffit: false,
             basis: Default::default(),
         };
-        out.push((st, json!({ "direction": if known { "text" } else { "assumed" }, "confidence": if known { 0.8 } else { 0.6 } })));
+        out.push((st, json!({ "direction": if known { "text" } else { "assumed" }, key::CONFIDENCE: if known { 0.8 } else { 0.6 } })));
         if out.len() >= MAX_STAIRS {
             break;
         }
@@ -1135,6 +1136,27 @@ fn pieces(sp: &BuildingSpec, st: &Stair, upf: f64, open_rule: &OpenRule, framed:
         }
     }
     Ok(out)
+}
+
+/// Most handrail runs read back for the blocking behind them (Q6937).
+const MAX_RAILS: usize = 20_000;
+
+/// The stairs' handrails as built (Q6937): each run's level and its two ends (x, y, z), read
+/// back off the railing elements (each run a square beam: four corners round each end).
+pub(crate) fn handrails(d: &Drawing) -> Vec<(String, Vec3, Vec3)> {
+    let mut out = Vec::new();
+    for e in d.model.iter().filter(|e| super::wallgen::made_as(e).as_deref() == Some("railing")).take(MAX_STAIRS * 4) {
+        let EntityKind::Mesh(m) = &e.kind else { continue };
+        let level = super::bspec::made_level(e).unwrap_or_default();
+        let mid = |c: &[Vec3]| c.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p) * (1.0 / c.len().max(1) as f64);
+        for run in m.vertices.chunks_exact(8).take(MAX_RAILS) {
+            let (a, b) = (mid(run.get(..4).unwrap_or_default()), mid(run.get(4..).unwrap_or_default()));
+            if a.is_finite() && b.is_finite() && out.len() < MAX_RAILS {
+                out.push((level.clone(), a, b));
+            }
+        }
+    }
+    out
 }
 
 fn stair_layers(d: &mut Drawing) {

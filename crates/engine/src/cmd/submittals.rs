@@ -9,6 +9,7 @@
 //! `mixed` where its leg's fixtures dim two ways, a question; `bim.dimming`), worked out from
 //! their submittals, unless its own product or a person says.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_doc::bimspec::keys;
@@ -233,14 +234,14 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         *dimmers.entry(x.protocol.clone()).or_default() += 1;
         let Some(e) = d.model.get(x.handle) else { continue };
         let mut store = props::read(&e.common.xdata);
-        if store.get("dimming").is_some_and(|p| matches!(p.source.kind, SourceKind::User | SourceKind::Submittal)) {
+        if store.get(key::DIMMING).is_some_and(|p| matches!(p.source.kind, SourceKind::User | SourceKind::Submittal)) {
             continue;
         }
         let before = store.clone();
         if x.settled() || x.protocol == "mixed" {
-            store.set("dimming", Prop::new(x.protocol.clone(), Source::computed()).with_note(&x.why));
+            store.set(key::DIMMING, Prop::new(x.protocol.clone(), Source::computed()).with_note(&x.why));
         } else {
-            store.remove("dimming");
+            store.remove(key::DIMMING);
         }
         if store != before {
             changes.push((x.handle, store));
@@ -281,7 +282,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         "applied": applied,
         "elements": changed,
         "catalog": catalog,
-        "dimming": dimming,
+        key::DIMMING: dimming,
         "dimmers": dimmers,
         "no_submittal": no_submittal,
         "not_in_model": not_in_model,
@@ -437,9 +438,9 @@ fn product_element(e: &Entity) -> Option<(String, &'static str)> {
         return None;
     }
     let store = props::read(&e.common.xdata);
-    let mark = store.get("type_mark").filter(|p| p.has_value())?.text();
+    let mark = store.get(key::TYPE_MARK).filter(|p| p.has_value())?.text();
     let mark = mark.trim();
-    (!mark.is_empty()).then(|| (mark.to_string(), element_category(e, &kind, &store)))
+    (!mark.is_empty()).then(|| (mark.to_string(), element_category(e, kind.as_str(), &store)))
 }
 
 /// The submittal category of an element of kind `kind` (Q6588): a light fixture a `luminaire`,
@@ -452,8 +453,8 @@ fn element_category(e: &Entity, kind: &str, store: &Props) -> &'static str {
         "plumbing_fixture" => "plumbing",
         "equipment" => {
             let mut words: Vec<String> =
-                ["kind", "part", "title"].iter().filter_map(|k| super::bimlook::made_tag(e, k)).map(str::to_string).collect();
-            words.extend(["kind", "type", "description", "name", "title", "equipment_type"].iter().filter_map(|k| store.get(k)).map(Prop::text));
+                [key::KIND, "part", "title"].iter().filter_map(|k| super::bimlook::made_tag(e, k)).map(str::to_string).collect();
+            words.extend([key::KIND, "type", "description", "name", "title", "equipment_type"].iter().filter_map(|k| store.get(k)).map(Prop::text));
             let text = words.join(" ").to_ascii_uppercase().replace([':', '_', '-'], " ");
             cadaddy_mepfix::wordrules::first_rule("submittals.element_category", |w| has_word(&text, w)).map_or("equipment", |r| r.value)
         }
@@ -588,7 +589,7 @@ fn product_props(product: &Product) -> ProductProps {
         // "p.3 (ordering row for X)": how it was found.
         let how =
             f.and_then(|f| f.get("source")).and_then(Value::as_str).and_then(|s| s.split_once('(')).map(|(_, h)| h.trim_end_matches(')').to_string());
-        let inferred = f.and_then(|f| f.get("confidence")).and_then(Value::as_str).is_some_and(|c| c != "stated");
+        let inferred = f.and_then(|f| f.get(key::CONFIDENCE)).and_then(Value::as_str).is_some_and(|c| c != "stated");
         let note = match (how, inferred) {
             (Some(h), true) => format!("inferred: {h}"),
             (Some(h), false) => h,
@@ -596,7 +597,7 @@ fn product_props(product: &Product) -> ProductProps {
             (None, false) => String::new(),
         };
         let prop = Prop::new(control.clone(), src.clone());
-        set.push(("dimming", if note.is_empty() { prop } else { prop.with_note(&note) }));
+        set.push((key::DIMMING, if note.is_empty() { prop } else { prop.with_note(&note) }));
     }
     // What its cut sheet says of it besides (a luminaire's voltage, finish, mounting, CCT,
     // CRI, lumens, wattage).

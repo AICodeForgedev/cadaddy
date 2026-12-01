@@ -4,6 +4,7 @@
 //! project's code selection (editions + jurisdiction) lives in the building spec's `codebook`
 //! JSON field, so it travels with the drawing. Amendments layer on top of the starter rules.
 
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::codebook::{
     Amendment, Code, CodeBook, CodeFinding, CodeSelection, Edition, FindingSeverity, MechCheck, PlumbingCheck, RoomCheck, Topic, WallCheck,
     starter_book,
@@ -158,7 +159,7 @@ fn run_check(s: &mut Session, p: &Value) -> Result<Value> {
     let book = project_book(s, CHECK)?;
 
     let scope = p.get("scope").and_then(Value::as_str).unwrap_or("all");
-    let level_filter = p.get("level").and_then(Value::as_str);
+    let level_filter = p.get(key::LEVEL).and_then(Value::as_str);
 
     let mut all_findings: Vec<CodeFinding> = Vec::new();
 
@@ -225,7 +226,7 @@ fn run_check(s: &mut Session, p: &Value) -> Result<Value> {
                 "rule_id": f.rule_id,
                 "cite": f.cite,
                 "element": f.element,
-                "level": f.level,
+                key::LEVEL: f.level,
                 "expected": f.expected,
                 "found": f.found,
                 "topic": f.topic,
@@ -250,7 +251,7 @@ fn parse_walls(p: &Value, level_filter: Option<&str>) -> Vec<WallCheck> {
     let Some(arr) = p.get("walls").and_then(Value::as_array) else { return vec![] };
     arr.iter()
         .filter_map(|w| {
-            let level = w.get("level").and_then(Value::as_str).map(String::from);
+            let level = w.get(key::LEVEL).and_then(Value::as_str).map(String::from);
             if level_filter.is_some_and(|lf| level.as_deref() != Some(lf)) {
                 return None;
             }
@@ -273,7 +274,7 @@ fn parse_rooms(p: &Value, level_filter: Option<&str>) -> Vec<RoomCheck> {
     let Some(arr) = p.get("rooms").and_then(Value::as_array) else { return vec![] };
     arr.iter()
         .filter_map(|r| {
-            let level = r.get("level").and_then(Value::as_str).map(String::from);
+            let level = r.get(key::LEVEL).and_then(Value::as_str).map(String::from);
             if level_filter.is_some_and(|lf| level.as_deref() != Some(lf)) {
                 return None;
             }
@@ -295,7 +296,7 @@ fn parse_plumbing(p: &Value, level_filter: Option<&str>) -> Vec<PlumbingCheck> {
     let Some(arr) = p.get("plumbing").and_then(Value::as_array) else { return vec![] };
     arr.iter()
         .filter_map(|f| {
-            let level = f.get("level").and_then(Value::as_str).map(String::from);
+            let level = f.get(key::LEVEL).and_then(Value::as_str).map(String::from);
             if level_filter.is_some_and(|lf| level.as_deref() != Some(lf)) {
                 return None;
             }
@@ -314,7 +315,7 @@ fn parse_mechanical(p: &Value, level_filter: Option<&str>) -> Vec<MechCheck> {
     let Some(arr) = p.get("mechanical").and_then(Value::as_array) else { return vec![] };
     arr.iter()
         .filter_map(|d| {
-            let level = d.get("level").and_then(Value::as_str).map(String::from);
+            let level = d.get(key::LEVEL).and_then(Value::as_str).map(String::from);
             if level_filter.is_some_and(|lf| level.as_deref() != Some(lf)) {
                 return None;
             }
@@ -333,7 +334,7 @@ fn parse_building(p: &Value, level_filter: Option<&str>) -> Vec<cadaddy_walk3d::
     let Some(arr) = p.get("building").and_then(Value::as_array) else { return vec![] };
     arr.iter()
         .filter_map(|o| {
-            let level = o.get("level").and_then(Value::as_str).map(String::from);
+            let level = o.get(key::LEVEL).and_then(Value::as_str).map(String::from);
             if level_filter.is_some_and(|lf| level.as_deref() != Some(lf)) {
                 return None;
             }

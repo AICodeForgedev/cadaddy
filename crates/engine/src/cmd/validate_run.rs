@@ -27,6 +27,7 @@
 //! Runs live in the drawing ([`cadaddy_doc::Drawing::agent`], key `validate`) beside the review
 //! queue's state, so they survive save and reopen and are undone like any edit.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -80,7 +81,7 @@ const DEFAULT_PLANT: usize = 6;
 /// How far a planted move takes a device, feet.
 const PLANT_MOVE_FT: f64 = 3.0;
 pub const VERDICTS: [&str; 5] = ["pass", "fail", "missing", "extra", "unsure"];
-pub const SCOPES: [&str; 5] = ["selection", "area", "room", "level", "building"];
+pub const SCOPES: [&str; 5] = ["selection", "area", "room", key::LEVEL, "building"];
 pub const PLANT_KINDS: [&str; 6] = ["move", "delete", "duct_size", "panel_mount", "fan_room", "drop_gfci"];
 const LOOP: &str =
     "validate → validate.next → judge the packet by its rules (prompt.md) → validate.report → validate.next … until done → validate.status";
@@ -531,7 +532,7 @@ fn run_index(st: &Store, id: &str) -> Option<usize> {
 /// The scope a call without `scope` asks for, from what it gives: `area`, else `room`, else
 /// `level`; the whole building when it gives none of them.
 pub(crate) fn inferred_scope(p: &Value) -> &'static str {
-    ["area", "room", "level"].into_iter().find(|k| p.get(*k).is_some_and(|v| !v.is_null())).unwrap_or("building")
+    ["area", "room", key::LEVEL].into_iter().find(|k| p.get(*k).is_some_and(|v| !v.is_null())).unwrap_or("building")
 }
 
 /// The areas of a scope (`scope`, else inferred from what is given: [`inferred_scope`]), and
@@ -563,20 +564,20 @@ pub(crate) fn scope_areas(
             }
             (json!({"scope": "building"}), all)
         }
-        "level" => {
-            let l = str_param(p, "level").map(str::trim).filter(|l| !l.is_empty()).ok_or_else(|| bad(cmd, "scope level needs `level`"))?;
+        key::LEVEL => {
+            let l = str_param(p, key::LEVEL).map(str::trim).filter(|l| !l.is_empty()).ok_or_else(|| bad(cmd, "scope level needs `level`"))?;
             let name = sp.level(l).map(|x| x.name.clone()).ok_or_else(|| bad(cmd, format!("there is no level named {}", cut(l, 40))))?;
             let a: Vec<Area> = all.into_iter().filter(|a| a.level.eq_ignore_ascii_case(&name)).collect();
             if a.is_empty() {
                 return Err(bad(cmd, format!("level {name} has no model rooms to check yet (model.build makes them)")));
             }
-            (json!({"scope": "level", "level": name}), a)
+            (json!({"scope": key::LEVEL, key::LEVEL: name}), a)
         }
         "room" => {
-            let r = number_or_name_param(p, "room").ok_or_else(|| bad(cmd, "scope room needs `room` (its number or name)"))?;
+            let r = number_or_name_param(p, key::ROOM).ok_or_else(|| bad(cmd, "scope room needs `room` (its number or name)"))?;
             let r = r.as_str();
             // On one level when the call names it (a number may repeat on another floor).
-            let level = match str_param(p, "level").map(str::trim).filter(|l| !l.is_empty()) {
+            let level = match str_param(p, key::LEVEL).map(str::trim).filter(|l| !l.is_empty()) {
                 Some(l) => Some(sp.level(l).map(|x| x.name.clone()).ok_or_else(|| bad(cmd, format!("there is no level named {}", cut(l, 40))))?),
                 None => None,
             };
@@ -586,8 +587,8 @@ pub(crate) fn scope_areas(
                 return Err(bad(cmd, format!("no model room is numbered or named {} (validate.areas lists them)", cut(r, 40))));
             }
             match level {
-                Some(l) => (json!({"scope": "room", "room": r, "level": l}), a),
-                None => (json!({"scope": "room", "room": r}), a),
+                Some(l) => (json!({"scope": "room", key::ROOM: r, key::LEVEL: l}), a),
+                None => (json!({"scope": "room", key::ROOM: r}), a),
             }
         }
         "area" => {
@@ -654,8 +655,8 @@ fn prescreen(s: &mut Session, frame: &Frame, scope: &str, areas: &[Area]) -> Val
     let mut by_severity: BTreeMap<String, u64> = BTreeMap::new();
     let mut errors: Vec<String> = Vec::new();
     for (level, b) in by_level.iter().take(200) {
-        let mut q = json!({"level": level, "limit": 1});
-        if !matches!(scope, "building" | "level") {
+        let mut q = json!({key::LEVEL: level, "limit": 1});
+        if !matches!(scope, "building" | key::LEVEL) {
             let lo = frame.to_sheet(level, [b[0] - 1.0, b[1] - 1.0]);
             let hi = frame.to_sheet(level, [b[2] + 1.0, b[3] + 1.0]);
             q["area"] = json!([lo.x, lo.y, hi.x, hi.y]);
@@ -796,7 +797,7 @@ fn run_start(s: &mut Session, p: &Value) -> Result<Value> {
             prints: prints.as_ref(),
             rules: &all,
             areas: &areas,
-            whole_levels: matches!(scope_name.as_str(), "building" | "level"),
+            whole_levels: matches!(scope_name.as_str(), "building" | key::LEVEL),
             only: &only,
             gear_docs: gear_docs.as_ref(),
             conduit: true,
@@ -1010,12 +1011,12 @@ fn run_next(s: &mut Session, p: &Value) -> Result<Value> {
     let full = |f: &str| dir.join(f).to_string_lossy().into_owned();
     let mut out = json!({
         "run": run.id,
-        "area": {"id": area.id, "kind": area.kind, "level": area.level, "label": area.label, "box_ft": area.bbox},
+        "area": {"id": area.id, key::KIND: area.kind, key::LEVEL: area.level, "label": area.label, "box_ft": area.bbox},
         "packet": {"dir": dir.to_string_lossy(), "manifest": full("manifest.json"), "prompt": full("prompt.md"), "objects": full("objects.json"), "rules": full("rules.json")},
         "rules": rules,
         "images": images,
         "remaining": left,
-        "report": {"call": CMD_REPORT, "params": {"run": run.id, "area": area.id, "findings": [{"rule": "<rule id>", "handle": "<model handle>", "verdict": "pass|fail|missing|extra|unsure", "issue": "…", "expected": "…", "found": "…", "evidence": [{"image": "prints/…", "sheet": "…", "what": "…"}], "confidence": 0.9}]}},
+        "report": {"call": CMD_REPORT, "params": {"run": run.id, "area": area.id, "findings": [{"rule": "<rule id>", "handle": "<model handle>", "verdict": "pass|fail|missing|extra|unsure", "issue": "…", "expected": "…", "found": "…", "evidence": [{"image": "prints/…", "sheet": "…", "what": "…"}], key::CONFIDENCE: 0.9}]}},
     });
     if rules.is_empty() {
         out["note"] = json!("no rule applies to what this area holds: report it with findings: [] and go on");
@@ -1112,7 +1113,7 @@ impl PacketObjects {
             .into_iter()
             .flatten()
             .take(MAX_PACKET_OBJECTS)
-            .filter_map(|e| Some((e["handle"].as_str()?.trim().to_ascii_uppercase(), s(e, "room"))))
+            .filter_map(|e| Some((e["handle"].as_str()?.trim().to_ascii_uppercase(), s(e, key::ROOM))))
             .filter(|(h, _)| !own.contains_key(h))
             .collect();
         PacketObjects { own, nearby }
@@ -1403,7 +1404,7 @@ fn run_report(s: &mut Session, p: &Value) -> Result<Value> {
         if issue.is_empty() && verdict != "pass" {
             problems.push(format!("finding {n}: `issue` says what is wrong in one sentence"));
         }
-        let confidence = o.get("confidence").and_then(Value::as_f64).filter(|c| c.is_finite() && (0.0..=1.0).contains(c));
+        let confidence = o.get(key::CONFIDENCE).and_then(Value::as_f64).filter(|c| c.is_finite() && (0.0..=1.0).contains(c));
         if confidence.is_none() {
             problems.push(format!("finding {n}: `confidence` is a number from 0 to 1"));
         }
@@ -1740,9 +1741,9 @@ pub(crate) fn judge_items(d: &Drawing) -> Vec<JudgeItem> {
                     detail: json!({
                         "run": run.id, "area": a.id, "rule": f.rule, "trade": f.trade, "verdict": f.verdict, "handle": f.handle,
                         "handles": f.handles().collect::<Vec<_>>(),
-                        "issue": f.issue, "expected": f.expected, "found": f.found, "confidence": f.confidence, "severity": f.severity,
+                        "issue": f.issue, "expected": f.expected, "found": f.found, key::CONFIDENCE: f.confidence, "severity": f.severity,
                         "evidence": evidence, "packet": dir.to_string_lossy(),
-                        "zoom": {"level": a.level, "handle": f.handle, "box_ft": a.bbox},
+                        "zoom": {key::LEVEL: a.level, "handle": f.handle, "box_ft": a.bbox},
                         "judge": "agent",
                     }),
                     documents,
@@ -2015,7 +2016,7 @@ fn planted_report(plant: &Plant, run: &Run, all: &[Effective], reveal: bool) -> 
             "not judged yet"
         };
         if reveal {
-            errors.push(json!({"n": e.n, "kind": e.kind, "element": e.element, "mark": e.mark, "handle": e.handle, "level": e.level, "at_ft": e.at_ft, "to_ft": e.to_ft, "from": e.from, "to": e.to, "status": status, "by": by}));
+            errors.push(json!({"n": e.n, key::KIND: e.kind, "element": e.element, "mark": e.mark, "handle": e.handle, key::LEVEL: e.level, "at_ft": e.at_ft, "to_ft": e.to_ft, "from": e.from, "to": e.to, "status": status, "by": by}));
         }
     }
     let judged = caught + missed;
@@ -2387,9 +2388,9 @@ fn run_plant(s: &mut Session, p: &Value) -> Result<Value> {
             "panel_mount" => {
                 let stored = d.model.get(h).map(|e| cadaddy_doc::props::read(&e.common.xdata)).unwrap_or_default();
                 let now = stored
-                    .get("mounting")
+                    .get(key::MOUNTING)
                     .map(|p| p.text())
-                    .or_else(|| el.and_then(|e| e.fields.get("mounting").cloned()))
+                    .or_else(|| el.and_then(|e| e.fields.get(key::MOUNTING).cloned()))
                     .unwrap_or_else(|| "recessed".into());
                 let to = if now.to_ascii_lowercase().contains("surface") { "recessed" } else { "surface" };
                 rec.from = now;
@@ -2397,8 +2398,8 @@ fn run_plant(s: &mut Session, p: &Value) -> Result<Value> {
                 copy.modify_entity(h, |e| {
                     let mut x: Vec<RawTag> = e.common.xdata.to_vec();
                     let mut props = cadaddy_doc::props::read(&x);
-                    if let Some(old) = props.get("mounting").cloned() {
-                        props.set("mounting", cadaddy_doc::props::Prop { value: json!(to), ..old });
+                    if let Some(old) = props.get(key::MOUNTING).cloned() {
+                        props.set(key::MOUNTING, cadaddy_doc::props::Prop { value: json!(to), ..old });
                         x = cadaddy_doc::props::write(&x, &props);
                     } else {
                         set_prov(&mut x, "field.mounting", to);

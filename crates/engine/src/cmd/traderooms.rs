@@ -19,6 +19,7 @@
 //!
 //! Every value comes from the documents or from `traderooms.json` (rules data with its source).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use cadaddy_doc::{EntityKind, Handle};
@@ -248,7 +249,7 @@ struct Outcome {
 impl Outcome {
     fn json(&self) -> Value {
         let mut v = json!({
-            "how": self.how, "level": self.level, "name": self.name, "source": self.source,
+            "how": self.how, key::LEVEL: self.level, "name": self.name, "source": self.source,
         });
         if !self.room.is_empty() {
             v["room"] = json!(self.room);

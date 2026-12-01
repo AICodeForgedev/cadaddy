@@ -16,6 +16,7 @@
 //! a derived height can never pass for a read one. A lower source that disagrees with the one
 //! chosen is reported beside it, never silently dropped.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_walk3d::BuildingSpec;
@@ -174,12 +175,12 @@ impl Settled {
         json!({
             "rule": RULE,
             "by_source": self.by_source,
-            "derived": self.derived.iter().take(MAX_LISTED).map(|(l, r, ft, b)| json!({"level": l, "room": r, "height_ft": r2(*ft), "basis": b})).collect::<Vec<_>>(),
+            "derived": self.derived.iter().take(MAX_LISTED).map(|(l, r, ft, b)| json!({key::LEVEL: l, key::ROOM: r, "height_ft": r2(*ft), "basis": b})).collect::<Vec<_>>(),
             "derived_total": self.derived.len(),
-            "disagree": self.disagree.iter().take(MAX_LISTED).map(|(r, a, af, b, bf)| json!({"room": r, "taken": a, "taken_ft": r2(*af), "passed_over": b, "passed_over_ft": r2(*bf)})).collect::<Vec<_>>(),
+            "disagree": self.disagree.iter().take(MAX_LISTED).map(|(r, a, af, b, bf)| json!({key::ROOM: r, "taken": a, "taken_ft": r2(*af), "passed_over": b, "passed_over_ft": r2(*bf)})).collect::<Vec<_>>(),
             "disagree_total": self.disagree.len(),
             "unset": self.unset,
-            "rejected": self.rejected.iter().take(MAX_LISTED).map(|(l, r, ft, kept)| json!({"level": l, "room": r, "derived_ft": r2(*ft), "left_at_ft": r2(*kept)})).collect::<Vec<_>>(),
+            "rejected": self.rejected.iter().take(MAX_LISTED).map(|(l, r, ft, kept)| json!({key::LEVEL: l, key::ROOM: r, "derived_ft": r2(*ft), "left_at_ft": r2(*kept)})).collect::<Vec<_>>(),
             "rejected_total": self.rejected.len(),
         })
     }

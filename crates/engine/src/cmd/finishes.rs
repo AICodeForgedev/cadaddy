@@ -7,6 +7,7 @@
 //! status. No rooms or finish schedule read → a guiding message, never an error.
 
 use cadaddy_mepfix::finishes::{self as fin, FinishTakeoff, RoomRule, TakeoffInput, TakeoffItem};
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -114,8 +115,8 @@ fn unit_types(s: &Session, input: &mut TakeoffInput) {
         .take(100_000)
         .filter_map(|u| {
             let ty = Some(text(u, "type")).filter(|t| !t.is_empty()).unwrap_or_else(|| text(u, "unit_type"));
-            let n = Some(text(u, "number")).filter(|n| !n.is_empty()).unwrap_or_else(|| text(u, "room"));
-            (!ty.is_empty() && !n.is_empty()).then(|| (text(u, "level"), n, ty))
+            let n = Some(text(u, "number")).filter(|n| !n.is_empty()).unwrap_or_else(|| text(u, key::ROOM));
+            (!ty.is_empty() && !n.is_empty()).then(|| (text(u, key::LEVEL), n, ty))
         })
         .collect();
     for r in input.rooms.iter_mut() {
@@ -139,7 +140,7 @@ fn r2(v: f64) -> f64 {
 
 fn line_json(i: &TakeoffItem) -> Value {
     let mut v = json!({
-        "trade": i.trade, "description": i.description, "room": i.room, "room_name": i.room_name, "level": i.level,
+        "trade": i.trade, "description": i.description, key::ROOM: i.room, "room_name": i.room_name, key::LEVEL: i.level,
         "qty": i.quantity, "unit": i.unit, "with_waste": i.with_waste, "source": i.source, "status": i.status,
     });
     if let Some(o) = v.as_object_mut() {
@@ -188,8 +189,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(CMD, "`trade` is one of flooring, painting, ceilings, doors_frames_hardware, specialties, glazing"));
     }
-    let level = str_param(p, "level").map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
-    let room = number_or_name_param(p, "room");
+    let level = str_param(p, key::LEVEL).map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
+    let room = number_or_name_param(p, key::ROOM);
     let unit_type = str_param(p, "unit_type").map(str::trim).filter(|u| !u.is_empty()).map(str::to_string);
 
     let paths = sheet_paths(s, p)?;

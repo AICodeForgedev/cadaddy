@@ -32,6 +32,7 @@
 //! data with defaults; a project gives its own in `concrete.rules`. The default costs are rough
 //! placeholders to rank what a miss costs, not an estimate.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_doc::bimspec::BimTypes;
@@ -347,7 +348,7 @@ pub fn day(text: &str) -> Option<i64> {
 fn mounting(e: &MepEquipment) -> String {
     e.properties
         .iter()
-        .find(|(k, _)| matches!(k.to_ascii_lowercase().as_str(), "mounting" | "mtg" | "mount"))
+        .find(|(k, _)| matches!(k.to_ascii_lowercase().as_str(), key::MOUNTING | "mtg" | "mount"))
         .map(|(_, v)| v.to_ascii_lowercase())
         .unwrap_or_default()
 }
@@ -814,7 +815,7 @@ pub struct Finding {
 
 impl Finding {
     fn json(&self) -> Value {
-        json!({"check": self.check, "severity": self.severity, "about": self.about, "level": self.level, "message": self.message, "fix": self.fix})
+        json!({"check": self.check, "severity": self.severity, "about": self.about, key::LEVEL: self.level, "message": self.message, "fix": self.fix})
     }
 
     fn rfi_kind(&self) -> Option<cadaddy_walk3d::RfiKind> {
@@ -1171,7 +1172,7 @@ pub struct Hold {
 impl Hold {
     fn json(&self) -> Value {
         json!({
-            "pour": self.pour, "date": self.date, "item": self.key, "element": self.element, "level": self.level, "kind": self.kind,
+            "pour": self.pour, "date": self.date, "item": self.key, "element": self.element, key::LEVEL: self.level, key::KIND: self.kind,
             "size": self.size, "count": self.count, "length_ft": r2(self.length_ft), "owner": self.owner, "source": self.source,
             "signed_by": self.signed.as_ref().map(|s| s.by.clone()), "signed_on": self.signed.as_ref().map(|s| s.on.clone()),
             "status": self.status, "days_to_pour": self.days, "alternative": self.alternative,
@@ -1738,7 +1739,7 @@ fn element_json(x: &Element, upf: f64, r: &Rules) -> Value {
     let q = quantities(&x.e, upf, r);
     let s = shape(&x.e, upf);
     json!({
-        "id": x.e.id, "kind": x.e.kind, "level": x.e.level, "owner": x.e.owner, "scope": scope_of(r, &x.e.owner), "pour": x.e.pour,
+        "id": x.e.id, key::KIND: x.e.kind, key::LEVEL: x.e.level, "owner": x.e.owner, "scope": scope_of(r, &x.e.owner), "pour": x.e.pour,
         "equipment": x.e.equipment, "derived": x.derived, "depth_in": x.e.depth_in, "top_ft": x.e.top_ft,
         "size_ft": [r2(s.a), r2(s.b)], "area_sqft": r2(s.area),
         "footprint_in": x.footprint.as_ref().map(|(f, _)| [r2(f[0]), r2(f[1])]), "footprint_source": x.footprint.as_ref().map(|(_, s)| s.clone()),
@@ -1746,7 +1747,7 @@ fn element_json(x: &Element, upf: f64, r: &Rules) -> Value {
         "chamfer_lf": r2(q.chamfer_lf),
         "rebar": q.rebar.iter().map(|(b, (lf, lb))| json!({"bar": b, "lf": r2(*lf), "lb": r2(*lb)})).collect::<Vec<_>>(),
         "mesh_sf": r2(q.mesh_sf), "finish_sf": r2(q.finish_sf), "curing_sf": r2(q.curing_sf),
-        "embeds": q.embeds.iter().map(|((k, size), (n, ft))| json!({"kind": k, "size": size, "count": n, "length_ft": r2(*ft)})).collect::<Vec<_>>(),
+        "embeds": q.embeds.iter().map(|((k, size), (n, ft))| json!({key::KIND: k, "size": size, "count": n, "length_ft": r2(*ft)})).collect::<Vec<_>>(),
         "source": x.e.source,
     })
 }
@@ -1768,7 +1769,7 @@ fn run_list(s: &mut Session, _p: &Value) -> Result<Value> {
             let pad = els.iter().find(|x| x.e.kind == "pad" && x.e.equipment.eq_ignore_ascii_case(&e.tag));
             let (fp, src) = equipment_footprint(&sp, types, e);
             Some(json!({
-                "tag": e.tag, "kind": e.kind, "level": e.level, "why": why,
+                "tag": e.tag, key::KIND: e.kind, key::LEVEL: e.level, "why": why,
                 "required": d.and_then(|d| d.required), "decided": d.is_some_and(|d| d.required.is_some()) || pad.is_some_and(|p| !p.derived),
                 "basis": d.map(|d| d.basis.clone()), "owner": pad.map(|p| p.e.owner.clone()).or_else(|| d.map(|d| d.owner.clone())),
                 "footprint_in": [r2(fp[0]), r2(fp[1])], "footprint_source": src,
@@ -1970,7 +1971,7 @@ fn run_qty(s: &mut Session, p: &Value) -> Result<Value> {
     let sp = spec(CMD, s)?;
     let r = Rules::of(&sp);
     let upf = upf(&sp);
-    let level = str_param(p, "level").map(str::trim).filter(|l| !l.is_empty());
+    let level = str_param(p, key::LEVEL).map(str::trim).filter(|l| !l.is_empty());
     let scope = str_param(p, "scope").unwrap_or("all").trim().to_ascii_lowercase();
     if !matches!(scope.as_str(), "all" | "ours" | "others") {
         return Err(bad(CMD, "`scope` is all, ours or others"));

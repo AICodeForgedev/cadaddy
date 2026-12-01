@@ -41,6 +41,7 @@
 //!
 //! The words and tolerances are rule data (`ptdesign.json`).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::{Drawing, EntityKind, Handle};
@@ -1302,7 +1303,7 @@ pub(crate) fn read_files(files: &[String]) -> (FoundationDesign, Vec<Value>, Vec
                         }
                         let source = format!("{name} p.{n}");
                         if let Some(rd) = read_page(&page, &source) {
-                            pages_read.push(json!({"page": source, "kind": rd.page.kind, "pour": rd.page.pour, "tendons": rd.page.tendons.len(), "footings": rd.page.footings.len(), "ribs": rd.page.ribs.len(), "schedule_rows": rd.schedules.len()}));
+                            pages_read.push(json!({"page": source, key::KIND: rd.page.kind, "pour": rd.page.pour, "tendons": rd.page.tendons.len(), "footings": rd.page.footings.len(), "ribs": rd.page.ribs.len(), "schedule_rows": rd.schedules.len()}));
                             reads.push(rd);
                         }
                     }
@@ -1319,7 +1320,7 @@ pub(crate) fn read_files(files: &[String]) -> (FoundationDesign, Vec<Value>, Vec
             match cadaddy_io::read(&bytes, f) {
                 Ok(page) => {
                     if let Some(rd) = read_page(&page, &name) {
-                        pages_read.push(json!({"page": name, "kind": rd.page.kind, "pour": rd.page.pour, "tendons": rd.page.tendons.len(), "footings": rd.page.footings.len(), "ribs": rd.page.ribs.len(), "schedule_rows": rd.schedules.len()}));
+                        pages_read.push(json!({"page": name, key::KIND: rd.page.kind, "pour": rd.page.pour, "tendons": rd.page.tendons.len(), "footings": rd.page.footings.len(), "ribs": rd.page.ribs.len(), "schedule_rows": rd.schedules.len()}));
                         reads.push(rd);
                     }
                 }
@@ -1359,7 +1360,7 @@ fn run_read(s: &mut Session, p: &Value) -> Result<Value> {
         .pages
         .iter()
         .map(|pg| {
-            json!({"source": pg.source, "kind": pg.kind, "pour": pg.pour, "tendons": pg.tendons.len(), "listed_tendons": pg.listed_tendons,
+            json!({"source": pg.source, key::KIND: pg.kind, "pour": pg.pour, "tendons": pg.tendons.len(), "listed_tendons": pg.listed_tendons,
                    "footings": pg.footings.len(), "ribs": pg.ribs.len(), "pour_labels": pg.pour_labels.iter().map(|l| l.mark.clone()).collect::<Vec<_>>(),
                    "joints": pg.joints.len()})
         })

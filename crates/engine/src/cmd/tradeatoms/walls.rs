@@ -11,6 +11,7 @@
 //! openings are read back from them; side 1 is left of its centreline's direction.
 
 use super::*;
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{Assembly, AssemblyLayer, LayerSide};
 
 mod cladding;
@@ -121,7 +122,7 @@ impl Wall {
         self.o + self.u * s + self.n * off
     }
     /// A block along the wall from `s0` to `s1`, centred `off` towards side 1, `depth` across it.
-    fn block(&self, s0: f64, s1: f64, off: f64, depth: f64, z0: f64, z1: f64) -> Block {
+    pub(super) fn block(&self, s0: f64, s1: f64, off: f64, depth: f64, z0: f64, z1: f64) -> Block {
         Block::new(self.at(s0, off), self.at(s1, off), depth, z0, z1)
     }
     fn len(&self) -> f64 {
@@ -1742,7 +1743,7 @@ impl Tops {
         self.under_sheathing += usize::from(t.why.contains("sheathing"));
         if self.sample.len() < 12 {
             let r2 = |v: f64| (v / k * 100.0).round() / 100.0;
-            self.sample.push(json!({"level": w.level, "type": w.wall_type, "designTopIn": r2(w.zt), "topIn": r2(t.z), "why": t.why}));
+            self.sample.push(json!({key::LEVEL: w.level, "type": w.wall_type, "designTopIn": r2(w.zt), "topIn": r2(t.z), "why": t.why}));
         }
     }
     /// The studs and plates of one wall's pieces that run into a member.
@@ -2134,8 +2135,28 @@ fn lay_wall_planned(
     // ── Backing behind what hangs on the wall ──
     if want("framing") && flange > 0.0 {
         backing(wf, r, ctx, k, upf, batch, &base, &studs, flange);
+        // Its stud layout kept for the blocking behind what the other trades hang on it, laid
+        // once they are (Q6937).
+        if !studs.is_empty() && batch.framed.len() < MAX_FRAMED {
+            let like = base(Piece::new("framing", "blocking", String::new(), &wf.level, src.clone()));
+            batch.framed.push(FramedWall { wall: wf.clone(), studs: studs.clone(), flange, like });
+        }
     }
     facing
+}
+
+/// Most framed walls whose stud layouts a build keeps (Q6937).
+const MAX_FRAMED: usize = 200_000;
+
+/// A wall as its stud layout left it (Q6937): where along it each stud stands (and its piece in
+/// the batch), the studs' width, and a framing piece of it to lay more like (its host, type,
+/// size and level).
+#[derive(Clone, Debug)]
+pub(super) struct FramedWall {
+    pub wall: Wall,
+    pub studs: Vec<(f64, usize)>,
+    pub flange: f64,
+    pub like: Piece,
 }
 
 /// The most blocks a face's paint piece draws (its runs, the openings cut out).

@@ -459,25 +459,4 @@ pub(crate) fn merge(d: &mut Drawing, defs: &Drawing) -> BTreeMap<String, String>
     }
     renames
 }
-
-/// A copy of a clipboard object for `d`: a fresh handle, block references renamed, and links to
-/// objects of the source drawing (associative dimension points) dropped.
-pub(crate) fn adopt(d: &mut Drawing, e: &Entity, renames: &BTreeMap<String, String>) -> Entity {
-    let mut e = e.clone();
-    e.handle = d.new_handle();
-    match &mut e.kind {
-        EntityKind::Insert(i) => {
-            if let Some(n) = renames.get(&i.block) {
-                i.block = n.clone();
-            }
-        }
-        EntityKind::Dimension(dm) => {
-            dm.assoc.clear();
-            if let Some(n) = dm.block.as_ref().and_then(|b| renames.get(b)) {
-                dm.block = Some(n.clone());
-            }
-        }
-        _ => {}
-    }
-    e
-}
+pub(crate) use crate::cmd::helpers::adopt;

@@ -2,6 +2,7 @@
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind};
 use cadaddy_geom::{Polyline, Segment, Vec2};
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 
 use super::{objects, page, pt, round, texts, units_per_inch};
@@ -2084,7 +2085,7 @@ pub(super) fn run_walls(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let items: Vec<Value> = pairs(d, &segs, &lim)
         .into_iter()
-        .map(|w| json!({"layer": w.layer, "centerline": [pt(w.c0), pt(w.c1)], "thickness": round(w.thickness), "length": round(w.length), "confidence": round(w.confidence)}))
+        .map(|w| json!({"layer": w.layer, "centerline": [pt(w.c0), pt(w.c1)], "thickness": round(w.thickness), "length": round(w.length), key::CONFIDENCE: round(w.confidence)}))
         .collect();
     Ok(page(items, p))
 }
@@ -2700,7 +2701,7 @@ pub(super) fn run_openings(s: &mut Session, p: &Value) -> Result<Value> {
     let items = openings(d, &ents, &segs, units_per_inch(d))
         .into_iter()
         .map(|o| {
-            let mut v = json!({"kind": o.kind, "at": pt(o.at), "width": round(o.width), "layer": o.layer, "handle": o.handle.hex(), "confidence": round(o.confidence)});
+            let mut v = json!({key::KIND: o.kind, "at": pt(o.at), "width": round(o.width), "layer": o.layer, "handle": o.handle.hex(), key::CONFIDENCE: round(o.confidence)});
             if let Some(obj) = v.as_object_mut() {
                 if let Some((deg, _)) = o.swing {
                     obj.insert("swing".into(), json!(round(deg)));
@@ -4813,7 +4814,7 @@ pub(super) fn run_rooms(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|r| {
             let mut v = json!({
                 "name": r.name, "number": r.number, "at": pt(r.at), "area": round(r.area), "perimeter": round(r.perimeter),
-                "label": r.label.hex(), "textHeight": round(r.text_height), "confidence": round(r.confidence),
+                "label": r.label.hex(), "textHeight": round(r.text_height), key::CONFIDENCE: round(r.confidence),
             });
             if with_outline {
                 let step = (r.outline.len() / 64).max(1);

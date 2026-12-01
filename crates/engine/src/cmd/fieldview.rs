@@ -11,6 +11,7 @@
 //! Field notes are kept in the drawing's embedded files (`fieldnotes.json`), so they travel in
 //! .cdy files and survive edits of the building spec.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -280,12 +281,12 @@ pub fn package(d: &Drawing, sp: &BuildingSpec, project: &str) -> FieldPackage {
                     "fitting"
                 } else if p.starts_with("terminal") {
                     "terminal"
-                } else if p.starts_with("equipment") || tag_value(&tags, "kind") == Some("equipment") {
+                } else if p.starts_with("equipment") || tag_value(&tags, key::KIND) == Some("equipment") {
                     "equipment"
                 } else {
-                    tag_value(&tags, "kind").unwrap_or("mep")
+                    tag_value(&tags, key::KIND).unwrap_or("mep")
                 };
-                (kind.to_string(), tag_value(&tags, "system").unwrap_or_default().to_string())
+                (kind.to_string(), tag_value(&tags, key::SYSTEM).unwrap_or_default().to_string())
             }
             other => (other.to_string(), e.common.layer.to_string()),
         };
@@ -413,8 +414,8 @@ fn unit_of_rooms(d: &Drawing) -> BTreeMap<(String, String), String> {
         let name = names.get(&ty).filter(|n| !n.is_empty()).cloned().unwrap_or(ty);
         let hand = s("hand");
         let text = if hand.is_empty() { name } else { format!("{name} ({hand})") };
-        let number = Some(s("number")).filter(|n| !n.is_empty()).unwrap_or_else(|| s("room"));
-        out.insert((s("level").to_ascii_lowercase(), number.to_ascii_lowercase()), text);
+        let number = Some(s("number")).filter(|n| !n.is_empty()).unwrap_or_else(|| s(key::ROOM));
+        out.insert((s(key::LEVEL).to_ascii_lowercase(), number.to_ascii_lowercase()), text);
     }
     out
 }
@@ -460,7 +461,7 @@ fn rfi_issues(d: &Drawing) -> Vec<RawIssue> {
             let status = Some(s("status")).filter(|x| !x.is_empty()).unwrap_or_else(|| "open".into());
             let about = s("about");
             let title = if about.is_empty() { s("issue") } else { format!("{about}: {}", s("issue")) };
-            (s("level"), n(0), n(1), title, id, status, IssueKind::Rfi)
+            (s(key::LEVEL), n(0), n(1), title, id, status, IssueKind::Rfi)
         })
         .collect()
 }
@@ -517,8 +518,8 @@ fn file_photos(s: &mut Session, incoming: &[FieldNote]) -> Result<Option<Value>>
 }
 
 fn run_notes(s: &mut Session, p: &Value) -> Result<Value> {
-    let level = str_param(p, "level");
-    let room = str_param(p, "room");
+    let level = str_param(p, key::LEVEL);
+    let room = str_param(p, key::ROOM);
     let notes: Vec<Value> = stored_notes(s.doc()?)
         .into_iter()
         .filter(|n| level.is_none_or(|l| n.level.eq_ignore_ascii_case(l)))

@@ -213,13 +213,7 @@ fn rect_dist(p: Vec2, r: &[f64; 4]) -> f64 {
     let dy = (r[1] - p.y).max(0.0).max(p.y - r[3]);
     dx.hypot(dy)
 }
-
-fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let d = b - a;
-    let l2 = d.dot(d);
-    let t = if l2 > 1e-18 { ((p - a).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    p.dist(a + d * t)
-}
+use crate::cmd::helpers::seg_dist;
 
 fn length(pts: &[Vec2]) -> f64 {
     pts.windows(2).map(|w| if let [a, b] = w { a.dist(*b) } else { 0.0 }).sum()

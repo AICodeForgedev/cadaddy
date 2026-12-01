@@ -40,6 +40,7 @@ pub(crate) fn box_per_gang_in() -> f64 {
     solve::rules()["box"]["per_gang_in"].as_f64().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.81)
 }
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cadaddy_doc::props::{self, Prop, Props, Source, SourceKind};
@@ -328,12 +329,12 @@ fn context(s: &mut Session, cmd: &str, north: f64) -> Result<Ctx> {
 
 fn face_json(f: &Face, inch: f64) -> Value {
     json!({
-        "name": f.name, "room": f.room, "side": f.side, "level": f.level,
+        "name": f.name, key::ROOM: f.room, "side": f.side, key::LEVEL: f.level,
         "wall": f.wall.hex(), "walls": f.walls.iter().map(|h| h.hex()).collect::<Vec<_>>(), "wall_type": f.wall_type,
         "length_in": r2(f.len / inch), "height_in": r2((f.top - f.floor) / inch),
         "from_ft": [r2(f.a.x / inch / 12.0), r2(f.a.y / inch / 12.0)], "to_ft": [r2(f.b.x / inch / 12.0), r2(f.b.y / inch / 12.0)],
         "inward": [r2(f.inward.x), r2(f.inward.y)],
-        "openings": f.openings.iter().map(|o| json!({"kind": o.kind, "from_in": r2(o.from / inch), "to_in": r2(o.to / inch), "bottom_in": r2((o.bottom - f.floor) / inch), "top_in": r2((o.top - f.floor) / inch)})).collect::<Vec<_>>(),
+        "openings": f.openings.iter().map(|o| json!({key::KIND: o.kind, "from_in": r2(o.from / inch), "to_in": r2(o.to / inch), "bottom_in": r2((o.bottom - f.floor) / inch), "top_in": r2((o.top - f.floor) / inch)})).collect::<Vec<_>>(),
         "prev": f.prev, "next": f.next, "skew_deg": r2(f.skew_deg), "order": f.order,
     })
 }
@@ -344,8 +345,8 @@ fn run_faces(s: &mut Session, p: &Value) -> Result<Value> {
     let north = north_param(FACES, p)?;
     let cx = context(s, FACES, north)?;
     let inch = cx.inch();
-    let room = number_or_name_param(p, "room").map(|r| cx.face_rooms(&r));
-    let level = str_param(p, "level").map(str::trim).filter(|r| !r.is_empty());
+    let room = number_or_name_param(p, key::ROOM).map(|r| cx.face_rooms(&r));
+    let level = str_param(p, key::LEVEL).map(str::trim).filter(|r| !r.is_empty());
     let wall = str_param(p, "wall").and_then(|h| Handle::parse_hex(h.trim()));
     let limit = p.get("limit").and_then(Value::as_u64).map_or(200, |n| n.clamp(1, 5_000) as usize);
     let mut by_level: BTreeMap<String, usize> = BTreeMap::new();
@@ -394,10 +395,10 @@ impl Dev {
         self.store.get("face_normal").and_then(|p| parse_vec(&p.text())).or_else(|| self.store.get("host_face").and_then(|p| parse_vec(&p.text())))
     }
     fn host(&self) -> Option<Handle> {
-        self.text("host_wall").and_then(|h| Handle::parse_hex(h.trim()))
+        self.text(key::HOST_WALL).and_then(|h| Handle::parse_hex(h.trim()))
     }
     fn wall_mounted(&self) -> bool {
-        match self.text("mounting").as_deref() {
+        match self.text(key::MOUNTING).as_deref() {
             Some("wall") => true,
             Some(_) => false,
             None => self.host().is_some(),
@@ -413,7 +414,7 @@ fn devices(d: &Drawing) -> Vec<Dev> {
         .filter_map(|e| {
             let (pts, z0, z1) = mesh_points(e)?;
             let store = props::read(&e.common.xdata);
-            let words = ["kind", "type", "type_mark", "submittal", "catalog_number", "description"]
+            let words = [key::KIND, "type", key::TYPE_MARK, "submittal", "catalog_number", "description"]
                 .iter()
                 .filter_map(|k| store.get(k).map(Prop::text))
                 .collect::<Vec<_>>()
@@ -445,7 +446,7 @@ fn objects(d: &Drawing, sp: &BuildingSpec, upf: f64, rules: &Value) -> Vec<Obj> 
         let field = |k: usize| x.get(i + k).filter(|t| t.code == 1000).map(|t| t.value.clone()).unwrap_or_default();
         let (id, tag, kind, status, sheet) = (field(1), field(2), field(3), field(4), field(5));
         let store = props::read(x);
-        let level = store.get("level").map(Prop::text).filter(|l| !l.trim().is_empty());
+        let level = store.get(key::LEVEL).map(Prop::text).filter(|l| !l.trim().is_empty());
         let floor = level_floor(sp, level.as_deref(), upf);
         let (pts, z0, z1) = match mesh_points(e) {
             Some(m) => m,
@@ -521,13 +522,13 @@ impl Ref {
     }
     fn to_json(&self) -> Value {
         match self {
-            Ref::Face { name, wall, inward } => json!({"kind": "face", "name": name, "wall": wall.hex(), "inward": vec_text(*inward)}),
-            Ref::End { name, point, sign } => json!({"kind": "end", "name": name, "point": [point.x, point.y], "sign": sign}),
+            Ref::Face { name, wall, inward } => json!({key::KIND: "face", "name": name, "wall": wall.hex(), "inward": vec_text(*inward)}),
+            Ref::End { name, point, sign } => json!({key::KIND: "end", "name": name, "point": [point.x, point.y], "sign": sign}),
         }
     }
     fn from_json(v: &Value) -> Option<Ref> {
         let name = v["name"].as_str()?.to_string();
-        match v["kind"].as_str()? {
+        match v[key::KIND].as_str()? {
             "face" => Some(Ref::Face { name, wall: Handle::parse_hex(v["wall"].as_str()?)?, inward: parse_vec(v["inward"].as_str()?)? }),
             "end" => {
                 let p = Vec2::new(v["point"][0].as_f64()?, v["point"][1].as_f64()?);
@@ -1095,7 +1096,7 @@ fn in_wall_items(d: &Drawing) -> Vec<InWall> {
             continue;
         }
         let store = props::read(&e.common.xdata);
-        let kind = store.get("kind").map(Prop::text).unwrap_or_default().to_ascii_lowercase();
+        let kind = store.get(key::KIND).map(Prop::text).unwrap_or_default().to_ascii_lowercase();
         let is_stud = part.as_deref() == Some("stud") || kind == "stud";
         let is_pipe = part.as_deref() == Some("mep") && kind.contains("pipe");
         if !(is_stud || is_pipe) {
@@ -1113,7 +1114,7 @@ fn in_wall_items(d: &Drawing) -> Vec<InWall> {
                 continue;
             }
             let size = store.get("size").map(Prop::text).unwrap_or_default();
-            let system = super::bimlook::made_tag(e, "system").unwrap_or("").to_string();
+            let system = super::bimlook::made_tag(e, key::SYSTEM).unwrap_or("").to_string();
             Some(format!("the {} {} pipe", size.trim(), system.trim()).replace("  ", " "))
         };
         out.push(InWall { pts, c, level: super::bspec::made_level(e), pipe });
@@ -1213,7 +1214,7 @@ pub(crate) fn rehost(s: &mut Session, north: f64, project_style: Option<&str>) -
                 *no_face_by.entry(generic).or_default() += 1;
                 // The first few of each reason.
                 if no_face_by.get(generic).copied().unwrap_or(0) <= MAX_LISTED / 3 {
-                    no_face.push(json!({"handle": dv.h.hex(), "level": dv.level, "at_ft": [r2(c.x / cx.upf), r2(c.y / cx.upf)], "why": why}));
+                    no_face.push(json!({"handle": dv.h.hex(), key::LEVEL: dv.level, "at_ft": [r2(c.x / cx.upf), r2(c.y / cx.upf)], "why": why}));
                 }
                 let mut store = dv.store.clone();
                 if let Some(n) = dv.normal() {
@@ -1356,14 +1357,14 @@ pub(crate) fn rehost(s: &mut Session, north: f64, project_style: Option<&str>) -
                 .with_note(&format!("the wall face it is in: the room it faces and the compass side (plan north {} degrees from +Y)", cx.north)),
         );
         // Height: the documents' number to the stated point; else what the model has.
-        let datum = store.get("mount_datum").map(Prop::text).map(|t| super::mountlist::Datum::parse(&t)).unwrap_or_default();
+        let datum = store.get(key::MOUNT_DATUM).map(Prop::text).map(|t| super::mountlist::Datum::parse(&t)).unwrap_or_default();
         let z_ref = match datum {
             super::mountlist::Datum::Top => dv.z1,
             super::mountlist::Datum::Bottom => dv.z0,
             super::mountlist::Datum::Centre => pl.zc,
         };
         let (h_in, h_src, h_note) = match store
-            .get("mount_height")
+            .get(key::MOUNT_HEIGHT)
             .filter(|p| p.has_value())
             .and_then(|p| Some((p.value.as_f64().or_else(|| p.text().parse().ok())?, p.source.clone())))
         {
@@ -1431,7 +1432,7 @@ pub(crate) fn rehost(s: &mut Session, north: f64, project_style: Option<&str>) -
         }
         if !plate_of.contains_key(&j) {
             // No faceplate (a plumbing fixture, a luminaire, an alarm device): its box is its extent.
-            let what = store.get("kind").map(Prop::text).unwrap_or_else(|| "device".into()).replace('_', " ");
+            let what = store.get(key::KIND).map(Prop::text).unwrap_or_else(|| "device".into()).replace('_', " ");
             store.set("faceplate", Prop::new(NO_FACE, Source::computed()).with_note(&format!("no faceplate: a {what}; its own box is its extent")));
             store.set("faceplate_w", Prop::new(r2(pl.along_len / inch), Source::computed()).with_unit("in").with_note("its box"));
             store.set("faceplate_h", Prop::new(r2((dv.z1 - dv.z0) / inch), Source::computed()).with_unit("in").with_note("its box"));
@@ -1488,7 +1489,7 @@ pub(crate) fn rehost(s: &mut Session, north: f64, project_style: Option<&str>) -
                     "offset_conflict",
                     Prop::new(note.clone(), src.clone()).with_note("a conflict for review: the documents and the model disagree"),
                 );
-                let what = store.get("kind").map(Prop::text).unwrap_or_else(|| "device".into());
+                let what = store.get(key::KIND).map(Prop::text).unwrap_or_else(|| "device".into());
                 let mut model_note = Prop::new(r2(*measured_in), Source::computed());
                 model_note.note = Some(format!("the model's position: {} from {}", ft_in(*measured_in), pl.reference.name()));
                 raised.push((
@@ -1624,7 +1625,7 @@ fn run_dims(s: &mut Session, p: &Value) -> Result<Value> {
     let north = north_param(DIMS, p)?;
     let limit = p.get("limit").and_then(Value::as_u64).map_or(20, |n| n.min(MAX_LISTED as u64) as usize);
     let sheet = str_param(p, "sheet").map(|t| t.trim().to_ascii_uppercase()).filter(|t| !t.is_empty());
-    let kind = str_param(p, "kind").map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty());
+    let kind = str_param(p, key::KIND).map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty());
     let cx = context(s, DIMS, north)?;
     let rules = solve::rules();
     let inch = cx.inch();
@@ -2110,8 +2111,8 @@ fn casing_hits(rect: &Rect, openings: &[(f64, f64, f64)], casing: f64) -> Vec<St
 // ─── bim.layout ─────────────────────────────────────────────────────────────
 
 fn run_layout(s: &mut Session, p: &Value) -> Result<Value> {
-    let wanted = number_or_name_param(p, "room").ok_or_else(|| bad(LAYOUT, "`room` is required: its number or name"))?;
-    let level = str_param(p, "level").map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
+    let wanted = number_or_name_param(p, key::ROOM).ok_or_else(|| bad(LAYOUT, "`room` is required: its number or name"))?;
+    let level = str_param(p, key::LEVEL).map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
     let north = north_param(LAYOUT, p)?;
     // Devices not yet placed on their faces are placed first.
     let unplaced = devices(s.doc()?).iter().filter(|d| d.wall_mounted()).any(|d| d.text("host_face").is_none_or(|t| parse_vec(&t).is_some()));
@@ -2162,7 +2163,7 @@ fn run_layout(s: &mut Session, p: &Value) -> Result<Value> {
         let mut items: Vec<String> = Vec::new();
         let mut dj: Vec<Value> = Vec::new();
         for (t, dv) in &on {
-            let what = abbrev(&dv.words, dv.text("type_mark").as_deref(), &rules);
+            let what = abbrev(&dv.words, dv.text(key::TYPE_MARK).as_deref(), &rules);
             let h = prop_num(&dv.store, "height_aff");
             let hard = dv.store.get("height_aff").is_some_and(|p| !p.source.kind.is_assumed() && p.source.kind != SourceKind::Computed);
             let datum = match dv.text("height_ref").as_deref() {
@@ -2228,7 +2229,7 @@ fn run_layout(s: &mut Session, p: &Value) -> Result<Value> {
         out_faces.push(fj);
     }
     let text = lines.join("\n");
-    let mut out = json!({"room": room, "level": lvl, "faces": out_faces, "text": text});
+    let mut out = json!({key::ROOM: room, key::LEVEL: lvl, "faces": out_faces, "text": text});
     if bool_or(p, "draw", false) {
         let sheet = draw_sheet(
             s,
@@ -2312,7 +2313,7 @@ fn draw_sheet(s: &mut Session, room: &str, fs: &[Face], devs: &[Dev], inch: f64)
             let rx = if from_start { x0 } else { x0 + w };
             dims.push((Vec2::new(rx, y0), Vec2::new(cx, cy), Vec2::new((rx + cx) / 2.0, y0 - 0.15)));
             dims.push((Vec2::new(cx, y0), Vec2::new(cx, cy), Vec2::new(cx + 0.25, (y0 + cy) / 2.0)));
-            let what = abbrev(&dv.words, dv.text("type_mark").as_deref(), &solve::rules());
+            let what = abbrev(&dv.words, dv.text(key::TYPE_MARK).as_deref(), &solve::rules());
             ents.push(text((cx + pw, cy + ph), 0.08, &what));
         }
         x0 += w + 1.0;
@@ -2423,7 +2424,7 @@ struct NewObject {
 
 /// One object's values (`what` names it in an error: `objects[3]`).
 fn new_object(p: &Value, what: &str) -> Result<NewObject> {
-    let kind = str_param(p, "kind")
+    let kind = str_param(p, key::KIND)
         .map(|k| k.trim().to_ascii_lowercase().replace(' ', "_"))
         .filter(|k| !k.is_empty() && k.len() <= 60)
         .ok_or_else(|| bad(OBJECT, format!("{what}`kind` is required (base_cabinet, upper_cabinet, refrigerator, …)")))?;
@@ -2441,7 +2442,7 @@ fn new_object(p: &Value, what: &str) -> Result<NewObject> {
     Ok(NewObject {
         kind,
         tag: str_param(p, "tag").map(|t| t.trim().chars().take(60).collect::<String>()).unwrap_or_default(),
-        level: str_param(p, "level").map(|t| t.trim().chars().take(60).collect::<String>()).filter(|l| !l.is_empty()),
+        level: str_param(p, key::LEVEL).map(|t| t.trim().chars().take(60).collect::<String>()).filter(|l| !l.is_empty()),
         source: str_param(p, "source").map(|t| t.trim().chars().take(200).collect::<String>()).unwrap_or_default(),
         lo: [x0, y0, z0],
         hi: [x1, y1, z1],
@@ -2498,14 +2499,14 @@ fn run_object(s: &mut Session, p: &Value) -> Result<Value> {
         let e = d.model.get(*h);
         let part = e.and_then(|e| super::wallgen::made_as(e)).unwrap_or_default();
         let level = e.and_then(|e| super::bspec::made_level(e)).unwrap_or_default();
-        (part, level, json!({"handle": h.hex(), "kind": n.kind, "tag": n.tag}))
+        (part, level, json!({"handle": h.hex(), key::KIND: n.kind, "tag": n.tag}))
     };
     if batch.is_none()
         && let (Some(h), Some(n)) = (handles.first(), objects.first())
     {
         let (part, level, mut one) = summary(h, n);
         one["part"] = json!(part);
-        one["level"] = json!(level);
+        one[key::LEVEL] = json!(level);
         one["kept"] = json!(kept > 0);
         return Ok(one);
     }

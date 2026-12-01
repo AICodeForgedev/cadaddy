@@ -55,6 +55,40 @@ interactive prompts, counted from source 2026-10-10), plus about 30 UI-only comm
 `crates/ui-egui/src/menus.rs`. The command line, menus, toolbar, Tool Sets, scripts, CLI, control
 channel and MCP all reach the same commands. JSON calls never open dialogs.
 
+## The guided job (prints to model)
+
+`crates/engine/src/cmd/guided.rs` holds the job's state and the stage loop (`advance_stages`);
+each stage and each step of the BIM build is a file under `crates/engine/src/cmd/guided/`, glob
+imported back so `guided::name` paths hold. A stage's driver calls named steps in order, each a
+function with explicit inputs and outputs. The BIM build (`run_bim_build`) is a short driver over a
+`BuildCtx` (what its steps hand one another): one `step_<name>` per progress line.
+
+| Stage / step | File(s) |
+|---|---|
+| job state, stage loop | `guided.rs` |
+| `job.*` commands (start and resume, next, answer, mode, sheets, worklist, undo) | `job_commands.rs` |
+| import, classify, levels | `classify_levels.rs` (drivers, questions); `sheet_index.rs` (sheet types, sheets loaded); `view_scales.rs` (scales, views) |
+| rooms | `rooms_stage.rs` (driver, rooms read and asked); `walls_rooms.rs` (shells, storeys, wall types) |
+| devices | `devices.rs` (driver); `device_census.rs` (the census sheet by sheet); `devices_marks.rs` (marks' readers); `circuit_labels.rs`; `legend_tables.rs`; `schedule_tables.rs` |
+| MEP read | `mep_runs.rs` |
+| BIM build: driver, context, steps | `bim_build.rs` |
+| BIM build: spec drafted (MEP onto the plans, water, ceilings, scheduled equipment) | `bim_build_spec.rs`; the sheet placer `arch_placer.rs`, `registration.rs` |
+| BIM build: devices placed | `bim_build_devices.rs`; `plan_symbols.rs` (symbol table); `typical_units.rs`, `typical_heights.rs`, `typical_rcp.rs` (typical rooms) |
+| BIM build: the model's checks | `bim_build_checks.rs` |
+| BIM build: other steps | `model_build.rs` (fire protection, buildings, inventory, scope, products, submittals, identity, architect objects, fill-in) |
+| documented objects | `documented_objects.rs` (the step's phases); `model_documents.rs` (hosts, structural documents) |
+| keynotes | `keynote_steps.rs` |
+| electrical gear | `gear.rs` |
+| lighting | `lighting_steps.rs` |
+| equipment | `equipment.rs` |
+| dampers, typical mechanical | `mech_runs.rs` |
+| plumbing | `plumbing_runs.rs`, `plumbing_fixtures.rs`, `plumbing_stacks.rs` |
+| site work, finished grade | `site_work.rs` |
+| underground | `underground.rs` |
+| answers, checkpoints, learned rules | `questions.rs` |
+| reports, takeoff/estimate/clash | `reports.rs` |
+| unit codes | `unit_codes.rs` |
+
 ## Rendering
 
 `render::build` turns a space into a display list once per change; the UI uploads it to wgpu in
@@ -93,3 +127,4 @@ allocations are capped (DXF tag counts, DWG size limits, hatch segment and islan
 | Date | Change | Summary |
 |---|---|---|
 | 2026-10-10 | major | First committed architecture doc, measured from the code (crate sizes, entity kinds, command counts) |
+| 2026-11-26 | minor | The guided job's stage → file map (Q6212: one file per stage and BIM build step, `run_bim_build` a driver of named steps) |

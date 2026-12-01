@@ -22,6 +22,7 @@
 //! else on a rule height. Coordinates are building feet (see [`crate::truth`]); z is the elevation.
 
 use crate::duct_reader;
+use crate::key;
 use crate::score::{self, FoundRun};
 use crate::truth::{Level, Sheet, Truth};
 use cadaddy_doc::{Drawing, EntityKind};
@@ -137,8 +138,8 @@ impl Placed {
     pub fn spec_json(&self, level_elevation_ft: f64) -> serde_json::Value {
         serde_json::json!({
             "tag": self.tag,
-            "kind": self.kind,
-            "level": self.level,
+            key::KIND: self.kind,
+            key::LEVEL: self.level,
             "min": [self.min_ft[0] * 12.0, self.min_ft[1] * 12.0],
             "max": [self.max_ft[0] * 12.0, self.max_ft[1] * 12.0],
             "bottom_ft": self.min_ft[2] - level_elevation_ft,
@@ -148,7 +149,7 @@ impl Placed {
             "title": self.title,
             "properties": self.properties,
             "sources": {"footprint": self.footprint_from, "height": self.height_from, "elevation": self.elevation_from},
-            "confidence": self.confidence,
+            key::CONFIDENCE: self.confidence,
         })
     }
 }
@@ -208,6 +209,44 @@ pub fn spec_system_name(code: &str, kind: &str, systems: &[(&str, &str)]) -> Opt
         .map(|(n, _)| n.to_string())
 }
 
+/// The trade of a printed system code (`HW` → `pipe`, `EA` → `duct`); none for a code
+/// [`SYSTEM_WORDS`] doesn't have.
+pub fn system_code_trade(code: &str) -> Option<&'static str> {
+    SYSTEM_WORDS.iter().find(|(c, ..)| c.eq_ignore_ascii_case(code.trim())).map(|(_, k, ..)| *k)
+}
+
+/// The printed system code a building spec's system name is (`SA`, `M-DUCT-SUPP`, `P-DOMW-HW`
+/// → `SA`, `SA`, `HW`), its `kind` the system's trade: the code it is by name, else the one its
+/// name has the words of ([`spec_system_name`]'s match the other way round).
+pub fn system_code_of_name(name: &str, kind: &str) -> Option<&'static str> {
+    let n = name.trim();
+    if let Some((c, ..)) = SYSTEM_WORDS.iter().find(|(c, k, ..)| c.eq_ignore_ascii_case(n) && k.eq_ignore_ascii_case(kind)) {
+        return Some(c);
+    }
+    let up = n.to_ascii_uppercase();
+    let parts: Vec<&str> = up.split(['-', '_', ' ', '.', '/']).filter(|w| !w.is_empty()).collect();
+    SYSTEM_WORDS
+        .iter()
+        .filter(|(_, k, ..)| k.eq_ignore_ascii_case(kind))
+        .find(|(_, _, words, not)| parts.iter().any(|w| words.contains(w)) && !parts.iter().any(|w| not.contains(w)))
+        .map(|(c, ..)| *c)
+}
+
+/// The one system code a schedule's words name (`DHW` → `HW`, `TOILET EXHAUST` → `EA`): the code
+/// one of whose words is a word of the text, none of its ruled-out words being one; none when
+/// no code or more than one is named (`HOT WATER SUPPLY` names both hot water and supply air:
+/// the words alone don't tell).
+pub fn system_code_named(text: &str) -> Option<&'static str> {
+    let up = text.to_ascii_uppercase();
+    let words: Vec<&str> = up.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).take(MAX_ITEMS).collect();
+    let mut found = SYSTEM_WORDS
+        .iter()
+        .filter(|(_, _, has, not)| words.iter().any(|w| has.contains(w)) && !words.iter().any(|w| not.contains(w)))
+        .map(|(c, ..)| *c);
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
 /// The placed equipment in the building spec's form (`mep.equipment[]` for `bspec.set`, drawing
 /// inches = building feet × 12), with level codes turned into the spec's level names
 /// (`level_names`: code → name) and the systems it joins into the spec's system names
@@ -242,7 +281,7 @@ pub fn spec_equipment(
         }
         names.sort();
         let mut v = p.spec_json(elevation(levels, &p.level));
-        v["level"] = serde_json::json!(name);
+        v[key::LEVEL] = serde_json::json!(name);
         v["systems"] = serde_json::json!(names);
         out.push(v);
     }
@@ -904,12 +943,43 @@ pub fn transposed(t: &Table) -> Option<Table> {
 }
 
 /// Whether a table lists plumbing fixtures: a fixture schedule that isn't a light's
-/// (`PLUMBING FIXTURE SCHEDULE`), or a table whose rows a `FIXTURE` column names (a sanitary
-/// sizing table's `WATER CLOSET | P-1 | 4 DFU`).
+/// (`PLUMBING FIXTURE SCHEDULE`), a table whose rows a `FIXTURE` column names (a sanitary
+/// sizing table's `WATER CLOSET | P-1 | 4 DFU`), or a table under a title naming no equipment
+/// whose columns are a fixture schedule's ([`fixture_columns`]: `PLUMBING SCHEDULE`, `MARK |
+/// DESCRIPTION | CW | HW | W | V`).
 fn lists_fixtures(t: &Table) -> bool {
     let title = t.title.to_ascii_uppercase();
     let schedule = title.contains("FIXTURE") && !title.contains("LIGHT") && !title.contains("LUMINAIRE");
-    schedule || t.columns.iter().any(|c| c.trim().eq_ignore_ascii_case("FIXTURE"))
+    schedule || t.columns.iter().any(|c| c.trim().eq_ignore_ascii_case("FIXTURE")) || (kind_from_title(&t.title).is_none() && fixture_columns(t))
+}
+
+/// Whether a table's columns are a plumbing fixture schedule's (Q6928): two or more of a
+/// fixture's rough-in connections (`CW`, `HW`, `WASTE`, `VENT`: rules data
+/// `equipment.fixture_rough_in_columns`) and none of what a unit does (`HEAD`, `HP`, `FLUID
+/// PUMPED`, `MBH`: `equipment.duty_columns`). A pump schedule prints a pump's duty, a fixture
+/// schedule its rough-ins: a `P-1` there is a fixture, never a pump by its letters.
+fn fixture_columns(t: &Table) -> bool {
+    let words_of = |c: &str| -> Vec<String> {
+        c.to_ascii_uppercase().split(|ch: char| !ch.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
+    };
+    // A rule's words in a column's, whole words in order; a rule of one letter (`W`, `V`) only as
+    // the whole column's name.
+    let names = |col: &[String], rule: &str| {
+        let r = words_of(rule);
+        match r.as_slice() {
+            [] => false,
+            [one] if one.len() == 1 => col == r.as_slice(),
+            _ => col.windows(r.len()).any(|w| w == r.as_slice()),
+        }
+    };
+    let columns: Vec<Vec<String>> = t.columns.iter().map(|c| words_of(c)).collect();
+    let any_of = |col: &[String], rules: &[&str]| rules.iter().any(|r| names(col, r));
+    let duty = crate::wordrules::words("equipment.duty_columns");
+    if columns.iter().any(|c| any_of(c, duty)) {
+        return false;
+    }
+    let rough_in = crate::wordrules::words("equipment.fixture_rough_in_columns");
+    columns.iter().filter(|c| any_of(c, rough_in)).count() >= 2
 }
 
 /// The tags the tables list as plumbing fixtures (Q6894): each row of a table that lists them
@@ -2106,4 +2176,25 @@ fn reaches_plan_run(t: &Truth, s: &crate::truth::Segment) -> bool {
         .iter()
         .filter_map(|n| t.node(n))
         .any(|n| n.segments.iter().filter(|id| **id != s.id).filter_map(|id| t.segment(id)).any(|o| !o.vertical && !o.below_floor))
+}
+
+#[cfg(test)]
+mod system_code_tests {
+    use super::*;
+
+    #[test]
+    fn a_system_code_is_named_by_one_systems_words_only() {
+        assert_eq!(system_code_named("DHW"), Some("HW"));
+        assert_eq!(system_code_named("Toilet exhaust"), Some("EA"));
+        assert_eq!(system_code_named("DHW RECIRC"), Some("HWR"));
+        // Hot water and supply air both: the words alone don't tell.
+        assert_eq!(system_code_named("HOT WATER SUPPLY"), None);
+        assert_eq!(system_code_named("KITCHEN"), None);
+        assert_eq!(system_code_trade("HW"), Some("pipe"));
+        assert_eq!(system_code_trade("EA"), Some("duct"));
+        assert_eq!(system_code_of_name("P-DOMW-HW", "pipe"), Some("HW"));
+        assert_eq!(system_code_of_name("M-DUCT-SUPP", "duct"), Some("SA"));
+        assert_eq!(system_code_of_name("M-DUCT", "duct"), None);
+        assert_eq!(system_code_of_name("SAN", "pipe"), Some("SAN"));
+    }
 }

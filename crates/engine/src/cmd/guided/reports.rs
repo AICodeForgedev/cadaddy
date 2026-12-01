@@ -1,6 +1,7 @@
 //! Reports: job status, report, warnings, summaries and the takeoff/estimate/clash stages.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// How far outside its level's shell (feet) a placed point may still be: what is mounted on the
 /// building's outside walls or stands by them.
@@ -48,7 +49,7 @@ pub(super) const SHELL_REACH_FT: f64 = 5.0;
 /// The 2D layer count remains available as an explicit `takeoff.layers` tool.
 pub(super) fn run_takeoff(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     ensure_sheets_loaded(s, job)?;
-    let mut result = s.execute("bim.takeoff", &json!({"group_by": "level"}))?;
+    let mut result = s.execute("bim.takeoff", &json!({"group_by": key::LEVEL}))?;
 
     // Collect the trades and levels reported by the model takeoff.
     let lines_arr = result.get("lines").and_then(Value::as_array);
@@ -115,9 +116,9 @@ pub(super) fn circuit_summary(lines: &[Value]) -> (Vec<Value>, f64, f64) {
             _ => {}
         }
         let Some(c) = l["circuit"].as_str().filter(|c| !c.is_empty()) else { continue };
-        let level = l["level"].as_str().unwrap_or_default().to_string();
+        let level = l[key::LEVEL].as_str().unwrap_or_default().to_string();
         let e = by.entry((level.clone(), c.to_string())).or_insert_with(
-            || json!({"level": level, "circuit": c, "conduit_ft": 0.0, "wire_ft": {}, "boxes": 0.0, "fittings": 0.0, "devices": 0.0}),
+            || json!({key::LEVEL: level, key::CIRCUIT: c, "conduit_ft": 0.0, "wire_ft": {}, "boxes": 0.0, "fittings": 0.0, "devices": 0.0}),
         );
         let add = |v: &Value| json!(super::printmep::r1(v.as_f64().unwrap_or(0.0) + qty));
         match cat {
@@ -745,7 +746,7 @@ pub(super) fn job_summary(s: &Session, job: &GuidedJob, stats: Option<&ModelStat
     };
     let elements: Value = match stats {
         Some(ms) if !ms.elements_by_kind.is_empty() => {
-            json!(ms.elements_by_kind.iter().map(|(k, v)| json!({"kind": k, "count": v})).collect::<Vec<_>>())
+            json!(ms.elements_by_kind.iter().map(|(k, v)| json!({key::KIND: k, "count": v})).collect::<Vec<_>>())
         }
         _ => Value::Null,
     };
@@ -854,7 +855,7 @@ pub(super) fn keynote_summary(job: &GuidedJob) -> Value {
         .map(|m| {
             m.iter()
                 .map(|(name, v)| {
-                    let fed: Vec<Value> = v["parts"].as_array().into_iter().flatten().filter_map(|p| p.get("fed_from").cloned()).collect();
+                    let fed: Vec<Value> = v["parts"].as_array().into_iter().flatten().filter_map(|p| p.get(key::FED_FROM).cloned()).collect();
                     (name.clone(), json!(fed))
                 })
                 .collect()
@@ -864,7 +865,7 @@ pub(super) fn keynote_summary(job: &GuidedJob) -> Value {
         "by_level": k["by_level"],
         "conduit_ft_by_size": k["conduit_ft_by_size"],
         "rated_penetrations": k["rated_penetrations"],
-        "fed_from": power,
+        key::FED_FROM: power,
         "undecided": k["undecided"],
     })
 }
@@ -908,7 +909,7 @@ pub(super) fn placement_summary(job: &GuidedJob) -> Value {
     let db = r.get("deviceBuild").cloned().unwrap_or(Value::Null);
     json!({
         "left_out": r.get("left_out").cloned().unwrap_or(Value::Null),
-        "misplaced": r.get("misplaced").cloned().unwrap_or(Value::Null),
+        key::MISPLACED: r.get(key::MISPLACED).cloned().unwrap_or(Value::Null),
         "devices": {
             "heights_from": db.get("heights_from").cloned().unwrap_or(Value::Null),
             "defaults_by_kind": db.get("defaults_by_kind").cloned().unwrap_or(Value::Null),

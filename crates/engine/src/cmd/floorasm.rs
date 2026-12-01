@@ -18,6 +18,7 @@
 //! The words and limits are rule data ([`RULE`] in `tradepractice.json`); nothing here is one
 //! job's.
 
+use cadaddy_mepfix::key;
 use std::sync::Arc;
 
 use cadaddy_doc::props::{Source, SourceKind};
@@ -551,10 +552,10 @@ impl Assembly {
         let layers: Vec<Value> = self
             .layers
             .iter()
-            .map(|l| json!({"kind": l.kind.word(), "name": l.name, "inches": round3(l.inches), "status": l.status.word(), "source": l.source}))
+            .map(|l| json!({key::KIND: l.kind.word(), "name": l.name, "inches": round3(l.inches), "status": l.status.word(), "source": l.source}))
             .collect();
         let mut v = json!({
-            "level": self.level, "kind": if self.framed { "framed" } else { "slab" }, "thickness_in": round3(self.thickness_in()),
+            key::LEVEL: self.level, key::KIND: if self.framed { "framed" } else { "slab" }, "thickness_in": round3(self.thickness_in()),
             "status": self.status().word(), "assembly": self.describe(), "layers": layers,
         });
         if let Some((d, what, src)) = &self.member {

@@ -18,6 +18,7 @@
 //! Every value comes from the documents or from `ugcircuit.json` and the routing rules
 //! (`conduitroute.json`), each with its source.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_walk3d::tags::ElementTag;
@@ -382,10 +383,10 @@ pub(crate) fn assign(sp: &mut BuildingSpec, runs: &mut [MepRun], min: Option<(f6
         if let Some(p) = first.points.first() {
             t.at_ft = [p[0] / upf, p[1] / upf];
         }
-        t.set("circuit", circuit.clone(), "computed");
+        t.set(key::CIRCUIT, circuit.clone(), "computed");
         t.set("circuits", sz.breakers.iter().map(|b| format!("{}-{}", b.panel, b.numbers.join(","))).collect::<Vec<_>>().join(", "), "computed");
-        t.set("panel", panels.into_iter().collect::<Vec<_>>().join(", "), "plan");
-        t.set("conductors", sz.makeup.clone(), "computed");
+        t.set(key::PANEL, panels.into_iter().collect::<Vec<_>>().join(", "), "plan");
+        t.set(key::CONDUCTORS, sz.makeup.clone(), "computed");
         t.set("conductors_basis", format!("{}; {}", sz.conductors_why.join("; "), rules().conductors_source), "rule");
         t.set("raceway_in", super::ugsheets::trade_size(sz.size_in), "computed");
         t.set("raceway_basis", sz.size_source.clone(), "rule");
@@ -396,11 +397,11 @@ pub(crate) fn assign(sp: &mut BuildingSpec, runs: &mut [MepRun], min: Option<(f6
             t.set("load", loads.join(", "), "schedule");
         }
         out.push(json!({
-            "circuit": circuit,
-            "level": first.level,
+            key::CIRCUIT: circuit,
+            key::LEVEL: first.level,
             "runs": members.len(),
             "buried_ft": (length * 10.0).round() / 10.0,
-            "conductors": sz.makeup,
+            key::CONDUCTORS: sz.makeup,
             "size_in": sz.size_in,
             "size_source": sz.size_source,
             "corrected": corrected,

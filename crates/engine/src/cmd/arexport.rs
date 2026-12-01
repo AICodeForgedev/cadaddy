@@ -30,6 +30,8 @@ mod manifest;
 mod set;
 mod usdz;
 
+use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::{Drawing, Entity, EntityKind, Handle};
@@ -519,7 +521,7 @@ fn pair(v: &Value) -> Option<[f64; 2]> {
 
 fn scope_of(p: &Value, all: &[Room], sp: &cadaddy_walk3d::BuildingSpec) -> Result<Scope> {
     let mut sc = Scope { trades: list_param(p, "trades")?, kinds: list_param(p, "kinds")?, ..Scope::default() };
-    if let Some(l) = p.get("level").filter(|v| !v.is_null()) {
+    if let Some(l) = p.get(key::LEVEL).filter(|v| !v.is_null()) {
         let l = l.as_str().map(str::trim).filter(|l| !l.is_empty()).ok_or_else(|| bad(CMD, "`level` must be a level's name"))?;
         if sp.level(l).is_none() && matches!(l.to_ascii_lowercase().as_str(), "all" | "*" | "building" | "all levels" | "every level" | "everything")
         {
@@ -532,8 +534,8 @@ fn scope_of(p: &Value, all: &[Room], sp: &cadaddy_walk3d::BuildingSpec) -> Resul
         sc.level = Some(lv.name.clone());
     }
     let mut wanted = list_param(p, "rooms")?;
-    if p.get("room").is_some_and(|v| !v.is_null()) {
-        let r = number_or_name_param(p, "room").ok_or_else(|| bad(CMD, "`room` must be a room's number or name"))?;
+    if p.get(key::ROOM).is_some_and(|v| !v.is_null()) {
+        let r = number_or_name_param(p, key::ROOM).ok_or_else(|| bad(CMD, "`room` must be a room's number or name"))?;
         wanted.insert(0, r);
     }
     if wanted.len() > MAX_SCOPE_ROOMS {
@@ -672,7 +674,7 @@ fn anchor_of(
             .map(str::trim)
             .filter(|g| !g.is_empty())
             .ok_or_else(|| bad(CMD, "`anchor.grid` must be an intersection's label, such as \"A-1\""))?;
-        let found = s.execute("grids.detect", &json!({"level": level})).map_err(|e| bad(CMD, format!("the gridlines could not be read: {e}")))?;
+        let found = s.execute("grids.detect", &json!({key::LEVEL: level})).map_err(|e| bad(CMD, format!("the gridlines could not be read: {e}")))?;
         let mut labels = Vec::new();
         let norm = |t: &str| t.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_uppercase();
         for l in found["levels"].as_array().into_iter().flatten().take(100) {
@@ -684,7 +686,7 @@ fn anchor_of(
                 if norm(label) == norm(g)
                     && let Some(at) = x.get("at").and_then(pair)
                 {
-                    let lvl = l["level"].as_str().unwrap_or(&level).to_string();
+                    let lvl = l[key::LEVEL].as_str().unwrap_or(&level).to_string();
                     let ft = frame.to_ft_on(&lvl, Vec2::new(at[0], at[1]));
                     return Ok(Anchor {
                         kind: "grid_intersection",
@@ -935,8 +937,8 @@ fn kind_of(e: &Entity, part: &str) -> String {
     if let Some(piece) = mep_piece(e).filter(|p| !p.is_empty()) {
         return piece;
     }
-    let base = super::elemprops::element_kind(e).unwrap_or_else(|| part.to_string());
-    super::elemprops::reported_kind(e, base)
+    let base = super::elemprops::element_kind(e).unwrap_or_else(|| Kind::parse(part));
+    super::elemprops::reported_kind(e, base).into()
 }
 
 /// Mark which of `list`'s words `words` match, and keep the names `seen` (at most a few hundred).
@@ -1084,7 +1086,7 @@ fn tag_of(d: &Drawing, e: &Entity, store: &cadaddy_doc::props::Props) -> String 
     made_tag(e, "tag")
         .map(str::to_string)
         .or_else(|| super::bimlook::made_name(e).map(str::to_string))
-        .or_else(|| text("type_mark"))
+        .or_else(|| text(key::TYPE_MARK))
         .or_else(|| cadaddy_doc::bimspec::entity_type_mark(&e.common.xdata).map(str::to_string))
         .or_else(|| {
             made_source(e).and_then(|h| d.model.get(h)).and_then(|s| cadaddy_doc::bimspec::entity_type_mark(&s.common.xdata).map(str::to_string))
@@ -1093,10 +1095,10 @@ fn tag_of(d: &Drawing, e: &Entity, store: &cadaddy_doc::props::Props) -> String 
 }
 
 fn circuit_of(d: &Drawing, e: &Entity, store: &cadaddy_doc::props::Props) -> String {
-    if let Some(c) = store.get("circuit").filter(|p| p.has_value()).map(|p| p.text().trim().to_string()).filter(|t| !t.is_empty()) {
+    if let Some(c) = store.get(key::CIRCUIT).filter(|p| p.has_value()).map(|p| p.text().trim().to_string()).filter(|t| !t.is_empty()) {
         return c;
     }
-    if let Some(c) = made_tag(e, "circuit").filter(|c| !c.is_empty()) {
+    if let Some(c) = made_tag(e, key::CIRCUIT).filter(|c| !c.is_empty()) {
         return c.to_string();
     }
     let Some(EntityKind::Insert(i)) = made_source(e).and_then(|h| d.model.get(h)).map(|s| &s.kind) else { return String::new() };
@@ -1121,15 +1123,16 @@ fn meta_of(d: &Drawing, it: &Item, floor_ft: f64) -> Map<String, Value> {
         }
     };
     put("id", json!(e.handle.hex()));
-    put("kind", json!(it.kind));
+    put(key::KIND, json!(it.kind));
     put("tag", json!(tag_of(d, e, &store)));
-    put("circuit", json!(circuit_of(d, e, &store)));
-    put("panel", json!(text("panel")));
+    put(key::CIRCUIT, json!(circuit_of(d, e, &store)));
+    put(key::PANEL, json!(text(key::PANEL)));
     let bottom_in = (it.lo[2] - floor_ft) * 12.0;
     let top_in = (it.hi[2] - floor_ft) * 12.0;
     // The documented mounting height, else the model's (its bottom above the floor).
-    let documented =
-        text("mount_height").and_then(|t| t.trim_end_matches(['"', ' ']).trim_end_matches("in").trim().parse::<f64>().ok()).filter(|v| v.is_finite());
+    let documented = text(key::MOUNT_HEIGHT)
+        .and_then(|t| t.trim_end_matches(['"', ' ']).trim_end_matches("in").trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite());
     let (height_in, from) = match documented {
         Some(h) => (h, "documented"),
         None => (bottom_in, "model bottom"),
@@ -1138,7 +1141,7 @@ fn meta_of(d: &Drawing, it: &Item, floor_ft: f64) -> Map<String, Value> {
         put("mounting_height_in", json!(r4(height_in)));
         put("mounting_height_m", json!(r4(height_in * 0.0254)));
         put("mounting_height_from", json!(from));
-        put("mount_datum", json!(text("mount_datum")));
+        put(key::MOUNT_DATUM, json!(text(key::MOUNT_DATUM)));
     }
     put("bottom_aff_in", json!(r4(bottom_in)));
     put("top_aff_in", json!(r4(top_in)));
@@ -1150,15 +1153,15 @@ fn meta_of(d: &Drawing, it: &Item, floor_ft: f64) -> Map<String, Value> {
     };
     put("catalog", json!(catalog));
     put("manufacturer", json!(product.manufacturer));
-    put("type_mark", json!(product.type_mark));
+    put(key::TYPE_MARK, json!(product.type_mark));
     put("product_source", json!(product.source));
     put("trade", json!(it.trade));
-    put("system", json!(it.system));
+    put(key::SYSTEM, json!(it.system));
     put("category", json!(it.class.category));
     put("type", json!(it.class.ty));
-    put("level", json!(it.level));
-    put("room", json!(it.room));
-    put("devid", json!(made_tag(e, "devid")));
+    put(key::LEVEL, json!(it.level));
+    put(key::ROOM, json!(it.room));
+    put(key::DEVID, json!(made_tag(e, key::DEVID)));
     let src = made_source(e).and_then(|h| d.model.get(h).map(|s| (h, s)));
     put(
         "source",
@@ -1789,7 +1792,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
     let mut trades: BTreeMap<String, usize> = BTreeMap::new();
     for n in &scene.nodes {
-        *kinds.entry(n.meta.get("kind").and_then(Value::as_str).unwrap_or("element").to_string()).or_default() += 1;
+        *kinds.entry(n.meta.get(key::KIND).and_then(Value::as_str).unwrap_or("element").to_string()).or_default() += 1;
         *trades.entry(n.meta.get("trade").and_then(Value::as_str).unwrap_or("other").to_string()).or_default() += 1;
     }
     let seconds = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
@@ -1935,10 +1938,10 @@ fn summary(a: &Anchor, sc: &Scope, rules: &Rules, own_rules: bool, mode: &str, s
         "up_axis": "Y",
         "axes": "x = plan x (east), y = up from the anchor level's finished floor, z = minus plan y",
         "anchor": {
-            "kind": a.kind,
+            key::KIND: a.kind,
             "name": a.name,
-            "level": a.level,
-            "room": a.room,
+            key::LEVEL: a.level,
+            key::ROOM: a.room,
             "plan_x": r4(a.at[0]),
             "plan_y": r4(a.at[1]),
             "plan_units": "ft",
@@ -1948,8 +1951,8 @@ fn summary(a: &Anchor, sc: &Scope, rules: &Rules, own_rules: bool, mode: &str, s
             "model": [0, 0, 0],
         },
         "scope": {
-            "rooms": sc.rooms.iter().map(|r| json!({"label": r.label(), "number": r.number, "name": r.name, "level": r.level})).collect::<Vec<_>>(),
-            "level": sc.level,
+            "rooms": sc.rooms.iter().map(|r| json!({"label": r.label(), "number": r.number, "name": r.name, key::LEVEL: r.level})).collect::<Vec<_>>(),
+            key::LEVEL: sc.level,
             "box": sc.region.as_ref().map(|(lo, hi, z)| json!({"min": lo, "max": hi, "z": z})),
             "trades": sc.trades,
             "kinds": sc.kinds,
@@ -1967,7 +1970,7 @@ fn reference_points(sc: &Scope, place: &Place) -> Vec<Value> {
     for r in &sc.rooms {
         for (i, c) in corners(&r.outline).iter().enumerate() {
             let pos = [(c[0] - place.anchor[0]) * M_PER_FT, 0.0, -(c[1] - place.anchor[1]) * M_PER_FT];
-            out.push(json!({"name": format!("{} corner {}", r.label(), i + 1), "kind": "room_corner", "level": r.level, "plan": [r4(c[0]), r4(c[1])], "position": pos.map(r4)}));
+            out.push(json!({"name": format!("{} corner {}", r.label(), i + 1), key::KIND: "room_corner", key::LEVEL: r.level, "plan": [r4(c[0]), r4(c[1])], "position": pos.map(r4)}));
         }
         if out.len() >= 1_000 {
             break;

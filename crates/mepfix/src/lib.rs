@@ -49,6 +49,8 @@ pub mod gear_reader;
 
 pub mod heights;
 pub mod hotel;
+pub mod key;
+pub mod kind;
 pub mod layout;
 pub mod linefit;
 pub mod linkset;
