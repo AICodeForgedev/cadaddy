@@ -2051,6 +2051,46 @@
     ]
    ]
   },
+  "equipment.fixture_rough_in_columns": {
+   "source": "drafting convention: a plumbing fixture schedule prints each fixture's rough-in connections, a column to each (cold and hot water, waste, vent, trap: CW | HW | W | V); a table of two or more such columns, whose title names no equipment and which prints no equipment duty (equipment.duty_columns), lists plumbing fixtures, so its P- tags are fixtures, never pumps by their letters; a word of one letter is the whole column's name only (Q6928)",
+   "words": [
+    "CW",
+    "HW",
+    "DCW",
+    "DHW",
+    "COLD WATER",
+    "HOT WATER",
+    "WASTE",
+    "VENT",
+    "TRAP",
+    "SAN",
+    "SANITARY",
+    "SOIL",
+    "W",
+    "V"
+   ]
+  },
+  "equipment.duty_columns": {
+   "source": "trade practice: an equipment schedule prints what each unit does, a fixture schedule never: a pump's flow head, motor and fluid (HEAD, HP, RPM, FLUID PUMPED), a water heater's input, storage and recovery (MBH, BTUH, KW, GALLONS, RECOVERY), an air unit's air and cooling (CFM, TONS); a table with one of these columns is no fixture schedule by its rough-in columns (equipment.fixture_rough_in_columns, Q6928). A faucet's flow in GPM is a fixture's, so GPM alone says nothing",
+   "words": [
+    "HEAD",
+    "FT HD",
+    "HP",
+    "BHP",
+    "RPM",
+    "FLUID",
+    "PUMPED",
+    "MBH",
+    "BTU",
+    "BTUH",
+    "KW",
+    "GALLONS",
+    "GAL",
+    "RECOVERY",
+    "CFM",
+    "TONS"
+   ]
+  },
   "equipment.serves_generic_words": {
    "source": "plain English: words of a room's name or a schedule's SERVES column that say nothing about which room (ROOM, AREA), not counted when a schedule row is matched to the room a unit serves (schedequip.rs `type_built`, Q6316)",
    "words": [
