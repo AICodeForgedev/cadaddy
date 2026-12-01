@@ -250,6 +250,14 @@ impl Body {
     fn clamp(&self, p: P) -> P {
         [p[0].clamp(self.lo[0], self.hi[0]), p[1].clamp(self.lo[1], self.hi[1])]
     }
+
+    /// The box `dx`, `dy` in from its sides (its middle where it is narrower than that).
+    fn inset(&self, dx: f64, dy: f64) -> Body {
+        let shrink = |lo: f64, hi: f64, d: f64| if hi - lo > 2.0 * d { (lo + d, hi - d) } else { ((lo + hi) / 2.0, (lo + hi) / 2.0) };
+        let (x0, x1) = shrink(self.lo[0], self.hi[0], dx.max(0.0));
+        let (y0, y1) = shrink(self.lo[1], self.hi[1], dy.max(0.0));
+        Body { lo: [x0, y0], hi: [x1, y1], ..*self }
+    }
 }
 
 /// A duct's height (feet): its size's height, a round duct's diameter.
@@ -788,7 +796,21 @@ pub(crate) fn connect(sp: &mut BuildingSpec) -> Value {
                     }
                 }
                 let end = if j.first { x.points.first().copied() } else { x.points.last().copied() }.unwrap_or(end);
-                let c = own.clamp(end);
+                // Where its drop stands: over the unit, the drop's half size in from its edges.
+                let c = own.inset(hx, hy).clamp(end);
+                // An end beside the unit runs on over it (an offset at its height) to the drop.
+                if dist(end, c) > EPS_FT * upf {
+                    let seg_bottom = if j.first { x.bottoms_ft.first() } else { x.bottoms_ft.last() }.copied().unwrap_or(0.0);
+                    if j.first {
+                        x.points.insert(0, c);
+                        x.bottoms_ft.insert(0, seg_bottom);
+                    } else {
+                        x.points.push(c);
+                        x.bottoms_ft.push(seg_bottom);
+                    }
+                    set_correction(&mut x.corrections, if j.first { "first end" } else { "last end" }, ft(end), ft(c), &r.stop_basis);
+                    carried += 1;
+                }
                 let z = if j.first { x.bottoms_ft.first_mut() } else { x.bottoms_ft.last_mut() };
                 if let Some(z) = z
                     && *z < own.z1 + length - EPS_FT
@@ -1297,15 +1319,22 @@ mod tests {
             // An exhaust duct ending 10 in off EF-9 at its riser.
             duct("EA", [8.0, 8.0], vec![[700.0, 115.0], [640.0, 115.0]], 8.5),
             riser("EA", [8.0, 8.0], [640.0, 115.0], 8.5, 30.0),
+            // A supply over the unit's height ending 6 in beside it, running along it.
+            duct("SA", [12.0, 10.0], vec![[250.0, 154.0], [320.0, 154.0]], 11.0),
         ];
         store_call(&mut sp, Some(&detail_call()));
         let v = connect(&mut sp);
-        assert_eq!((v["joints"].clone(), v["connectors"].clone(), v["ducts_carried_on"].clone()), (json!(2), json!(2), json!(2)), "{v}");
+        assert_eq!((v["joints"].clone(), v["connectors"].clone(), v["ducts_carried_on"].clone()), (json!(3), json!(3), json!(3)), "{v}");
         assert_eq!(sp.mep.runs.first().and_then(|x| x.points.last().copied()), Some([364.0, 124.0]), "carried on to 4 in off the face");
         // The return over the unit carried on until its drop stands on it (5 in in from its edge).
         assert_eq!(sp.mep.runs.get(1).and_then(|x| x.points.last().copied()), Some([330.0, 105.0]));
-        let drop = sp.mep.runs.iter().find(|x| x.basis.starts_with(MARK)).expect("drop");
-        assert_eq!(drop.points, vec![[330.0, 105.0]]);
+        let drops: Vec<&MepRun> = sp.mep.runs.iter().filter(|x| x.basis.starts_with(MARK)).collect();
+        assert_eq!(drops.iter().map(|x| x.points.clone()).collect::<Vec<_>>(), vec![vec![[330.0, 105.0]], vec![[320.0, 142.0]]], "{drops:?}");
+        // The supply beside the unit runs on over it to its drop, the drop standing on the unit
+        // (its half size in from the unit's edge).
+        let beside = sp.mep.runs.get(6).expect("beside");
+        assert_eq!((beside.points.clone(), beside.bottoms_ft.clone()), (vec![[250.0, 154.0], [320.0, 154.0], [320.0, 142.0]], vec![11.0, 11.0]));
+        assert!(beside.corrections.iter().any(|k| k.key == "last end"), "{:?}", beside.corrections);
         let c = connectors(&sp);
         assert!(c.iter().all(|e| e.properties.get("UNIT").map(String::as_str) == Some("AHU-1")), "{c:?}");
         assert_eq!(sp.mep.runs.get(2).map(|x| x.points.clone()), Some(vec![[200.0, 70.0], [300.0, 70.0]]));
