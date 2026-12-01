@@ -81,6 +81,8 @@ pub(crate) struct Rules {
     pub min_length_in: f64,
     pub max_length_in: f64,
     pub reach_ft: f64,
+    pub aim_ft: f64,
+    pub exhaust_kinds: Vec<String>,
     pub riser_reach_ft: f64,
     pub joint_ft: f64,
     pub stop_basis: String,
@@ -392,7 +394,15 @@ fn joints(sp: &BuildingSpec, units: &[usize], upf: f64) -> Vec<Joint> {
     let typed: BTreeSet<String> =
         sp.mep.systems.iter().filter(|s| s.kind == MepKind::Duct && s.duct_type.is_some()).map(|s| s.name.to_ascii_uppercase()).collect();
     let reach = r.reach_ft.max(0.0) * upf;
+    let aim = r.aim_ft.max(r.reach_ft).max(0.0) * upf;
     let joint = r.joint_ft.max(0.0) * upf;
+    let exhaust: BTreeSet<String> = sp
+        .mep
+        .systems
+        .iter()
+        .filter(|s| s.kind == MepKind::Duct && s.duct_type == Some(cadaddy_walk3d::DuctType::Exhaust))
+        .map(|s| s.name.to_ascii_uppercase())
+        .collect();
     let level_runs = |level: &str| -> Vec<usize> {
         sp.mep
             .runs
@@ -405,11 +415,13 @@ fn joints(sp: &BuildingSpec, units: &[usize], upf: f64) -> Vec<Joint> {
     };
     // An end another level run of its system meets is a joint between ducts.
     let met = |runs: &[usize], i: usize, p: P, system: &str| {
-        runs.iter()
-            .filter(|j| **j != i)
-            .filter_map(|j| sp.mep.runs.get(*j))
-            .filter(|x| x.top_ft.is_none() && x.system.eq_ignore_ascii_case(system))
-            .any(|x| x.points.windows(2).any(|w| if let [a, b] = w { seg_dist(p, *a, *b) <= joint } else { false }))
+        runs.iter().filter(|j| **j != i).filter_map(|j| sp.mep.runs.get(*j)).filter(|x| x.system.eq_ignore_ascii_case(system)).any(|x| {
+            match x.top_ft {
+                // A riser of its system standing at the end.
+                Some(_) => x.points.first().is_some_and(|q| dist(p, *q) <= joint),
+                None => x.points.windows(2).any(|w| if let [a, b] = w { seg_dist(p, *a, *b) <= joint } else { false }),
+            }
+        })
     };
     let mut found: Vec<Joint> = Vec::new();
     let mut by_level: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
@@ -443,14 +455,30 @@ fn joints(sp: &BuildingSpec, units: &[usize], upf: f64) -> Vec<Joint> {
                 }
                 continue;
             }
+            // An exhaust duct joins only a unit that exhausts.
+            if exhaust.contains(&x.system.to_ascii_uppercase()) && !kind_in(&u.kind, &r.exhaust_kinds) {
+                continue;
+            }
             let h = duct_height_ft(x);
-            for (first, p, z) in [(true, x.points.first(), x.bottoms_ft.first()), (false, x.points.last(), x.bottoms_ft.last())] {
-                let (Some(p), Some(z)) = (p.copied(), z.copied()) else { continue };
+            let n = x.points.len();
+            for (first, p, q, z) in [
+                (true, x.points.first(), x.points.get(1), x.bottoms_ft.first()),
+                (false, x.points.last(), n.checked_sub(2).and_then(|k| x.points.get(k)), x.bottoms_ft.last()),
+            ] {
+                let (Some(p), Some(q), Some(z)) = (p.copied(), q.copied(), z.copied()) else { continue };
                 let gap = body.iter().map(|b| b.plan_dist(p)).fold(f64::INFINITY, f64::min);
-                if gap.is_nan() || gap > reach || met(runs, *i, p, &x.system) || terminals.iter().any(|t| dist(*t, p) <= reach) {
+                if gap.is_nan() || gap > aim || met(runs, *i, p, &x.system) || terminals.iter().any(|t| dist(*t, p) <= reach) {
                     continue;
                 }
-                let way = if z >= top - EPS_FT && own.plan_dist(p) <= reach {
+                // Within reach any way; farther, only pointing at the unit.
+                let d = sub(p, q);
+                let l = len(d);
+                let ahead = if l > 0.0 { add(p, mul(d, aim / l)) } else { p };
+                let aimed = |b: &Body| l > 0.0 && b.enter(p, ahead).is_some();
+                if gap > reach && !body.iter().any(aimed) {
+                    continue;
+                }
+                let way = if z >= top - EPS_FT && (own.plan_dist(p) <= reach || aimed(&own)) {
                     Way::Top
                 } else if body.iter().any(|b| b.spans(z, z + h)) {
                     Way::Side
@@ -685,7 +713,8 @@ pub(crate) fn connect(sp: &mut BuildingSpec) -> Value {
     let found = joints(sp, &units, upf);
     let length = r.length_ft();
     let l = length * upf;
-    let reach = r.reach_ft.max(0.0) * upf;
+    // A duct drawn short of its unit is carried on to it (within `aim_ft`, pointing at it).
+    let aim = r.aim_ft.max(r.reach_ft).max(0.0) * upf;
     let mut tags: BTreeSet<String> = sp.mep.equipment.iter().map(|e| e.tag.trim().to_ascii_uppercase()).collect();
     let (mut built, mut derived, mut inferred, mut cut, mut carried, mut stood, mut raised) =
         (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
@@ -741,6 +770,24 @@ pub(crate) fn connect(sp: &mut BuildingSpec) -> Value {
                 let along = sub(end, prev);
                 // Across the duct its width; along it, its height (the turn down into the unit).
                 let (hx, hy) = if along[0].abs() >= along[1].abs() { (hd / 2.0 * upf, w) } else { (w, hd / 2.0 * upf) };
+                // A duct drawn short, pointing at the unit, is carried on until its drop stands
+                // on the unit (the duct's half width in from the unit's edge, at most its middle).
+                let l_along = len(along);
+                if own.plan_dist(end) > EPS_FT * upf && l_along > 0.0 {
+                    let dir = mul(along, 1.0 / l_along);
+                    let ahead = add(end, mul(dir, aim));
+                    if let Some(t) = own.enter(end, ahead) {
+                        let across = if dir[0].abs() >= dir[1].abs() { own.hi[0] - own.lo[0] } else { own.hi[1] - own.lo[1] };
+                        let now = add(end, mul(dir, t * aim + (hd / 2.0 * upf).min(across / 2.0)));
+                        let slot = if j.first { x.points.first_mut() } else { x.points.last_mut() };
+                        if let Some(pt) = slot {
+                            *pt = now;
+                        }
+                        set_correction(&mut x.corrections, if j.first { "first end" } else { "last end" }, ft(end), ft(now), &r.stop_basis);
+                        carried += 1;
+                    }
+                }
+                let end = if j.first { x.points.first().copied() } else { x.points.last().copied() }.unwrap_or(end);
                 let c = own.clamp(end);
                 let z = if j.first { x.bottoms_ft.first_mut() } else { x.bottoms_ft.last_mut() };
                 if let Some(z) = z
@@ -776,7 +823,7 @@ pub(crate) fn connect(sp: &mut BuildingSpec) -> Value {
                 }
                 let z0 = bts.last().copied().unwrap_or(0.0);
                 let was = pts.last().copied().unwrap_or_default();
-                let Some((mut np, mut nb, far, near)) = cut_side(&pts, &bts, &body, z0, hd, l, reach) else {
+                let Some((mut np, mut nb, far, near)) = cut_side(&pts, &bts, &body, z0, hd, l, aim) else {
                     push_listed(
                         &mut not_built,
                         format!("{}: duct at {} too short to stop at a connector, or drawn inside the unit", u.tag.trim(), ft(was)),
@@ -1224,6 +1271,46 @@ mod tests {
         assert_eq!((v["joints"].clone(), v["connectors"].clone()), (json!(1), json!(1)), "{v}");
         assert!(connectors(&sp).iter().all(|e| e.systems == vec!["SA".to_string()]), "{:?}", connectors(&sp));
         assert_eq!(sp.mep.runs.get(1).map(|x| x.points.clone()), Some(vec![[330.0, 40.0], [330.0, 94.0]]), "the grille's duct as drawn");
+    }
+
+    /// A duct drawn 2 ft short pointing at a unit is drawn to it (carried on); one ending 2 ft 6 in
+    /// off it running past is not. An exhaust duct beside a fan coil passes it; one ending at its
+    /// own riser beside an exhaust fan joins the riser.
+    #[test]
+    fn ducts_drawn_toward_a_unit_are_carried_on_to_it_and_passing_ones_are_not() {
+        let mut sp = storey();
+        let mut ef = unit("EF-9", "exhaust_fan", [600.0, 100.0], [630.0, 130.0], 8.0, 2.0);
+        ef.properties.insert("CFM".into(), "2000".into());
+        sp.mep.equipment = vec![
+            unit("AHU-1", "ahu", [300.0, 100.0], [360.0, 148.0], 8.0, 2.5),
+            unit("FCU-9", "fan_coil_unit", [500.0, 100.0], [524.0, 124.0], 0.0, 4.0),
+            ef,
+        ];
+        sp.mep.runs = vec![
+            // At AHU-1: a supply 2 ft short pointing at it; a return over it, 2 ft short; a
+            // supply ending 2 ft 6 in below it running past.
+            duct("SA", [12.0, 10.0], vec![[460.0, 124.0], [384.0, 124.0]], 8.5),
+            duct("RA", [10.0, 10.0], vec![[330.0, 20.0], [330.0, 76.0]], 11.0),
+            duct("SA", [12.0, 10.0], vec![[200.0, 70.0], [300.0, 70.0]], 8.5),
+            // An exhaust duct into FCU-9's side.
+            duct("EA", [6.0, 0.0], vec![[450.0, 112.0], [510.0, 112.0]], 1.0),
+            // An exhaust duct ending 10 in off EF-9 at its riser.
+            duct("EA", [8.0, 8.0], vec![[700.0, 115.0], [640.0, 115.0]], 8.5),
+            riser("EA", [8.0, 8.0], [640.0, 115.0], 8.5, 30.0),
+        ];
+        store_call(&mut sp, Some(&detail_call()));
+        let v = connect(&mut sp);
+        assert_eq!((v["joints"].clone(), v["connectors"].clone(), v["ducts_carried_on"].clone()), (json!(2), json!(2), json!(2)), "{v}");
+        assert_eq!(sp.mep.runs.first().and_then(|x| x.points.last().copied()), Some([364.0, 124.0]), "carried on to 4 in off the face");
+        // The return over the unit carried on until its drop stands on it (5 in in from its edge).
+        assert_eq!(sp.mep.runs.get(1).and_then(|x| x.points.last().copied()), Some([330.0, 105.0]));
+        let drop = sp.mep.runs.iter().find(|x| x.basis.starts_with(MARK)).expect("drop");
+        assert_eq!(drop.points, vec![[330.0, 105.0]]);
+        let c = connectors(&sp);
+        assert!(c.iter().all(|e| e.properties.get("UNIT").map(String::as_str) == Some("AHU-1")), "{c:?}");
+        assert_eq!(sp.mep.runs.get(2).map(|x| x.points.clone()), Some(vec![[200.0, 70.0], [300.0, 70.0]]));
+        assert_eq!(sp.mep.runs.get(3).map(|x| x.points.clone()), Some(vec![[450.0, 112.0], [510.0, 112.0]]));
+        assert_eq!(sp.mep.runs.get(4).map(|x| x.points.clone()), Some(vec![[700.0, 115.0], [640.0, 115.0]]));
     }
 
     /// The connectors reach the model and the takeoff: a mechanical equipment line each, derived.
