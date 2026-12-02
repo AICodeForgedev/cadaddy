@@ -795,3 +795,111 @@ fn an_unlabelled_branch_drawn_off_a_labelled_duct_to_a_grille_is_read_as_drawn_d
     // Each piece of the network carries the grilles' exhaust, the trunk too.
     assert!(net.runs.iter().all(|r| r.system.as_deref() == Some("EA")), "{runs:?}");
 }
+
+// ---- Ductwork on a plan that prints no duct size (fix-duct-read-without-printed-sizes, Q6950) --
+//
+// A mechanical plan whose sizes are only in its schedules (or lettered in strokes no reading
+// recovers) draws its trunk off the unit double-line and its branches to the air devices as single
+// lines, a flex duct's zigzag at the device. Before the fix the reader read none of it: a sheet with
+// no size tag read no duct at all.
+
+/// Untagged ductwork drawn in one pen at building scale: an 18" trunk 6 ft long (x -9..9, y 0..72)
+/// with its single-line branches; with `grilles`, a grille (and its tag) at two branches' ends.
+fn unsized_plan(grilles: bool) -> cadaddy_doc::Drawing {
+    let mut d = cadaddy_doc::Drawing::new_imperial();
+    one_pen::line(&mut d, [-9.0, 0.0], [-9.0, 72.0]);
+    one_pen::line(&mut d, [9.0, 0.0], [9.0, 72.0]);
+    // West off its side, 10 ft straight, to a grille.
+    one_pen::line(&mut d, [-9.0, 20.0], [-129.0, 20.0]);
+    // East off its side 5 ft, north 5 ft, then 4 ft of flex (its zigzag swinging 3" either way) to
+    // a grille.
+    one_pen::line(&mut d, [9.0, 52.0], [69.0, 52.0]);
+    one_pen::line(&mut d, [69.0, 52.0], [69.0, 112.0]);
+    for k in 0..8 {
+        let (y0, y1) = (112.0 + 6.0 * k as f64, 118.0 + 6.0 * k as f64);
+        let (x0, x1) = (
+            if k == 0 {
+                69.0
+            } else if k % 2 == 1 {
+                72.0
+            } else {
+                66.0
+            },
+            if k == 7 {
+                69.0
+            } else if k % 2 == 0 {
+                72.0
+            } else {
+                66.0
+            },
+        );
+        one_pen::line(&mut d, [x0, y0], [x1, y1]);
+    }
+    // West off its side 2'-6", then north 7 ft, to no device.
+    one_pen::line(&mut d, [-9.0, 56.0], [-39.0, 56.0]);
+    one_pen::line(&mut d, [-39.0, 56.0], [-39.0, 140.0]);
+    // A keynote's leader to the trunk's side, on a slant: no branch.
+    one_pen::line(&mut d, [-9.0, 66.0], [-60.0, 86.0]);
+    one_pen::text(&mut d, [-70.0, 86.0], "3");
+    if grilles {
+        grille(&mut d, [-139.0, 15.0], [-170.0, 0.0]);
+        grille(&mut d, [64.0, 160.0], [90.0, 170.0]);
+    }
+    d
+}
+
+#[test]
+fn a_plan_that_prints_no_duct_size_reads_its_trunk_by_its_drawn_width_and_its_single_line_branches() {
+    let net = duct_reader::read_ducts_any_layer_at(&unsized_plan(true), Some(12.0));
+    let runs: Vec<String> = net
+        .runs
+        .iter()
+        .map(|r| {
+            format!(
+                "{:.0}x{:.0} {} {:.1} ft {:?} [{}]",
+                r.width_in,
+                r.depth_in,
+                r.shape,
+                duct_ft_of(r, 12.0),
+                r.points.iter().map(|p| (p.x.round(), p.y.round())).collect::<Vec<_>>(),
+                r.size_basis
+            )
+        })
+        .collect();
+    assert_eq!(net.runs.len(), 4, "the trunk and its three branches: {runs:?}");
+    // The trunk: its size its drawn width, measured, said so; drawn.
+    let trunk = net.runs.iter().find(|r| r.points.iter().all(|p| p.x.abs() < 0.5)).unwrap_or_else(|| panic!("{runs:?}"));
+    assert!((trunk.width_in - 18.0).abs() < 0.5 && (duct_ft_of(trunk, 12.0) - 6.0).abs() < 0.1, "{runs:?}");
+    assert!(trunk.size_basis.starts_with("measured") && !trunk.has_tag && trunk.made == cadaddy_walk3d::Made::Drawn, "{runs:?}");
+    // The straight branch to its grille: the grille's neck size from its tag.
+    let west = net.runs.iter().find(|r| r.points.iter().all(|p| (p.y - 20.0).abs() < 0.5)).unwrap_or_else(|| panic!("{runs:?}"));
+    assert!((duct_ft_of(west, 12.0) - 10.0).abs() < 0.1 && (west.width_in - 10.0).abs() < 0.5, "{runs:?}");
+    assert!(west.size_basis.contains("EG-7") && west.made == cadaddy_walk3d::Made::Drawn, "{runs:?}");
+    // The branch through its turn and its flex: the zigzag straightened, 14 ft side to device.
+    let flex = net.runs.iter().find(|r| r.points.iter().any(|p| (p.y - 160.0).abs() < 0.5)).unwrap_or_else(|| panic!("{runs:?}"));
+    assert!((duct_ft_of(flex, 12.0) - 14.0).abs() < 0.1 && flex.points.len() <= 4, "{runs:?}");
+    // The branch to no device: built at the reader's default size, said so.
+    let stub = net.runs.iter().find(|r| r.points.iter().any(|p| (p.y - 140.0).abs() < 0.5)).unwrap_or_else(|| panic!("{runs:?}"));
+    assert!((duct_ft_of(stub, 12.0) - 9.5).abs() < 0.1 && stub.size_basis.contains("default"), "{runs:?}");
+    // No duct up the keynote's leader.
+    assert!(!net.runs.iter().any(|r| r.points.iter().any(|p| (p.y - 86.0).abs() < 0.5)), "{runs:?}");
+}
+
+#[test]
+fn a_plan_that_prints_no_duct_size_reads_no_duct_from_lines_that_feed_nothing() {
+    // The same lines with no air device at their ends: nothing they feed, no duct.
+    let net = duct_reader::read_ducts_any_layer_at(&unsized_plan(false), Some(12.0));
+    assert!(net.runs.is_empty(), "{:?}", runs_said(&net));
+    // A pair of lines with a ceiling grid's lines drawn through it (each cut at its sides, going on
+    // beyond them) and a grille past it: grid lines are no branches.
+    let mut d = cadaddy_doc::Drawing::new_imperial();
+    one_pen::line(&mut d, [-12.0, 0.0], [-12.0, 96.0]);
+    one_pen::line(&mut d, [12.0, 0.0], [12.0, 96.0]);
+    for y in [24.0, 48.0, 72.0] {
+        one_pen::line(&mut d, [-120.0, y], [-12.0, y]);
+        one_pen::line(&mut d, [12.0, y], [120.0, y]);
+    }
+    grille(&mut d, [120.0, 43.0], [140.0, 60.0]);
+    let net = duct_reader::read_ducts_any_layer_at(&d, Some(12.0));
+    assert!(net.runs.is_empty(), "{:?}", runs_said(&net));
+}

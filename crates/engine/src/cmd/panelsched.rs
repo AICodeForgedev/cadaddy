@@ -36,6 +36,12 @@ const STACKED_FACT_REACH: f64 = 3.0;
 /// `PANEL: L1`, `PANEL NAME: L1`; and the number it is typical of.
 pub(crate) fn title_panel(title: &str) -> Option<(String, Option<u32>)> {
     let u = title.trim().to_ascii_uppercase();
+    // (A status word before it, `NEW PANEL BOARD A`, `EXISTING PANEL L1`: the panel is still named
+    // after PANEL, Q6949.)
+    let u = cadaddy_mepfix::wordrules::words("schedules.panel_title_status_words")
+        .iter()
+        .find_map(|w| u.strip_prefix(w).filter(|r| r.starts_with(' ')).map(str::trim_start))
+        .unwrap_or(&u);
     let rest = ["PANELBOARD", "PANEL BOARD", "PANEL"].iter().find_map(|p| u.strip_prefix(p).filter(|r| r.starts_with([' ', ':'])))?;
     let rest = rest.trim_start_matches([' ', ':']);
     // A labelled cell: `PANEL NAME: L1`, `PANEL DESIGNATION: L1`.
@@ -58,6 +64,13 @@ pub(crate) fn title_panel(title: &str) -> Option<(String, Option<u32>)> {
     }
     let typical = rest.split_once("TYPICAL OF").and_then(|(_, r)| r.split_whitespace().next()).and_then(|n| n.parse::<u32>().ok());
     Some((tag, typical))
+}
+
+/// Whether a header text heads the circuits' descriptions: `DESCRIPTION`, `CIRCUIT DESCRIPTION`,
+/// `LOAD SERVED` (Q6949), as the rule data lists them.
+fn description_heading(v: &str) -> bool {
+    let u = v.trim().to_ascii_uppercase();
+    cadaddy_mepfix::wordrules::words("schedules.panel_description_headings").iter().any(|w| u.contains(w))
 }
 
 /// A text that can be a panel's tag: short, letters, digits, `-` and `.`, and none of the words
@@ -88,6 +101,39 @@ fn legend_line(v: &str) -> Option<(String, String)> {
 fn number(v: &str) -> Option<&str> {
     let v = v.trim();
     (!v.is_empty() && v.len() <= 4 && v.chars().all(|c| c.is_ascii_digit())).then_some(v)
+}
+
+/// How far from a circuit-number column's heading a reading is in that column, in text heights.
+const FIGURE_COLUMN_REACH: f64 = 1.5;
+
+/// A stroke-lettered reading of a number with figures read as their look-alike letters (`G` for
+/// 6, `O` for 0, `I` for 1, `S` for 5, `B` for 8, `Z` for 2; the space the reader put after a
+/// narrow `1` dropped: `1 G`): the number, when every letter is such a look-alike and the number
+/// is a circuit's (one to three figures, no leading 0). `None` for a reading that is figures
+/// already, or two words (`36 G`: a number and the code column's letter beside it).
+fn figure_look_alike(v: &str) -> Option<String> {
+    let v = v.trim();
+    if v.is_empty() || v.chars().count() > 4 || v.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let words: Vec<&str> = v.split_whitespace().collect();
+    if words.len() > 2 || (words.len() == 2 && words.first() != Some(&"1")) {
+        return None;
+    }
+    let mut out = String::new();
+    for c in v.chars().filter(|c| *c != ' ') {
+        out.push(match c.to_ascii_uppercase() {
+            '0'..='9' => c,
+            'G' => '6',
+            'O' => '0',
+            'I' => '1',
+            'S' => '5',
+            'B' => '8',
+            'Z' => '2',
+            _ => return None,
+        });
+    }
+    (!out.is_empty() && out.len() <= 3 && !out.starts_with('0')).then_some(out)
 }
 
 fn letters(v: &str) -> bool {
@@ -829,8 +875,22 @@ fn read_ckt(
                 && (t.at.x - title.at.x).abs() < 80.0 * h
         })
         .collect();
-    let top = ckts.iter().map(|t| t.at.y).max_by(f64::total_cmp)?;
     let row_h = ckts.iter().map(|t| t.height).fold(h, f64::min);
+    // Its header's line: the highest line of CKT headings round the title (one at or left of
+    // where it starts, one right of it: its own table's), else the highest. Tables side by side
+    // whose headers are not quite on one line each keep their own (Q6949: the table beside it,
+    // its header a row higher, was taken, and its columns read as this one's).
+    let round_title = |y: f64| {
+        let on = || ckts.iter().filter(move |t| (t.at.y - y).abs() <= 0.6 * row_h).map(|t| t.at.x);
+        let start = title.at.x + 2.0 * h;
+        on().any(|x| x <= start) && on().any(|x| x > start)
+    };
+    let top = ckts
+        .iter()
+        .map(|t| t.at.y)
+        .filter(|y| round_title(*y))
+        .max_by(f64::total_cmp)
+        .or_else(|| ckts.iter().map(|t| t.at.y).max_by(f64::total_cmp))?;
     // A title stands above its table in larger text (a cell naming a panel is a feeder row),
     // unless it is labelled as one (`PANEL: L1`, `PANEL L1 SCHEDULE`).
     if h < TITLE_OVER_CELLS * ckts.iter().map(|t| t.height).fold(f64::INFINITY, f64::min) && !labelled(&title.value) {
@@ -847,19 +907,25 @@ fn read_ckt(
     let descs: Vec<f64> = flat
         .iter()
         .filter(|t| {
-            t.value.to_ascii_uppercase().contains("DESCRIPTION")
-                && t.at.y <= top + 0.6 * row_h
-                && t.at.y > top - 2.6 * row_h
-                && (t.at.x - title.at.x).abs() < 80.0 * h
+            description_heading(&t.value) && t.at.y <= top + 0.6 * row_h && t.at.y > top - 2.6 * row_h && (t.at.x - title.at.x).abs() < 80.0 * h
         })
         .map(|t| t.at.x)
         .collect();
     // Right-facing: the next header right of it is a description, not another CKT (the right
     // side's own, or the next table's).
+    // (A CKT heading off the header's line counts too, the next table's when its header stands a
+    // row lower: its description is past its own numbers, Q6949; one over this column's own
+    // numbers a line lower, as a heading given to a column printed with none, is no other.)
     let ckt_xs: Vec<f64> = line.iter().map(|t| t.at.x).collect();
+    let off_line: Vec<f64> = ckts.iter().filter(|t| (t.at.y - top).abs() > 0.6 * row_h).map(|t| t.at.x).collect();
     let faces_right = |x: f64| -> Option<bool> {
         let next_desc = descs.iter().copied().filter(|d| *d > x + 0.1 * row_h).min_by(f64::total_cmp);
-        let next_ckt = ckt_xs.iter().copied().filter(|c| *c > x + 0.1 * row_h).min_by(f64::total_cmp);
+        let next_ckt = ckt_xs
+            .iter()
+            .copied()
+            .filter(|c| *c > x + 0.1 * row_h)
+            .chain(off_line.iter().copied().filter(|c| *c > x + 3.0 * row_h))
+            .min_by(f64::total_cmp);
         match (next_desc, next_ckt) {
             (Some(d), Some(c)) => Some(d < c),
             (Some(_), None) => Some(true),
@@ -930,7 +996,7 @@ fn read_ckt(
     // The breaker's type column (`BKR` over `GF`; `TYPE` where `BKR` holds the amps), and the
     // description's.
     let kinds = if bkr_amps { named("TYPE") } else { named("BKR") };
-    let desc_heads: Vec<f64> = head.iter().filter(|t| t.value.to_ascii_uppercase().contains("DESCRIPTION")).map(|t| t.at.x).collect();
+    let desc_heads: Vec<f64> = head.iter().filter(|t| description_heading(&t.value)).map(|t| t.at.x).collect();
     let lnum = near_num(l.at.x);
     let rnum = near_num(r.at.x);
     // The right side's number column ends where its header does (its numbers are printed
@@ -1035,6 +1101,13 @@ fn read_ckt(
         for t in &ln {
             let x = t.at.x;
             let v = t.value.trim();
+            // In a circuit-number column a reading is figures: a figure read as its look-alike
+            // letter there is the figure (`G` is 6, `1 G` is 16), Q6949.
+            let figures = sides
+                .get(usize::from(two && x > mid))
+                .filter(|s| (x - s.num).abs() <= FIGURE_COLUMN_REACH * row_h)
+                .and_then(|_| figure_look_alike(v));
+            let v = figures.as_deref().unwrap_or(v);
             // A load under a shared phase column: the left circuit's left of the column's middle.
             if !shared.is_empty() && (decimal(v) || numberish(v)) {
                 let centre = x + 0.5 * v.chars().count() as f64 * HEADER_CHAR_WIDTH * t.height;
@@ -1126,7 +1199,19 @@ fn read_ckt(
             } else if letters(v) {
                 // Under the description's header (nearer it than the circuit's number).
                 let under_desc = side.description.is_some_and(|d| (x - d).abs() <= COLUMN_REACH * row_h && (x - d).abs() < (x - side.num).abs());
+                // Past the breaker's columns where the description is printed past them
+                // (`CKT | TRIP | POLE | LOAD SERVED`): a wide column whose heading stands at its
+                // middle and its entries at its edge (Q6949).
+                let breaker = side.amps.into_iter().chain(side.poles);
+                let past_breaker = if side.left {
+                    let edge = breaker.fold(f64::MIN, f64::max);
+                    edge > f64::MIN && side.description.is_some_and(|d| d > edge) && x > edge + row_h
+                } else {
+                    let edge = breaker.fold(f64::MAX, f64::min);
+                    edge < f64::MAX && side.description.is_some_and(|d| d < edge) && x < edge - row_h
+                };
                 let between = under_desc
+                    || past_breaker
                     || match (side.left, side.amps) {
                         (true, Some(a)) => x > side.num && x < a - 1.0 * row_h,
                         (false, Some(a)) => x < side.num && x > a + 1.0 * row_h,
@@ -1234,11 +1319,8 @@ fn read_inward(
     }
     let mut line: Vec<f64> = ckts.iter().filter(|t| (t.at.y - top).abs() <= 0.6 * row_h).map(|t| t.at.x).collect();
     line.sort_by(f64::total_cmp);
-    let descs: Vec<f64> = flat
-        .iter()
-        .filter(|t| t.value.to_ascii_uppercase().contains("DESCRIPTION") && t.at.y <= top + 0.6 * row_h && t.at.y > top - 2.6 * row_h)
-        .map(|t| t.at.x)
-        .collect();
+    let descs: Vec<f64> =
+        flat.iter().filter(|t| description_heading(&t.value) && t.at.y <= top + 0.6 * row_h && t.at.y > top - 2.6 * row_h).map(|t| t.at.x).collect();
     // The phases' columns of the header (`A | B | C`).
     let phase_heads: Vec<f64> = flat
         .iter()
@@ -1515,7 +1597,7 @@ fn designation_titles(words: &[TextItem]) -> Vec<TextItem> {
             .iter()
             .filter(flat)
             .filter(|t| {
-                t.value.to_ascii_uppercase().contains("DESCRIPTION")
+                description_heading(&t.value)
                     && t.at.y < c.at.y.min(name.at.y)
                     && t.at.y > top - DESIGNATION_TABLE_REACH * h
                     && (t.at.x - c.at.x).abs() < 80.0 * h
@@ -1550,7 +1632,7 @@ fn unheaded_circuit_columns(words: &[TextItem]) -> Vec<TextItem> {
         words.iter().filter(|t| t.rotation.abs() < 0.05 && t.height > 0.0 && t.at.x.is_finite() && t.at.y.is_finite()).collect();
     // the header lines: each DESCRIPTION heading's line, once
     let mut lines: Vec<(f64, f64)> = Vec::new();
-    for t in flat.iter().filter(|t| t.value.to_ascii_uppercase().contains("DESCRIPTION")) {
+    for t in flat.iter().filter(|t| description_heading(&t.value)) {
         if !lines.iter().any(|(y, h)| (y - t.at.y).abs() <= 0.6 * h.max(t.height)) {
             lines.push((t.at.y, t.height));
         }
@@ -1680,7 +1762,7 @@ fn read_centred(
     // A title over one side or the middle: the far side's header can be the table's width away.
     let near_title = |t: &TextItem| t.at.y < title.at.y && t.at.y > title.at.y - HEADER_REACH * h && (t.at.x - title.at.x).abs() < 120.0 * h;
     // The header: the nearest line under the title with a description column on each side.
-    let descs: Vec<&TextItem> = flat.iter().copied().filter(|t| near_title(t) && t.value.to_ascii_uppercase().contains("DESCRIPTION")).collect();
+    let descs: Vec<&TextItem> = flat.iter().copied().filter(|t| near_title(t) && description_heading(&t.value)).collect();
     let top = descs.iter().map(|t| t.at.y).max_by(f64::total_cmp)?;
     let row_h = descs.iter().filter(|t| (t.at.y - top).abs() <= 0.6 * t.height).map(|t| t.height).fold(h, f64::min);
     if h < TITLE_OVER_CELLS * row_h && !labelled(&title.value) {
@@ -1748,7 +1830,7 @@ fn read_centred(
             .filter(|t| {
                 let u = t.value.trim().to_ascii_uppercase();
                 letters(&u)
-                    && !u.contains("DESCRIPTION")
+                    && !description_heading(&u)
                     && !AMP_HEADS.contains(&u.as_str())
                     && !POLE_HEADS.contains(&u.as_str())
                     && !NOT_LOAD.iter().any(|w| u.split_whitespace().any(|x| x == *w))
@@ -2277,6 +2359,95 @@ pub(crate) mod tests {
 
     fn t(x: f64, y: f64, v: &str, h: f64) -> TextItem {
         TextItem { value: v.to_string(), at: Vec2::new(x, y), height: h, rotation: 0.0 }
+    }
+
+    /// A two-sided schedule as a plotted stroke-lettered set prints it (Q6949): its title a status
+    /// word before PANEL (`NEW PANEL BOARD P2`), each heading two short lines (`CKT.` over `NO.`,
+    /// `TRIP` over `AMPS`, `NO.` over `POLE`), the descriptions headed `LOAD SERVED` at the middle of
+    /// a wide column and printed from its edge, past the breaker's columns, a code column outside
+    /// the table (`G`). `head_y` is its header's first line; `rows` circuits a side.
+    fn new_panel_board(x: f64, head_y: f64, tag: &str, rows: usize) -> Vec<TextItem> {
+        let (hh, eh, big) = (0.06, 0.088, 0.117);
+        let mut v = vec![t(x + 0.09, head_y + 0.615, &format!("NEW PANEL BOARD {tag}"), big)];
+        for (dx, top, under) in [
+            (0.0, "CKT.", "NO."),
+            (0.215, "TRIP", "AMPS"),
+            (0.493, "NO.", "POLE"),
+            (5.62, "NO.", "POLE"),
+            (5.87, "TRIP", "AMPS"),
+            (6.14, "CKT.", "NO."),
+        ] {
+            v.push(t(x + dx, head_y, top, hh));
+            v.push(t(x + dx, head_y - 0.085, under, hh));
+        }
+        v.push(t(x + 1.163, head_y - 0.07, "LOAD SERVED", 0.09));
+        v.push(t(x + 2.68, head_y, "LOAD- V. A.", hh));
+        v.push(t(x + 4.225, head_y - 0.07, "LOAD SERVED", 0.09));
+        let descriptions = ["LIGHTING", "RECEPTACLES", "SPARE", "EXHAUST FAN", "WATER HEATER"];
+        for i in 0..rows {
+            let y = head_y - 0.34 - i as f64 * 0.22;
+            let (odd, even) = (2 * i + 1, 2 * i + 2);
+            v.push(t(x - 0.13, y, "G", eh));
+            v.push(t(x + 0.036, y, &odd.to_string(), eh));
+            v.push(t(x + 0.27, y, "20", 0.067));
+            v.push(t(x + 0.58, y, "1", 0.067));
+            v.push(t(x + 0.823, y - 0.02, descriptions[i % descriptions.len()], 0.095));
+            v.push(t(x + 3.795, y - 0.02, descriptions[(i + 2) % descriptions.len()], 0.095));
+            v.push(t(x + 5.70, y, "1", 0.067));
+            v.push(t(x + 5.92, y, "20", 0.067));
+            // (the stroke reader's look-alike: a 6 read as `G`, a 16 as `1 G`)
+            let even = match even {
+                6 => "G".to_string(),
+                16 => "1 G".to_string(),
+                n => n.to_string(),
+            };
+            v.push(t(x + 6.145, y, &even, eh));
+            v.push(t(x + 6.38, y, "G", eh));
+        }
+        v
+    }
+
+    #[test]
+    fn schedules_side_by_side_titled_new_and_headed_load_served_read_each_its_own() {
+        // Q6949: the first table's header a row higher than its neighbours': each still reads its
+        // own columns, both sides, every circuit with its breaker and its description.
+        let mut v = new_panel_board(1.0, 21.56, "P1", 15);
+        v.extend(new_panel_board(8.6, 21.49, "P2", 21));
+        v.extend(new_panel_board(16.0, 21.49, "P3", 18));
+        let read = read(&v, "E-1");
+        let tags: Vec<&str> = read.iter().map(|p| p.panel.as_str()).collect();
+        assert_eq!(tags, ["P1", "P2", "P3"], "{read:#?}");
+        for (p, rows) in read.iter().zip([15, 21, 18]) {
+            let numbers: Vec<u32> = p.circuits.iter().filter_map(|c| c.number.parse().ok()).collect();
+            assert_eq!(numbers, (1..=2 * rows).collect::<Vec<u32>>(), "{}: {:#?}", p.panel, p.circuits);
+            assert!(p.circuits.iter().all(|c| c.breaker == "20" && c.poles == 1), "{}: {:#?}", p.panel, p.circuits);
+            assert!(p.circuits.iter().all(|c| !c.description.is_empty()), "{}: {:#?}", p.panel, p.circuits);
+            let first = p.circuits.first().map(|c| c.description.as_str());
+            assert_eq!(first, Some("LIGHTING"), "{}", p.panel);
+        }
+    }
+
+    #[test]
+    fn figures_read_as_look_alike_letters_are_figures() {
+        assert_eq!(figure_look_alike("G").as_deref(), Some("6"));
+        assert_eq!(figure_look_alike("1 G").as_deref(), Some("16"));
+        assert_eq!(figure_look_alike("2O").as_deref(), Some("20"));
+        // figures already, a word, a leading zero: no change
+        assert_eq!(figure_look_alike("16"), None);
+        assert_eq!(figure_look_alike("SPARE"), None);
+        assert_eq!(figure_look_alike("O"), None);
+        assert_eq!(figure_look_alike("GFI"), None);
+        // a number and the code column's letter beside it are two words, not a number
+        assert_eq!(figure_look_alike("36 G"), None);
+    }
+
+    #[test]
+    fn a_status_word_before_panel_leaves_the_tag_after_it() {
+        assert_eq!(title_panel("NEW PANEL BOARD P2"), Some(("P2".to_string(), None)));
+        assert_eq!(title_panel("EXISTING PANEL L1"), Some(("L1".to_string(), None)));
+        assert_eq!(title_panel("NEW PANELBOARD 'LP4'"), Some(("LP4".to_string(), None)));
+        // a word that is no status keeps the title from naming a panel, as before
+        assert_eq!(title_panel("SPARE PANEL L1"), None);
     }
 
     /// A two-sided schedule whose loads are printed in kVA, one decimal number per pole under its
