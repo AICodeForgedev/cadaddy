@@ -208,3 +208,4 @@ mod window_frame_gap;
 mod windows_typed;
 mod wirecopy;
 mod wirefollow;
+mod wiresplit;

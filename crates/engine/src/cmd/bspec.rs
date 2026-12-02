@@ -483,7 +483,13 @@ pub(crate) fn room_plan_for(s: &Session, sp: Option<BuildingSpec>) -> Result<Opt
     let sp = sp.filter(|sp| sp.layers.iter().any(|r| matches!(r.role, Role::Wall | Role::CurtainWall))).filter(|sp| {
         d.model.iter().any(|e| !generated(e) && sp.role(&e.common.layer).is_some_and(|r| matches!(r.role, Role::Wall | Role::CurtainWall)))
     });
-    let keep = |e: &Entity| !generated(e) && sp.as_ref().is_none_or(|sp| bounds_rooms(sp, &e.common.layer));
+    // A closed dashed figure (a turning or clearance circle) or a dashed arc (a door's swing)
+    // bounds no room (Q6932, Q6939); a dashed straight line or polyline still can (a patio's edge).
+    let dashed = {
+        let ents: Vec<&Arc<Entity>> = d.model.iter().filter(|e| !generated(e)).take(MAX_OBJECTS).collect();
+        super::perceive::geometry::dashed_figures(&ents, super::perceive::units_per_inch(d))
+    };
+    let keep = |e: &Entity| !generated(e) && !dashed.contains(&e.handle) && sp.as_ref().is_none_or(|sp| bounds_rooms(sp, &e.common.layer));
     if d.model.iter().all(|e| keep(e)) && sp.as_ref().is_none_or(|sp| !sp.wall_types.iter().any(|t| t.from == cadaddy_walk3d::WallFrom::Centerline)) {
         return Ok(None);
     }
@@ -536,13 +542,20 @@ pub(crate) fn room_plan_for(s: &Session, sp: Option<BuildingSpec>) -> Result<Opt
 /// A plan to trace rooms on from the objects that bound them, picked by handle: a plan with no
 /// layer roles (a PDF-converted sheet), its walls, doors and windows as `plan.classify` reads
 /// them. Everything else (MEP, stairs, tags, furniture, dimensions) is left out, so it never
-/// splits a room. None: nothing picked (trace on the drawing itself).
+/// splits a room. Closed dashed figures and dashed arcs are left out too, whatever is picked
+/// (Q6932, Q6939: a turning circle's dashes, closed across their spaces, trace a loop round it);
+/// a dashed straight line or polyline stays (it can be a room's edge). None: nothing picked
+/// (trace on the drawing itself).
 pub(crate) fn room_plan_of(s: &Session, keep: &std::collections::HashSet<Handle>) -> Result<Option<Session>> {
     if keep.is_empty() {
         return Ok(None);
     }
     let mut wd = (*s.doc()?).clone();
-    let drop: Vec<Handle> = wd.model.iter().map(|e| e.handle).filter(|h| !keep.contains(h)).collect();
+    let dashed = {
+        let picked: Vec<&Arc<Entity>> = wd.model.iter().filter(|e| keep.contains(&e.handle)).take(MAX_OBJECTS).collect();
+        super::perceive::geometry::dashed_figures(&picked, super::perceive::units_per_inch(&wd))
+    };
+    let drop: Vec<Handle> = wd.model.iter().filter(|e| !keep.contains(&e.handle) || dashed.contains(&e.handle)).map(|e| e.handle).collect();
     for h in drop {
         wd.model.remove(h);
     }
@@ -1311,8 +1324,21 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
                     && number_tags.iter().any(|(n, p)| {
                         !n.eq_ignore_ascii_case(text.trim()) && cadaddy_geom::point_in_polygon(&o.outline, *p) && p.dist(o.at) < at.dist(o.at)
                     });
-                if allowed && theirs && o.on_floor {
+                // The room's spec room numbered otherwise (its own tag named it) and the spec's
+                // room of this number another: this number is a room the trace got into (on the
+                // floor), or one the drawn outline round its label takes in too, whose number it
+                // is not (Q6942).
+                let numbered_otherwise = spec_number(&text)
+                    && o.room.and_then(|i| sp.rooms.get(i)).and_then(|r| r.number.as_deref()).is_some_and(|n| {
+                        !n.trim().is_empty()
+                            && !n.trim().eq_ignore_ascii_case(text.trim())
+                            && !sp.rooms.iter().any(|r| numbers_room(r, n) && numbers_room(r, &text))
+                    });
+                if allowed && (theirs || numbered_otherwise) && o.on_floor {
                     carve.push((text.trim().to_string(), at));
+                    continue;
+                }
+                if numbered_otherwise {
                     continue;
                 }
                 // On a room tag layer any number is a room's; else the spec's rooms' numbers and
@@ -1367,9 +1393,15 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
             r.number.as_deref().is_none_or(|n| n.trim().is_empty())
                 && r.at.is_some_and(|a| (a[0] - at.x).abs() <= 1e-6 && (a[1] - at.y).abs() <= 1e-6)
         };
+        // (A room another trade's plan tags, its number put at its `at`: the name printed by that
+        // tag, its name over its number, is its own.)
+        let own_tag_by = |r: &cadaddy_walk3d::SpecRoom| {
+            r.number.as_deref().is_some_and(|n| !n.trim().is_empty())
+                && r.at.is_some_and(|a| Vec2::new(a[0], a[1]).dist(at) <= LABEL_LINES_FT * upf_here)
+        };
         let room = sp.rooms.iter().position(|r| {
             names_room(r, &text)
-                && (is_number || (r.at.is_none() && this_floors(r)) || own_name_at(r))
+                && (is_number || (r.at.is_none() && this_floors(r)) || own_name_at(r) || own_tag_by(r))
                 && r.level.as_ref().is_none_or(|l| here.is_some_and(|h| h.name.eq_ignore_ascii_case(l)))
         });
         // Without room tag layers only the spec's rooms are looked for. On them, a room's name
@@ -1526,8 +1558,12 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
         match found {
             Some(idx) => {
                 let o = &mut out[idx];
+                // (A spec room by its own tag far from where this room was traced from: another
+                // room on the same open floor, divided by its number later.)
+                let theirs =
+                    |i: &usize| sp.rooms.get(*i).and_then(|r| r.at).is_some_and(|a| Vec2::new(a[0], a[1]).dist(o.at) > LABEL_LINES_FT * upf_here);
                 if o.room.is_none() {
-                    o.room = room.filter(|i| claimed.insert(*i));
+                    o.room = room.filter(|i| !theirs(i)).filter(|i| claimed.insert(*i));
                 }
                 // The best room label names it (a room or unit-type word first).
                 let better = |n: &String| {
@@ -1939,6 +1975,9 @@ const CARVE_MAX_SHARE: f64 = 0.5;
 const SPLIT_REACH_FT: f64 = 16.0;
 /// How much of a carved outline must lie inside the room it is carved from.
 const CARVE_INSIDE: f64 = 0.9;
+/// How much of a carved outline's edge must run along the storey's walls (its own walls; the
+/// rest its door): [`wallgen::Floors::share_on_walls`].
+const CARVE_ON_WALLS: f64 = 0.5;
 
 /// Each number in `carve` (text, where) that no room on its level has yet: the closed outline the
 /// plan draws round it, when that is room-sized, at most [`CARVE_MAX_SHARE`] of the floor-traced
@@ -1978,14 +2017,19 @@ fn carve_rooms(
         };
         let Some(fr) = out.get(host).and_then(|o| o.floor_room) else { continue };
         let Some(h) = out.get(host) else { continue };
+        let key = level.to_ascii_uppercase();
         let drawn = outline_round_label(plan, *at, cache, min_area).filter(|poly| {
             let area = cadaddy_geom::shoelace(poly).abs();
             let others = number_tags.iter().any(|(m, p)| !m.eq_ignore_ascii_case(num) && cadaddy_geom::point_in_polygon(poly, *p));
+            // Its own walls (Q6942): an outline out on the floor (a counter, a hood, an
+            // equipment outline the tag is printed in) is no room's; the floor is divided.
+            let walled = floors.get(&key).and_then(Option::as_ref).is_some_and(|f| f.share_on_walls(poly) >= CARVE_ON_WALLS);
             poly.len() >= 3
                 && area >= min_area
                 && area <= CARVE_MAX_SHARE * h.cached_area
                 && share_inside(poly, &h.outline) >= CARVE_INSIDE
                 && !others
+                && walled
         });
         // The room's other labels: its own tag and the other numbers in it.
         let others: Vec<Vec2> = number_tags
@@ -1994,7 +2038,7 @@ fn carve_rooms(
             .map(|(_, p)| *p)
             .chain(std::iter::once(h.at))
             .collect();
-        let Some(Some(f)) = floors.get_mut(&level.to_ascii_uppercase()) else { continue };
+        let Some(Some(f)) = floors.get_mut(&key) else { continue };
         // No closed outline drawn round it (an alcove or an open-plan room open on one side): the
         // room parted along the line of a wall that stops short of the next one across (Q6487).
         let parted = drawn.is_none();
