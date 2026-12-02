@@ -1074,6 +1074,23 @@ pub(crate) fn elevation_types_tagged(d: &Drawing, title: &str) -> (Vec<ScheduleR
     (rows, symbol)
 }
 
+/// How far (mark heights) a type's `QTY` label stands from its mark, at most.
+const QTY_REACH: f64 = 10.0;
+
+/// A quantity label's count (`QTY: 2`, `QTY. 2`, `QUANTITY = 2`; `openings.quantity_words`).
+fn qty_label(t: &str) -> Option<u32> {
+    let u = t.trim().to_ascii_uppercase();
+    wordrules::words("openings.quantity_words").iter().find_map(|w| {
+        let rest = u.strip_prefix(&w.to_ascii_uppercase())?;
+        // The word whole: `QTY` not the start of a longer word.
+        if rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+            return None;
+        }
+        let rest = rest.trim_start_matches(|c: char| c == ':' || c == '.' || c == '=' || c.is_whitespace());
+        super::schedules::quantity(rest.split_whitespace().next()?)
+    })
+}
+
 /// The window types drawn in one titled region (its texts and lines).
 fn region_types(
     d: &Drawing,
@@ -1157,6 +1174,17 @@ fn region_types(
             .filter(|t| t.upright() && t.mid().dist(*at) <= 6.0 * t.h)
             .find_map(|t| says_storefront(&t.value))
             .or_else(|| sheet_storefront.clone());
+        // Its quantity: a `QTY: 2` label by its mark (within ten mark heights, or the type's own
+        // height), the mark nearest the label.
+        let reach = (QTY_REACH * marks.get(mi).map_or(0.0, |m| m.2)).max(b.y1 - b.y0);
+        let qty = texts
+            .iter()
+            .filter(|t| t.upright())
+            .filter_map(|t| Some((qty_label(&t.value)?, t.mid())))
+            .filter(|(_, p)| p.dist(*at) <= reach)
+            .filter(|(_, p)| !marks.iter().enumerate().any(|(mj, m)| mj != mi && m.1.dist(*p) < at.dist(*p)))
+            .min_by(|a, c| a.1.dist(*at).total_cmp(&c.1.dist(*at)))
+            .map(|(q, _)| q);
         rows.push((
             ScheduleRow {
                 kind: FamilyKind::Window,
@@ -1169,6 +1197,7 @@ fn region_types(
                 frame: label,
                 fire_rating: None,
                 hardware: None,
+                qty,
             },
             symbol.clone(),
         ));
@@ -1203,6 +1232,18 @@ mod tests {
         let up = Dim { value: 96.0, a: v(-8.0, 40.0), b: v(-8.0, 100.0), across: false, text_h: 2.0, toward: v(1.0, 0.0) };
         let got: Vec<f64> = type_boxes(&[across, up], &jambs).iter().map(|b| b.height_in).collect();
         assert_eq!(got, vec![96.0]);
+    }
+
+    /// Q6955: a type's quantity label: the word whole, then its count.
+    #[test]
+    fn quantity_labels() {
+        assert_eq!(qty_label("QTY: 2"), Some(2));
+        assert_eq!(qty_label("qty. 1"), Some(1));
+        assert_eq!(qty_label("QUANTITY = 4"), Some(4));
+        assert_eq!(qty_label("QTY 3 REQ'D"), Some(3));
+        assert_eq!(qty_label("QTYS: 2"), None);
+        assert_eq!(qty_label("QTY: TWO"), None);
+        assert_eq!(qty_label("W-2"), None);
     }
 
     #[test]

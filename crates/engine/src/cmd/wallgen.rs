@@ -21,6 +21,7 @@ use super::*;
 use crate::{Result, Session};
 
 mod above;
+mod bywidth;
 mod cutpen;
 mod doortags;
 mod dupes;
@@ -2594,6 +2595,9 @@ enum WindowBasis {
     /// jambs across the wall): the tag's window centred in that opening, the one nearest the tag
     /// (drawn, Q6730), never at the tag.
     TagOpening,
+    /// A scheduled type no plan tags anywhere, set in the outside wall run as long as it is wide
+    /// with no other opening in it (inferred from the schedule by width, Q6955).
+    ScheduleWidth,
 }
 
 impl WindowBasis {
@@ -2610,6 +2614,7 @@ impl WindowBasis {
             Self::TagTypicalWidth => "tag_typical_width",
             Self::TagOpenEnd => "tag_open_end",
             Self::TagOpening => "tag_opening",
+            Self::ScheduleWidth => "schedule_width",
         }
     }
 
@@ -2651,6 +2656,7 @@ impl WindowBasis {
             Self::GlazingTypeHeights => {
                 "glazing drawn across the opening with no window tag, no type scheduled at its width: its sill and head those most of the set's window types share (the schedule's or its elevations'), not the building's default"
             }
+            Self::ScheduleWidth => storefront::rules().untagged_type_basis.as_str(),
             Self::Tag | Self::Glazing | Self::Symbol | Self::TagOpening => "",
         }
     }
@@ -2701,6 +2707,11 @@ struct PlanLevel {
     /// The tread lines of the stair flights the plan draws (Q6879): no floor over a flight
     /// going down from an upper floor.
     treads: Vec<(Vec2, Vec2)>,
+    /// The window marks whose tags reach this plan only through registrations the build made
+    /// itself (typing what the plan draws by them) and which got no window here, though the same
+    /// registration stored builds them (Q6955): [`plan_level_with`] plans the level once more
+    /// with them as the plan's own tags.
+    promotable: Vec<String>,
 }
 
 /// A box on the centreline `a`–`b`, `t` thick, from `z0` up to `z1`, added to `m`.
@@ -2776,6 +2787,7 @@ pub(crate) fn wall_with_window(a: Vec2, b: Vec2, t: f64, top: f64, cut: (f64, f6
         door_tags: doortags::DoorTagReport::default(),
         frames: Arc::default(),
         treads: Vec::new(),
+        promotable: Vec::new(),
     };
     pl.meshes().into_iter().map(|(p, m, ..)| (part_name(p), m)).collect()
 }
@@ -4111,6 +4123,13 @@ fn plan_level(d: &Drawing, g: &WallGen, level: &cadaddy_walk3d::Level, upf: f64,
 }
 
 /// [`plan_level`] with the traced rooms' ceilings (a wall built to the ceiling stops at theirs).
+///
+/// A build before the sheets are registered registers them by their tags itself, and another
+/// sheet's window tags put onto the plan so only type the windows it draws (Q6930). A type whose
+/// every tag came so and that got no window on the level, though the same registration once
+/// stored (the job's tag identity, after the build) builds its tags as the plan's own, is planned
+/// once more with them as the plan's own tags (Q6955): the windows the build after registration
+/// would make, in the job's first build.
 fn plan_level_with(
     d: &Drawing,
     g: &WallGen,
@@ -4118,6 +4137,35 @@ fn plan_level_with(
     upf: f64,
     notes: &mut Vec<String>,
     ceilings: &[RoomCeiling],
+) -> PlanLevel {
+    let mut first = Vec::new();
+    let pl = plan_level_pass(d, g, level, upf, &mut first, ceilings, &[]);
+    if pl.promotable.is_empty() {
+        notes.extend(first);
+        return pl;
+    }
+    let promote = pl.promotable.clone();
+    let mut again = Vec::new();
+    let pl = plan_level_pass(d, g, level, upf, &mut again, ceilings, &promote);
+    notes.extend(again);
+    notes.push(format!(
+        "{}: window tags of {} printed on a sheet the build registered onto this plan by their tags built no window of their types: planned again with them as the plan's own tags, as the build after the sheets' registration builds them (Q6955).",
+        level.name,
+        promote.join(", ")
+    ));
+    pl
+}
+
+/// One planning of the level ([`plan_level_with`]); `promote`: the window marks whose tags on
+/// sheets the build registered itself are the plan's own (Q6955).
+fn plan_level_pass(
+    d: &Drawing,
+    g: &WallGen,
+    level: &cadaddy_walk3d::Level,
+    upf: f64,
+    notes: &mut Vec<String>,
+    ceilings: &[RoomCeiling],
+    promote: &[String],
 ) -> PlanLevel {
     use super::perceive::geometry::{Limits, openings, pairs, pairs_and_squat, segments, segments_in};
     let k = upf / 12.0;
@@ -4149,6 +4197,7 @@ fn plan_level_with(
         door_tags: doortags::DoorTagReport::default(),
         frames: Arc::new(winframe::Frames::of(g.spec.as_ref())),
         treads: Vec::new(),
+        promotable: Vec::new(),
     };
     // The level's objects: those inside its region (all of model space without one).
     let ents: Vec<&Arc<Entity>> = d
@@ -5294,8 +5343,26 @@ fn plan_level_with(
                 && !sp.schedule.tags.is_empty()
         })
         .and_then(|sp| super::identity::registered_now(d, sp, upf));
+    // The marks of tags that only type here but are the plan's own once the registration is
+    // stored (Q6955): `promote`d ones are the plan's own now.
+    let mut full_once_stored: Vec<String> = Vec::new();
     let level_tags: Vec<doortags::TagPoint> = match &registered_now {
-        Some(sp) => doortags::level_tag_points_by(sp, level, cadaddy_walk3d::FamilyKind::Window, true),
+        Some(sp) => {
+            let mut tags = doortags::level_tag_points_by(sp, level, cadaddy_walk3d::FamilyKind::Window, true);
+            let stored = doortags::level_tag_points_by(sp, level, cadaddy_walk3d::FamilyKind::Window, false);
+            for t in tags.iter_mut().filter(|t| t.types_only) {
+                if !stored.iter().any(|o| std::ptr::eq(o.tag, t.tag) && !o.types_only) {
+                    continue;
+                }
+                let mark = t.tag.mark.trim().to_ascii_uppercase();
+                if promote.contains(&mark) {
+                    t.types_only = false;
+                } else if !full_once_stored.contains(&mark) {
+                    full_once_stored.push(mark);
+                }
+            }
+            tags
+        }
         None => g.spec.iter().flat_map(|sp| doortags::level_tag_points(sp, level, cadaddy_walk3d::FamilyKind::Window)).collect(),
     };
     let symbol_shapes = tag_symbol.as_ref().map(|_| super::windowtypes::TagShapes::of(d, &ents));
@@ -6140,6 +6207,20 @@ fn plan_level_with(
             level.name
         ));
     }
+    // The scheduled storefront types no plan tags anywhere (Q6955): each set in the outside wall
+    // run as long as it is wide, with no other opening in it (inferred, its basis the schedule).
+    let plan_lines: Vec<(Vec2, Vec2)> = all_segs.iter().map(|sg| (sg.a, sg.b)).collect();
+    let by_width =
+        schedule_types_by_width(&mut pl, g.spec.as_ref(), &plan_lines, k, min_gap, &|p, nrm, t, walls| outside(p, nrm, t, walls), &mark_heights);
+    windows += by_width.len();
+    if !by_width.is_empty() {
+        notes.push(format!(
+            "{}: {} scheduled storefront types no plan tags set in the outside wall run as long as each is wide, no other opening in it ({}; inferred from the schedule by width, review against the elevations).",
+            level.name,
+            by_width.len(),
+            by_width.iter().map(|(m, len)| format!("{m} in a {:.1} ft run", len / (12.0 * k))).collect::<Vec<_>>().join(", ")
+        ));
+    }
     // Dashed outlines the plan notes as wall or soffit above an opening: the wall over the
     // opening, from its head up (Q6823).
     let above = above::walls_above(d, &ents, &all_segs, level.region, g.spec.as_ref(), &mut pl, (lim.min_thick, lim.max_thick), upf);
@@ -6185,6 +6266,11 @@ fn plan_level_with(
         let kind = if window { "window" } else { "door" };
         pl.skipped.push(Skipped { source, kind, at, why: Skip::Same });
     }
+    // Types whose tags only typed here and got no window: planned again (Q6955).
+    pl.promotable = full_once_stored
+        .into_iter()
+        .filter(|m| !pl.leaves.iter().any(|l| l.window && l.mark.as_deref().is_some_and(|x| x.trim().eq_ignore_ascii_case(m))))
+        .collect();
     notes.push(format!("{}: {} walls from {} face pairs, {} doors, {} windows.", level.name, pl.walls.len(), found.len(), doors, windows));
     if not_doors > 0 {
         notes.push(format!("{}: {not_doors} arcs not taken for doors (no open wall where they shut: fixtures, equipment, furniture).", level.name));
@@ -7259,6 +7345,79 @@ fn set_window(
     true
 }
 
+/// The scheduled storefront types no plan tags anywhere, set by their width (Q6955,
+/// [`bywidth`]): each still short on the level (its quantity, else one, less the level's windows
+/// of its mark) goes into the outside wall run with no other opening whose length is its width
+/// within `storefront.json` `untagged_type_run_tol_in`: a run the plan draws panes in
+/// (`lines`) first, then the nearest, each run once. Its window is the run's length when narrower
+/// than the type. Each one placed: (mark, run length).
+fn schedule_types_by_width(
+    pl: &mut PlanLevel,
+    spec: Option<&cadaddy_walk3d::BuildingSpec>,
+    lines: &[(Vec2, Vec2)],
+    k: f64,
+    min_gap: f64,
+    outside: &dyn Fn(Vec2, Vec2, f64, &[PlanWall]) -> bool,
+    heights: &dyn Fn(&str) -> (Option<f64>, Option<f64>),
+) -> Vec<(String, f64)> {
+    let Some(sp) = spec else { return Vec::new() };
+    let tagged: std::collections::HashSet<String> = sp.schedule.tags.iter().map(|t| t.mark.trim().to_ascii_uppercase()).collect();
+    // Each untagged type still short here: its mark, width (drawing units) and how many.
+    let mut types: Vec<(String, f64, usize)> = Vec::new();
+    for r in sp.schedule.rows.iter().filter(|r| r.kind == cadaddy_walk3d::FamilyKind::Window).take(MAX_WINDOW_TAGS) {
+        let mark = r.mark.trim().to_ascii_uppercase();
+        let Some(w) = r.width_in.filter(|w| w.is_finite() && *w >= MIN_WINDOW_IN) else { continue };
+        // A storefront type only (its type or frame says so, a storefront mark, wider than a
+        // window unit): a window type no tag was read for stays unbuilt and listed short, never
+        // set in a wall of its width.
+        let storefront_type = storefront_mark(&mark, Some(r)) || storefront::wide_enough(w);
+        if mark.is_empty() || tagged.contains(&mark) || !storefront_type {
+            continue;
+        }
+        match types.iter_mut().find(|t| t.0 == mark) {
+            Some(t) => t.2 = t.2.saturating_add(r.count()),
+            None => types.push((mark, w * k, r.count())),
+        }
+    }
+    for t in &mut types {
+        let built = pl.leaves.iter().filter(|l| l.window && l.mark.as_deref().is_some_and(|m| m.trim().eq_ignore_ascii_case(&t.0))).count();
+        t.2 = t.2.saturating_sub(built);
+    }
+    types.retain(|t| t.2 > 0);
+    if types.is_empty() {
+        return Vec::new();
+    }
+    let mut runs = {
+        let walls = &pl.walls;
+        bywidth::open_runs(walls, &pl.leaves, JOINT_GAP_IN * k, &|p, nrm, t| outside(p, nrm, t, walls))
+    };
+    let tol = storefront::rules().untagged_type_run_tol_in * k;
+    let wanted: Vec<(f64, usize)> = types.iter().map(|t| (t.1, t.2)).collect();
+    // The panes the plan draws in each run a type's width matches (the lines a pane's length or
+    // longer only).
+    let long_lines: Vec<(Vec2, Vec2)> = lines.iter().filter(|(p, q)| p.dist(*q) >= bywidth::PANE_MIN_IN * k).copied().collect();
+    for r in runs.iter_mut().filter(|r| wanted.iter().any(|(w, _)| (r.len() - w).abs() <= tol)) {
+        r.panes = bywidth::pane_lines(&long_lines, r.a, r.b, r.thickness, JOINT_GAP_IN * k);
+    }
+    let mut out = Vec::new();
+    for (ti, ri) in bywidth::assign(&wanted, &runs, tol) {
+        let (Some(t), Some(run)) = (types.get(ti), runs.get(ri)) else { continue };
+        let width = t.1.min(run.len());
+        let host = {
+            let walls = &pl.walls;
+            host_wall(walls, run.mid(), width, run.thickness, k, min_gap, &|p, nrm, th| outside(p, nrm, th, walls))
+        };
+        let Some(host) = host else { continue };
+        if set_window(pl, &host, width, Some(t.0.clone()), WindowBasis::ScheduleWidth, heights(&t.0)) {
+            if let Some(l) = pl.leaves.last_mut().filter(|_| storefront::wide_enough(width / k)) {
+                l.storefront = Some(0);
+            }
+            out.push((t.0.clone(), run.len()));
+        }
+    }
+    out
+}
+
 /// The widest a window between two jambs drawn across a wall is taken to be (inches).
 const MAX_JAMB_SPAN_IN: f64 = 192.0;
 
@@ -7295,15 +7454,15 @@ fn window_row<'a>(sp: &'a cadaddy_walk3d::BuildingSpec, mark: &str) -> Option<&'
 }
 
 /// The window types the set schedules with fewer windows built than it gives (Q6911): each
-/// schedule row a window at least once (a row's quantity isn't read; two rows of one mark, two
-/// windows); (mark, built, scheduled), in the schedule's order.
+/// schedule row its quantity of windows (`QTY`, Q6955), one when it gives none (two rows of one
+/// mark, both counts); (mark, built, scheduled), in the schedule's order.
 fn window_types_short(spec: Option<&cadaddy_walk3d::BuildingSpec>, planned: &[(usize, PlanLevel)]) -> Vec<(String, usize, usize)> {
     let mut scheduled: Vec<(String, usize)> = Vec::new();
     for r in spec.iter().flat_map(|sp| sp.schedule.rows.iter()).filter(|r| r.kind == cadaddy_walk3d::FamilyKind::Window).take(MAX_WINDOW_TAGS) {
         let mark = r.mark.trim().to_ascii_uppercase();
         match scheduled.iter_mut().find(|(m, _)| *m == mark) {
-            Some(x) => x.1 += 1,
-            None => scheduled.push((mark, 1)),
+            Some(x) => x.1 = x.1.saturating_add(r.count()),
+            None => scheduled.push((mark, r.count())),
         }
     }
     scheduled
@@ -10767,6 +10926,7 @@ mod tests {
                 frame: None,
                 fire_rating: None,
                 hardware: None,
+                qty: None,
             })
             .collect();
         sp
@@ -10791,6 +10951,7 @@ mod tests {
             frame: None,
             fire_rating: None,
             hardware: None,
+            qty: None,
         };
         // A door row of a window's mark is another opening's, not the window's type.
         let door = cadaddy_walk3d::ScheduleRow { kind: cadaddy_walk3d::FamilyKind::Door, ..row("W-10", 36.0, 84.0, 0.0) };
@@ -10856,9 +11017,84 @@ mod tests {
             frame: None,
             fire_rating: None,
             hardware: None,
+            qty: None,
         };
         sp.schedule.rows = vec![row("SW-1", 48.0), row("SW-2", 48.0), row("FX-9", 96.0)];
         sp
+    }
+
+    /// Q6955: a scheduled storefront type no plan tags anywhere is set in the outside wall run as
+    /// long as it is wide (within 1'-0"), with no other opening in it: the nearest run first,
+    /// each run once, as many as its quantity. A window type that is no storefront, a tagged
+    /// type, a type of no run's length, and a run with an opening get none. Before, none was
+    /// built (the type listed short).
+    #[test]
+    fn an_untagged_scheduled_type_goes_into_the_wall_run_its_width() {
+        // (mark, width in, quantity, its frame says storefront).
+        let spec = |rows: &[(&str, f64, Option<u32>, bool)]| {
+            let mut sp = cadaddy_walk3d::BuildingSpec::default();
+            sp.schedule.rows = rows
+                .iter()
+                .map(|(mark, w, qty, sf)| cadaddy_walk3d::ScheduleRow {
+                    kind: cadaddy_walk3d::FamilyKind::Window,
+                    mark: (*mark).into(),
+                    width_in: Some(*w),
+                    height_in: Some(96.0),
+                    sill_ft: Some(0.0),
+                    head_ft: None,
+                    kind_type: None,
+                    frame: sf.then(|| "ALUM STOREFRONT".to_string()),
+                    fire_rating: None,
+                    hardware: None,
+                    qty: *qty,
+                })
+                .collect();
+            sp
+        };
+        // (mark, width ft, along x: a long side's run) of the windows set by width.
+        let by_width = |pl: &PlanLevel| -> Vec<(String, f64, bool)> {
+            pl.leaves
+                .iter()
+                .filter(|l| l.window && l.basis == Some(WindowBasis::ScheduleWidth))
+                .map(|l| {
+                    (l.mark.clone().unwrap_or_default(), (l.a.dist(l.b) / 12.0 * 10.0).round() / 10.0, (l.b.x - l.a.x).abs() > (l.b.y - l.a.y).abs())
+                })
+                .collect()
+        };
+        // The room's long sides are 19'-0" runs between the short walls' faces, its short sides
+        // 9'-0". A 19'-0" storefront: one long side (its quantity is one); an 8'-6" storefront:
+        // one short side; an 8'-0" window (no storefront by its frame, mark or width): none, a
+        // window no tag was read for is never set by its width.
+        let rows = [("SF-1", 228.0, None, true), ("SF-2", 102.0, None, true), ("W-7", 96.0, None, false)];
+        let (pl, notes) = plan_room_with(&[], &[], Vec::new(), &|_| {}, Some(spec(&rows)));
+        let got = by_width(&pl);
+        assert_eq!(got.len(), 2, "{got:?} {notes:?}");
+        assert!(got.iter().any(|(m, w, long)| m == "SF-1" && (*w - 19.0).abs() < 0.05 && *long), "{got:?}");
+        assert!(got.iter().any(|(m, w, long)| m == "SF-2" && (*w - 8.5).abs() < 0.05 && !*long), "{got:?}");
+        assert!(notes.iter().any(|n| n.contains("scheduled storefront types no plan tags")), "{notes:?}");
+        assert_eq!(WindowBasis::ScheduleWidth.made(), cadaddy_walk3d::Made::Inferred);
+        assert!(WindowBasis::ScheduleWidth.why().contains("not tagged on plan"));
+        // Each a storefront assembly (wider than 8').
+        assert!(pl.leaves.iter().filter(|l| l.basis == Some(WindowBasis::ScheduleWidth)).all(|l| l.storefront.is_some()));
+        // Wider than 8'-0" it is a storefront by its width alone: set.
+        let (pl, _) = plan_room_with(&[], &[], Vec::new(), &|_| {}, Some(spec(&[("W-8", 104.0, None, false)])));
+        assert_eq!(by_width(&pl).len(), 1, "{:?}", by_width(&pl));
+        // Two of it: both long sides.
+        let (pl, _) = plan_room_with(&[], &[], Vec::new(), &|_| {}, Some(spec(&[("SF-1", 228.0, Some(2), true)])));
+        assert_eq!(by_width(&pl).iter().filter(|(_, _, long)| *long).count(), 2, "{:?}", by_width(&pl));
+        // An opening in the south side: that side is no run of its length (only the north).
+        let (pl, notes) = plan_room_with(&[(8.0, 11.0)], &[], Vec::new(), &|_| {}, Some(spec(&[("SF-1", 228.0, Some(2), true)])));
+        let got = by_width(&pl);
+        assert_eq!(got.len(), 1, "{got:?} {notes:?}");
+        assert!(pl.leaves.iter().any(|l| l.basis == Some(WindowBasis::ScheduleWidth) && l.a.y.min(l.b.y) > 60.0), "the north side");
+        // Tagged on a plan (anywhere): its tags place it, not its width.
+        let mut sp = spec(&[("SF-1", 228.0, None, true)]);
+        sp.schedule.tags.push(cadaddy_walk3d::OpeningTag { mark: "SF-1".into(), at: [5000.0, 5000.0], ..Default::default() });
+        let (pl, _) = plan_room_with(&[], &[], Vec::new(), &|_| {}, Some(sp));
+        assert!(by_width(&pl).is_empty());
+        // No run within 1'-0" of a 5'-0" storefront, nor of a 22'-0" one: none.
+        let (pl, _) = plan_room_with(&[], &[], Vec::new(), &|_| {}, Some(spec(&[("SF-5", 60.0, None, true), ("SF-6", 264.0, None, true)])));
+        assert!(by_width(&pl).is_empty(), "{:?}", by_width(&pl));
     }
 
     #[test]
@@ -11023,6 +11259,36 @@ mod tests {
         assert_eq!(window_spans_x(&pl).iter().map(|w| w.3).collect::<Vec<_>>(), [Some("glazing_type"); 2], "{notes:?}");
     }
 
+    /// Q6955: a build before the sheets are registered registers them by their numbers itself;
+    /// a window tag printed only on another plan of the level (registered onto the plan's own
+    /// sheet, the reference) then only types what the plan draws by it (Q6930), so a type whose
+    /// every tag is there got no window, though the build after the registration is stored
+    /// builds it. The level is planned once more with those tags as the plan's own: the window
+    /// at its tag on the outside wall. Before, none was built (the type listed short until a
+    /// rebuild after the job's tag identity).
+    #[test]
+    fn window_tags_on_a_sheet_the_build_registers_itself_build_their_windows() {
+        let mut sp = window_spec(&[("W2", 48.0, "")]);
+        sp.sheets = vec![
+            serde_json::from_value(json!({"number": "P-1", "level": "L1", "discipline": "A", "rect": [-100.0, -100.0, 400.0, 250.0]})).unwrap(),
+            serde_json::from_value(json!({"number": "P-2", "level": "L1", "discipline": "A", "rect": [900.0, -100.0, 1_400.0, 250.0]})).unwrap(),
+        ];
+        // W2 printed on P-2 only, by the south wall's outside at 10' (no opening drawn there).
+        sp.schedule.tags = vec![cadaddy_walk3d::OpeningTag { mark: "W2".into(), at: [1_120.0, -20.0], ..Default::default() }];
+        // The room numbers both sheets print (P-2's 1000" to the right): the registration's.
+        let mut ents: Vec<(&str, EntityKind)> = Vec::new();
+        for (x, y, n) in [(3.0, 3.0, "101"), (16.0, 3.0, "102"), (3.0, 7.0, "103"), (16.0, 7.0, "104")] {
+            ents.push(("A-ANNO", text_ft((x, y), n)));
+            if n != "104" {
+                ents.push(("A-ANNO", text_ft((x + 1_000.0 / 12.0, y), n)));
+            }
+        }
+        let region = Some([-60.0, -60.0, 300.0, 180.0]);
+        let (pl, notes) = plan_room_in(region, &[], &[], ents, &|_| {}, Some(sp));
+        assert_eq!(window_spans_x(&pl), [(96.0, 144.0, Some("W2".into()), Some("tag_on_wall"))], "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("W2") && n.contains("planned again")), "{notes:?}");
+    }
+
     /// Q6711: a storefront type with no sill stands on the floor and is its height tall (its head
     /// is not its height over the building's default sill); a window type with no sill sits on
     /// that default.
@@ -11040,6 +11306,7 @@ mod tests {
             frame: frame.map(String::from),
             fire_rating: None,
             hardware: None,
+            qty: None,
         };
         sp.schedule.rows = vec![row("01", 124.0, Some("STOREFRONT")), row("02", 48.0, None)];
         let sill = sp.openings.window_sill_ft * 12.0;
@@ -11678,6 +11945,7 @@ mod tests {
             frame: None,
             fire_rating: None,
             hardware: None,
+            qty: None,
         };
         let mut sp = cadaddy_walk3d::BuildingSpec::default();
         sp.schedule.rows = vec![row("101"), row("102"), row("103")];
@@ -13047,6 +13315,7 @@ mod tests {
             door_tags: doortags::DoorTagReport::default(),
             frames: Arc::default(),
             treads: Vec::new(),
+            promotable: Vec::new(),
         }
     }
 

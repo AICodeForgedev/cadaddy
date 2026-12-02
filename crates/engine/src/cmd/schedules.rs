@@ -62,6 +62,8 @@ enum Col {
     Hardware,
     Sill,
     Head,
+    /// How many of the row (`QTY`, `QUANTITY`).
+    Qty,
 }
 
 /// A heading of a column of opening marks: a mark word (`MARK`, `NO.`, `#`) after nothing but
@@ -101,12 +103,23 @@ fn column(h: &str) -> Option<Col> {
         Col::Fire
     } else if has("HARDWARE") || has("HDW") || has("HW") {
         Col::Hardware
+    } else if wordrules::words("openings.quantity_words").iter().any(|w| has(w)) {
+        Col::Qty
     } else if has("TYPE") {
         Col::Type
     } else {
         return None;
     })
 }
+
+/// A schedule's quantity: a whole count (`2`, `(2)`), at most [`MAX_QTY`].
+pub(crate) fn quantity(t: &str) -> Option<u32> {
+    let t = t.trim().trim_start_matches('(').trim_end_matches(')').trim();
+    t.parse::<u32>().ok().filter(|q| (1..=MAX_QTY).contains(q))
+}
+
+/// A row's quantity, at most (a figure past it is no count of openings).
+pub(crate) const MAX_QTY: u32 = 999;
 
 /// A length in inches: `3'-0"`, `36"`, `36`, `3'`.
 fn inches(t: &str) -> Option<f64> {
@@ -176,6 +189,7 @@ fn has_detail(r: &ScheduleRow) -> bool {
         || r.frame.is_some()
         || r.fire_rating.is_some()
         || r.hardware.is_some()
+        || r.qty.is_some()
 }
 
 /// The rows whose marks fit the schedule's: each mark one code with something beside it; where
@@ -226,6 +240,7 @@ fn row(kind: FamilyKind, cols: &[Option<Col>], cells: &[String]) -> Vec<Schedule
         frame: get(Col::Frame),
         fire_rating: get(Col::Fire),
         hardware: get(Col::Hardware),
+        qty: get(Col::Qty).and_then(|v| quantity(&v)),
     };
     marks_of(&mark).into_iter().map(|mark| ScheduleRow { mark, ..one.clone() }).collect()
 }
@@ -1182,6 +1197,14 @@ mod tests {
         assert_eq!(column("HDW SET"), Some(Col::Hardware));
         assert_eq!(column("REMARKS"), None);
         assert_eq!(kind_of("WINDOW SCHEDULE"), Some(FamilyKind::Window));
+        // Q6955: a quantity column, its counts whole numbers up to `MAX_QTY`.
+        for h in ["QTY", "QTY.", "QUANTITY", "WINDOW QTY"] {
+            assert_eq!(column(h), Some(Col::Qty), "{h}");
+        }
+        assert_eq!(
+            (quantity("2"), quantity(" (3) "), quantity("0"), quantity("1.5"), quantity("1000"), quantity("")),
+            (Some(2), Some(3), None, None, None, None)
+        );
     }
 
     #[test]
@@ -1216,6 +1239,7 @@ mod tests {
             frame: None,
             fire_rating: None,
             hardware: None,
+            qty: None,
         };
         let rows = vec![r("D1", Some(36.0)), r("D2", Some(36.0)), r("D3", Some(36.0)), r("L", Some(36.0)), r("D4", None)];
         let kept: Vec<String> = fitting(rows).into_iter().map(|x| x.mark).collect();

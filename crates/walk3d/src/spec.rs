@@ -1434,9 +1434,18 @@ pub struct ScheduleRow {
     pub fire_rating: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware: Option<String>,
+    /// How many of the type the schedule calls for (a `QTY` column, a type elevation's `QTY: 2`),
+    /// when it gives one: the count the build is checked against (one when none is given).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qty: Option<u32>,
 }
 
 impl ScheduleRow {
+    /// How many of the type the schedule calls for: its quantity, else one.
+    pub fn count(&self) -> usize {
+        self.qty.map_or(1, |q| usize::try_from(q).unwrap_or(1))
+    }
+
     /// Head and sill above the floor, feet: a door from the floor to its height; a window from
     /// its sill (else `default_sill`) to its head (else sill + height).
     pub fn heights(&self, default_sill: f64) -> (Option<f64>, Option<f64>) {
