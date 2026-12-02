@@ -301,7 +301,14 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
     let mut built: HashMap<Handle, super::super::floorasm::Built> = HashMap::new();
     // Each slab floor's thickness as it was built: its pour's.
     let mut slabs: HashMap<Handle, (f64, Source)> = HashMap::new();
-    for e in d.model.iter().filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("floor")).take(MAX_ELEMENTS) {
+    // An outdoor room's slab of its own (a patio's) is no storey's floor: never its slab on grade
+    // or its framing (Q6943).
+    for e in d
+        .model
+        .iter()
+        .filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("floor") && super::super::wallgen::outdoor_slab(e).is_none())
+        .take(MAX_ELEMENTS)
+    {
         let EntityKind::Mesh(m) = &e.kind else { continue };
         if let Some((polys, z)) = floor_top(m) {
             floors.push((super::super::bspec::made_level(e).unwrap_or_default(), e.handle, polys, z));
