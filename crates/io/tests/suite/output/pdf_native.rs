@@ -1479,7 +1479,9 @@ fn ocr_leaves_linework_and_unmatched_shapes_alone() {
     });
     let r = pdf_read::read(&pdf, &PdfOptions::default()).expect("PDF read failed");
     assert_eq!(text_values(&r), Vec::<String>::new(), "linework must not become text");
-    assert!(r.ocr.clusters >= 40, "the OCR looked at the shapes: {:?}", r.ocr);
+    // the hatch's 30 lines are a pattern (Q6881), never looked at as glyphs; the rest are
+    assert_eq!(r.stats.get("pattern strokes (hatch, block courses) not read as lettering").copied(), Some(30), "{:?}", r.stats);
+    assert!(r.ocr.clusters >= 20, "the OCR looked at the shapes: {:?}", r.ocr);
     assert!(r.ocr.noise_dropped > 0, "lone straight strokes are dropped as noise: {:?}", r.ocr);
     // nothing was read, so every stroke stays visible linework
     assert!(r.drawing.layers.iter().all(|l| l.name != pdf_read::SHX_SOURCE_LAYER));
@@ -1722,6 +1724,9 @@ fn a_page_lettered_in_real_text_reads_no_table_off_strokes() {
     let r = pdf_read::read(&pdf_with(&content), &PdfOptions::default()).expect("PDF read failed");
     assert!(r.ocr.text_chars >= 500, "{}", r.ocr.text_chars);
     assert_eq!(r.ocr.cells, 0);
+    // read as a sheet of tables (Q6949) too: its lettering is text, not strokes
+    let r = pdf_read::read(&pdf_with(&content), &PdfOptions { table_cells: true, ..PdfOptions::default() }).expect("PDF read failed");
+    assert_eq!(r.ocr.cells, 0);
 }
 
 #[test]
@@ -1734,6 +1739,76 @@ fn lettering_beside_a_table_is_read_as_before() {
     let r = pdf_read::read(&pdf_with(&content), &PdfOptions::default()).expect("PDF read failed");
     assert_eq!(text_values(&r), sorted(&["1", "1", "20", "BKR", "CKT", "DESCRIPTION", "NOTE A", "P", "SPARE"]));
     assert_eq!(r.ocr.cells, 8);
+}
+
+#[test]
+fn a_stroked_schedule_beside_a_title_block_in_real_text_is_read_cell_by_cell() {
+    // Q6949: a sheet plotted with stroked lettering whose title block is filled in as real text
+    // (firms, addresses, the project's name: past 500 characters). Its lettering is still strokes
+    // many times over, so read as a sheet of tables (`table_cells`, as the job reads its schedule
+    // sheets again) its schedule is read entry by entry: the lone `1`s kept, the description
+    // whole across its spaced dash.
+    let mut rows = vec![["CKT", "DESCRIPTION", "BKR", "P"]];
+    let numbers: Vec<String> = (1..=30).map(|i| i.to_string()).collect();
+    for n in &numbers {
+        rows.push([n.as_str(), "LIGHTING - CORRIDOR", "20", "1"]);
+    }
+    let mut content = b"q 0 0 0 RG 0.5 w ".to_vec();
+    let entries = stroked_schedule(100.0, 1600.0, &rows, &mut content);
+    // the sheet's notes, lettered in strokes too
+    for i in 0..120 {
+        shx_text("GENERAL NOTE ABOUT THE WORK", 1000.0 + (i % 3) as f64 * 400.0, 1600.0 - (i / 3) as f64 * 20.0, 7.0, 1.0, 0.0, &mut content);
+    }
+    content.extend_from_slice(b"Q ");
+    real_labels(24, 60.0, 60.0, |i| format!("TITLE BLOCK FIELD {i:02} TEXT LINE"), &mut content);
+    let pdf = pdf_sized(&content, 2592, 1728);
+    // read as any page: real text past 500 characters keeps its tables off strokes (a plan's
+    // linework round its tags is no table), as before
+    let r = pdf_read::read(&pdf, &PdfOptions::default()).expect("PDF read failed");
+    assert_eq!(r.ocr.cells, 0);
+    let r = pdf_read::read(&pdf, &PdfOptions { table_cells: true, ..PdfOptions::default() }).expect("PDF read failed");
+    assert!(r.ocr.text_chars >= 500, "{}", r.ocr.text_chars);
+    assert_eq!(r.ocr.cells, entries.len(), "{:?}", r.stats);
+    let read = text_values(&r);
+    let count = |v: &str| read.iter().filter(|t| *t == v).count();
+    assert_eq!(count("LIGHTING - CORRIDOR"), 30, "{read:?}");
+    assert_eq!(count("1"), 31, "the circuit and the poles' lone 1s: {read:?}");
+    assert_eq!(count("13"), 1, "{read:?}");
+}
+
+/// Digits plotted at a fixed pitch (`pitch` × `height` a character, as plot fonts set figures),
+/// each centred in its character's cell but a `1`, set `one_left` × `height` left of its cell's
+/// middle (by its flag). A space is a cell.
+fn figures(text: &str, x: f64, y: f64, height: f64, pitch: f64, one_left: f64, out: &mut Vec<u8>) {
+    use cadaddy_fonts::stroke::{CAP, glyph, strokes};
+    let k = height / CAP;
+    for (i, ch) in text.chars().enumerate() {
+        let Some((_, spec)) = glyph(ch) else { continue };
+        let st: Vec<Vec<(f64, f64)>> = strokes(spec).into_iter().filter(|s| s.len() >= 2).collect();
+        let (lo, hi) = st.iter().flatten().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.0), hi.max(p.0)));
+        let mid = x + (i as f64 + 0.5) * pitch * height - if ch == '1' { one_left * height } else { 0.0 };
+        let off = mid - (lo + hi) / 2.0 * k;
+        for s in st {
+            for (j, (fx, fy)) in s.into_iter().enumerate() {
+                out.extend_from_slice(format!("{:.3} {:.3} {} ", off + fx * k, y + fy * k, if j == 0 { "m" } else { "l" }).as_bytes());
+            }
+            out.extend_from_slice(b"S ");
+        }
+    }
+}
+
+#[test]
+fn a_figure_beside_a_narrow_one_is_no_word_space() {
+    // Q6949: a plotted `1` is one stroke standing a little left of its cell's middle; the gap
+    // from it to the next figure reads wider than the figures' spacing, but a number is still
+    // one word (`13`, not `1 3`).
+    let pdf = strokes_page(|c| {
+        for (i, v) in ["13", "21", "31", "1656"].iter().enumerate() {
+            figures(v, 100.0, 500.0 - i as f64 * 30.0, 8.0, 0.95, 0.12, c);
+        }
+    });
+    let r = pdf_read::read(&pdf, &PdfOptions::default()).expect("PDF read failed");
+    assert_eq!(text_values(&r), sorted(&["13", "21", "31", "1656"]), "{:?}", r.ocr);
 }
 
 /// `n` real (Helvetica) text labels in a grid from (x, y), 6 pt.
@@ -2554,4 +2629,172 @@ fn a_mark_inside_a_tag_is_not_its_lettering() {
     assert_eq!(r.stats.get("SHX text (fallback) recovered"), None, "{:?}", r.stats);
     let lines = r.drawing.model.iter().filter(|e| matches!(e.kind, EntityKind::Line(_) | EntityKind::LwPolyline(_))).count();
     assert!(lines >= 2, "the cross stays drawn: {lines}");
+}
+
+// -----------------------------------------------------------------------------------------
+// Q6881: a hatch's shapes and a stipple's specks are no lettering; on a page lettered in real
+// text a lone OCR glyph outside a tag shape is for review only, never a tag
+// -----------------------------------------------------------------------------------------
+
+/// A closed rectangle `w` x `h` from (`x`, `y`).
+fn rect(x: f64, y: f64, w: f64, h: f64, out: &mut Vec<u8>) {
+    out.extend_from_slice(format!("{x:.2} {y:.2} m {:.2} {y:.2} l {:.2} {:.2} l {x:.2} {:.2} l h S ", x + w, x + w, y + h, y + h).as_bytes());
+}
+
+/// A CMU course in plan: `n` blocks 16 pt apart along x from (`x`, `y`), each a 15.5 x 7.5 pt
+/// outline with its two cores.
+fn cmu_course(n: usize, x: f64, y: f64, out: &mut Vec<u8>) {
+    for i in 0..n {
+        let bx = x + i as f64 * 16.0;
+        rect(bx, y, 15.5, 7.5, out);
+        rect(bx + 1.5, y + 1.5, 5.0, 4.5, out);
+        rect(bx + 9.0, y + 1.5, 5.0, 4.5, out);
+    }
+}
+
+/// A round loop of 16 points round (`cx`, `cy`): a tag circle.
+fn ring(cx: f64, cy: f64, r: f64, out: &mut Vec<u8>) {
+    for i in 0..=16 {
+        let a = f64::from(i) / 16.0 * std::f64::consts::TAU;
+        out.extend_from_slice(format!("{:.2} {:.2} {} ", cx + r * a.cos(), cy + r * a.sin(), if i == 0 { "m" } else { "l" }).as_bytes());
+    }
+    out.extend_from_slice(b"h S ");
+}
+
+/// The values of the texts on drawing layers (not hidden, not kept for review) and the symbols'
+/// TAGs, sorted.
+fn drawn_words(r: &pdf_read::PdfImport) -> Vec<String> {
+    let mut v: Vec<String> = r
+        .drawing
+        .model
+        .iter()
+        .filter(|e| ![pdf_read::HIDDEN_TEXT_LAYER, pdf_read::OCR_REVIEW_LAYER].contains(&e.common.layer.as_str()))
+        .filter_map(|e| match &e.kind {
+            EntityKind::Text(t) => Some(t.value.clone()),
+            _ => None,
+        })
+        .collect();
+    v.extend(symbol_tags(&r.drawing).into_iter().filter(|t| !t.is_empty()));
+    v.sort();
+    v
+}
+
+/// 120 real 6 pt room labels (`ROOM 100` ...): a page lettered in real text.
+fn room_labels(out: &mut Vec<u8>) {
+    real_labels(120, 1800.0, 1400.0, |i| format!("ROOM {}", 100 + i), out);
+}
+
+#[test]
+fn a_cmu_course_on_a_page_lettered_in_text_is_read_as_no_letters() {
+    // A dimensioned floor plan lettered in real text whose walls are drawn with their CMU blocks:
+    // thousands of small closed shapes, the same block at a 16 pt pitch. They are a pattern,
+    // weighed as a group: no block is read as a letter, and none tags a symbol.
+    let mut c = b"q 0 0 0 RG 0.5 w ".to_vec();
+    room_labels(&mut c);
+    for course in 0..14 {
+        cmu_course(100, 100.0, 100.0 + f64::from(course) * 60.0, &mut c);
+    }
+    c.extend_from_slice(b"Q");
+    let r = pdf_read::read(&pdf_sized(&c, 2592, 1728), &PdfOptions::default()).expect("PDF read failed");
+    let words = drawn_words(&r);
+    let rooms: Vec<String> = (0..120).map(|i| format!("ROOM {}", 100 + i)).collect();
+    assert_eq!(words, sorted(&rooms.iter().map(String::as_str).collect::<Vec<_>>()), "{:?} {:?}", r.ocr, r.stats);
+    assert!(r.stats.get("pattern strokes (hatch, block courses) not read as lettering").copied().unwrap_or(0) >= 4000, "{:?}", r.stats);
+}
+
+#[test]
+fn specks_and_lone_glyphs_on_a_page_lettered_in_text_are_no_tags() {
+    // A page lettered in real text that also carries stroked lettering (the OCR runs: it
+    // outnumbers the real text). On it:
+    // - a stipple: letter-shaped specks a twentieth of the lettering's height, 16 pt apart;
+    // - lone strokes the size of a letter: a leader's corner, a free-standing F;
+    // - a J inside a tag circle sized like the page's text;
+    // - CMU cores: letter-shaped loops 16 pt apart, a J at one end of each block of a course,
+    //   and two-letter cores drawn a little differently each time.
+    // The words are read; the cores are a pattern; the specks are no lettering; the corners and the F are kept for
+    // review only (never a tag); the J in its circle stays a mark.
+    let mut c = b"q 0 0 0 RG 0.5 w ".to_vec();
+    room_labels(&mut c);
+    for i in 0..400 {
+        shx_text("PANEL LP-1", 100.0 + (i % 20) as f64 * 120.0, 100.0 + (i / 20) as f64 * 20.0, 6.75, 1.0, 0.0, &mut c);
+    }
+    for i in 0..30 {
+        shx_text("J", 100.0 + f64::from(i) * 16.0, 700.0, 0.3, 1.0, 0.0, &mut c);
+        shx_text("C", 108.0 + f64::from(i) * 16.0, 704.0, 0.3, 1.0, 0.0, &mut c);
+    }
+    for i in 0..5 {
+        let x = 200.0 + f64::from(i) * 90.0;
+        c.extend_from_slice(format!("{x:.1} 800 m {x:.1} 806.75 l {:.1} 806.75 l S ", x - 4.5).as_bytes());
+        shx_text("F", x, 900.0, 6.75, 1.0, 0.0, &mut c);
+    }
+    for i in 0..3 {
+        let x = 1000.0 + f64::from(i) * 120.0;
+        shx_text("J", x - 2.0, 997.0, 6.75, 1.0, 0.0, &mut c);
+        ring(x + 0.5, 1000.4, 8.0, &mut c);
+    }
+    // a CMU course whose blocks (cut a little differently, so no pattern of copies) hold a
+    // letter-shaped core at one end: a block round a mark at its end is no tag shape
+    for i in 0..20 {
+        let x = 100.0 + f64::from(i) * 16.0;
+        rect(x, 1300.0, 15.5 - 0.1 * f64::from(i % 3), 7.5, &mut c);
+        shx_text("J", x + 2.0, 1301.0, 5.0, 1.0, f64::from(i % 3), &mut c);
+    }
+    // cores read as a two-letter word, each drawn a little differently (no two the same strokes),
+    // 16 pt apart: the same reading again and again at an even step is a pattern too
+    for i in 0..8 {
+        shx_text("F1", 600.0 + f64::from(i) * 16.0, 1300.0, 5.0, 1.0, f64::from(i % 3), &mut c);
+    }
+    // a CMU wall drawn as its two faces with only the blocks' cores between them, each core a
+    // pair of letter-shaped loops 16 pt from the next: well apart, unlike packed blocks, and still a pattern
+    for wall in 0..2 {
+        let y = 1100.0 + f64::from(wall) * 40.0;
+        c.extend_from_slice(format!("100 {y:.1} m 1700 {y:.1} l S 100 {:.1} m 1700 {:.1} l S ", y + 9.0, y + 9.0).as_bytes());
+        for i in 0..100 {
+            shx_text("DD", 102.0 + f64::from(i) * 16.0, y + 2.0, 5.0, 1.0, 0.0, &mut c);
+        }
+    }
+    c.extend_from_slice(b"Q");
+    let r = pdf_read::read(&pdf_sized(&c, 2592, 1728), &PdfOptions::default()).expect("PDF read failed");
+    let words = drawn_words(&r);
+    assert_eq!(words.iter().filter(|w| *w == "PANEL LP-1").count(), 400, "{words:?} {:?}", r.stats);
+    assert_eq!(words.iter().filter(|w| w.starts_with("ROOM ")).count(), 120, "{words:?}");
+    assert_eq!(words.iter().filter(|w| *w == "J").count(), 3, "the tags in circles: {words:?} {:?}", r.stats);
+    let others: Vec<&String> = words.iter().filter(|w| *w != "PANEL LP-1" && !w.starts_with("ROOM ") && *w != "J").collect();
+    assert!(others.is_empty(), "specks, corners or a lone F read as lettering: {others:?} {:?}", r.stats);
+    // nothing on the page stands a speck high
+    assert!(text_heights(&r).iter().all(|(_, h)| *h > 1.0), "{:?}", text_heights(&r));
+    assert!(r.stats.get("SHX OCR readings far smaller than the page's text left as linework").copied().unwrap_or(0) >= 30, "{:?}", r.stats);
+}
+
+#[test]
+fn a_hatch_on_a_page_lettered_in_strokes_leaves_its_lettering_read() {
+    // A plan lettered in strokes alone, with a CMU wall beside its notes and a schedule column
+    // of breaker sizes (the same 20 in every row, a row apart, each in a drawn box): the words
+    // and every 20 are read; the blocks are no letters.
+    let mut c = b"q 0 0 0 RG 0.5 w ".to_vec();
+    {
+        let c = &mut c;
+        shx_text("PANEL LP-1", 100.0, 500.0, 6.75, 1.0, 0.0, c);
+        shx_text("EXISTING", 100.0, 470.0, 6.75, 1.0, 0.0, c);
+        for (i, mark) in ["1", "A", "3"].iter().enumerate() {
+            shx_text(mark, 100.0 + i as f64 * 40.0, 400.0, 6.75, 1.0, 0.0, c);
+        }
+        // a row of fixtures' tags, evenly spaced: on a page lettered in strokes, tags, not a pattern
+        for i in 0..6 {
+            shx_text("B", 300.0 + f64::from(i) * 30.0, 400.0, 6.75, 1.0, 0.0, c);
+        }
+        for row in 0..8 {
+            let y = 300.0 + f64::from(row) * 10.0;
+            shx_text("20", 600.0, y, 6.75, 1.0, 0.0, c);
+            // each in a box of its own: the boxes are a packed run, their lettering is no pattern
+            rect(596.0, y - 1.5, 20.0, 10.0, c);
+        }
+        cmu_course(40, 100.0, 200.0, c);
+        cmu_course(40, 100.0, 150.0, c);
+    }
+    c.extend_from_slice(b"Q");
+    let r = pdf_read::read(&pdf_sized(&c, 2592, 1728), &PdfOptions::default()).expect("PDF read failed");
+    let mut want = vec!["PANEL LP-1", "EXISTING", "1", "A", "3", "B", "B", "B", "B", "B", "B"];
+    want.extend(["20"; 8]);
+    assert_eq!(drawn_words(&r), sorted(&want), "{:?} {:?}", r.ocr, r.stats);
 }

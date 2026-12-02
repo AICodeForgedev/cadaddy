@@ -167,23 +167,33 @@ impl SheetRef {
     pub fn builds(&self) -> bool {
         self.is_plan() && building_level(&self.level)
     }
-    /// Whether it is a combined MEP sheet by its number's letters (`ME7`) or its discipline.
+    /// Whether it is a combined mechanical and plumbing sheet: by its number's letters (`ME7`),
+    /// its title (`M.E.P. ROOF PLAN`) or its discipline (rule data
+    /// `sheets.combined_mech_plumbing_codes`, Q6891/Q6947).
     pub fn combined(&self) -> bool {
-        super::mep::linetypes::combined_discipline(&self.discipline)
-            || super::mep::linetypes::combined_discipline(&cadaddy_mepfix::sheet_facts::designator_letters(&self.number))
+        cadaddy_mepfix::sheet_facts::combined_mech_plumbing(&self.number, &self.title)
+            || cadaddy_mepfix::sheet_facts::combined_mech_plumbing(&self.discipline, "")
     }
-    /// The trade read on this sheet: ducts on mechanical plans, pipes on plumbing plans and on
-    /// combined MEP plans (`ME7`, Q6891: rules data `linetypes.json`).
-    pub fn trade(&self) -> Option<MepKind> {
+    /// The trades read on this sheet: ducts on mechanical plans, pipes on plumbing plans, both on
+    /// a combined mechanical and plumbing plan (Q6947: an `MEP ROOF PLAN` numbered `ME`, whose
+    /// discipline reads mechanical, draws the roof's gas piping beside its ductwork; Q6891: a
+    /// combined plan's piping is read as a plumbing plan's).
+    pub fn trades(&self) -> Vec<MepKind> {
         if !self.builds() {
-            return None;
+            return Vec::new();
+        }
+        if self.combined() {
+            return vec![MepKind::Duct, MepKind::Pipe];
         }
         match self.discipline.to_ascii_uppercase().as_str() {
-            "M" => Some(MepKind::Duct),
-            "P" => Some(MepKind::Pipe),
-            d if super::mep::linetypes::combined_discipline(d) => Some(MepKind::Pipe),
-            _ => None,
+            "M" => vec![MepKind::Duct],
+            "P" => vec![MepKind::Pipe],
+            _ => Vec::new(),
         }
+    }
+    /// Whether `trade` is read on this sheet ([`SheetRef::trades`]).
+    pub fn reads(&self, trade: MepKind) -> bool {
+        self.trades().contains(&trade)
     }
 }
 
@@ -699,8 +709,8 @@ fn read_sheet_with(
             // other piping is left to its own readers).
             let mut t = Session::empty();
             t.open_drawing(sub.clone(), &sh.number, None);
-            // A combined MEP sheet classified mechanical (`ME7`): all its sized piping.
-            let combined = sh.combined();
+            // (A combined plan's piping is read by the pipe pass, [`SheetRef::trades`].)
+            let pipe_read = sh.reads(MepKind::Pipe);
             match super::mep::read_with(
                 &t,
                 &spec,
@@ -715,7 +725,8 @@ fn read_sheet_with(
                         // letter alone, a grille's `G`, is no gas line.)
                         let sized = r.size_source == "tag" || (r.size_source.starts_with("followed from") && r.size_source.contains('"'));
                         sized
-                            && (combined || super::mep::linetypes::mechanical_plan_pipe(&r.system))
+                            && !pipe_read
+                            && super::mep::linetypes::mechanical_plan_pipe(&r.system)
                             && systems.iter().any(|s| s.name == r.system && s.kind == MepKind::Pipe)
                     });
                     for sy in systems.iter().filter(|s| s.kind == MepKind::Pipe && piped.iter().any(|r| r.system == s.name)) {
@@ -973,15 +984,15 @@ pub(crate) fn read_sheets_with(
 ) -> SetRead {
     let upf = if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
     let mut out = SetRead::default();
-    let mine: Vec<&SheetRef> = sheets.iter().filter(|s| s.trade().is_some_and(|t| only.is_none_or(|o| o == t))).take(MAX_SHEETS).collect();
-    // The set's piping legend: the legend sheets', then each plumbing plan's own.
+    // Each sheet once per trade it is read for (a combined plan: its ducts, then its pipes).
+    let mine: Vec<(&SheetRef, MepKind)> =
+        sheets.iter().flat_map(|s| s.trades().into_iter().filter(|t| only.is_none_or(|o| o == *t)).map(move |t| (s, t))).take(MAX_SHEETS).collect();
+    // The set's piping legend: the legend sheets', then each plan's read for pipe.
     let mut line_types: Vec<super::mep::linetypes::LegendLine> = set_legend.to_vec();
-    if mine.iter().any(|s| s.trade() == Some(MepKind::Pipe)) {
-        for sh in mine.iter().filter(|s| s.trade() == Some(MepKind::Pipe)) {
-            for l in super::mep::linetypes::legend_of(&sheet_drawing(d, sh)) {
-                if !line_types.contains(&l) {
-                    line_types.push(l);
-                }
+    for (sh, _) in mine.iter().filter(|(_, t)| *t == MepKind::Pipe) {
+        for l in super::mep::linetypes::legend_of(&sheet_drawing(d, sh)) {
+            if !line_types.contains(&l) {
+                line_types.push(l);
             }
         }
     }
@@ -993,8 +1004,7 @@ pub(crate) fn read_sheets_with(
     // A mechanical plan's gas and condensate, by sheet: kept where no plumbing plan of its level
     // reads that service (each is drawn once, on one of them).
     let mut on_mechanical: Vec<(usize, Vec<MepRun>, Vec<cadaddy_walk3d::MepSystem>)> = Vec::new();
-    for sh in mine {
-        let Some(trade) = sh.trade() else { continue };
+    for (sh, trade) in mine {
         let roof_ft = spec.and_then(|sp| roof_over(sp, &level_name(&sh.level)));
         let (mut mep, mut read) = read_sheet_with(d, sh, trade, upf, legend, &line_types, roof_ft);
         if trade == MepKind::Duct {
@@ -1133,7 +1143,7 @@ pub(crate) fn marked_air_devices(d: &Drawing, sheets: &[SheetRef], upf: f64, mar
     if marks.is_empty() {
         return out;
     }
-    for sh in sheets.iter().filter(|s| s.trade() == Some(MepKind::Duct)).take(MAX_SHEETS) {
+    for sh in sheets.iter().filter(|s| s.reads(MepKind::Duct)).take(MAX_SHEETS) {
         let sub = sheet_drawing(d, sh);
         if sub.model.is_empty() || (super::import_check::detect_do_not_scale(&sub).is_some() && !titled_plan(&sub)) || reference_sheet(&sub).is_some()
         {
@@ -1461,7 +1471,7 @@ pub(crate) fn load_project_sheets(
     project: &cadaddy_mepfix::printset::PrintSetProject,
     only: Option<MepKind>,
 ) -> crate::Result<(Session, Vec<SheetRef>)> {
-    load_project_plans(project, &|r| r.trade().is_some_and(|t| only.is_none_or(|o| o == t)))
+    load_project_plans(project, &|r| r.trades().iter().any(|t| only.is_none_or(|o| o == *t)))
 }
 
 /// The sheets of a print-set project `keep` takes, imported side by side into a scratch
@@ -1786,20 +1796,62 @@ mod tests {
 
     #[test]
     fn only_mechanical_and_plumbing_plans_are_read() {
-        assert_eq!(sheet("M-101", "M", "1", 0.0).trade(), Some(MepKind::Duct));
-        assert_eq!(sheet("P-101", "P", "1", 0.0).trade(), Some(MepKind::Pipe));
+        assert_eq!(sheet("M-101", "M", "1", 0.0).trades(), vec![MepKind::Duct]);
+        assert_eq!(sheet("P-101", "P", "1", 0.0).trades(), vec![MepKind::Pipe]);
         for (n, d) in [("E-101", "E"), ("A-101", "A"), ("FP-101", "FP"), ("S-101", "S")] {
-            assert_eq!(sheet(n, d, "1", 0.0).trade(), None, "{n}");
+            assert!(sheet(n, d, "1", 0.0).trades().is_empty(), "{n}");
         }
         let mut notes = sheet("M-001", "M", "", 0.0);
         notes.kind = "schedule".into();
-        assert_eq!(notes.trade(), None, "a schedule sheet is not a plan");
+        assert!(notes.trades().is_empty(), "a schedule sheet is not a plan");
+    }
+
+    #[test]
+    fn a_combined_mechanical_and_plumbing_plan_is_read_for_both_trades() {
+        // Q6947: the discipline classify gives a combined sheet is mechanical (its `ME`
+        // letters are a sub-discipline's); its number's letters or its title name both trades.
+        let titled = |number: &str, discipline: &str, title: &str| SheetRef { title: title.into(), ..sheet(number, discipline, "R", 0.0) };
+        let both = vec![MepKind::Duct, MepKind::Pipe];
+        assert_eq!(titled("ME-7", "M", "ROOF PLAN").trades(), both, "letters naming both trades");
+        assert_eq!(titled("MP2", "M", "").trades(), both);
+        assert_eq!(titled("M-7", "M", "M.E.P. ROOF PLAN").trades(), both, "a title naming both trades");
+        assert_eq!(titled("P-7", "P", "MECHANICAL & PLUMBING PLAN").trades(), both);
+        assert_eq!(titled("M-7", "M", "ROOF MECHANICAL PLAN").trades(), vec![MepKind::Duct], "one trade's plan");
+        assert_eq!(titled("M-7", "M", "MEPHISTO WING PLAN").trades(), vec![MepKind::Duct], "a word's start is no designation");
+        let site = SheetRef { title: "MEP SITE PLAN".into(), ..sheet("ME-1", "M", "SITE", 0.0) };
+        assert!(site.trades().is_empty(), "the site is a datum");
+
+        // The plan: a duct's two sides with its size tag, and a sized gas line with its tag.
+        let mut s = Session::new();
+        for (a, b) in [([0.0, 0.0], [600.0, 0.0]), ([0.0, 12.0], [600.0, 12.0])] {
+            s.execute("line", &json!({"points": [a, b]})).expect("duct side");
+        }
+        s.execute("text", &json!({"at": [300, 20], "text": "12x12 SA", "height": 4})).expect("duct tag");
+        s.execute("line", &json!({"points": [[0, 300], [600, 300]]})).expect("gas line");
+        s.execute("text", &json!({"at": [300, 306], "text": "1-1/2\" G", "height": 4})).expect("gas tag");
+        let d = s.doc().expect("doc").clone();
+        let sh = SheetRef { rect: [-100.0, -10.0, 700.0, 500.0], ..titled("ME-7", "M", "MEP ROOF PLAN") };
+        let read = read_sheets(&d, std::slice::from_ref(&sh), 12.0, None);
+        let on = |y: f64| read.mep.runs.iter().filter(move |r| r.points.iter().all(|p| (p[1] - y).abs() < 7.0)).collect::<Vec<_>>();
+        let gas = on(300.0);
+        assert!(!gas.is_empty(), "the gas line is read: {:?}", read.sheets);
+        for r in &gas {
+            let sy = read.mep.systems.iter().find(|x| x.name == r.system);
+            assert_eq!(sy.map(|x| x.kind), Some(MepKind::Pipe), "a sized gas line is pipe, never duct: {r:?}");
+            assert_eq!(r.system, "G", "{r:?}");
+            assert!((r.size_in[0] - 1.5).abs() < 1e-6, "its printed size: {r:?}");
+        }
+        assert!(!on(6.0).is_empty(), "the duct is still read: {:?}", read.sheets);
+        assert_eq!(read.sheets.iter().map(|r| r.trade).collect::<Vec<_>>(), ["duct", "pipe"]);
+        // One trade asked for: the combined plan is read for it alone.
+        let pipe_only = read_sheets(&d, std::slice::from_ref(&sh), 12.0, Some(MepKind::Pipe));
+        assert_eq!(pipe_only.sheets.iter().map(|r| r.trade).collect::<Vec<_>>(), ["pipe"]);
     }
 
     #[test]
     fn a_plan_of_no_level_or_on_the_site_reads_nothing() {
-        assert_eq!(sheet("P-201", "P", "", 0.0).trade(), None, "level not known yet: a reference sheet");
-        assert_eq!(sheet("P-001", "P", "SITE", 0.0).trade(), None, "the site is a datum");
+        assert!(sheet("P-201", "P", "", 0.0).trades().is_empty(), "level not known yet: a reference sheet");
+        assert!(sheet("P-001", "P", "SITE", 0.0).trades().is_empty(), "the site is a datum");
         assert!(!sheet("E-001", "E", "SITE", 0.0).builds());
         assert!(sheet("E-101", "E", "1", 0.0).builds());
     }
@@ -2168,8 +2220,9 @@ mod tests {
     /// only there (once).
     #[test]
     fn a_combined_mep_plan_is_read_for_pipe_and_a_mechanical_plans_gas_once() {
-        assert_eq!(sheet("ME7", "ME", "R", 0.0).trade(), Some(MepKind::Pipe));
-        assert_eq!(sheet("E1", "E", "1", 0.0).trade(), None);
+        assert!(sheet("ME7", "ME", "R", 0.0).reads(MepKind::Pipe));
+        assert!(sheet("X7", "ME", "R", 0.0).reads(MepKind::Pipe), "by its discipline");
+        assert!(sheet("E1", "E", "1", 0.0).trades().is_empty());
         let gas = |s: &mut Session, x: f64| {
             s.execute("line", &json!({"points": [[x, 0], [x + 600.0, 0]]})).expect("line");
             s.execute("text", &json!({"at": [x + 300.0, 6], "text": "1\" G", "height": 4})).expect("tag");
@@ -2182,6 +2235,13 @@ mod tests {
         let g: f64 = read.mep.runs.iter().filter(|r| r.system == "G").map(|r| path_ft(&r.points, 12.0)).sum();
         assert!((g - 50.0).abs() < 1.0, "{g} {:?}", read.warnings);
         assert!(read.warnings.iter().any(|w| w.contains("read on the mechanical plan")), "{:?}", read.warnings);
+        // A combined plan (Q6947's rule) draws it: read once, as a plumbing plan's, not again by
+        // its duct pass as a mechanical plan's.
+        let me = SheetRef { rect: [-100.0, -10.0, 700.0, 500.0], ..sheet("ME-101", "M", "1", 0.0) };
+        let read = read_sheets(&d, std::slice::from_ref(&me), 12.0, None);
+        let g: f64 = read.mep.runs.iter().filter(|r| r.system == "G").map(|r| path_ft(&r.points, 12.0)).sum();
+        assert!((g - 50.0).abs() < 1.0, "once: {g} {:?}", read.warnings);
+        assert!(!read.warnings.iter().any(|w| w.contains("read on the mechanical plan")), "{:?}", read.warnings);
         // A plumbing plan of the level draws the gas too: it is read there only.
         let mut t = Session::new();
         gas(&mut t, 0.0);

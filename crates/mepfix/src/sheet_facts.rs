@@ -104,8 +104,13 @@ pub struct SheetFacts {
 
 /// The model-space text of a drawing, one item per line of text.
 pub fn texts(d: &Drawing) -> Vec<TextItem> {
+    texts_where(d, &|_| true)
+}
+
+/// [`texts`] of the objects `keep` takes.
+fn texts_where(d: &Drawing, keep: &dyn Fn(&cadaddy_doc::Entity) -> bool) -> Vec<TextItem> {
     let mut out = Vec::new();
-    for e in d.model.iter() {
+    for e in d.model.iter().filter(|e| keep(e)) {
         if out.len() >= MAX_TEXTS {
             break;
         }
@@ -123,12 +128,25 @@ pub fn texts(d: &Drawing) -> Vec<TextItem> {
     out
 }
 
+/// [`texts_with_tags`] without the OCR's readings the PDF import kept for review (a lone letter
+/// misread off a hatch or a corner, a person's to check): the lettering a reader may take for a
+/// mark, a tag or a label (Q6881). (A scale or dimension reader keeps them: an unsure figure
+/// there is still a figure.)
+pub fn mark_texts(d: &Drawing) -> Vec<TextItem> {
+    texts_with_tags_where(d, &|e| !e.common.layer.eq_ignore_ascii_case(cadaddy_io::pdf_read::OCR_REVIEW_LAYER))
+}
+
 /// [`texts`] and the visible attribute lettering of the drawing's block references (a PDF
 /// import keeps a symbol's tag, such as a one-line's feeder tag, as its attribute): what a table
 /// or diagram reader sees printed on the sheet.
 pub fn texts_with_tags(d: &Drawing) -> Vec<TextItem> {
-    let mut out = texts(d);
-    for e in d.model.iter() {
+    texts_with_tags_where(d, &|_| true)
+}
+
+/// [`texts_with_tags`] of the objects `keep` takes.
+fn texts_with_tags_where(d: &Drawing, keep: &dyn Fn(&cadaddy_doc::Entity) -> bool) -> Vec<TextItem> {
+    let mut out = texts_where(d, keep);
+    for e in d.model.iter().filter(|e| keep(e)) {
         if out.len() >= MAX_TEXTS {
             break;
         }
@@ -184,6 +202,34 @@ pub fn discipline_of(number: &str) -> String {
 /// A sheet number's leading capitals as printed (`EP` of `EP101`).
 pub fn designator_letters(number: &str) -> String {
     number.trim().chars().take_while(char::is_ascii_uppercase).collect()
+}
+
+/// Whether a sheet title names the combined trades (`sheets.combined_mep_title_words`: `MEP ROOF
+/// PLAN`, `MECHANICAL & PLUMBING PLAN`), each designation matched as whole words (`MEP`, not a
+/// word's start).
+pub fn title_names_combined_trades(title: &str) -> bool {
+    let words: Vec<String> = title
+        .to_ascii_uppercase()
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '/' || ch == '&' || ch == '.'))
+        .filter(|w| !w.is_empty())
+        .take(MAX_TITLE_WORDS)
+        .map(str::to_string)
+        .collect();
+    let spaced = format!(" {} ", words.join(" "));
+    crate::wordrules::words("sheets.combined_mep_title_words").iter().any(|w| spaced.contains(&format!(" {w} ")))
+}
+
+/// Words of a sheet title looked at (a guard against hostile text).
+const MAX_TITLE_WORDS: usize = 64;
+
+/// Whether a sheet is a combined mechanical and plumbing sheet (Q6947): its number's letters
+/// name both trades (`sheets.combined_mech_plumbing_codes`: `ME-4`, `MP-101`) or its title does
+/// ([`title_names_combined_trades`]). Such a plan draws ductwork and piping on one sheet, so both
+/// trades' readers read it.
+pub fn combined_mech_plumbing(number: &str, title: &str) -> bool {
+    let letters = designator_letters(number);
+    (!letters.is_empty() && crate::wordrules::words("sheets.combined_mech_plumbing_codes").contains(&letters.as_str()))
+        || title_names_combined_trades(title)
 }
 
 /// Whether a sheet number's letters are a discipline designator a set numbers its sheets by (rule
@@ -1484,6 +1530,32 @@ mod tests {
     use super::*;
     use cadaddy_doc::{Common, HAlign, Line, Space, Text, VAlign};
     use cadaddy_geom::Vec3;
+
+    /// Q6881: the OCR's readings the PDF import kept for review (a lone letter misread off a
+    /// hatch or a corner) are no mark; the same letter on a drawing layer is one. (The sheet's
+    /// texts keep them: a scale reader weighs an unsure dimension figure too.)
+    #[test]
+    fn ocr_readings_kept_for_review_are_no_marks() {
+        let mut d = Drawing::default();
+        for (layer, x) in [("TEXT", 10.0), (cadaddy_io::pdf_read::OCR_REVIEW_LAYER, 50.0)] {
+            let t = Text {
+                insert: Vec3::new(x, 10.0, 0.0),
+                align_pt: None,
+                height: 3.0,
+                value: "J".into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: HAlign::default(),
+                valign: VAlign::default(),
+            };
+            d.add(&Space::Model, Common { layer: layer.into(), ..Common::default() }, EntityKind::Text(t)).ok();
+        }
+        let at = |v: Vec<TextItem>| v.into_iter().map(|t| (t.value, t.at.x)).collect::<Vec<_>>();
+        assert_eq!(at(mark_texts(&d)), [("J".to_string(), 10.0)]);
+        assert_eq!(at(texts_with_tags(&d)).len(), 2);
+    }
 
     /// Q6582: a title block's address or phone line read as the title is no sheet title; a
     /// sheet title with numbers in it (a level, a building, a sheet count) is one.

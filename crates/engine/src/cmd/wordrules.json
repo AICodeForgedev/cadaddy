@@ -4278,7 +4278,7 @@
    ]
   },
   "rooms.exterior_words": {
-   "source": "trade practice: a word of a room's label that makes it a room outside the building (a patio, a deck, a porch): its floor is outside the walls, bounded by its drawn slab edge, railing or fence and the building face it touches, never by the plan's border (Q6855, bspec.rs). Compared word for word, punctuation ignored",
+   "source": "trade practice: a word of a room's label that makes it a room outside the building (a patio, a deck, a porch): its floor is outside the walls, bounded by its drawn slab edge, railing or fence and the building face it touches, never by the plan's border (Q6855, bspec.rs); and it counts for no storey's shell (Q6853, walls_rooms.rs). Compared word for word, punctuation ignored",
    "words": [
     "PATIO",
     "PATIOS",
@@ -4292,7 +4292,8 @@
     "PLAZA",
     "YARD",
     "LANAI",
-    "OUTDOOR"
+    "OUTDOOR",
+    "EXTERIOR"
    ]
   },
   "rooms.space_kind_words": {
@@ -4685,6 +4686,53 @@
     "PLUMBING FIXTURE ID",
     "PLUMBING FIXTURE TYPE TAG",
     "PLUMBING FIXTURE TYPE MARK"
+   ]
+  },
+  "schedules.drain_specialty_tag_legend": {
+   "source": "drafting convention: a plumbing legend's line for the drainage specialties' tag (DRAINAGE PIPE SPECIALTY TAG beside an X over its size in a box cut by a diagonal); a floor drain's, floor sink's or roof drain's letter mark on the plans is drawn in that shape, a second fixture tag beside the fixtures' own (fix-r02-fixtures-dropped-regression)",
+   "words": [
+    "DRAINAGE PIPE SPECIALTY TAG",
+    "DRAINAGE SPECIALTY TAG",
+    "DRAINAGE SPECIALTIES TAG",
+    "PIPE SPECIALTY TAG",
+    "PLUMBING SPECIALTY TAG",
+    "DRAIN SPECIALTY TAG",
+    "DRAIN TAG",
+    "DRAIN MARK",
+    "FLOOR DRAIN TAG"
+   ]
+  },
+  "schedules.drain_specialty_titles": {
+   "source": "drafting convention: the titles of a schedule of drainage specialties printed beside the plumbing fixture schedule (floor drains, floor sinks, roof drains under their own plan marks); its drains are plumbing fixtures (fixtures.drain_receptor_words), its other rows (cleanouts, trap primers) are not (fix-r02-fixtures-dropped-regression)",
+   "words": [
+    "DRAINAGE PIPE SPECIALTY SCHEDULE",
+    "DRAINAGE PIPE SPECIALTIES SCHEDULE",
+    "DRAINAGE SPECIALTY SCHEDULE",
+    "DRAINAGE SPECIALTIES SCHEDULE",
+    "PLUMBING SPECIALTY SCHEDULE",
+    "PLUMBING SPECIALTIES SCHEDULE",
+    "PIPE SPECIALTY SCHEDULE",
+    "DRAIN SCHEDULE",
+    "DRAINS SCHEDULE",
+    "FLOOR DRAIN SCHEDULE",
+    "FLOOR DRAIN AND FLOOR SINK SCHEDULE",
+    "ROOF DRAIN SCHEDULE"
+   ]
+  },
+  "fixtures.drain_receptor_words": {
+   "source": "code: a floor drain, floor sink or other waste receptor is a plumbing fixture (IPC 202 'plumbing fixture', Table 709.1 lists floor drains and floor sinks with their drainage fixture units), and a roof drain is the storm system's inlet (IPC 1106); the words naming such a drain in a drainage specialty schedule's row (fix-r02-fixtures-dropped-regression)",
+   "words": [
+    "FLOOR DRAIN",
+    "FLOOR SINK",
+    "ROOF DRAIN",
+    "OVERFLOW DRAIN",
+    "TRENCH DRAIN",
+    "AREA DRAIN",
+    "HUB DRAIN",
+    "SHOWER DRAIN",
+    "FUNNEL DRAIN",
+    "INDIRECT WASTE RECEPTOR",
+    "WASTE RECEPTOR"
    ]
   },
   "schedules.fixture_tag_legend": {
@@ -5225,6 +5273,24 @@
     "PANELBOARD ID"
    ]
   },
+  "schedules.panel_description_headings": {
+   "source": "(panel schedule convention: the heading over the column that says what each circuit feeds, as sets print it: DESCRIPTION, CIRCUIT DESCRIPTION, LOAD DESCRIPTION, LOAD SERVED; a heading containing one of these heads that column, Q6949)",
+   "words": [
+    "DESCRIPTION",
+    "LOAD SERVED"
+   ]
+  },
+  "schedules.panel_title_status_words": {
+   "source": "(drafting convention: the status word a schedule's title may put before PANEL, the panel's tag still following PANEL: NEW PANEL BOARD A, EXISTING PANEL L1, Q6949)",
+   "words": [
+    "NEW",
+    "EXISTING",
+    "EXIST.",
+    "RELOCATED",
+    "(N)",
+    "(E)"
+   ]
+  },
   "schedules.panel_circuit_headings": {
    "source": "(panel schedule convention: the heading over the circuit-number column, as sets print it: CKT, CIR, CIRC, CIRCUIT, CKT #, CKT NO.)",
    "words": [
@@ -5290,6 +5356,15 @@
     "APPL",
     "EQUIP",
     "OTHER"
+   ]
+  },
+  "sheets.combined_mech_plumbing_codes": {
+   "source": "drafting convention: a small set numbers its combined mechanical and plumbing sheets with both trades' letters (ME, MEP, MP, PM); such a plan draws the ductwork and the piping (gas, condensate, water) on one sheet, so both the duct and the pipe readers read it (Q6947)",
+   "words": [
+    "ME",
+    "MEP",
+    "MP",
+    "PM"
    ]
   },
   "sheets.combined_mep_title_words": {
@@ -6376,6 +6451,16 @@
    "words": [
     "TYPICAL",
     "TYP"
+   ]
+  },
+  "units.wall_view_title_words": {
+   "source": "drafting convention: a view title with one of these words is an elevation of a wall (`TWIN SUITE - EAST WALL`, `NORTH ELEVATION`); the side it names is its wall's, never the side of the site a building stands on (Q6952, walls_rooms.rs `view_room_type`)",
+   "words": [
+    "WALL",
+    "WALLS",
+    "ELEVATION",
+    "ELEVATIONS",
+    "ELEV"
    ]
   },
   "units.typical_view_words": {

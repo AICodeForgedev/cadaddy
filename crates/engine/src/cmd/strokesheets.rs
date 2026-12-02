@@ -45,7 +45,7 @@ const TABLE_REACH_H: f64 = 80.0;
 const CROP_PX: u32 = 1600;
 
 /// How a classified sheet's lettering read, when its page was read.
-fn lettering_of(sheet: &Value) -> Option<Lettering> {
+pub(crate) fn lettering_of(sheet: &Value) -> Option<Lettering> {
     serde_json::from_value(sheet.get("lettering")?.clone()).ok()
 }
 
@@ -55,7 +55,7 @@ fn text<'a>(v: &'a Value, k: &str) -> &'a str {
 
 /// Whether a classified sheet is titled or typed for tables: a schedule or legend sheet, or one
 /// its title says holds schedules.
-fn titled_tables(sheet: &Value) -> bool {
+pub(crate) fn titled_tables(sheet: &Value) -> bool {
     matches!(text(sheet, "type"), "schedule" | "legend") || text(sheet, "title").to_ascii_uppercase().contains("SCHEDULE")
 }
 

@@ -223,6 +223,56 @@ fn a_roof_plan_with_no_outline_gets_a_flat_roof_over_the_top_floor() {
     assert!((qty(&lines, "Roof area") - 1200.0).abs() < 0.01, "{lines:?}");
 }
 
+/// Q6940: a roof level stacks onto the storey under it by what both plans draw, never by where
+/// a guess put the roof the build makes. One storey 40' x 20'; its roof plan draws the same
+/// outline (edge and parapet) elsewhere on its own sheet than the floor plan sits on its; the roof
+/// read covers only the plan's east half, so the build roofs the whole floor plate, and the plate
+/// placed on the read half's middle stood 10' east of where the plan draws the building. Centring
+/// that roof over the walls carried the roof level, and the drain the roof plan draws in its
+/// north-east corner, 10' west of it.
+#[test]
+fn a_roof_built_over_part_of_its_plan_still_stacks_the_roof_plan_onto_the_walls() {
+    let mut s = Session::new();
+    layer(&mut s, "A-WALL");
+    rect(&mut s, [100.0, 100.0], [580.0, 340.0]);
+    rect(&mut s, [106.0, 106.0], [574.0, 334.0]);
+    // The roof plan: the edge over the walls' outside faces and a parapet ring 8" in.
+    let [x, y] = EDGE;
+    layer(&mut s, "A-ROOF");
+    loose(&mut s, [x, y], [x + 480.0, y + 240.0]);
+    loose(&mut s, [x + 8.0, y + 8.0], [x + 472.0, y + 232.0]);
+    text(&mut s, [x + 400.0, y + 180.0], "RD");
+    let half = json!([[x + 240.0, y], [x + 480.0, y], [x + 480.0, y + 240.0], [x + 240.0, y + 240.0]]);
+    s.execute(
+        "bspec.set",
+        &json!({"replace": true, "spec": {
+            "version": 1, "units_per_foot": 12, "stack": true,
+            "levels": [
+                {"name": "Level 1", "elevation_ft": 0, "height_ft": 12, "ceiling_ft": 9, "region": [0, 0, 1200, 900]},
+                {"name": "Roof", "elevation_ft": 12, "height_ft": 4, "ceiling_ft": 4, "region": [ROOF_X, 0, ROOF_X + 1200.0, 900]}
+            ],
+            "layers": [{"layer": "A-WALL", "role": "wall"}],
+            "exterior": {
+                "roofs": [{"name": "Roof 1", "level": "Roof", "outline": half}],
+                "drains": [{"level": "Roof", "at": [x + 460.0, y + 220.0]}]
+            }
+        }}),
+    )
+    .unwrap();
+    for (pass, force) in [("build", false), ("rebuild", true)] {
+        let r = s.execute("model.build", &json!({"force": force})).unwrap();
+        // The roof over the whole plate, on the walls.
+        let b = bounds(&s, &made(&s, "roof", "Roof"));
+        assert!(near([b.min.x, b.min.y], [100.0, 100.0], 6.0) && near([b.max.x, b.max.y], [580.0, 340.0], 6.0), "{pass}: roof at {b:?}");
+        // The drain where the roof plan draws it: 20" in from the walls' north-east corner.
+        let drains: Vec<[f64; 2]> = made(&s, "roof-drain", "Roof").iter().map(|e| bounds(&s, &[*e]).center()).map(|c| [c.x, c.y]).collect();
+        assert!(drains.len() == 1 && near(drains[0], [560.0, 320.0], 6.0), "{pass}: drains at {drains:?}");
+        // Said, with how well each placement lays the walls on the roof plan's lines.
+        let notes = r["notes"].to_string();
+        assert!(notes.contains("Roof: the roof over Level 1 stands where its roof plan draws the building"), "{pass}: {notes}");
+    }
+}
+
 // ---- the guided job on a made-up print set ----
 
 fn real_pdf_reader() {

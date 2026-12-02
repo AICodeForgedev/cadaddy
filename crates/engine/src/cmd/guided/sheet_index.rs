@@ -1049,6 +1049,19 @@ pub(super) fn sheet_page_read(
     read_pdf: ReadPdf,
     as_drawn: bool,
 ) -> std::result::Result<cadaddy_doc::Drawing, String> {
+    sheet_page_with(job, c, files, read_pdf, as_drawn, false)
+}
+
+/// [`sheet_page_read`]; `tables`: its ruled tables read cell by cell wherever its lettering is
+/// mostly strokes (the import's `tableCells`).
+fn sheet_page_with(
+    job: &GuidedJob,
+    c: &Value,
+    files: &mut BTreeMap<String, Vec<u8>>,
+    read_pdf: ReadPdf,
+    as_drawn: bool,
+    tables: bool,
+) -> std::result::Result<cadaddy_doc::Drawing, String> {
     let (Some(file), Some(page)) = (c.get("file").and_then(Value::as_str), c.get("page").and_then(Value::as_u64)) else {
         return Err("the sheet index gives it no file and page".into());
     };
@@ -1061,7 +1074,46 @@ pub(super) fn sheet_page_read(
     if as_drawn {
         opts["recoverText"] = json!(false);
     }
+    if tables {
+        opts["tableCells"] = json!(true);
+    }
     read_pdf(bytes, &opts).map(|(d, _)| d).map_err(|e| format!("{file} page {page}: {e}"))
+}
+
+/// A sheet whose lettering is at least this share strokes is read again with its ruled tables
+/// cell by cell when a reader of its tables looks at it ([`tables_read_again`]).
+pub(super) const STROKE_TABLES_SHARE: f64 = 0.5;
+
+/// The sheets among `pages` that are sheets of tables (titled or typed for them) lettered mostly
+/// in strokes, each read again from its file with its ruled tables read cell by cell (Q6949: a
+/// sheet of panel schedules plotted with stroked lettering whose title block is real text read
+/// its tables word by word, and no schedule came of them). A page that can't be read again
+/// keeps the one it had.
+pub(super) fn tables_read_again(job: &GuidedJob, pages: &mut [(String, cadaddy_doc::Drawing)]) {
+    let Some(read_pdf) = super::file::io().and_then(|h| h.read_pdf) else { return };
+    let classified: Vec<Value> = job.sheets.as_ref().and_then(|v| v.get("sheets")).and_then(Value::as_array).cloned().unwrap_or_default();
+    // (its lettering as the classify stage's index has it)
+    let indexed: Vec<Value> = job.index.as_ref().and_then(|v| v.get("sheets")).and_then(Value::as_array).cloned().unwrap_or_default();
+    let same = |number: &str, c: &Value| c.get("number").and_then(Value::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case(number.trim()));
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut read: Vec<&str> = Vec::new();
+    for (number, d) in pages.iter_mut() {
+        let Some(c) = classified.iter().find(|c| same(number, c)) else { continue };
+        let ix = indexed.iter().find(|c| same(number, c));
+        let lettering = super::strokesheets::lettering_of(c).or_else(|| ix.and_then(super::strokesheets::lettering_of));
+        let strokes = lettering.is_some_and(|l| l.stroke_share >= STROKE_TABLES_SHARE);
+        let tables = super::strokesheets::titled_tables(c) || ix.is_some_and(super::strokesheets::titled_tables);
+        if !strokes || !tables {
+            continue;
+        }
+        if let Ok(again) = sheet_page_with(job, c, &mut files, read_pdf, false, true) {
+            *d = again;
+            read.push(number.as_str());
+        }
+    }
+    if !read.is_empty() {
+        progress_line(&format!("  sheets of tables lettered in strokes, their tables read cell by cell: {}", read.join(", ")));
+    }
 }
 
 /// The plan sheets never built into a building level, as `A010: not built: site/civil` (a

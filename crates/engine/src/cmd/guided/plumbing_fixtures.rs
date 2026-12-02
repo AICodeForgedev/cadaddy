@@ -70,19 +70,10 @@ pub(super) fn plumbing_sheets(job: &GuidedJob) -> BTreeSet<String> {
 pub(super) fn fixture_tag_sheets(job: &GuidedJob) -> BTreeSet<String> {
     let mut out = plumbing_sheets(job);
     out.retain(|k| !cadaddy_mepfix::sheet_facts::discipline_of(k).eq_ignore_ascii_case("A"));
-    let combined = cadaddy_mepfix::wordrules::words("sheets.combined_mep_title_words");
     for c in job.sheets.as_ref().and_then(|v| v.get("sheets")).and_then(Value::as_array).into_iter().flatten() {
         let text = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("");
         let number = sheet_key(text("number"));
-        // The title's words, spaced, so a designation is matched whole (`MEP`, not a word's start).
-        let words: Vec<String> = text("title")
-            .to_ascii_uppercase()
-            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '/' || ch == '&' || ch == '.'))
-            .filter(|w| !w.is_empty())
-            .map(str::to_string)
-            .collect();
-        let title = format!(" {} ", words.join(" "));
-        if !number.is_empty() && combined.iter().any(|w| title.contains(&format!(" {w} "))) {
+        if !number.is_empty() && cadaddy_mepfix::sheet_facts::title_names_combined_trades(text("title")) {
             out.insert(number);
         }
     }

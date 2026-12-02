@@ -30,6 +30,10 @@ const ARROW_MAX_H: f64 = 3.0;
 /// A leader is this long at least and at most, in text heights.
 const LEADER_MIN_H: f64 = 1.5;
 const LEADER_MAX_H: f64 = 80.0;
+/// An arrowhead's base is at most this share of its next shortest side (a pointed head) ...
+const ARROW_BASE_SHARE: f64 = 0.8;
+/// ... and a leader ends on it within this many text heights of its middle.
+const ARROW_ON_BASE_H: f64 = 0.25;
 /// Two leaders' tips this many text heights apart point at one place.
 const SAME_TIP_H: f64 = 1.0;
 /// Most lines and polylines followed along one leader.
@@ -160,14 +164,16 @@ pub(crate) fn leader_tips(at: Vec2, h: f64, chars: usize, strokes: &[Stroke], ar
 /// The strokes that are leaders, which are no pipe: a line or short polyline (at most
 /// [`LEADER_POINTS`] points, up to [`LEADER_HOPS`] of them joined end to end) that starts beside
 /// a line of lettering (`lettering`: where it is, its height, its characters; a pipe tag's or any
-/// note's) and ends on the point of an arrowhead (`heads`: filled triangles) that points straight
-/// back along it ([`HEAD_ALIGN_DEG`]), [`LEADER_MIN_H`] to [`LEADER_MAX_H`] text heights long. A pipe drawn to a riser's
+/// note's) and ends on the point of an arrowhead (`heads`: triangles) that points straight
+/// back along it ([`HEAD_ALIGN_DEG`]), or (`backs`) on the back of one drawn on past its end
+/// ([`arrow_point`]), [`LEADER_MIN_H`] to [`LEADER_MAX_H`] text heights long. A pipe drawn to a riser's
 /// dot or a valve's fill ends on no triangle's point; one with a flow arrow carries its lettering
 /// at the arrow, not at the far end. Indices into `strokes`, and into `heads` of their arrowheads.
 pub(crate) fn leader_strokes(
     lettering: &[(Vec2, f64, usize)],
     strokes: &[Stroke],
     heads: &[[Vec2; 3]],
+    backs: bool,
 ) -> (std::collections::BTreeSet<usize>, std::collections::BTreeSet<usize>) {
     let mut out = std::collections::BTreeSet::new();
     let mut arrowheads = std::collections::BTreeSet::new();
@@ -226,12 +232,17 @@ pub(crate) fn leader_strokes(
                 t.iter().fold((t[0], t[0]), |(lo, hi), p| (Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y))));
             let size = (hi.x - lo.x).max(hi.y - lo.y);
             let mid = Vec2::new((t[0].x + t[1].x + t[2].x) / 3.0, (t[0].y + t[1].y + t[2].y) / 3.0);
-            size <= ARROW_MAX_H * h && size > 1e-9 && t.iter().any(|p| p.dist(tip) <= 0.5 * h) && {
-                // Pointing straight back along the leader's last line.
-                let (a, b) = (mid - tip, back - tip);
+            let along = |a: Vec2, b: Vec2| {
                 let (la, lb) = (a.x.hypot(a.y), b.x.hypot(b.y));
                 la > 1e-9 && lb > 1e-9 && (a.x * b.x + a.y * b.y) / (la * lb) >= HEAD_ALIGN_DEG.to_radians().cos()
-            }
+            };
+            size <= ARROW_MAX_H * h
+                && size > 1e-9
+                && t.iter().any(|p| p.dist(tip) <= 0.5 * h)
+                // Pointing straight back along the leader's last line; or drawn on past its end,
+                // the leader stopping at its back (an open arrowhead, Q6948).
+                && (along(mid - tip, back - tip)
+                    || backs && arrow_point(tip, h, std::slice::from_ref(t)).is_some_and(|point| along(point - tip, tip - back)))
         })
     };
     for (at, h, chars) in lettering {
@@ -302,6 +313,38 @@ pub(crate) fn sure_tips(tips: &[Vec<Vec2>], h: &[f64]) -> Vec<Option<Vec2>> {
             (!shared).then_some(*tip)
         })
         .collect()
+}
+
+/// Where a leader that ends at `tip` points, when it ends on the base of an arrowhead (one of
+/// `heads`, at most [`ARROW_MAX_H`] text heights `h` across): the arrowhead's point, the corner
+/// across from its shortest side. A leader drawn to the back of an open arrowhead stops short of
+/// the pipe by the arrowhead's length, which beside a parallel pipe is nearer the other one
+/// (Q6948). `None` when the leader ends on no arrowhead's base (it ends on the point already, or
+/// on no arrowhead, or on a triangle with no clear point).
+pub(crate) fn arrow_point(tip: Vec2, h: f64, heads: &[[Vec2; 3]]) -> Option<Vec2> {
+    if !(h.is_finite() && h > 0.0 && tip.is_finite()) {
+        return None;
+    }
+    heads
+        .iter()
+        .filter_map(|[a, b, c]| {
+            let size = (a.x.max(b.x).max(c.x) - a.x.min(b.x).min(c.x)).max(a.y.max(b.y).max(c.y) - a.y.min(b.y).min(c.y));
+            if !(size.is_finite() && size <= ARROW_MAX_H * h) {
+                return None;
+            }
+            // Its base: the shortest side, clearly shorter than the other two.
+            let mut sides = [(b.dist(*c), *a, (*b + *c) * 0.5), (a.dist(*c), *b, (*a + *c) * 0.5), (a.dist(*b), *c, (*a + *b) * 0.5)];
+            sides.sort_by(|x, y| x.0.total_cmp(&y.0));
+            let [(base, apex, mid), (next, ..), _] = sides;
+            if !(base > 0.0 && base <= ARROW_BASE_SHARE * next) {
+                return None;
+            }
+            // The leader ends on the base (nearer it than the point).
+            let d = tip.dist(mid);
+            (d <= ARROW_ON_BASE_H * h && d < tip.dist(apex)).then_some((d, apex))
+        })
+        .min_by(|x, y| x.0.total_cmp(&y.0))
+        .map(|(_, apex)| apex)
 }
 
 /// A tag as [`resolve_pairs`] reads it: where it is (or points), its system and its second
@@ -570,19 +613,19 @@ mod tests {
         let away = vec![v(103.0, 61.0), v(160.0, 61.0)];
         let away_head = [v(160.0, 61.0), v(168.0, 57.0), v(168.0, 65.0)];
         let strokes = [leader.clone(), pipe, away];
-        let (found, arrowheads) = leader_strokes(&notes, &strokes, &[head, away_head]);
+        let (found, arrowheads) = leader_strokes(&notes, &strokes, &[head, away_head], false);
         assert_eq!(found.into_iter().collect::<Vec<_>>(), vec![0]);
         assert_eq!(arrowheads.into_iter().collect::<Vec<_>>(), vec![0]);
         // In two lines end to end; with no triangle (a riser's dot), none.
         let (a, b) = (vec![v(97.0, 62.0), v(90.0, 62.0)], vec![v(90.0, 62.0), v(60.0, 0.0)]);
-        assert_eq!(leader_strokes(&notes, &[a.clone(), b.clone()], &[head]).0.len(), 2);
-        assert!(leader_strokes(&notes, &[a, b], &[]).0.is_empty());
+        assert_eq!(leader_strokes(&notes, &[a.clone(), b.clone()], &[head], false).0.len(), 2);
+        assert!(leader_strokes(&notes, &[a, b], &[], false).0.is_empty());
         // A triangle whose point is on the end but that lies across the line (another leader's
         // arrow on the pipe): not this line's arrowhead.
-        assert!(leader_strokes(&notes, std::slice::from_ref(&leader), &[[v(60.0, 0.0), v(64.0, -1.0), v(64.0, 6.0)]]).0.is_empty());
+        assert!(leader_strokes(&notes, std::slice::from_ref(&leader), &[[v(60.0, 0.0), v(64.0, -1.0), v(64.0, 6.0)]], false).0.is_empty());
         // A head too big to be an arrow's, and hostile lettering.
-        assert!(leader_strokes(&notes, std::slice::from_ref(&leader), &[[v(60.0, 0.0), v(20.0, 80.0), v(100.0, 80.0)]]).0.is_empty());
-        assert!(leader_strokes(&[(v(f64::NAN, 0.0), h, 9), (v(100.0, 60.0), 0.0, 9)], &[leader], &[head]).0.is_empty());
+        assert!(leader_strokes(&notes, std::slice::from_ref(&leader), &[[v(60.0, 0.0), v(20.0, 80.0), v(100.0, 80.0)]], false).0.is_empty());
+        assert!(leader_strokes(&[(v(f64::NAN, 0.0), h, 9), (v(100.0, 60.0), 0.0, 9)], &[leader], &[head], false).0.is_empty());
     }
 
     #[test]
@@ -673,5 +716,28 @@ mod tests {
         assert!(resolve_pairs(&paths, &own, &tags, f64::NAN).iter().all(Option::is_none));
         let nan = vec![vec![v(f64::NAN, 0.0), v(f64::INFINITY, 1.0)]; 6];
         assert_eq!(resolve_pairs(&nan, &[Some(0); 6], &tags, upf).len(), 6);
+    }
+
+    /// Q6948: a leader drawn to the back of an open arrowhead points where the arrowhead's point
+    /// is, not where the leader stops; one already at the point, or at no arrowhead, is left.
+    #[test]
+    fn a_leader_to_an_arrowheads_back_points_at_its_point() {
+        let v = Vec2::new;
+        // A head 6 long, 2 across its base, pointing down at the origin; text 4.5 high.
+        let head = [v(0.0, 0.0), v(-1.0, 6.0), v(1.0, 6.0)];
+        assert_eq!(arrow_point(v(0.0, 6.0), 4.5, &[head]), Some(v(0.0, 0.0)));
+        // Its corners in any order.
+        assert_eq!(arrow_point(v(0.1, 5.9), 4.5, &[[v(1.0, 6.0), v(0.0, 0.0), v(-1.0, 6.0)]]), Some(v(0.0, 0.0)));
+        // A leader that runs on to the point, or ends nowhere near the head: as it was.
+        assert_eq!(arrow_point(v(0.0, 0.0), 4.5, &[head]), None);
+        assert_eq!(arrow_point(v(0.0, 20.0), 4.5, &[head]), None);
+        // A triangle with no clear point (all sides alike), or one far bigger than an arrowhead.
+        let even = [v(0.0, 0.0), v(-3.0, 5.196), v(3.0, 5.196)];
+        assert_eq!(arrow_point(v(0.0, 5.196), 4.5, &[even]), None);
+        let big = [v(0.0, 0.0), v(-5.0, 60.0), v(5.0, 60.0)];
+        assert_eq!(arrow_point(v(0.0, 60.0), 4.5, &[big]), None);
+        // Hostile numbers.
+        assert_eq!(arrow_point(v(f64::NAN, 6.0), 4.5, &[head]), None);
+        assert_eq!(arrow_point(v(0.0, 6.0), f64::NAN, &[head]), None);
     }
 }

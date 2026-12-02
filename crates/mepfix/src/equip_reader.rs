@@ -946,11 +946,41 @@ pub fn transposed(t: &Table) -> Option<Table> {
 /// (`PLUMBING FIXTURE SCHEDULE`), a table whose rows a `FIXTURE` column names (a sanitary
 /// sizing table's `WATER CLOSET | P-1 | 4 DFU`), or a table under a title naming no equipment
 /// whose columns are a fixture schedule's ([`fixture_columns`]: `PLUMBING SCHEDULE`, `MARK |
-/// DESCRIPTION | CW | HW | W | V`).
+/// DESCRIPTION | CW | HW | W | V`), or a drainage specialty schedule (its drains: [`fixture_row`]).
 fn lists_fixtures(t: &Table) -> bool {
     let title = t.title.to_ascii_uppercase();
     let schedule = title.contains("FIXTURE") && !title.contains("LIGHT") && !title.contains("LUMINAIRE");
-    schedule || t.columns.iter().any(|c| c.trim().eq_ignore_ascii_case("FIXTURE")) || (kind_from_title(&t.title).is_none() && fixture_columns(t))
+    schedule
+        || is_drain_specialty_title(&t.title)
+        || t.columns.iter().any(|c| c.trim().eq_ignore_ascii_case("FIXTURE"))
+        || (kind_from_title(&t.title).is_none() && fixture_columns(t))
+}
+
+/// Whether a title names a schedule of drainage specialties (`DRAINAGE PIPE SPECIALTY SCHEDULE`,
+/// `FLOOR DRAIN SCHEDULE`: rules data `schedules.drain_specialty_titles`): a table beside the
+/// fixture schedule listing the floor drains, floor sinks and roof drains under their own plan
+/// marks.
+pub fn is_drain_specialty_title(title: &str) -> bool {
+    let t: String = title.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+    crate::wordrules::words("schedules.drain_specialty_titles").iter().any(|w| t.contains(&w.to_ascii_uppercase()))
+}
+
+/// Whether a row of `t` may be a plumbing fixture: any row of a fixture table; of a drainage
+/// specialty schedule ([`is_drain_specialty_title`]) only a drain's, its name or description
+/// naming a waste receptor or a drain (rules data `fixtures.drain_receptor_words`: a floor drain,
+/// a floor sink, a roof drain). Code makes those fixtures (IPC Table 709.1); a cleanout or a trap
+/// primer listed beside them is not one.
+fn fixture_row(t: &Table, row: &BTreeMap<String, String>) -> bool {
+    if !is_drain_specialty_title(&t.title) {
+        return true;
+    }
+    let words = crate::wordrules::words("fixtures.drain_receptor_words");
+    let named = name_cells(&t.columns, row);
+    let cells: Vec<&String> = if named.is_empty() { row.values().collect() } else { named };
+    cells.iter().any(|v| {
+        let v: String = v.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+        words.iter().any(|w| v.contains(&w.to_ascii_uppercase()))
+    })
 }
 
 /// Whether a table's columns are a plumbing fixture schedule's (Q6928): two or more of a
@@ -984,7 +1014,7 @@ fn fixture_columns(t: &Table) -> bool {
 
 /// The tags the tables list as plumbing fixtures (Q6894): each row of a table that lists them
 /// ([`lists_fixtures`]) whose own words name no equipment (`BOOSTER PUMP`: rules data
-/// `equipment.kind_by_row_words`). Such a tag is a fixture wherever else it is printed: no other
+/// `equipment.kind_by_row_words`), a drainage specialty schedule's drains only ([`fixture_row`]). Such a tag is a fixture wherever else it is printed: no other
 /// table's tag prefix makes it equipment (`P-` is a plumbing schedule's prefix, `P-1` a water
 /// closet, not a pump).
 pub fn fixture_tags(tables: &[Table]) -> BTreeSet<String> {
@@ -993,7 +1023,7 @@ pub fn fixture_tags(tables: &[Table]) -> BTreeSet<String> {
         let Some(tag_col) = t.columns.iter().find(|c| is_tag_column(c)) else { continue };
         for row in &t.rows {
             let Some(cell) = row.get(tag_col).map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty()) else { continue };
-            if row_equipment_kind(&t.columns, row).is_none() {
+            if row_equipment_kind(&t.columns, row).is_none() && fixture_row(t, row) {
                 out.extend(row_tags(&cell));
             }
         }

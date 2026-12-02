@@ -3468,11 +3468,15 @@ fn filter_runs_by_context(
     if runs.is_empty() {
         return;
     }
-    // A sheet that draws ductwork tags its sizes: with no run a size tag names (a roof plan of
-    // units and curbs, a sheet of equipment), the pairs its outlines and rails make are no duct,
-    // however they end at a unit.
+    // With no run a size tag names (a roof plan of units and curbs, a sheet of equipment), the
+    // pairs its outlines and rails make are no duct, however they end at a unit. Read at its own
+    // scale, such a sheet's ductwork is what feeds its air devices (Q6950: a plan that prints no
+    // duct size); otherwise none is read.
     if !runs.iter().any(|r| r.has_tag && r.confidence >= 0.85) {
-        runs.clear();
+        match branch_lines {
+            Some((lines, lettering)) => unsized_ductwork(runs, terms, lines, lettering),
+            None => runs.clear(),
+        }
         return;
     }
     let tol = if scale < 0.5 { 2.0 * scale.max(0.001) } else { 5.0 };
@@ -3587,6 +3591,258 @@ fn filter_runs_by_context(
         keep.push(run);
     }
     *runs = keep;
+}
+
+// ---- Ductwork on a sheet that prints no duct size (Q6950) ---------------------
+
+/// The fewest single-line branches leaving a double-line run's sides that make it a duct on a
+/// sheet that prints no duct size: a duct feeds its branches; a unit's rails or a wall's faces
+/// feed none.
+const UNSIZED_TRUNK_BRANCHES: usize = 2;
+/// The shortest first piece (inches) of a single-line branch off a duct's side.
+const BRANCH_LINE_MIN_IN: f64 = 24.0;
+/// How square a single-line branch leaves its duct's side (the sine of the angle between them): a
+/// leader to a keynote comes in on a slant.
+const BRANCH_SQUARE_SIN: f64 = 0.995;
+/// The most pieces, and the longest (inches), one single-line branch is followed through.
+const BRANCH_LINE_MAX_PIECES: usize = 200;
+const BRANCH_LINE_MAX_IN: f64 = 720.0;
+/// How near (inches) two pieces' ends are to be one line drawn on.
+const LINE_JOIN_IN: f64 = 1.0;
+/// How far (inches) a flex duct's zigzag swings off the path it runs: its bends straightened out.
+const FLEX_SWING_IN: f64 = 6.0;
+/// The width (inches) of a single-line duct nothing sizes: the reader's default duct.
+const SINGLE_LINE_DEFAULT_IN: f64 = 12.0;
+
+/// Where the pieces of `lines` end: by a grid of cells [`LINE_JOIN_IN`] wide, each end's piece.
+type LineEnds = std::collections::HashMap<(i64, i64), Vec<usize>>;
+
+fn end_cell(p: Vec2) -> (i64, i64) {
+    // (Finite drawing inches; a hostile coordinate saturates and finds nothing near it.)
+    ((p.x / LINE_JOIN_IN).floor() as i64, (p.y / LINE_JOIN_IN).floor() as i64)
+}
+
+fn line_ends(lines: &[&LineSeg]) -> LineEnds {
+    let mut m = LineEnds::new();
+    for (i, s) in lines.iter().enumerate() {
+        for p in [s.a, s.b] {
+            m.entry(end_cell(p)).or_default().push(i);
+        }
+    }
+    m
+}
+
+/// The single lines of the pen leaving `r`'s sides square: each one's piece in `lines` and
+/// whether its first end (`a`) is the one at the side. A line the run is drawn over (its other
+/// piece, as long, leaving the other side in line with it: a grid line, a wall's face) is none;
+/// a fitting's short mark there is no such piece.
+fn branch_starts(r: &DuctRun, lines: &[&LineSeg]) -> Vec<(usize, bool)> {
+    let half = r.width_in / 2.0;
+    let mut out: Vec<(usize, bool)> = Vec::new();
+    for w in r.points.windows(2) {
+        let (Some(&p), Some(&q)) = (w.first(), w.get(1)) else { continue };
+        let d = q - p;
+        let l = d.len();
+        if !(l.is_finite() && l > 1e-9) {
+            continue;
+        }
+        let u = d * (1.0 / l);
+        // (Off its centreline, signed; along it.)
+        let at = |v: Vec2| ((v - p).cross(u), (v - p).dot(u));
+        let square = |s: &LineSeg| {
+            let e = s.b - s.a;
+            let le = e.len();
+            le.is_finite() && le > 1e-9 && (u.cross(e) / le).abs() >= BRANCH_SQUARE_SIN
+        };
+        let mut found: Vec<(f64, f64)> = Vec::new();
+        for (i, s) in lines.iter().enumerate() {
+            if s.a.dist(s.b) < BRANCH_LINE_MIN_IN || !square(s) {
+                continue;
+            }
+            for (near_a, near, far) in [(true, s.a, s.b), (false, s.b, s.a)] {
+                let ((o1, a1), (o2, _)) = (at(near), at(far));
+                if !(0.0..=l).contains(&a1) || o1.signum() != o2.signum() || o1.abs() < half - 0.5 || o1.abs() > half + BRANCH_JOIN_IN {
+                    continue;
+                }
+                let through = lines.iter().any(|t| {
+                    square(t)
+                        && t.a.dist(t.b) >= BRANCH_LINE_MIN_IN
+                        && [t.a, t.b].iter().any(|x| {
+                            let (ox, ax) = at(*x);
+                            ox.signum() != o1.signum() && (ax - a1).abs() < LINE_JOIN_IN && ox.abs() <= half + BRANCH_JOIN_IN
+                        })
+                });
+                if !through && !found.iter().any(|(fo, fa)| fo.signum() == o1.signum() && (fa - a1).abs() < 2.0 * LINE_JOIN_IN) {
+                    found.push((o1, a1));
+                    out.push((i, near_a));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A single line followed from piece `first` (from its `a` end when `from_a`): on through each
+/// piece that alone carries it on from its far end (a turn, the zigzag of a flex duct), till it
+/// ends or meets two (a tee, or other linework). The pieces it takes are marked in `used` (and
+/// listed in `took`). Its points, a flex duct's swings straightened out.
+fn follow_line(lines: &[&LineSeg], ends: &LineEnds, first: usize, from_a: bool, used: &mut [bool], took: &mut Vec<usize>) -> Vec<Vec2> {
+    let Some(s) = lines.get(first) else { return Vec::new() };
+    let (start, mut end) = if from_a { (s.a, s.b) } else { (s.b, s.a) };
+    let mut pts = vec![start, end];
+    let mut len = start.dist(end);
+    if let Some(u) = used.get_mut(first) {
+        *u = true;
+        took.push(first);
+    }
+    for _ in 0..BRANCH_LINE_MAX_PIECES {
+        if len > BRANCH_LINE_MAX_IN {
+            break;
+        }
+        let (cx, cy) = end_cell(end);
+        let mut next: Vec<usize> = Vec::new();
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for &j in ends.get(&(cx.saturating_add(dx), cy.saturating_add(dy))).map_or(&[][..], Vec::as_slice) {
+                    let Some(t) = lines.get(j) else { continue };
+                    if !used.get(j).copied().unwrap_or(true) && !next.contains(&j) && (t.a.dist(end) <= LINE_JOIN_IN || t.b.dist(end) <= LINE_JOIN_IN)
+                    {
+                        next.push(j);
+                    }
+                }
+            }
+        }
+        let ([j], Some(t)) = (next.as_slice(), next.first().and_then(|j| lines.get(*j))) else { break };
+        let far = if t.a.dist(end) <= t.b.dist(end) { t.b } else { t.a };
+        if let Some(u) = used.get_mut(*j) {
+            *u = true;
+            took.push(*j);
+        }
+        len += end.dist(far);
+        end = far;
+        pts.push(end);
+    }
+    straightened(&pts, FLEX_SWING_IN)
+}
+
+/// `pts` with the points that swing less than `eps` off the line through their neighbours left
+/// out (Ramer–Douglas–Peucker): a zigzag's bends gone, its turns kept.
+fn straightened(pts: &[Vec2], eps: f64) -> Vec<Vec2> {
+    let n = pts.len();
+    if n < 3 {
+        return pts.to_vec();
+    }
+    let mut keep = vec![false; n];
+    if let Some(k) = keep.first_mut() {
+        *k = true;
+    }
+    if let Some(k) = keep.last_mut() {
+        *k = true;
+    }
+    let mut stack = vec![(0usize, n - 1)];
+    while let Some((a, b)) = stack.pop() {
+        let (Some(&pa), Some(&pb)) = (pts.get(a), pts.get(b)) else { continue };
+        let mut best = (0.0, a);
+        for (i, q) in pts.iter().enumerate().take(b).skip(a + 1) {
+            let d = seg_dist(*q, pa, pb);
+            if d > best.0 {
+                best = (d, i);
+            }
+        }
+        if best.0 > eps {
+            if let Some(k) = keep.get_mut(best.1) {
+                *k = true;
+            }
+            stack.push((a, best.1));
+            stack.push((best.1, b));
+        }
+    }
+    pts.iter().zip(keep).filter(|(_, k)| *k).map(|(p, _)| *p).collect()
+}
+
+/// On a sheet read in building inches that prints no duct size (Q6950: a plan that leaves the
+/// sizes to its schedules, or letters them in strokes no reading recovers), the ductwork it draws.
+/// A double-line run (a branch's width or more, a duct's length, no lettering inside) that at
+/// least [`UNSIZED_TRUNK_BRANCHES`] single lines leave square from its sides, one of them reaching
+/// an air device, is a duct: its size its drawn width at the sheet's scale, measured. Each of those
+/// lines, followed to its end, is a single-line duct off it: its air device's neck size when it
+/// ends at a device its tag sizes, else the reader's default, said so. Every other run goes (a
+/// unit's rails, a wall's faces, a ceiling grid's tiles feed nothing).
+fn unsized_ductwork(runs: &mut Vec<DuctRun>, terms: &[DetectedTerminal], lines: &[&LineSeg], lettering: &[Vec2]) {
+    let len = |pts: &[Vec2]| pts.windows(2).filter_map(|w| Some(w.first()?.dist(*w.get(1)?))).sum::<f64>();
+    let at_device = |p: Vec2| terms.iter().take(MAX_TERMINALS).find(|t| t.at.dist(p) <= DEVICE_REACH_IN);
+    let ends = line_ends(lines);
+    let mut used = vec![false; lines.len()];
+    let mut out: Vec<DuctRun> = Vec::new();
+    for r in runs.iter().take(MAX_BRANCH_LOOK) {
+        if !(r.width_in.is_finite() && (MIN_BRANCH_IN..=2.0 * MAX_HALF_IN).contains(&r.width_in))
+            || len(&r.points) < 36.0
+            || holds_lettering(r, lettering)
+        {
+            continue;
+        }
+        let mut took = Vec::new();
+        let mut traced: Vec<Vec<Vec2>> = Vec::new();
+        for (i, from_a) in branch_starts(r, lines) {
+            if !used.get(i).copied().unwrap_or(true) {
+                let path = follow_line(lines, &ends, i, from_a, &mut used, &mut took);
+                if path.len() >= 2 {
+                    traced.push(path);
+                }
+            }
+        }
+        let serves = traced.iter().any(|p| p.last().is_some_and(|e| at_device(*e).is_some()));
+        if traced.len() < UNSIZED_TRUNK_BRANCHES || !serves {
+            for i in took {
+                if let Some(u) = used.get_mut(i) {
+                    *u = false;
+                }
+            }
+            continue;
+        }
+        let mut trunk = r.clone();
+        trunk.size_basis = format!("measured: its two drawn sides {:.0}\" apart at the sheet's scale (the sheet prints no duct size)", r.width_in);
+        out.push(trunk);
+        for points in traced {
+            let device = points.last().and_then(|e| at_device(*e));
+            let neck =
+                device.and_then(|t| t.size_in.map(|s| (t, s))).filter(|(_, s)| s[0].is_finite() && s[0] > 0.0 && s[1].is_finite() && s[1] >= 0.0);
+            let (width_in, depth_in, shape, size_basis) = match neck {
+                Some((t, s)) => (
+                    s[0],
+                    s[1],
+                    if s[1] <= 0.0 { "round" } else { "rect" },
+                    format!("single line drawn off the duct's side to air device {}: its neck size from its tag", t.mark),
+                ),
+                None => (
+                    SINGLE_LINE_DEFAULT_IN,
+                    0.0,
+                    "rect",
+                    format!("single line drawn off the duct's side: no size drawn or printed, the reader's default {SINGLE_LINE_DEFAULT_IN:.0}\""),
+                ),
+            };
+            out.push(DuctRun {
+                points,
+                width_in,
+                depth_in,
+                shape: shape.into(),
+                system: None,
+                bottom_ft: None,
+                confidence: 0.7,
+                source_sheet: None,
+                has_tag: false,
+                height_source: "default".into(),
+                size_basis,
+                made: cadaddy_walk3d::Made::Drawn,
+                basis: String::new(),
+                runout: false,
+            });
+        }
+        if out.len() >= MAX_RUNS {
+            break;
+        }
+    }
+    *runs = out;
 }
 
 /// The narrowest branch read with no size label (inches): narrower pairs of lines are a symbol's

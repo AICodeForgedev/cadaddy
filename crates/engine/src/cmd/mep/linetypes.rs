@@ -78,13 +78,6 @@ pub(crate) struct Systems {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct Codes {
-    pub source: String,
-    pub codes: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
 pub(crate) struct MinSize {
     pub systems: Vec<String>,
     pub min_in: f64,
@@ -127,7 +120,6 @@ pub(crate) struct Rules {
     pub min_sizes: Vec<MinSize>,
     pub small_drain_water: OneSystem,
     pub mechanical_plan_pipe_systems: Systems,
-    pub combined_disciplines: Codes,
 }
 
 pub(crate) fn rules() -> &'static Rules {
@@ -777,11 +769,6 @@ pub(crate) fn legend_system(
 pub(crate) fn min_size(system: &str, below_floor: bool) -> Option<(f64, &'static str)> {
     let m = rules().min_sizes.iter().find(|m| m.systems.iter().any(|s| s.eq_ignore_ascii_case(system)))?;
     Some((if below_floor { m.below_floor_min_in.max(m.min_in) } else { m.min_in }, m.rule.as_str()))
-}
-
-/// Whether a sheet of `discipline` is a combined MEP sheet: its piping read as a plumbing plan's.
-pub(crate) fn combined_discipline(discipline: &str) -> bool {
-    rules().combined_disciplines.codes.iter().any(|c| c.eq_ignore_ascii_case(discipline.trim()))
 }
 
 /// Whether a mechanical plan's pipe of `system` is read (its gas and condensate).
