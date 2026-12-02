@@ -926,13 +926,31 @@ where
 {
     move |p: [f64; 2], level: &str| {
         let key = level_key(level);
-        let rule = lines_pl.sheet_at(p).map_or(ViewLevel::Free, |i| view_level_of(i, Some(p), level));
-        if rule == ViewLevel::Never {
-            return None;
-        }
-        let whole_sheet = rule == ViewLevel::Free;
         let lands = |m: &cadaddy_mepfix::tagid::Sim| lands_at(&key, m.apply(p));
         let on_plan = |m: &cadaddy_mepfix::tagid::Sim| on_plan_at(&key, m.apply(p));
+        // The registered enlarged view holding the point, and its placement: onto its overall plan
+        // by the sheet map's fit, then from there as that plan's points go.
+        let sheet = sheet_rects.iter().find(|(_, r)| inside(r, p)).map(|(n, _)| n.as_str());
+        let view_here = |e: &&EnlargedFit| {
+            sheet.is_some_and(|sh| cadaddy_mepfix::printlinks::norm_sheet(&e.sheet) == sh)
+                && inside(&e.reach, p)
+                && !e.inner.iter().any(|r| inside(r, p))
+        };
+        let by_view = |e: &EnlargedFit, lands: &dyn Fn(&cadaddy_mepfix::tagid::Sim) -> bool| {
+            let q = e.fit.apply(p);
+            let lands_q = |m: &cadaddy_mepfix::tagid::Sim| lands(&e.fit.then(m));
+            place(q, level, &lands_q).map(|m| e.fit.then(&m))
+        };
+        let rule = lines_pl.sheet_at(p).map_or(ViewLevel::Free, |i| view_level_of(i, Some(p), level));
+        if rule == ViewLevel::Never {
+            // A view of this level the sheet map registered (its callout drawn on this level's
+            // plan), beside the sheet's views titled for other levels (an equipment room's
+            // enlarged plan among every floor's room views, Q6958): placed by that
+            // registration alone. Anything else on such a sheet is another level's.
+            let e = enlarged.iter().filter(view_here).find(|e| !e.level.is_empty() && level_key(&e.level) == key)?;
+            return by_view(e, &lands).or_else(|| if shelled.contains(&key) { by_view(e, &on_plan) } else { None });
+        }
+        let whole_sheet = rule == ViewLevel::Free;
         let ways = |lands: &dyn Fn(&cadaddy_mepfix::tagid::Sim) -> bool| {
             whole_sheet
                 .then(|| place(p, level, lands))
@@ -948,13 +966,7 @@ where
                 .or_else(|| {
                     // An enlarged view the sheet map registered on its overall plan (by the box drawn
                     // round its part of the floor): onto that plan, then from there as its points go.
-                    let sheet = sheet_rects.iter().find(|(_, r)| inside(r, p)).map(|(n, _)| n.as_str())?;
-                    let e = enlarged.iter().find(|e| {
-                        cadaddy_mepfix::printlinks::norm_sheet(&e.sheet) == sheet && inside(&e.reach, p) && !e.inner.iter().any(|r| inside(r, p))
-                    })?;
-                    let q = e.fit.apply(p);
-                    let lands_q = |m: &cadaddy_mepfix::tagid::Sim| lands(&e.fit.then(m));
-                    place(q, level, &lands_q).map(|m| e.fit.then(&m))
+                    enlarged.iter().find(view_here).and_then(|e| by_view(e, lands))
                 })
                 // Else the plan view holding it, on its own (Q6640): last, after the enlarged views the
                 // sheet map registered (its registration of a view is the job's, by the box round it).

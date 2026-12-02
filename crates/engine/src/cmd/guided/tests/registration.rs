@@ -766,12 +766,40 @@ fn a_trade_sheet_of_two_plan_views_is_fitted_view_by_view() {
         reach: [power_at[0] - 100.0, power_at[1] - 100.0, power_at[0] + 2300.0, power_at[1] + 800.0],
         inner: Vec::new(),
         fit: cadaddy_mepfix::tagid::Sim::scale_offset(1.0, [400.0 - power_at[0] + 60.0, 800.0 - power_at[1]]),
+        level: String::new(),
     };
     let (place, log) =
         arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], vec![registered], &[], "A", &SheetViews::default(), Default::default());
     let p = [power_at[0] + dx, power_at[1] + dy];
     let got = place(p, "Level 1").map(|m| m.apply(p)).unwrap_or_else(|| panic!("{p:?} not placed: {:#?}", log.lock().map(|l| l.clone())));
     assert!((got[0] - 400.0 - dx - 60.0).abs() < 1.0 && (got[1] - 800.0 - dy).abs() < 1.0, "{got:?}");
+    // A view the sheet map registered for a level (its callout drawn on that level's plan), on a
+    // sheet whose other views are titled for other levels (an equipment room's enlarged plan
+    // among every floor's room views, Q6958): placed onto that level by its registration, and
+    // onto no other level.
+    let q = [lower_at[0] + dx, lower_at[1] + dy];
+    let view_of = |level: &str| EnlargedFit {
+        sheet: "E-502".into(),
+        reach: [lower_at[0] - 100.0, lower_at[1] - 100.0, lower_at[0] + 2300.0, lower_at[1] + 800.0],
+        inner: Vec::new(),
+        fit: cadaddy_mepfix::tagid::Sim::scale_offset(1.0, [10400.0 - lower_at[0], 800.0 - lower_at[1]]),
+        level: level.into(),
+    };
+    let (place, log) = arch_placer(
+        s.doc().unwrap_or_else(|e| panic!("{e}")),
+        &sp,
+        &[],
+        vec![view_of("Mezzanine")],
+        &[],
+        "A",
+        &SheetViews::default(),
+        Default::default(),
+    );
+    let got = place(q, "Mezzanine").map(|m| m.apply(q)).unwrap_or_else(|| panic!("{q:?} not placed: {:#?}", log.lock().map(|l| l.clone())));
+    assert!((got[0] - 10400.0 - dx).abs() < 1.0 && (got[1] - 800.0 - dy).abs() < 1.0, "{got:?}");
+    let (place, _) =
+        arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], vec![view_of("1")], &[], "A", &SheetViews::default(), Default::default());
+    assert_eq!(place(q, "Mezzanine"), None);
     // A view titled as one of the job's room types is a typical room's plan (stamped into the
     // rooms of its type, Q6159): never fitted onto the floor as a view of its own.
     let power = BTreeSet::from(["POWER".to_string()]);

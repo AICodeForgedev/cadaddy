@@ -21,6 +21,8 @@ pub(super) struct EnlargedFit {
     pub(super) reach: [f64; 4],
     pub(super) inner: Vec<[f64; 4]>,
     pub(super) fit: cadaddy_mepfix::tagid::Sim,
+    /// The level the sheet map gives the view (its title's, else its callout's plan's; Q6958).
+    pub(super) level: String,
 }
 
 /// The job's registered enlarged views of a part of a floor (not a typical room's), from its sheet
@@ -61,6 +63,7 @@ pub(super) fn enlarged_fits(job: &GuidedJob) -> Vec<EnlargedFit> {
                 reach: rect(e.get("reach")?)?,
                 inner: e.get("inner").and_then(Value::as_array).map(|v| v.iter().filter_map(rect).collect()).unwrap_or_default(),
                 fit,
+                level: e.get(key::LEVEL).and_then(Value::as_str).unwrap_or("").to_string(),
             })
         })
         .filter(|e| e.fit.scale() > 0.0)
