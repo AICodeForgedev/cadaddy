@@ -5273,6 +5273,24 @@
     "PANELBOARD ID"
    ]
   },
+  "schedules.panel_description_headings": {
+   "source": "(panel schedule convention: the heading over the column that says what each circuit feeds, as sets print it: DESCRIPTION, CIRCUIT DESCRIPTION, LOAD DESCRIPTION, LOAD SERVED; a heading containing one of these heads that column, Q6949)",
+   "words": [
+    "DESCRIPTION",
+    "LOAD SERVED"
+   ]
+  },
+  "schedules.panel_title_status_words": {
+   "source": "(drafting convention: the status word a schedule's title may put before PANEL, the panel's tag still following PANEL: NEW PANEL BOARD A, EXISTING PANEL L1, Q6949)",
+   "words": [
+    "NEW",
+    "EXISTING",
+    "EXIST.",
+    "RELOCATED",
+    "(N)",
+    "(E)"
+   ]
+  },
   "schedules.panel_circuit_headings": {
    "source": "(panel schedule convention: the heading over the circuit-number column, as sets print it: CKT, CIR, CIRC, CIRCUIT, CKT #, CKT NO.)",
    "words": [
