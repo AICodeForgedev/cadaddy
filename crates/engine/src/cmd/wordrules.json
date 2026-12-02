@@ -4687,6 +4687,53 @@
     "PLUMBING FIXTURE TYPE MARK"
    ]
   },
+  "schedules.drain_specialty_tag_legend": {
+   "source": "drafting convention: a plumbing legend's line for the drainage specialties' tag (DRAINAGE PIPE SPECIALTY TAG beside an X over its size in a box cut by a diagonal); a floor drain's, floor sink's or roof drain's letter mark on the plans is drawn in that shape, a second fixture tag beside the fixtures' own (fix-r02-fixtures-dropped-regression)",
+   "words": [
+    "DRAINAGE PIPE SPECIALTY TAG",
+    "DRAINAGE SPECIALTY TAG",
+    "DRAINAGE SPECIALTIES TAG",
+    "PIPE SPECIALTY TAG",
+    "PLUMBING SPECIALTY TAG",
+    "DRAIN SPECIALTY TAG",
+    "DRAIN TAG",
+    "DRAIN MARK",
+    "FLOOR DRAIN TAG"
+   ]
+  },
+  "schedules.drain_specialty_titles": {
+   "source": "drafting convention: the titles of a schedule of drainage specialties printed beside the plumbing fixture schedule (floor drains, floor sinks, roof drains under their own plan marks); its drains are plumbing fixtures (fixtures.drain_receptor_words), its other rows (cleanouts, trap primers) are not (fix-r02-fixtures-dropped-regression)",
+   "words": [
+    "DRAINAGE PIPE SPECIALTY SCHEDULE",
+    "DRAINAGE PIPE SPECIALTIES SCHEDULE",
+    "DRAINAGE SPECIALTY SCHEDULE",
+    "DRAINAGE SPECIALTIES SCHEDULE",
+    "PLUMBING SPECIALTY SCHEDULE",
+    "PLUMBING SPECIALTIES SCHEDULE",
+    "PIPE SPECIALTY SCHEDULE",
+    "DRAIN SCHEDULE",
+    "DRAINS SCHEDULE",
+    "FLOOR DRAIN SCHEDULE",
+    "FLOOR DRAIN AND FLOOR SINK SCHEDULE",
+    "ROOF DRAIN SCHEDULE"
+   ]
+  },
+  "fixtures.drain_receptor_words": {
+   "source": "code: a floor drain, floor sink or other waste receptor is a plumbing fixture (IPC 202 'plumbing fixture', Table 709.1 lists floor drains and floor sinks with their drainage fixture units), and a roof drain is the storm system's inlet (IPC 1106); the words naming such a drain in a drainage specialty schedule's row (fix-r02-fixtures-dropped-regression)",
+   "words": [
+    "FLOOR DRAIN",
+    "FLOOR SINK",
+    "ROOF DRAIN",
+    "OVERFLOW DRAIN",
+    "TRENCH DRAIN",
+    "AREA DRAIN",
+    "HUB DRAIN",
+    "SHOWER DRAIN",
+    "FUNNEL DRAIN",
+    "INDIRECT WASTE RECEPTOR",
+    "WASTE RECEPTOR"
+   ]
+  },
   "schedules.fixture_tag_legend": {
    "source": "drafting convention: the same line on a plumbing sheet's own legend, the trade left unsaid (FIXTURE TAG, FIXTURE PLAN MARK); a luminaire's (fixtures.luminaire_words) is never it (Q6893)",
    "words": [
