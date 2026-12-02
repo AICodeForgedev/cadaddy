@@ -3943,6 +3943,23 @@
     "CORR"
    ]
   },
+  "rooms.exterior_words": {
+   "source": "trade practice: a word of a space's name that makes it an exterior space outside the building's walls (a patio, a terrace, a porch, a balcony), so it counts for no storey's shell (Q6853)",
+   "words": [
+    "PATIO",
+    "TERRACE",
+    "DECK",
+    "PORCH",
+    "VERANDA",
+    "VERANDAH",
+    "LANAI",
+    "BALCONY",
+    "COURTYARD",
+    "PLAZA",
+    "OUTDOOR",
+    "EXTERIOR"
+   ]
+  },
   "rooms.equipment_label_words": {
    "source": "trade practice: electrical gear abbreviations; a room label with one looks like equipment, not a room name (asked) (moved from guided.rs `run_rooms`)",
    "words": [

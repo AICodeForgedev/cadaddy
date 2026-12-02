@@ -501,8 +501,12 @@ where
 
 /// Each storey's shell ([`super::wallgen::shells`]) the rooms stage's rooms confirm: one holding
 /// fewer than [`SHELL_ROOMS`] of its level's rooms is walls the plan didn't close round the
-/// building (a part of it), no shell. And the corridors, stairs and hoistways traced inside the
-/// shells. With a progress line per level.
+/// building (a part of it). Then the shell closed across the side the plan leaves open (Q6853: a
+/// storefront's glazing or doors shut across it, else the outline the walls give round it,
+/// [`super::wallgen::open_side_shells`]) is the storey's when it holds them; else it has no
+/// shell. Exterior rooms (a patio, a terrace: [`exterior_room_name`]) and labels outside the
+/// walls' extents are outside the building, so they count for no shell. And the corridors, stairs
+/// and hoistways traced inside the shells. With a progress line per level.
 pub(super) fn building_shells(
     s: &Session,
     sp: &cadaddy_walk3d::BuildingSpec,
@@ -511,7 +515,7 @@ pub(super) fn building_shells(
     let Ok(d) = s.doc() else { return (Vec::new(), Vec::new(), Vec::new()) };
     let started = web_time::Instant::now();
     let key = |l: &str| l.chars().filter(char::is_ascii_digit).collect::<String>();
-    let rooms: Vec<(String, [f64; 2])> = job
+    let rooms: Vec<(String, [f64; 2], bool)> = job
         .stage(StageName::Rooms)
         .and_then(|st| st.result.as_ref())
         .and_then(|r| r.get("rooms"))
@@ -519,24 +523,58 @@ pub(super) fn building_shells(
         .into_iter()
         .flatten()
         .filter(|r| r.get("other_trade").and_then(Value::as_bool) != Some(true))
-        .filter_map(|r| Some((key(r.get(key::LEVEL)?.as_str()?), [r.get("at")?.get(0)?.as_f64()?, r.get("at")?.get(1)?.as_f64()?])))
+        .filter_map(|r| {
+            let exterior = r.get("name").and_then(Value::as_str).is_some_and(exterior_room_name);
+            Some((key(r.get(key::LEVEL)?.as_str()?), [r.get("at")?.get(0)?.as_f64()?, r.get("at")?.get(1)?.as_f64()?], exterior))
+        })
         .collect();
     let storeys = super::wallgen::shells(d, sp);
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let mut untrusted = Vec::new();
+    let mut across = Vec::new();
+    let mut outdoors = 0usize;
     let mut circulation = Vec::new();
     let mut missed = Vec::new();
     let mut shells = Vec::new();
     let mut corners = Vec::new();
-    for storey in storeys {
-        let (l, rects) = (&storey.level, &storey.shell);
+    for mut storey in storeys {
+        let l = storey.level.clone();
+        let l = &l;
         // The level's rooms on its own plan (the rooms stage also reads its other sheets: a
         // schedule's cells, an elevation's notes).
         let region = sp.levels.iter().find(|x| x.name.eq_ignore_ascii_case(l)).and_then(|x| x.region);
         let on_plan = |at: &[f64; 2]| {
             region.is_some_and(|r| at[0] >= r[0].min(r[2]) && at[0] <= r[0].max(r[2]) && at[1] >= r[1].min(r[3]) && at[1] <= r[1].max(r[3]))
         };
-        let mine: Vec<[f64; 2]> = rooms.iter().filter(|(k, at)| !k.is_empty() && *k == key(l) && on_plan(at)).map(|(_, at)| *at).collect();
-        let (ok, held) = shell_holds_rooms(rects, &mine);
+        let [lo, hi] = storey.extents;
+        let pad = EXTENTS_PAD_FT * upf;
+        let in_walls = |at: &[f64; 2]| at[0] >= lo.x - pad && at[0] <= hi.x + pad && at[1] >= lo.y - pad && at[1] <= hi.y + pad;
+        let level_rooms: Vec<&(String, [f64; 2], bool)> = rooms.iter().filter(|(k, at, _)| !k.is_empty() && *k == key(l) && on_plan(at)).collect();
+        let indoor: Vec<[f64; 2]> = level_rooms.iter().filter(|(_, _, ext)| !ext).map(|(_, at, _)| *at).collect();
+        let within: Vec<[f64; 2]> = indoor.iter().copied().filter(|at| in_walls(at)).collect();
+        // Most of the labels past the walls: the walls are a part of the building (a stair's, a
+        // core's), not the building with labels outside it; they all count.
+        let mine = if within.len() * 2 >= indoor.len() { within } else { indoor };
+        outdoors += level_rooms.len() - mine.len();
+        let (mut ok, held) = shell_holds_rooms(&storey.shell, &mine);
+        if !ok {
+            // The walls close round a part of the building: the shell across its open side.
+            let sf = |r: &[[cadaddy_geom::Vec2; 2]]| r.iter().map(|[a, b]| (b.x - a.x) * (b.y - a.y)).sum::<f64>() / (upf * upf);
+            for rects in super::wallgen::open_side_shells(d, sp, l) {
+                let (k, h) = shell_holds_rooms(&rects, &mine);
+                if k {
+                    across.push(format!(
+                        "{l} {:.0} sf (holds {h} of {} rooms; its walls alone {:.0} sf, {held})",
+                        sf(&rects),
+                        mine.len(),
+                        sf(&storey.shell)
+                    ));
+                    storey.shell = rects;
+                    ok = true;
+                    break;
+                }
+            }
+        }
         if !ok {
             untrusted.push(format!("{l} (holds {held} of {} rooms)", mine.len()));
             continue;
@@ -550,10 +588,18 @@ pub(super) fn building_shells(
         }
         shells.push((storey.level, storey.shell));
     }
+    if !across.is_empty() {
+        progress_line(&format!(
+            "  building shell closed across the side the plan leaves open (its doors and glazing shut, else the walls' outline round it): {}",
+            across.join(", ")
+        ));
+    }
+    if outdoors > 0 {
+        progress_line(&format!("  rooms outside the walls (a patio, a label past them) not counted for the shell: {outdoors}"));
+    }
     if !untrusted.is_empty() {
         progress_line(&format!("  building shell not used (the walls don't close round the building): {}", untrusted.join(", ")));
     }
-    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let each: Vec<String> =
         shells.iter().map(|(l, r)| format!("{l} {:.0} sf", r.iter().map(|[a, b]| (b.x - a.x) * (b.y - a.y)).sum::<f64>() / (upf * upf))).collect();
     progress_line(&format!("  building shell (exterior walls) in {:.1} s: {}", started.elapsed().as_secs_f64(), each.join(", ")));
@@ -1846,6 +1892,17 @@ pub(super) fn crosses_rect(a: [f64; 2], b: [f64; 2], r: &[f64; 4]) -> bool {
 
 /// The share of its level's rooms a shell must hold to be the building's.
 pub(super) const SHELL_ROOMS: f64 = 0.8;
+/// A room label this far past its level's walls' extents, feet, is outside the building.
+const EXTENTS_PAD_FT: f64 = 1.0;
+
+/// Whether a room's name makes it an exterior space (a patio, a terrace, a porch: wordrules
+/// `rooms.exterior_words`, a word of its name): outside the building's walls, never a share of
+/// what its shell must hold.
+pub(super) fn exterior_room_name(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    let words = cadaddy_mepfix::wordrules::words("rooms.exterior_words");
+    up.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| !w.is_empty() && words.contains(&w))
+}
 
 /// Whether a shell (rectangles) holds [`SHELL_ROOMS`] of its level's rooms (their label points),
 /// and how many it holds. A level with no rooms read takes its shell as it is.

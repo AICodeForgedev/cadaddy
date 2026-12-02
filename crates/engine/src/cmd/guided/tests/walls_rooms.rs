@@ -1621,3 +1621,127 @@ fn a_ceiling_plan_the_room_numbers_dont_register_is_laid_by_its_linework() {
     assert_eq!(rcp_heights(&areas), [(Some("101"), 10.0), (Some("102"), 10.0), (Some("103"), 8.0), (Some("104"), 9.0 + 10.0 / 12.0)], "{read:?}");
     assert!(read.iter().any(|l| l.contains("laid on the plan by its linework")), "{read:?}");
 }
+
+/// Q6853: one storey's plan (inches): an 80' x 50' building of 8" walls drawn as face pairs, its
+/// back of house closed off by a partition 30' up with a 3' door gap. With `storefront`, its
+/// south face is open for 30' (x 25-55') with no wall across it. The rooms stage's rooms (name,
+/// number, label point) on Level 1. The session, its spec stored, and the job.
+fn open_front_storey(storefront: bool, rooms: &[(&str, &str, [f64; 2])]) -> (crate::Session, GuidedJob) {
+    use cadaddy_doc::{Drawing, Entity, Line};
+    let mut d = Drawing::default();
+    let line = |d: &mut Drawing, a: (f64, f64), b: (f64, f64)| {
+        let h = cadaddy_doc::Handle(d.handseed.max(0x100));
+        d.handseed = h.0 + 1;
+        let mut e = Entity::new(h, EntityKind::Line(Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) }));
+        e.common.layer = "A-WALL".into();
+        d.model.push(e);
+    };
+    // The south face: whole, or two pieces either side of the storefront, capped at its ends.
+    if storefront {
+        line(&mut d, (0.0, 0.0), (300.0, 0.0));
+        line(&mut d, (8.0, 8.0), (300.0, 8.0));
+        line(&mut d, (300.0, 0.0), (300.0, 8.0));
+        line(&mut d, (660.0, 0.0), (960.0, 0.0));
+        line(&mut d, (660.0, 8.0), (952.0, 8.0));
+        line(&mut d, (660.0, 0.0), (660.0, 8.0));
+    } else {
+        line(&mut d, (0.0, 0.0), (960.0, 0.0));
+        line(&mut d, (8.0, 8.0), (952.0, 8.0));
+    }
+    line(&mut d, (960.0, 0.0), (960.0, 600.0));
+    line(&mut d, (952.0, 8.0), (952.0, 592.0));
+    line(&mut d, (960.0, 600.0), (0.0, 600.0));
+    line(&mut d, (952.0, 592.0), (8.0, 592.0));
+    line(&mut d, (0.0, 600.0), (0.0, 0.0));
+    line(&mut d, (8.0, 592.0), (8.0, 8.0));
+    // The back of house's partition, its door gap at x 450-486.
+    for (x0, x1) in [(8.0, 450.0), (486.0, 952.0)] {
+        line(&mut d, (x0, 360.0), (x1, 360.0));
+        line(&mut d, (x0, 368.0), (x1, 368.0));
+    }
+    line(&mut d, (450.0, 360.0), (450.0, 368.0));
+    line(&mut d, (486.0, 360.0), (486.0, 368.0));
+    let mut s = crate::Session::empty();
+    s.open_drawing(d, "Sample Floor Plan", None);
+    let spec = json!({
+        "version": 1, "units_per_foot": 12,
+        "levels": [{"name": "Level 1", "elevation_ft": 0, "height_ft": 12, "region": [-400, -400, 1360, 1000]}],
+        "layers": [{"layer": "A-WALL", "role": "wall", "wall_type": "CMU-8"}],
+        "wall_types": [{"name": "CMU-8", "thickness_in": 8}],
+    });
+    s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    let rooms: Vec<Value> = rooms.iter().map(|(name, number, at)| json!({"name": name, "number": number, "level": "1", "at": at})).collect();
+    if let Some(st) = job.stage_mut(StageName::Rooms) {
+        st.result = Some(json!({ "rooms": rooms }));
+    }
+    (s, job)
+}
+
+#[test]
+fn a_storefront_side_with_no_wall_across_it_still_gives_the_storey_its_shell() {
+    // Three rooms in the back of house, three in the front open to the storefront, a patio
+    // outside it: the walls alone close round the back (3 of 7 rooms) and the storey had no
+    // shell, so its rooms were traced round their tags on the plan's linework.
+    let rooms = [
+        ("KITCHEN", "101", [150.0, 480.0]),
+        ("OFFICE", "102", [480.0, 480.0]),
+        ("STORAGE", "103", [800.0, 480.0]),
+        ("DINING", "104", [150.0, 180.0]),
+        ("BAR", "105", [480.0, 180.0]),
+        ("LOBBY", "106", [800.0, 180.0]),
+        ("PATIO", "107", [480.0, -150.0]),
+    ];
+    let (mut s, mut job) = open_front_storey(true, &rooms);
+    let (sp, _) = super::super::bspec::current(&s, "test").unwrap();
+    let (shells, _, corners) = building_shells(&s, &sp, &job);
+    let (_, rects) = shells.iter().find(|(l, _)| l == "Level 1").unwrap_or_else(|| panic!("Level 1 has no shell: {shells:?}"));
+    let sf = rects.iter().map(|[a, b]| (b.x - a.x) * (b.y - a.y)).sum::<f64>() / 144.0;
+    // The shell is the whole building, closed across the storefront (80' x 50').
+    assert!((sf - 4000.0).abs() < 0.04 * 4000.0, "{sf} sf: {rects:?}");
+    let held = |at: [f64; 2]| rects.iter().any(|[a, b]| at[0] >= a.x && at[0] <= b.x && at[1] >= a.y && at[1] <= b.y);
+    assert!(rooms.iter().filter(|r| r.0 != "PATIO").all(|r| held(r.2)), "{rects:?}");
+    assert!(!held([480.0, -150.0]), "the patio is outside the shell");
+    // The shell goes to the spec, and the front rooms are traced on its floor, closed across the
+    // storefront: the dining room's floor is the front of the house, not a box round its tag.
+    stack_storeys(&mut s, &mut job, &shells, &corners).unwrap();
+    let (sp, _) = super::super::bspec::current(&s, "test").unwrap();
+    let mut floors = super::super::wallgen::room_floors(s.doc().unwrap(), &sp, "Level 1").expect("Level 1 has a floor");
+    let (_, front) = floors.room_at(cadaddy_geom::Vec2::new(150.0, 180.0)).expect("the dining room's floor");
+    let front_sf = front.iter().map(|[a, b]| (b.x - a.x) * (b.y - a.y)).sum::<f64>() / 144.0;
+    assert!(front_sf > 1800.0 && front_sf < 80.0 * 30.0 * 1.04, "{front_sf} sf");
+    assert!(front.iter().all(|[a, _]| a.y >= -1.0), "the floor stops at the storefront: {front:?}");
+}
+
+#[test]
+fn exterior_rooms_and_labels_past_the_walls_count_for_no_shell() {
+    // A closed building with four rooms, a covered patio and two numbers past its walls (a site
+    // plan's keyed notes): the shell holds every room of the building.
+    let rooms = [
+        ("KITCHEN", "101", [150.0, 480.0]),
+        ("OFFICE", "102", [800.0, 480.0]),
+        ("DINING", "103", [150.0, 180.0]),
+        ("BAR", "104", [800.0, 180.0]),
+        ("COVERED PATIO", "105", [480.0, -150.0]),
+        ("", "21", [200.0, -300.0]),
+        ("", "22", [1200.0, 300.0]),
+    ];
+    let (s, job) = open_front_storey(false, &rooms);
+    let (sp, _) = super::super::bspec::current(&s, "test").unwrap();
+    let (shells, _, _) = building_shells(&s, &sp, &job);
+    assert!(shells.iter().any(|(l, _)| l == "Level 1"), "4 of 7 labels inside, the others outside the building: {shells:?}");
+    // But walls round a small part with most labels past them are no building: they all count.
+    let rooms =
+        [("KITCHEN", "101", [150.0, 480.0]), ("DINING", "103", [1100.0, 180.0]), ("BAR", "104", [1200.0, 180.0]), ("LOBBY", "106", [1300.0, 180.0])];
+    let (s, job) = open_front_storey(false, &rooms);
+    let (sp, _) = super::super::bspec::current(&s, "test").unwrap();
+    assert!(building_shells(&s, &sp, &job).0.is_empty(), "1 of 4 labels is no building");
+    // The exterior words are a space's name's words.
+    assert!(
+        exterior_room_name("Patio")
+            && exterior_room_name("COVERED PATIO")
+            && exterior_room_name("Roof deck")
+            && exterior_room_name("OUTDOOR SEATING")
+    );
+    assert!(!exterior_room_name("DINING") && !exterior_room_name("PATIOS") && !exterior_room_name("") && !exterior_room_name("DECKING STORAGE"));
+}

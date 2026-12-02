@@ -37,7 +37,6 @@ pub(super) struct Outline {
     pub edges: Vec<(Vec2, Vec2)>,
 }
 
-#[cfg(test)]
 impl Outline {
     /// The plate's area, sheet units squared.
     pub fn area(&self) -> f64 {
@@ -111,6 +110,35 @@ pub(super) fn building_open(walls: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, upf
 /// corridor open at its ends to the outside included (what may stand in it, not its slab).
 pub(super) fn building_whole(walls: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, upf: f64) -> Option<Outline> {
     building_with(walls, lo, hi, upf, true, &PlateHints::default()).0
+}
+
+/// A plate across a storey's open side is offered only when it is at least this many times the
+/// plate before it ([`open_side_plates`]).
+const OPEN_SIDE_GROWS: f64 = 1.05;
+
+/// The plates a storey's walls close round across a side the plan leaves open, for when their own
+/// plate ([`building_whole`]) is none or only a part of the building (Q6853: a storefront or a
+/// patio side with no wall drawn across it), the smallest first: the walls with each door,
+/// window and storefront pane shut across its opening (`shut`: glazing drawn across the open side
+/// closes it), then the outline the walls give round the open side, traced across a gap up to
+/// [`WIDE_CLOSE_FT`]'s and only when at most [`MAX_BRIDGED_SHARE`] of its boundary has no wall
+/// along it (an entry in a face, not a plan with a side missing). Each only when it is bigger
+/// than the plate before it ([`OPEN_SIDE_GROWS`]).
+pub(super) fn open_side_plates(walls: &[(Vec2, Vec2, f64)], shut: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, upf: f64) -> Vec<Outline> {
+    let mut last = building_whole(walls, lo, hi, upf).map_or(0.0, |o| o.area());
+    let all: Vec<(Vec2, Vec2, f64)> = walls.iter().chain(shut).copied().collect();
+    let mut out = Vec::new();
+    let shut_whole = if shut.is_empty() { None } else { building_whole(&all, lo, hi, upf) };
+    let mut tally = OpenTally::default();
+    let across = plate_with(&all, lo, hi, upf, false, true, &OpenBelow::default(), &mut tally);
+    for o in [shut_whole, across].into_iter().flatten() {
+        let a = o.area();
+        if a.is_finite() && a > last * OPEN_SIDE_GROWS {
+            last = a;
+            out.push(o);
+        }
+    }
+    out
 }
 
 /// A group of joined wall pieces smaller than this share of the largest group (by its cells) is
@@ -2849,6 +2877,40 @@ mod tests {
         let o = building(&walls, Vec2::new(0.0, 0.0), Vec2::new(1440.0, 960.0), 12.0).unwrap();
         let want = 120.0 * 80.0 - 40.0 * 49.5;
         assert!((sf(&o) - want).abs() < 0.01 * want, "{} sf, want {want}", sf(&o));
+    }
+
+    #[test]
+    fn a_storefront_side_with_no_wall_across_it_is_closed_round_the_whole_building() {
+        // Q6853: an 80' x 50' building whose south face is open for 30' (x 25-55', a storefront
+        // drawn with no wall across it), its back of house closed off by a partition 30' up with a
+        // door's gap in it. The walls' own plate is the back of house alone (80' x 20').
+        let mut walls = vec![wall((0.25, 0.25), (25.0, 0.25)), wall((55.0, 0.25), (79.75, 0.25))];
+        walls.extend([wall((79.75, 0.25), (79.75, 49.75)), wall((79.75, 49.75), (0.25, 49.75)), wall((0.25, 49.75), (0.25, 0.25))]);
+        walls.extend([wall((0.25, 30.0), (37.0, 30.0)), wall((40.0, 30.0), (79.75, 30.0))]);
+        let (lo, hi) = faces(&walls);
+        let own = building_whole(&walls, lo, hi, 12.0).expect("the back of house");
+        assert!((sf(&own) - 80.0 * 20.0).abs() < 0.05 * 80.0 * 20.0, "{} sf", sf(&own));
+        // Across the open side: the whole building, its strips beside the storefront included.
+        let plates = open_side_plates(&walls, &[], lo, hi, 12.0);
+        assert_eq!(plates.len(), 1, "{:?}", plates.iter().map(sf).collect::<Vec<_>>());
+        let want = 80.0 * 50.0;
+        assert!((sf(&plates[0]) - want).abs() < 0.03 * want, "{} sf, want {want}", sf(&plates[0]));
+        // A storefront drawn across the opening (its panes shut): the walls close round the whole
+        // building with them, the smaller plate first.
+        let glazing = [(Vec2::new(25.0 * 12.0, 3.0), Vec2::new(55.0 * 12.0, 3.0), 2.0)];
+        let plates = open_side_plates(&walls, &glazing, lo, hi, 12.0);
+        assert!(!plates.is_empty() && (sf(&plates[0]) - want).abs() < 0.03 * want, "{:?}", plates.iter().map(sf).collect::<Vec<_>>());
+        // A building whose walls close round it has none to offer.
+        let mut closed = walls.clone();
+        closed.push(wall((25.0, 0.25), (55.0, 0.25)));
+        assert!(open_side_plates(&closed, &[], lo, hi, 12.0).is_empty());
+        // A plan with its whole south side missing is no building across it.
+        let open: Vec<(Vec2, Vec2, f64)> = walls.iter().copied().skip(2).collect();
+        let (lo, hi) = faces(&open);
+        assert!(open_side_plates(&open, &[], lo, hi, 12.0).iter().all(|o| sf(o) < 0.5 * want), "a side missing is no building");
+        // Hostile input: nothing, NaN extents.
+        assert!(open_side_plates(&[], &[], lo, hi, 12.0).is_empty());
+        assert!(open_side_plates(&walls, &[], Vec2::new(f64::NAN, 0.0), hi, 12.0).is_empty());
     }
 
     #[test]
