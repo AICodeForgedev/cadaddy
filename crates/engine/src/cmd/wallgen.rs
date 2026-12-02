@@ -629,6 +629,16 @@ pub(crate) fn outdoor_room(name: &str) -> bool {
     cadaddy_mepfix::wordrules::words("levels.outdoor_room_words").iter().any(|w| words.iter().any(|x| x.eq_ignore_ascii_case(w)))
 }
 
+/// The tag key of an outdoor room's slab of its own (Q6879): `outdoor:<room>`.
+const OUTDOOR_SLAB: &str = "outdoor";
+
+/// The outdoor room a floor element is the slab of its own of (a patio's, a terrace's, Q6879):
+/// exterior flatwork beside the building, never part of the storey's floor slab (Q6943). None:
+/// not a floor, or the storey's own floor.
+pub(crate) fn outdoor_slab(e: &Entity) -> Option<&str> {
+    (made_as(e).as_deref() == Some("floor")).then(|| super::bimlook::made_tag(e, OUTDOOR_SLAB)).flatten()
+}
+
 /// A traced room a level's floor is under (Q6879): its level, outline (sheet units) and name,
 /// and whether it is outdoors ([`outdoor_room`]: a slab of its own).
 pub(crate) struct RoomFloor {
@@ -986,7 +996,7 @@ pub(crate) fn build_with_progress(
                     "floor:slab".to_string(),
                     format!("thick_in:{}", (t / upf * 12.0 * 1000.0).round() / 1000.0),
                     "thick_from:default".to_string(),
-                    format!("outdoor:{name}"),
+                    format!("{OUTDOOR_SLAB}:{name}"),
                 ]
                 .into_iter()
                 .map(|value| RawTag { code: 1000, value }),
@@ -1067,6 +1077,8 @@ pub(crate) struct Storey {
     /// The lower-left corner of its closed loop of exterior walls, stray pieces outside it left
     /// out ([`outline::loop_corner`]): what the storeys are stacked by (Q6735).
     pub corner: Option<Vec2>,
+    /// Its walls' extents (their faces'): a label outside them is outside the building.
+    pub extents: [Vec2; 2],
     pub circulation: Vec<cadaddy_walk3d::Circulation>,
     /// The circulation labels of its plan not traced, and why.
     pub missed: Vec<String>,
@@ -1076,7 +1088,8 @@ pub(crate) struct Storey {
 /// plan as `model.build` plans them; the circulation traced from its labels on the plan
 /// ([`circulation_label`]), and a hoistway or stair traced on one storey traced again where it
 /// stands on the others (it runs through them: a storey whose plan doesn't label it still has
-/// it). The roof, and a storey whose walls don't close round the building, have none.
+/// it). The roof, and a storey whose walls don't close round the building even across a side the
+/// plan leaves open ([`open_side_shells`]), have none.
 pub(crate) fn shells(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec) -> Vec<Storey> {
     use cadaddy_walk3d::CirculationKind;
     let g = WallGen { rules: sp.to_rules(), auto: false, slab_ft: 0.0, layers: None, spec: Some(sp.clone()) };
@@ -1085,12 +1098,20 @@ pub(crate) fn shells(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec) -> Vec<Stor
     // Each storey: its walls, its shell and its circulation labels (kind, text, middle).
     let mut plans: Vec<(String, Vec<(Vec2, Vec2, f64)>, Vec<[Vec2; 2]>, Vec<(CirculationKind, String, Vec2)>)> = Vec::new();
     let mut corners: Vec<Option<Vec2>> = Vec::new();
+    let mut extents: Vec<[Vec2; 2]> = Vec::new();
     for level in g.rules.levels.iter().filter(|l| l.sheet.is_none() && !roof_level(&g.rules.levels, &l.name)) {
         let pl = plan_level(d, &g, level, upf, &mut notes);
         let Some((lo, hi)) = pl.footprint() else { continue };
         let walls: Vec<(Vec2, Vec2, f64)> = pl.walls.iter().map(|w| (w.a, w.b, w.thickness)).collect();
-        let Some(o) = outline::building_whole(&walls, lo, hi, upf) else { continue };
+        // Walls that close round the building only across a side the plan leaves open (Q6853: a
+        // storefront or a patio side with no wall across it): the plate across it.
+        let Some(o) = outline::building_whole(&walls, lo, hi, upf)
+            .or_else(|| outline::open_side_plates(&walls, &shut_leaves(&pl), lo, hi, upf).into_iter().next())
+        else {
+            continue;
+        };
         corners.push(outline::loop_corner(&walls, lo, hi, upf));
+        extents.push([lo, hi]);
         plans.push((level.name.clone(), walls, o.rects, circulation_labels(d, level)));
     }
     let trace = |walls: &[(Vec2, Vec2, f64)], shell: &[[Vec2; 2]], labels: &[(CirculationKind, String, Vec2)]| {
@@ -1128,9 +1149,40 @@ pub(crate) fn shells(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec) -> Vec<Stor
                 Err(why) => missed.push(format!("'{name}' at {:?}: {why}", [at.x.round(), at.y.round()])),
             }
         }
-        out.push(Storey { level: level.clone(), shell: shell.clone(), corner: corners.get(b).copied().flatten(), circulation, missed });
+        let extents = extents.get(b).copied().unwrap_or([Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY), Vec2::new(f64::INFINITY, f64::INFINITY)]);
+        out.push(Storey { level: level.clone(), shell: shell.clone(), corner: corners.get(b).copied().flatten(), extents, circulation, missed });
     }
     out
+}
+
+/// A level's door and window leaves shut across their openings (their frames' ends; else a
+/// door's leaf turned shut, a pane where it is): what closes a face the plan breaks for them.
+fn shut_leaves(pl: &PlanLevel) -> Vec<(Vec2, Vec2, f64)> {
+    pl.leaves
+        .iter()
+        .map(|l| {
+            let (a, b) = l.frame.or_else(|| l.along.map(|u| (l.a, l.a + u * l.a.dist(l.b)))).unwrap_or((l.a, l.b));
+            (a, b, l.thickness)
+        })
+        .collect()
+}
+
+/// The shells a level's walls close round across a side its plan leaves open, for when its own
+/// shell ([`shells`]) holds too few of its rooms (Q6853: the walls close round the back of the
+/// house, the storefront or patio side has no wall across it): its walls with the doors, windows
+/// and storefront panes shut across their openings, then the outline its walls give round the
+/// open side ([`outline::open_side_plates`]), the smallest first; each bigger than the one before.
+pub(crate) fn open_side_shells(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec, level: &str) -> Vec<Vec<[Vec2; 2]>> {
+    let g = WallGen { rules: sp.to_rules(), auto: false, slab_ft: 0.0, layers: None, spec: Some(sp.clone()) };
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let Some(lv) = g.rules.levels.iter().find(|l| l.sheet.is_none() && l.name.eq_ignore_ascii_case(level) && !roof_level(&g.rules.levels, &l.name))
+    else {
+        return Vec::new();
+    };
+    let pl = plan_level(d, &g, lv, upf, &mut Vec::new());
+    let Some((lo, hi)) = pl.footprint() else { return Vec::new() };
+    let walls: Vec<(Vec2, Vec2, f64)> = pl.walls.iter().map(|w| (w.a, w.b, w.thickness)).collect();
+    outline::open_side_plates(&walls, &shut_leaves(&pl), lo, hi, upf).into_iter().map(|o| o.rects).collect()
 }
 
 /// A storey's floor to trace its rooms on ([`Floors`]): its walls planned as `model.build` plans
@@ -1152,25 +1204,57 @@ pub(crate) fn room_floors(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec, level:
     let pl = plan_level(d, &g, lv, upf, &mut Vec::new());
     let (lo, hi) = pl.footprint()?;
     let walls: Vec<(Vec2, Vec2, f64)> = pl.walls.iter().map(|w| (w.a, w.b, w.thickness)).collect();
-    let shell = outline::building_whole(&walls, lo, hi, upf)?;
+    // Each door and window shut across its opening (its frame's ends; else a door's leaf turned
+    // shut, a pane where it is): the outside comes in through none of them.
+    let shut = shut_leaves(&pl);
+    let shell = floor_shell(sp, level, &walls, &shut, lo, hi, upf)?;
     let taken: Vec<[Vec2; 2]> = sp
         .circulation
         .iter()
         .filter(|c| c.level.eq_ignore_ascii_case(level))
         .flat_map(|c| c.rects.iter().map(|[a, b]| [Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1])]))
         .collect();
-    // Each door and window shut across its opening (its frame's ends; else a door's leaf turned
-    // shut, a pane where it is): the outside comes in through none of them.
-    let shut: Vec<(Vec2, Vec2, f64)> = pl
-        .leaves
-        .iter()
-        .map(|l| {
-            let (a, b) = l.frame.or_else(|| l.along.map(|u| (l.a, l.a + u * l.a.dist(l.b)))).unwrap_or((l.a, l.b));
-            (a, b, l.thickness)
-        })
-        .collect();
-    Floors::with_openings(&walls, &shell.rects, upf, &taken, &shut)
+    Floors::with_openings(&walls, &shell, upf, &taken, &shut)
 }
+
+/// The shell a level's rooms are traced in: the one the build trusted (`sp.shells`, the boxes
+/// added for the other buildings of the set left out). Its walls' own plate
+/// ([`outline::building_whole`]) unless that is none, or the trusted shell is bigger: then the
+/// plate across the plan's open side nearest the trusted shell's area ([`open_side_shells`],
+/// Q6853), so the rooms are traced in the shell the room share confirmed.
+fn floor_shell(
+    sp: &cadaddy_walk3d::BuildingSpec,
+    level: &str,
+    walls: &[(Vec2, Vec2, f64)],
+    shut: &[(Vec2, Vec2, f64)],
+    lo: Vec2,
+    hi: Vec2,
+    upf: f64,
+) -> Option<Vec<[Vec2; 2]>> {
+    let added: Vec<&[f64; 4]> = sp.buildings.added_shells.values().flatten().collect();
+    let kept: f64 = sp
+        .shells
+        .iter()
+        .filter(|(l, _)| l.eq_ignore_ascii_case(level))
+        .flat_map(|(_, r)| r.iter())
+        .filter(|r| !added.contains(r))
+        .map(|r| ((r[2] - r[0]) * (r[3] - r[1])).abs())
+        .filter(|a| a.is_finite())
+        .sum();
+    let own = outline::building_whole(walls, lo, hi, upf);
+    let own_area = own.as_ref().map_or(0.0, outline::Outline::area);
+    // No shell trusted (its circulation traced alone), or its walls' own: their plate, as before.
+    if kept <= 0.0 || (own.is_some() && kept <= own_area * OPEN_SIDE_KEPT) {
+        return own.map(|o| o.rects);
+    }
+    let mut plates: Vec<outline::Outline> = own.into_iter().collect();
+    plates.extend(outline::open_side_plates(walls, shut, lo, hi, upf));
+    plates.into_iter().min_by(|a, b| (a.area() - kept).abs().total_cmp(&(b.area() - kept).abs())).map(|o| o.rects)
+}
+
+/// A trusted shell this many times its walls' own plate is one traced across the plan's open side
+/// ([`floor_shell`]).
+const OPEN_SIDE_KEPT: f64 = 1.03;
 
 /// A level's walls as its plan reads them: centreline ends and thickness (sheet units). What a
 /// wall tag on the plan types.

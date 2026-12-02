@@ -1132,7 +1132,9 @@ pub(super) fn apply_room_answers(job: &GuidedJob, rooms_result: &mut Value) -> (
 /// One room per number and level: the electrical, mechanical and plumbing plans tag the same
 /// rooms as the architectural plan of their level, so a numbered room read on several sheets of
 /// one level is one room (the architectural sheet's reading, else the first). Rooms with no
-/// number or no level are kept as read. How many copies were dropped.
+/// number or no level are kept as read. A shared number alone is no copy (Q6941): two tags of one
+/// number on one sheet that name two rooms (each its own name, each in its own loop: `207
+/// SERVING` and `207 ALCOVE`) are two rooms, both kept. How many copies were dropped.
 pub(super) fn one_room_per_number(job: &GuidedJob, rooms_result: &mut Value) -> usize {
     let Some(list) = rooms_result.get_mut("rooms").and_then(Value::as_array_mut) else { return 0 };
     let text = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(|v| v.trim().to_ascii_uppercase()).unwrap_or_default();
@@ -1140,17 +1142,25 @@ pub(super) fn one_room_per_number(job: &GuidedJob, rooms_result: &mut Value) -> 
         let sheet = text(r, "sheet");
         job.sheet_regions.iter().any(|g| g.number.eq_ignore_ascii_case(&sheet) && g.discipline == "A")
     };
-    // The reading kept for each (level, number): its index in the list.
-    let mut best: BTreeMap<(String, String), usize> = BTreeMap::new();
+    // Each (level, number)'s rooms: the index of the reading kept for each. A reading is a copy
+    // of a kept one unless the two are distinct rooms of the number.
+    let mut best: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
     for (i, r) in list.iter().enumerate() {
         let (level, number) = (text(r, key::LEVEL), text(r, "number"));
         if level.is_empty() || number.is_empty() {
             continue;
         }
-        match best.get(&(level.clone(), number.clone())).copied() {
-            Some(j) if !architectural(r) || list.get(j).is_some_and(architectural) => {}
-            _ => {
-                best.insert((level, number), i);
+        let kept = best.entry((level, number)).or_default();
+        let copy_of = kept.iter().position(|j| list.get(*j).is_some_and(|o| !distinct_rooms_of_a_number(o, r)));
+        match copy_of {
+            None => kept.push(i),
+            Some(k) => {
+                if architectural(r)
+                    && kept.get(k).and_then(|j| list.get(*j)).is_some_and(|o| !architectural(o))
+                    && let Some(slot) = kept.get_mut(k)
+                {
+                    *slot = i;
+                }
             }
         }
     }
@@ -1159,12 +1169,34 @@ pub(super) fn one_room_per_number(job: &GuidedJob, rooms_result: &mut Value) -> 
     list.retain(|r| {
         let keep = {
             let (level, number) = (text(r, key::LEVEL), text(r, "number"));
-            level.is_empty() || number.is_empty() || best.get(&(level, number)) == Some(&i)
+            level.is_empty() || number.is_empty() || best.get(&(level, number)).is_some_and(|k| k.contains(&i))
         };
         i += 1;
         keep
     });
     before - list.len()
+}
+
+/// Two readings of one number on one level that are two rooms (Q6941): read on the same sheet,
+/// each with its own name (neither blank, the two different), and each in its own loop (neither
+/// label inside the other's traced outline, and not one label read twice at one point). The
+/// same number on two sheets is one room tagged by two plans; a name and a blank one, or the
+/// same name, is one room read twice.
+pub(super) fn distinct_rooms_of_a_number(a: &Value, b: &Value) -> bool {
+    let text = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(|v| v.trim().to_ascii_uppercase()).unwrap_or_default();
+    let (na, nb) = (text(a, "name"), text(b, "name"));
+    if text(a, "sheet") != text(b, "sheet") || na.is_empty() || nb.is_empty() || na == nb {
+        return false;
+    }
+    let pt = |v: &Value| Some(cadaddy_geom::Vec2::new(v.get(0)?.as_f64()?, v.get(1)?.as_f64()?)).filter(|p| p.is_finite());
+    let outline =
+        |r: &Value| -> Vec<cadaddy_geom::Vec2> { r.get("outline").and_then(Value::as_array).into_iter().flatten().filter_map(pt).collect() };
+    let (Some(at_a), Some(at_b)) = (a.get("at").and_then(pt), b.get("at").and_then(pt)) else { return false };
+    if at_a.dist(at_b) < 1e-6 {
+        return false;
+    }
+    let holds = |o: &[cadaddy_geom::Vec2], p: cadaddy_geom::Vec2| o.len() >= 3 && cadaddy_geom::point_in_polygon(o, p);
+    !holds(&outline(a), at_b) && !holds(&outline(b), at_a)
 }
 
 /// The rooms only the other disciplines' plans tag (rooms stage `other_trade`): each spec room
