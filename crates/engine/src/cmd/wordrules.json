@@ -6426,6 +6426,16 @@
     "TYP"
    ]
   },
+  "units.wall_view_title_words": {
+   "source": "drafting convention: a view title with one of these words is an elevation of a wall (`TWIN SUITE - EAST WALL`, `NORTH ELEVATION`); the side it names is its wall's, never the side of the site a building stands on (Q6952, walls_rooms.rs `view_room_type`)",
+   "words": [
+    "WALL",
+    "WALLS",
+    "ELEVATION",
+    "ELEVATIONS",
+    "ELEV"
+   ]
+  },
   "units.typical_view_words": {
    "source": "drafting convention: a view title that has one of these is a unit's, a typical one or a room's (moved from guided.rs `room_view`)",
    "words": [

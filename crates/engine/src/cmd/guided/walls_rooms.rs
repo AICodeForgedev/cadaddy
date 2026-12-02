@@ -135,7 +135,8 @@ pub(super) fn names_its_rooms(title: &str) -> bool {
 pub(super) fn view_room_type(title: &str, types: &BTreeSet<BTreeSet<String>>, vocabulary: &BTreeSet<String>) -> Option<BTreeSet<String>> {
     let words = type_words(title, Some(vocabulary));
     let up = title.to_ascii_uppercase();
-    let elevation = up.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| ["WALL", "WALLS", "ELEVATION", "ELEVATIONS", "ELEV"].contains(&w));
+    let elevation =
+        up.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| cadaddy_mepfix::wordrules::words("units.wall_view_title_words").contains(&w));
     let own_side = !typical_title(title) && !elevation && cadaddy_mepfix::buildings::side_named_in(title).is_some();
     (!words.is_empty() && types.contains(&words) && !names_its_rooms(title) && !own_side).then_some(words)
 }
