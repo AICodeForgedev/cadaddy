@@ -5340,6 +5340,15 @@
     "OTHER"
    ]
   },
+  "sheets.combined_mech_plumbing_codes": {
+   "source": "drafting convention: a small set numbers its combined mechanical and plumbing sheets with both trades' letters (ME, MEP, MP, PM); such a plan draws the ductwork and the piping (gas, condensate, water) on one sheet, so both the duct and the pipe readers read it (Q6947)",
+   "words": [
+    "ME",
+    "MEP",
+    "MP",
+    "PM"
+   ]
+  },
   "sheets.combined_mep_title_words": {
    "source": "drafting convention: a small set's combined trades' sheet titles (MEP ROOF PLAN, M/E/P PLAN); such a plan tags plumbing fixtures as a plumbing plan does (Q6893: the roof hydrant tagged on an MEP roof plan)",
    "words": [
