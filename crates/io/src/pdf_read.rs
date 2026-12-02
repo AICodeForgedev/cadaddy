@@ -3355,6 +3355,75 @@ fn apply_lexicon(readings: &mut [RecoveredText], lex: &crate::pdf_lexicon::Lexic
     changed
 }
 
+/// How far apart (in text heights) two readings in one column may stand, line to line: a
+/// schedule's rows. Farther, the readings are no neighbours.
+const MARK_COLUMN_MAX_GAP: f64 = 6.0;
+
+/// Most OCR readings on a page the mark-column check looks through (each against each).
+const MARK_COLUMN_MAX_READINGS: usize = 40_000;
+
+/// Readings stacked in a column whose nearest neighbours above and below are marks of one family
+/// (a schedule's mark column: `L7`, `LB`, `L9`), read as that family's mark
+/// ([`crate::pdf_lexicon::Lexicon::family_mark`], Q6954): ahead of the set's words, which may
+/// print the token as a word. A column is the readings of one direction whose starts lie within a
+/// text height of each other across it; a neighbour is the nearest such reading up or down the
+/// column, within [`MARK_COLUMN_MAX_GAP`] heights. Keeps what the OCR read in `read_as`. Returns
+/// how many readings changed.
+fn apply_mark_columns(readings: &mut [RecoveredText], lex: &crate::pdf_lexicon::Lexicon) -> usize {
+    if readings.len() > MARK_COLUMN_MAX_READINGS {
+        return 0;
+    }
+    // the OCR's readings are the neighbours (a row of another kind between two marks is no
+    // mark); short tokens among them (a mark's two to four characters) may change
+    let read = |rt: &RecoveredText| rt.confidence.is_some() && !rt.review;
+    let short = |rt: &RecoveredText| read(rt) && (2..=4).contains(&rt.value.trim().chars().count());
+    let neighbours: Vec<usize> = (0..readings.len()).filter(|i| readings.get(*i).is_some_and(read)).collect();
+    let candidates: Vec<usize> = (0..readings.len()).filter(|i| readings.get(*i).is_some_and(short)).collect();
+    let mut fixes: Vec<(usize, String)> = Vec::new();
+    for &i in &candidates {
+        let Some(rt) = readings.get(i) else { continue };
+        let h = rt.height;
+        if !(h.is_finite() && h > 0.0) {
+            continue;
+        }
+        let (sin, cos) = rt.rotation.to_radians().sin_cos();
+        // where `other` lies in this reading's frame: across the column and up it
+        let frame = |o: &RecoveredText| {
+            let (dx, dy) = (o.at.0 - rt.at.0, o.at.1 - rt.at.1);
+            (dx * cos + dy * sin, -dx * sin + dy * cos)
+        };
+        let mut up: Option<(f64, usize)> = None;
+        let mut down: Option<(f64, usize)> = None;
+        for &j in &neighbours {
+            let Some(o) = readings.get(j) else { continue };
+            if j == i || (o.rotation - rt.rotation).abs() > 1.0 || (o.height - h).abs() > 0.5 * h {
+                continue;
+            }
+            let (across, along) = frame(o);
+            if across.abs() > h || along.abs() > MARK_COLUMN_MAX_GAP * h || along.abs() < 0.5 * h {
+                continue;
+            }
+            let slot = if along > 0.0 { &mut up } else { &mut down };
+            if slot.is_none_or(|(d, _)| along.abs() < d) {
+                *slot = Some((along.abs(), j));
+            }
+        }
+        let (Some((_, a)), Some((_, b))) = (up, down) else { continue };
+        let (Some(above), Some(below)) = (readings.get(a), readings.get(b)) else { continue };
+        if let Some(mark) = lex.family_mark(&rt.value, above.value.trim(), below.value.trim()) {
+            fixes.push((i, mark));
+        }
+    }
+    let changed = fixes.len();
+    for (i, mark) in fixes {
+        if let Some(rt) = readings.get_mut(i) {
+            let read = std::mem::replace(&mut rt.value, mark);
+            rt.read_as.get_or_insert(read);
+        }
+    }
+    changed
+}
+
 /// What [`settle_ocr`] made of the OCR's readings.
 struct Settled {
     /// The readings kept (some for review).
@@ -7685,6 +7754,7 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
             if let Some(lex) = &mut lexicon {
                 lex.note_sizes(ocr_texts.iter().map(|t| t.value.as_str()));
                 report.lexicon += apply_lexicon(&mut ocr_texts, lex, OCR_CELL_LOW_CONFIDENCE);
+                report.lexicon += apply_mark_columns(&mut ocr_texts, lex);
             }
             if outsized > 0 {
                 stats.insert("SHX OCR readings far taller than the page's text left as linework".into(), outsized);
@@ -10484,6 +10554,43 @@ mod tests {
         let r = read_page(&content);
         assert_eq!(r.scale, 1.0, "{}", r.scale_source);
         assert!(r.scale_source.contains("DO NOT SCALE") && r.scale_source.contains("96x"), "{}", r.scale_source);
+    }
+
+    #[test]
+    fn a_schedule_mark_column_reads_its_marks_by_family() {
+        // Q6954: a schedule's mark column lettered in strokes, one of its marks read with a B
+        // for its 8 (`KB` between `K7` and `K9`). The set prints KB as a word (a weight's unit),
+        // so the set's words alone keep it; its neighbours in the column are one family's marks,
+        // so it is K8. The same token alone elsewhere on the page stays as read.
+        let mut content = stroked("FIXTURE SCHEDULE", (100.0, 520.0), 7.0);
+        for (i, mark) in ["K2", "K3", "K4", "K7", "KB", "K9"].iter().enumerate() {
+            content.push_str(&stroked(mark, (100.0, 500.0 - 16.0 * i as f64), 7.0));
+            content.push_str(&stroked("RECESSED DOWNLIGHT", (160.0, 500.0 - 16.0 * i as f64), 7.0));
+        }
+        content.push_str(&stroked("KB", (500.0, 200.0), 7.0));
+        let opts = PdfOptions { ocr_words: std::sync::Arc::new(vec!["WEIGHT 40 KB".to_string()]), ..PdfOptions::default() };
+        let r = match read(&pdf_with(content.as_bytes()), &opts) {
+            Ok(r) => r,
+            Err(e) => panic!("{e}"),
+        };
+        let texts: Vec<(String, f64, f64)> = r
+            .drawing
+            .model
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EntityKind::Text(t) => Some((t.value.clone(), t.insert.x, t.insert.y)),
+                _ => None,
+            })
+            .collect();
+        // (sheet inches: the column stands an inch and a half in, the lone token seven)
+        let column: Vec<&str> = {
+            let mut c: Vec<&(String, f64, f64)> = texts.iter().filter(|(v, x, _)| v.starts_with('K') && *x < 3.0).collect();
+            c.sort_by(|a, b| b.2.total_cmp(&a.2));
+            c.iter().map(|(v, _, _)| v.as_str()).collect()
+        };
+        assert_eq!(column, ["K2", "K3", "K4", "K7", "K8", "K9"], "{texts:?}");
+        assert!(texts.iter().any(|(v, x, _)| v == "KB" && *x > 5.0), "the lone KB stays: {texts:?}");
+        assert!(r.ocr.words.iter().any(|w| w.value == "K8" && w.read_as.as_deref() == Some("KB")), "{:?}", r.ocr.words);
     }
 
     #[test]

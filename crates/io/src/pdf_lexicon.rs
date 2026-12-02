@@ -313,6 +313,53 @@ impl Lexicon {
         keep
     }
 
+    /// A token read between two marks of one family in a column of marks (a schedule's mark
+    /// column: `L7`, `LB`, `L9`), read as that family's mark: its letters after the family's
+    /// prefix taken for the digits they look like (`LB` is `L8`). This comes ahead of the set's
+    /// words, which may print the token as a word of its own (`LB` for pounds). With two marks
+    /// it could be, the one numbered between its neighbours; otherwise `None`. A token that is a
+    /// mark of the family already, or of another, stays.
+    pub fn family_mark(&self, token: &str, above: &str, below: &str) -> Option<String> {
+        let (Some(a), Some(b)) = (MarkParts::of(above), MarkParts::of(below)) else { return None };
+        if a.prefix != b.prefix {
+            return None;
+        }
+        let up = token.trim().to_uppercase();
+        if MarkParts::of(&up).is_some() {
+            return None;
+        }
+        let rest: Vec<char> = up.strip_prefix(a.prefix.as_str())?.chars().collect();
+        if rest.is_empty() || rest.len() > MAX_MARK_DIGITS {
+            return None;
+        }
+        // each character a digit, or a letter the OCR reads for one or more digits
+        let mut options: Vec<Vec<char>> = Vec::with_capacity(rest.len());
+        for c in &rest {
+            let digits: Vec<char> =
+                if c.is_ascii_digit() { vec![*c] } else { ('0'..='9').filter(|d| self.confusions.pairs.contains(&(*c, *d))).collect() };
+            if digits.is_empty() {
+                return None;
+            }
+            options.push(digits);
+        }
+        let mut numbers: Vec<String> = vec![String::new()];
+        for digits in &options {
+            numbers = numbers.iter().flat_map(|n| digits.iter().map(move |d| format!("{n}{d}"))).collect();
+        }
+        let (lo, hi) = (a.number.min(b.number), a.number.max(b.number));
+        let pick = match numbers.as_slice() {
+            [one] => Some(one.clone()),
+            many => {
+                let between: Vec<&String> = many.iter().filter(|n| n.parse::<u32>().is_ok_and(|v| lo < v && v < hi)).collect();
+                match between.as_slice() {
+                    [one] => Some((*one).clone()),
+                    _ => None,
+                }
+            }
+        }?;
+        Some(format!("{}{pick}", a.prefix))
+    }
+
     fn exact_or_best(&self, up: &[char]) -> Option<(u32, String)> {
         let s: String = up.iter().collect();
         if self.known.contains(&s) {
@@ -353,6 +400,31 @@ pub struct Corrected {
     pub value: String,
     /// Every word of it (two letters or more) is a vocabulary word now.
     pub confirmed: bool,
+}
+
+/// Most digits a family mark's number has (`L12`): a longer run is no mark.
+const MAX_MARK_DIGITS: usize = 2;
+
+/// A mark of a family: its letters, its number and a letter after it (`L2E`: `L`, 2, `E`).
+struct MarkParts {
+    prefix: String,
+    number: u32,
+}
+
+impl MarkParts {
+    /// One or two letters, one or two digits, at most one letter after.
+    fn of(s: &str) -> Option<MarkParts> {
+        let up = s.trim().to_uppercase();
+        let prefix: String = up.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+        let rest = up.get(prefix.len()..)?;
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let tail = rest.get(digits.len()..)?;
+        let ok = (1..=2).contains(&prefix.len())
+            && (1..=MAX_MARK_DIGITS).contains(&digits.len())
+            && tail.len() <= 1
+            && tail.chars().all(|c| c.is_ascii_alphabetic());
+        Some(MarkParts { prefix, number: digits.parse().ok()? }).filter(|_| ok)
+    }
 }
 
 /// Look-alikes a word must be read with for a real change in it to be taken.
@@ -544,5 +616,32 @@ mod tests {
         // two marks one look-alike away: neither
         let two = Lexicon::new(["S3 S5 TYPES"]);
         assert_eq!(two.correct("SS"), None);
+    }
+
+    #[test]
+    fn a_token_between_marks_of_one_family_is_that_familys_mark() {
+        // the set prints the token as a word: its word list alone keeps it
+        let l = Lexicon::new(["NOTES"]).with_set(["WEIGHT 12 KB", "TYPE K2 K4"]);
+        assert_eq!(l.correct("KB"), None);
+        assert_eq!(l.family_mark("KB", "K7", "K9").as_deref(), Some("K8"));
+        assert_eq!(l.family_mark("KB", "K7E", "K9").as_deref(), Some("K8"), "a variant's mark is the family's");
+        assert_eq!(l.family_mark("KZ", "K1", "K3").as_deref(), Some("K2"));
+        assert_eq!(l.family_mark("KIB", "K17", "K19").as_deref(), Some("K18"));
+        assert_eq!(l.family_mark("K1B", "K17", "K19"), None, "a variant mark (K1 B) is a mark already");
+        // a letter read for two digits: the one numbered between its neighbours
+        assert_eq!(l.family_mark("KS", "K4", "K6").as_deref(), Some("K5"));
+        assert_eq!(l.family_mark("KS", "K2", "K4").as_deref(), Some("K3"));
+        assert_eq!(l.family_mark("KS", "K1", "K9"), None, "both fit");
+        // neighbours of two families, a token of another family or a mark already, a letter
+        // no digit looks like, junk: as read
+        assert_eq!(l.family_mark("KB", "K7", "M9"), None);
+        assert_eq!(l.family_mark("MB", "K7", "K9"), None);
+        assert_eq!(l.family_mark("K8", "K7", "K9"), None);
+        assert_eq!(l.family_mark("KX", "K7", "K9"), None);
+        assert_eq!(l.family_mark("KBBB", "K7", "K9"), None);
+        assert_eq!(l.family_mark("KB", "NOTES", "K9"), None);
+        assert_eq!(l.family_mark("", "K7", "K9"), None);
+        assert_eq!(l.family_mark("é", "K7", "K9"), None);
+        assert_eq!(l.family_mark("KB", "Ké", "K9"), None);
     }
 }
