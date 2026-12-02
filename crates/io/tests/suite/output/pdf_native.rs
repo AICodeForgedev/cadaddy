@@ -1722,6 +1722,9 @@ fn a_page_lettered_in_real_text_reads_no_table_off_strokes() {
     let r = pdf_read::read(&pdf_with(&content), &PdfOptions::default()).expect("PDF read failed");
     assert!(r.ocr.text_chars >= 500, "{}", r.ocr.text_chars);
     assert_eq!(r.ocr.cells, 0);
+    // read as a sheet of tables (Q6949) too: its lettering is text, not strokes
+    let r = pdf_read::read(&pdf_with(&content), &PdfOptions { table_cells: true, ..PdfOptions::default() }).expect("PDF read failed");
+    assert_eq!(r.ocr.cells, 0);
 }
 
 #[test]
@@ -1734,6 +1737,76 @@ fn lettering_beside_a_table_is_read_as_before() {
     let r = pdf_read::read(&pdf_with(&content), &PdfOptions::default()).expect("PDF read failed");
     assert_eq!(text_values(&r), sorted(&["1", "1", "20", "BKR", "CKT", "DESCRIPTION", "NOTE A", "P", "SPARE"]));
     assert_eq!(r.ocr.cells, 8);
+}
+
+#[test]
+fn a_stroked_schedule_beside_a_title_block_in_real_text_is_read_cell_by_cell() {
+    // Q6949: a sheet plotted with stroked lettering whose title block is filled in as real text
+    // (firms, addresses, the project's name: past 500 characters). Its lettering is still strokes
+    // many times over, so read as a sheet of tables (`table_cells`, as the job reads its schedule
+    // sheets again) its schedule is read entry by entry: the lone `1`s kept, the description
+    // whole across its spaced dash.
+    let mut rows = vec![["CKT", "DESCRIPTION", "BKR", "P"]];
+    let numbers: Vec<String> = (1..=30).map(|i| i.to_string()).collect();
+    for n in &numbers {
+        rows.push([n.as_str(), "LIGHTING - CORRIDOR", "20", "1"]);
+    }
+    let mut content = b"q 0 0 0 RG 0.5 w ".to_vec();
+    let entries = stroked_schedule(100.0, 1600.0, &rows, &mut content);
+    // the sheet's notes, lettered in strokes too
+    for i in 0..120 {
+        shx_text("GENERAL NOTE ABOUT THE WORK", 1000.0 + (i % 3) as f64 * 400.0, 1600.0 - (i / 3) as f64 * 20.0, 7.0, 1.0, 0.0, &mut content);
+    }
+    content.extend_from_slice(b"Q ");
+    real_labels(24, 60.0, 60.0, |i| format!("TITLE BLOCK FIELD {i:02} TEXT LINE"), &mut content);
+    let pdf = pdf_sized(&content, 2592, 1728);
+    // read as any page: real text past 500 characters keeps its tables off strokes (a plan's
+    // linework round its tags is no table), as before
+    let r = pdf_read::read(&pdf, &PdfOptions::default()).expect("PDF read failed");
+    assert_eq!(r.ocr.cells, 0);
+    let r = pdf_read::read(&pdf, &PdfOptions { table_cells: true, ..PdfOptions::default() }).expect("PDF read failed");
+    assert!(r.ocr.text_chars >= 500, "{}", r.ocr.text_chars);
+    assert_eq!(r.ocr.cells, entries.len(), "{:?}", r.stats);
+    let read = text_values(&r);
+    let count = |v: &str| read.iter().filter(|t| *t == v).count();
+    assert_eq!(count("LIGHTING - CORRIDOR"), 30, "{read:?}");
+    assert_eq!(count("1"), 31, "the circuit and the poles' lone 1s: {read:?}");
+    assert_eq!(count("13"), 1, "{read:?}");
+}
+
+/// Digits plotted at a fixed pitch (`pitch` × `height` a character, as plot fonts set figures),
+/// each centred in its character's cell but a `1`, set `one_left` × `height` left of its cell's
+/// middle (by its flag). A space is a cell.
+fn figures(text: &str, x: f64, y: f64, height: f64, pitch: f64, one_left: f64, out: &mut Vec<u8>) {
+    use cadaddy_fonts::stroke::{CAP, glyph, strokes};
+    let k = height / CAP;
+    for (i, ch) in text.chars().enumerate() {
+        let Some((_, spec)) = glyph(ch) else { continue };
+        let st: Vec<Vec<(f64, f64)>> = strokes(spec).into_iter().filter(|s| s.len() >= 2).collect();
+        let (lo, hi) = st.iter().flatten().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.0), hi.max(p.0)));
+        let mid = x + (i as f64 + 0.5) * pitch * height - if ch == '1' { one_left * height } else { 0.0 };
+        let off = mid - (lo + hi) / 2.0 * k;
+        for s in st {
+            for (j, (fx, fy)) in s.into_iter().enumerate() {
+                out.extend_from_slice(format!("{:.3} {:.3} {} ", off + fx * k, y + fy * k, if j == 0 { "m" } else { "l" }).as_bytes());
+            }
+            out.extend_from_slice(b"S ");
+        }
+    }
+}
+
+#[test]
+fn a_figure_beside_a_narrow_one_is_no_word_space() {
+    // Q6949: a plotted `1` is one stroke standing a little left of its cell's middle; the gap
+    // from it to the next figure reads wider than the figures' spacing, but a number is still
+    // one word (`13`, not `1 3`).
+    let pdf = strokes_page(|c| {
+        for (i, v) in ["13", "21", "31", "1656"].iter().enumerate() {
+            figures(v, 100.0, 500.0 - i as f64 * 30.0, 8.0, 0.95, 0.12, c);
+        }
+    });
+    let r = pdf_read::read(&pdf, &PdfOptions::default()).expect("PDF read failed");
+    assert_eq!(text_values(&r), sorted(&["13", "21", "31", "1656"]), "{:?}", r.ocr);
 }
 
 /// `n` real (Helvetica) text labels in a grid from (x, y), 6 pt.

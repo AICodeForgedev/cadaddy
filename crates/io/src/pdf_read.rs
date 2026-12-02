@@ -114,6 +114,13 @@ pub struct PdfOptions {
     /// default, with `text` and `recover_text`). Pictures are decoded for it even when `images`
     /// is off.
     pub picture_text: bool,
+    /// Read the page's ruled tables cell by cell whenever its lettering is mostly strokes (its
+    /// loose strokes [`OCR_CELLS_STROKES_PER_CHAR`] times its real characters or more), not only
+    /// on a page lettered in strokes alone: a sheet of schedules plotted with stroked lettering
+    /// whose title block is filled in as real text (Q6949). Off by default: a plan's linework
+    /// rules the space round its tags like a table, and a glyph kept there crowds the tag; the job
+    /// turns it on when it reads a sheet of tables again.
+    pub table_cells: bool,
 }
 
 /// The largest side (sheet inches) of a fill [`PdfOptions::merge_small_fills`] merges: smaller
@@ -201,6 +208,7 @@ impl Default for PdfOptions {
             merge_small_fills: false,
             scale_notes: true,
             picture_text: true,
+            table_cells: false,
         }
     }
 }
@@ -3114,9 +3122,28 @@ const OCR_MIN_CONFIDENCE: f64 = 0.2;
 /// search as a real text tag does.
 const OCR_TAG_CONFIDENCE: f64 = 0.8;
 
+/// The gap (in the line's character widths) past which two glyphs of a run are two words.
+const OCR_WORD_GAP: f64 = 0.6;
+/// The same between two figures, one of them narrow (see [`NARROW_GLYPH_HEIGHTS`]): its place in
+/// its character's cell is known only roughly (a plotted `1` a little left of its middle), so
+/// the gap beside it reads wider than the figures' spacing.
+const OCR_FIGURE_GAP_BESIDE_NARROW: f64 = 1.0;
+/// A glyph narrower than this many of its line's heights is narrow (a `1`, an `I`): its ink is a
+/// stroke, not its character's width.
+const NARROW_GLYPH_HEIGHTS: f64 = 0.4;
+
 /// A page with at least this many characters of real (visible) text is lettered in text: its
 /// tables aren't read off strokes cell by cell, nor its tags.
 const OCR_CELLS_REAL_CHARS: usize = 500;
+
+/// Loose glyph-sized strokes (outside real text) per real (visible) character from which a page's
+/// tables are lettered in strokes whatever its real text, with [`PdfOptions::table_cells`]
+/// (Q6949): a title block filled in as text on a sheet plotted with stroked lettering (its firms,
+/// addresses and project name run past [`OCR_CELLS_REAL_CHARS`]) still has its schedules in
+/// strokes, read cell by cell. A page lettered in text keeps a few strokes per character at most
+/// (its symbols, ticks and hatching beside its words; a sheet of real-text schedules with stroked
+/// notes measured 4).
+const OCR_CELLS_STROKES_PER_CHAR: usize = 6;
 
 /// Cells holding two letters or digits or more a grid of lines has at least, to be a table whose
 /// cells are read entry by entry.
@@ -5187,8 +5214,18 @@ fn recover_shx_ocr_upright(
             // words (split at spaces), each glyph with the character it reads as
             let mut words: Vec<Vec<(&MatchedGlyph, char)>> = Vec::new();
             let mut prev_end = f64::MIN;
+            let mut prev_narrow = false;
+            let mut prev_figure = false;
             for &g in &run {
                 let (x0, x1) = span(g);
+                // A narrow figure (a `1`) stands anywhere in its character's cell (a plotted `1`
+                // a little left of its middle, by its flag), so the gap between it and the next
+                // figure reads wider than the figures' spacing: `13` read as `1 3` (Q6949).
+                // Between figures, beside a narrow one, a space is wider. (Beside a letter the
+                // spacing stays: a tight font's word space before a `1` is no wider.)
+                let narrow = !small_glyph(g.ch) && g.bb[2] - g.bb[0] < h * NARROW_GLYPH_HEIGHTS;
+                let figure = g.ch.is_ascii_digit();
+                let gap = if (narrow || prev_narrow) && figure && prev_figure { cw * OCR_FIGURE_GAP_BESIDE_NARROW } else { cw * OCR_WORD_GAP };
                 // a tick in the upper half of the letter band is an apostrophe, low a dot (or
                 // a comma, read by its tail)
                 let ch = match g.ch {
@@ -5197,10 +5234,12 @@ fn recover_shx_ocr_upright(
                     c => c,
                 };
                 match words.last_mut() {
-                    Some(word) if x0 - prev_end <= cw * 0.6 => word.push((g, ch)),
+                    Some(word) if x0 - prev_end <= gap => word.push((g, ch)),
                     _ => words.push(vec![(g, ch)]),
                 }
                 prev_end = prev_end.max(x1);
+                prev_narrow = narrow;
+                prev_figure = figure;
             }
             // a word of dots and ticks alone at either end of a run is no part of the text: the
             // specks of linework, or of lettering turned beside the line, read upright
@@ -7514,7 +7553,8 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
             let visible_chars: usize =
                 texts.iter().filter(|t| t.layer.as_deref() != Some(HIDDEN_TEXT_LAYER)).map(|t| t.value.trim().chars().count()).sum();
             let stroke_lettered = visible_chars < OCR_CELLS_REAL_CHARS;
-            let (ocr_texts, report) = recover_shx_ocr(&strokes, sheet, &excluded, &HashMap::new(), stroke_lettered);
+            let stroke_tables = stroke_lettered || (opts.table_cells && loose >= visible_chars.saturating_mul(OCR_CELLS_STROKES_PER_CHAR));
+            let (ocr_texts, report) = recover_shx_ocr(&strokes, sheet, &excluded, &HashMap::new(), stroke_tables);
             // What the PDF's hidden text says is written where the OCR read takes that string;
             // a circle and a reading under the confidence floor aren't inserted (their strokes
             // stay linework).
@@ -9129,6 +9169,7 @@ pub fn read_json(bytes: &[u8], p: &serde_json::Value) -> std::result::Result<(Dr
     o.merge_small_fills = p.get("fills").and_then(Value::as_str).is_some_and(|f| f.eq_ignore_ascii_case("merge"));
     o.scale_notes = flag("scaleNotes", true);
     o.picture_text = flag("pictureText", true);
+    o.table_cells = flag("tableCells", false);
     o.image_folder = p.get("imageFolder").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty()).map(str::to_string);
     if let Some(prefix) = p.get("imagePrefix").and_then(Value::as_str) {
         let clean: String = prefix.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ' | '.') { c } else { '_' }).collect();
