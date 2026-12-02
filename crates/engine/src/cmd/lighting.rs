@@ -18,6 +18,7 @@
 //!   substitution, a submittal page's copied header, a sensor beyond the energy code's minimum;
 //!   W and VA are compared as power (Q6653).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::props::SourceKind;
@@ -32,8 +33,8 @@ pub(crate) const FIELDS: [(&str, &str); 10] = [
     ("lumens", "lumens"),
     ("voltage", "voltage"),
     ("wattage", "wattage"),
-    ("dimming", "driver and dimming"),
-    ("mounting_type", "mounting"),
+    (key::DIMMING, "driver and dimming"),
+    ("mounting_type", key::MOUNTING),
     ("finish", "finish"),
 ];
 
@@ -776,7 +777,7 @@ pub(crate) fn schedule_says(row: &FixtureType) -> Sayings {
         put("wattage", format!("{} VA", trim_num(w)));
     }
     if let Some(dm) = dimming_of(&all) {
-        put("dimming", dm.to_string());
+        put(key::DIMMING, dm.to_string());
     }
     put("mounting_type", row.installation.trim().to_string());
     if let Some(f) = finish_of(&row.description) {
@@ -946,7 +947,7 @@ pub(crate) fn agree(field: &str, a: &str, b: &str) -> Option<bool> {
                 _ => x == y,
             })
         }
-        "dimming" => {
+        key::DIMMING => {
             let (x, y) = (dimming_of(a).or_else(|| norm_dim(a))?, dimming_of(b).or_else(|| norm_dim(b))?);
             Some(x == y)
         }
@@ -1022,7 +1023,7 @@ pub(crate) fn resolve(docs: &[&Sayings]) -> (Sayings, Vec<FieldConflict>) {
 /// The luminaire product fields a submittal's values are read from on an element: [`FIELDS`] and
 /// its CRI.
 pub(crate) const SUBMITTAL_KEYS: [&str; 11] =
-    ["manufacturer", "catalog_number", "lamp", "cct", "lumens", "voltage", "wattage", "dimming", "mounting_type", "finish", "cri"];
+    ["manufacturer", "catalog_number", "lamp", "cct", "lumens", "voltage", "wattage", key::DIMMING, "mounting_type", "finish", "cri"];
 
 /// What one luminaire's documents put on it (Q6144, Q6590), on any model: each product field from
 /// its approved submittal (the values `bim.submittals` set on it), else its fixture schedule row,
@@ -2208,7 +2209,7 @@ pub(crate) fn schedule_quantities(d: &cadaddy_doc::Drawing, schedule: &[FixtureT
         }
         let st = cadaddy_doc::props::read(&e.common.xdata);
         let text = |k: &str| st.get(k).filter(|p| p.has_value()).map(|p| p.text().trim().to_string()).unwrap_or_default();
-        let mark = text("type_mark");
+        let mark = text(key::TYPE_MARK);
         let n = built.entry(super::lightsched::type_of(&if mark.is_empty() { text("type") } else { mark })).or_default();
         *n = n.saturating_add(1);
     }

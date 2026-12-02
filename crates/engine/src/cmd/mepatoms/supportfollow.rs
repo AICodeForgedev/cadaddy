@@ -17,6 +17,7 @@
 //!   along the raceway, and no raceway ends inside another's stick (a join is made at a box, a
 //!   conduit body or a fitting).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use cadaddy_doc::props::{self, Prop, Props, Source};
@@ -110,7 +111,7 @@ pub(crate) fn piece_of(e: &Entity) -> Option<Piece> {
     };
     let low_z = m.vertices.iter().map(|v| v.z).fold(f64::INFINITY, f64::min);
     Some(Piece {
-        connects: handles(&text(&ps, "connects")),
+        connects: handles(&text(&ps, key::CONNECTS)),
         at: centroid(&m.vertices),
         ty: text(&ps, "type"),
         size_in: text(&ps, "body_in").parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
@@ -1109,7 +1110,7 @@ fn plan_raceway(cx: &Cx, w: &[Handle], plan: &mut Plan) {
                     let m = strap_body(rw, &ch.ty, ch.size_in, *at, *dir, upf);
                     let mut cn: Vec<Handle> = p.connects.iter().copied().filter(|c| Some(*c) != old_stick).collect();
                     cn.insert(0, *stick);
-                    ps.set("connects", Prop::new(cn.iter().map(|x| x.hex()).collect::<Vec<_>>().join(","), Source::computed()));
+                    ps.set(key::CONNECTS, Prop::new(cn.iter().map(|x| x.hex()).collect::<Vec<_>>().join(","), Source::computed()));
                     ps.set("station_ft", Prop::new(format!("{:.2}", s / upf), Source::computed()));
                     heights(&mut ps, &m, floor, upf);
                     note(&mut ps);
@@ -1172,12 +1173,12 @@ fn plan_raceway(cx: &Cx, w: &[Handle], plan: &mut Plan) {
             {
                 let nb = plan.handle();
                 let mut bps = d.model.get(b).map(|e| props::read(&e.common.xdata)).unwrap_or_default();
-                bps.set("connects", Prop::new(nh.hex(), Source::computed()));
+                bps.set(key::CONNECTS, Prop::new(nh.hex(), Source::computed()));
                 let dv = Vec3 { x: at.x - bat.x, y: at.y - bat.y, z: 0.0 };
                 plan.out.push(Change::New(nb, b, moved_by(bm, dv), bps));
                 cn.push(nb);
             }
-            ps.set("connects", Prop::new(cn.iter().map(|x| x.hex()).collect::<Vec<_>>().join(","), Source::computed()));
+            ps.set(key::CONNECTS, Prop::new(cn.iter().map(|x| x.hex()).collect::<Vec<_>>().join(","), Source::computed()));
             plan.out.push(Change::New(nh, t, m, ps));
             plan.link(*stick, nh, true);
             plan.done.added += 1;
@@ -1273,13 +1274,13 @@ fn apply(d: &mut Drawing, plan: Plan) {
     for (stick, (gone, new)) in links {
         let _ = d.modify_entity(stick, |e| {
             let mut ps = props::read(&e.common.xdata);
-            let mut cn: Vec<Handle> = handles(&text(&ps, "connects")).into_iter().filter(|h| !gone.contains(h)).collect();
+            let mut cn: Vec<Handle> = handles(&text(&ps, key::CONNECTS)).into_iter().filter(|h| !gone.contains(h)).collect();
             for h in &new {
                 if !cn.contains(h) {
                     cn.push(*h);
                 }
             }
-            ps.set("connects", Prop::new(cn.iter().map(|x| x.hex()).collect::<Vec<_>>().join(","), Source::computed()));
+            ps.set(key::CONNECTS, Prop::new(cn.iter().map(|x| x.hex()).collect::<Vec<_>>().join(","), Source::computed()));
             let x = props::write(&e.common.xdata, &ps);
             e.common.xdata = x.into();
         });

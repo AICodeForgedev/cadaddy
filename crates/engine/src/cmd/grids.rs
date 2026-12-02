@@ -34,6 +34,7 @@
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Handle, RawTag, Space};
 use cadaddy_geom::{Polyline, Vec2};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, GridColumn, Role, level_at};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -1507,6 +1508,38 @@ pub(crate) fn level_grid_lines(d: &Drawing, sp: &BuildingSpec, level: &str) -> V
     grids(d, &mine, k).into_iter().take(MAX_ITEMS).map(|g| (g.label, g.a, g.b)).collect()
 }
 
+/// The grid lines drawn on a plan or a part of a sheet, for putting a partial plan onto its
+/// level's plan by them ([`partial_plan_shift`], Q6855).
+#[derive(Default)]
+pub(crate) struct DrawnGrids(Vec<Grid>);
+
+impl DrawnGrids {
+    /// The grid lines drawn inside a rectangle `[x0, y0, x1, y1]` of `d` (by the objects' middles).
+    pub(crate) fn inside(d: &Drawing, r: &[f64; 4]) -> Self {
+        let mine: Vec<&Arc<Entity>> = plan_objects(d)
+            .into_iter()
+            .filter(|e| {
+                let b = cadaddy_doc::entity_bounds(d, e, 0);
+                !b.is_empty() && holds(r, b.center())
+            })
+            .collect();
+        DrawnGrids(grids(d, &mine, units_per_inch(d)).into_iter().take(MAX_ITEMS).collect())
+    }
+
+    /// Their lines' ends (what a partial plan's edges are read without).
+    pub(crate) fn lines(&self) -> Vec<(Vec2, Vec2)> {
+        self.0.iter().map(|g| (g.a, g.b)).collect()
+    }
+}
+
+/// The shift putting a partial plan's grid lines `mine` onto its level's plan's `plan` (`q = p +
+/// t`; the sheets of a print set are drawn in building units, so no scale), as storeys are lined up
+/// on each other ([`grid_line_shift`]): two directions with two lines each agreeing within
+/// 1/8", the one nearer `guess` where the plan repeats its grids (another view of it).
+pub(crate) fn partial_plan_shift(d: &Drawing, mine: &DrawnGrids, plan: &DrawnGrids, guess: Vec2) -> Option<Vec2> {
+    grid_line_shift(&mine.0, &plan.0, guess, units_per_inch(d)).ok().map(|s| s.t)
+}
+
 fn pt(p: Vec2) -> Value {
     json!([(p.x * 1e6).round() / 1e6, (p.y * 1e6).round() / 1e6])
 }
@@ -1526,7 +1559,7 @@ fn grid_json(g: &Grid, k: f64) -> Value {
 
 fn run_detect(s: &mut Session, p: &Value) -> Result<Value> {
     let (sp, _) = current(s, "grids.detect")?;
-    let only = str_param(p, "level");
+    let only = str_param(p, key::LEVEL);
     if let Some(l) = only.filter(|l| sp.level(l).is_none()) {
         return Err(bad("grids.detect", format!("there is no level named {l}")));
     }
@@ -1536,7 +1569,7 @@ fn run_detect(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|l| only.is_none_or(|o| o.eq_ignore_ascii_case(&l.level)))
         .map(|l| {
             let mut row = json!({
-                "level": l.level,
+                key::LEVEL: l.level,
                 "grids": l.grids.iter().map(|g| grid_json(g, l.k)).collect::<Vec<_>>(),
                 "intersections": l.xs.iter().map(|(n, p)| json!({"label": n, "at": pt(*p)})).collect::<Vec<_>>(),
             });
@@ -1697,7 +1730,7 @@ fn run_align(s: &mut Session, p: &Value) -> Result<Value> {
     let mut bases: Vec<(String, [f64; 2])> = Vec::new();
     for LevelGrids { level: l, sheet, xs, note, plan, .. } in &found {
         let pairs: Vec<(Vec2, Vec2)> = xs.iter().filter_map(|(n, pp)| ref_xs.iter().find(|(m, _)| m == n).map(|(_, q)| (*pp, *q))).collect();
-        let mut row = json!({ "level": l, "matched": pairs.len() });
+        let mut row = json!({ key::LEVEL: l, "matched": pairs.len() });
         if let Some(f) = sheet {
             row["sheet"] = json!(f);
         }
@@ -1978,7 +2011,7 @@ pub(crate) fn align_storeys(d: &Drawing, sp: &mut BuildingSpec, max_move: f64) -
 
 fn run_columns(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut sp, _) = current(s, "grids.columns")?;
-    let level = str_param(p, "level").ok_or_else(|| bad("grids.columns", "`level` is required"))?;
+    let level = str_param(p, key::LEVEL).ok_or_else(|| bad("grids.columns", "`level` is required"))?;
     let level = sp.level(level).map(|l| l.name.clone()).ok_or_else(|| bad("grids.columns", format!("there is no level named {level}")))?;
     let to_level = match str_param(p, "to_level") {
         Some(t) => Some(sp.level(t).map(|l| l.name.clone()).ok_or_else(|| bad("grids.columns", format!("there is no level named {t}")))?),
@@ -2103,7 +2136,7 @@ impl BuiltGrid {
             return json!({ "lines": 0 });
         }
         let mut v = json!({
-            "level": self.level,
+            key::LEVEL: self.level,
             "lines": self.lines.len(),
             "labels": self.lines.iter().map(|l| l.0.clone()).collect::<Vec<_>>(),
         });
@@ -2590,6 +2623,13 @@ impl Backgrounds {
         let c = b.center();
         let Some(i) = self.sheets.iter().position(|(r, _)| c.x >= r[0] && c.x <= r[2] && c.y >= r[1] && c.y <= r[3]) else { return Vec::new() };
         self.lines[i].iter().copied().filter(|p| b.contains(*p)).collect()
+    }
+
+    /// The sheet holding `p` and its background outlines, at most `max`, largest first (Q6908:
+    /// each view's background, for weighing the sheet's placements against each other).
+    pub(crate) fn outlines_at(&self, p: [f64; 2], max: usize) -> Option<([f64; 4], Vec<cadaddy_geom::Bounds2>)> {
+        let (r, cs) = self.sheets.iter().find(|(r, _)| p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3])?;
+        Some((*r, cs.iter().take(max).copied().collect()))
     }
 
     /// The background outline holding `p` (the smallest that does: a view, not the sheet).

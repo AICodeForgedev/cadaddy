@@ -24,6 +24,7 @@
 //! - every job report, takeoff, estimate, bid and AR export answer carries a `documents` header:
 //!   the issue it was built from and when the source was last checked.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -256,7 +257,7 @@ fn source_name(src: &DocSource) -> String {
 pub fn source_json(src: &DocSource) -> Value {
     let f = freshness(src, now_secs());
     json!({
-        "kind": src.kind,
+        key::KIND: src.kind,
         "label": kind_rule(&src.kind).map(|k| k.label.as_str()),
         "platform": src.platform,
         "reference": src.reference,
@@ -274,7 +275,7 @@ pub fn source_json(src: &DocSource) -> Value {
 /// given, the pull's time and the issue it brought.
 pub fn take_manifest_source(m: &mut ProjectManifest, x: &Value, pulled_at: &str, issue: &str) {
     let mut src = m.source.clone().unwrap_or_default();
-    if let Some(k) = x.get("kind").and_then(Value::as_str).and_then(canonical_kind) {
+    if let Some(k) = x.get(key::KIND).and_then(Value::as_str).and_then(canonical_kind) {
         src.kind = k.to_string();
     }
     for (key, field) in [("platform", &mut src.platform), ("reference", &mut src.reference)] {
@@ -306,7 +307,7 @@ pub fn request(src: &DocSource, dir: &str, moment: &str) -> Value {
     json!({
         "moment": moment,
         "source": source_name(src),
-        "kind": src.kind,
+        key::KIND: src.kind,
         "project_reference": src.reference,
         "what": what,
         "changed_since": f.since,
@@ -343,10 +344,10 @@ pub fn specs() -> Vec<CommandSpec> {
 
 fn run_source(s: &mut Session, p: &Value) -> Result<Value> {
     let ps = s.project.as_mut().ok_or_else(|| bad(CMD, "no project open: project.open {path} first"))?;
-    let setting = ["kind", "platform", "reference", "max_age_hours"].iter().any(|k| p.get(*k).is_some());
+    let setting = [key::KIND, "platform", "reference", "max_age_hours"].iter().any(|k| p.get(*k).is_some());
     if setting {
         let mut src = ps.manifest.source.clone().unwrap_or_default();
-        match str_param(p, "kind") {
+        match str_param(p, key::KIND) {
             Some(k) => {
                 src.kind = canonical_kind(k)
                     .ok_or_else(|| bad(CMD, format!("kind `{}` is not one of {}", k.chars().take(60).collect::<String>(), kinds().join(", "))))?
@@ -633,7 +634,7 @@ fn answerable(description: &str, why: &str) -> Option<&'static Answerable> {
 /// A level as the index and the findings name it, for comparing (`Level 2`, `level 2`, `2`).
 fn norm_level(l: &str) -> String {
     let t = l.trim().to_lowercase();
-    t.strip_prefix("level").map_or(t.as_str(), str::trim).trim_matches(|c: char| !c.is_alphanumeric()).to_string()
+    t.strip_prefix(key::LEVEL).map_or(t.as_str(), str::trim).trim_matches(|c: char| !c.is_alphanumeric()).to_string()
 }
 
 /// The levels a text names (`Level 2`, `levels 1 and 2`).
@@ -641,7 +642,7 @@ fn levels_named(text: &str) -> BTreeSet<String> {
     let lower = text.to_lowercase();
     let mut out = BTreeSet::new();
     let mut from = 0;
-    while let Some(i) = lower.get(from..).and_then(|t| t.find("level")).map(|i| i + from) {
+    while let Some(i) = lower.get(from..).and_then(|t| t.find(key::LEVEL)).map(|i| i + from) {
         let rest = lower.get(i + 5..).unwrap_or("");
         let rest = rest.strip_prefix('s').unwrap_or(rest);
         let token: String = rest.trim_start().chars().take_while(|c| c.is_alphanumeric() || *c == '-').collect();
@@ -689,7 +690,7 @@ fn index_sheets(job: &GuidedJob) -> Vec<(String, String, Vec<String>)> {
         .iter()
         .filter_map(|sh| {
             let number = sh.get("number").and_then(Value::as_str)?.to_string();
-            let level = sh.get("level").and_then(Value::as_str).map(norm_level).unwrap_or_default();
+            let level = sh.get(key::LEVEL).and_then(Value::as_str).map(norm_level).unwrap_or_default();
             let files = sh
                 .get("sources")
                 .and_then(Value::as_array)
@@ -843,7 +844,7 @@ fn recheck(job: &mut GuidedJob, stage: StageName) {
             let drawings: Vec<Value> = r
                 .docs
                 .iter()
-                .filter(|d| rules().reread_kinds.drawings.iter().any(|k| d.get("kind").and_then(Value::as_str) == Some(k.as_str())))
+                .filter(|d| rules().reread_kinds.drawings.iter().any(|k| d.get(key::KIND).and_then(Value::as_str) == Some(k.as_str())))
                 .map(|d| with_sheets(d, &doc_sheets(&index, d.get("path").and_then(Value::as_str).unwrap_or("")).0))
                 .collect();
             if drawings.is_empty() { r.docs.clone() } else { drawings }
@@ -1063,7 +1064,7 @@ fn take_pull(s: &mut Session, job: &mut GuidedJob, docs: &JobDocuments, manifest
             "path": path,
             "change": change,
             "fields": fields,
-            "kind": d.map(|d| d.kind.as_str()),
+            key::KIND: d.map(|d| d.kind.as_str()),
             "title": d.map(|d| d.title.as_str()),
             "revision": d.map(|d| d.revision.as_str()),
             "was_revision": if change == "changed" { was } else { None },
@@ -1075,7 +1076,7 @@ fn take_pull(s: &mut Session, job: &mut GuidedJob, docs: &JobDocuments, manifest
     let mut pulled: Vec<Value> = list("added").iter().map(|p| doc(p, "added", &[])).collect();
     pulled.extend(changed.iter().map(|(p, f)| doc(p, "changed", f)));
     pulled.extend(list("removed").iter().map(|p| doc(p, "removed", &[])));
-    let kind_of = |d: &Value| d.get("kind").and_then(Value::as_str).unwrap_or("drawing").to_string();
+    let kind_of = |d: &Value| d.get(key::KIND).and_then(Value::as_str).unwrap_or("drawing").to_string();
     let in_list = |list: &[String], k: &str| list.iter().any(|x| x == k);
     let rk = &rules().reread_kinds;
     // A drawing whose bytes changed or that is new (or gone) is read again; a field alone

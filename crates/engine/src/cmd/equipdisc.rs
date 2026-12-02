@@ -15,6 +15,7 @@
 //! whip). Worked out again before every routing: what an earlier pass built goes first, so a
 //! connection follows its equipment and its circuit as they stand.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_doc::props::{self, Prop, Props, Source, SourceKind};
@@ -232,8 +233,8 @@ pub(crate) fn circuit_of(e: &Entity, cells: &super::circuitcell::Panels) -> Opti
     let ps = props::read(&e.common.xdata);
     let text = |k: &str| ps.get(k).filter(|p| p.has_value()).map(|p| p.text().trim().to_string()).filter(|v| !v.is_empty());
     let made = |k: &str| super::bimlook::made_prop(e, k).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
-    let (circuit, panel) = match text("circuit") {
-        Some(c) => (c, text("panel")),
+    let (circuit, panel) = match text(key::CIRCUIT) {
+        Some(c) => (c, text(key::PANEL)),
         None => (made("CIRCUIT")?, made("PANEL")),
     };
     let unit = text(super::propfill::UNIT_PANEL).unwrap_or_default();
@@ -382,7 +383,7 @@ pub(crate) fn keyed_units(
 }
 
 /// Fields of a plan tag that name the equipment a device serves.
-const SERVES_FIELDS: [&str; 2] = ["equipment", "serves"];
+const SERVES_FIELDS: [&str; 2] = ["equipment", key::SERVES];
 /// How far a device may stand from the plan tag it was built from, feet.
 const TAG_SPOT_FT: f64 = 2.0;
 
@@ -504,11 +505,15 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             devices.push(Device {
                 handle: e.handle,
                 level: super::bspec::made_level(e).unwrap_or_default(),
-                circuit: ps.get("circuit").map(Prop::text).map(|c| circuit_key(&super::propfill::split_switch_leg(c.trim()).0)).unwrap_or_default(),
-                kind: ps.get("kind").map(Prop::text).unwrap_or_default().replace('_', " "),
+                circuit: ps
+                    .get(key::CIRCUIT)
+                    .map(Prop::text)
+                    .map(|c| circuit_key(&super::propfill::split_switch_leg(c.trim()).0))
+                    .unwrap_or_default(),
+                kind: ps.get(key::KIND).map(Prop::text).unwrap_or_default().replace('_', " "),
                 at: Vec2::new((lo.x + hi.x) / 2.0 - off.x, (lo.y + hi.y) / 2.0 - off.y),
                 placed: false,
-                serves: ps.get("serves").or_else(|| ps.get("equipment")).map(|p| p.text().trim().to_ascii_uppercase()).unwrap_or_default(),
+                serves: ps.get(key::SERVES).or_else(|| ps.get("equipment")).map(|p| p.text().trim().to_ascii_uppercase()).unwrap_or_default(),
                 notes: rule.notes_of(&ps),
             });
             continue;
@@ -630,7 +635,8 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             if let Some((_, _, a, b)) = units.iter().find(|(t, l, a, b)| *t == tag_up && *l == level_l && ld.box_gap(*a, *b) <= at_reach) {
                 same_unit += 1;
                 if same_listed.len() < MAX_LISTED {
-                    same_listed.push(json!({"equipment": ld.tag, "level": ld.level, "handle": ld.handle.hex(), "off_ft": ld.box_gap(*a, *b) / upf}));
+                    same_listed
+                        .push(json!({"equipment": ld.tag, key::LEVEL: ld.level, "handle": ld.handle.hex(), "off_ft": ld.box_gap(*a, *b) / upf}));
                 }
                 continue;
             }
@@ -672,7 +678,9 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
                 dv.circuit = ld.circuit.clone();
                 adopted.push((dv.handle, ld));
                 if took.len() < MAX_LISTED {
-                    took.push(json!({"equipment": ld.tag, "level": ld.level, "circuit": ld.circuit, "disconnect": dv.handle.hex(), "named": true}));
+                    took.push(
+                        json!({"equipment": ld.tag, key::LEVEL: ld.level, key::CIRCUIT: ld.circuit, "disconnect": dv.handle.hex(), "named": true}),
+                    );
                 }
             } else {
                 connected += 1;
@@ -689,7 +697,7 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             dv.circuit = ld.circuit.clone();
             adopted.push((dv.handle, ld));
             if took.len() < MAX_LISTED {
-                took.push(json!({"equipment": ld.tag, "level": ld.level, "circuit": ld.circuit, "disconnect": dv.handle.hex()}));
+                took.push(json!({"equipment": ld.tag, key::LEVEL: ld.level, key::CIRCUIT: ld.circuit, "disconnect": dv.handle.hex()}));
             }
             continue;
         }
@@ -807,15 +815,15 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         }
         let src = Source::from_doc(SourceKind::Rule, RULE);
         let mut store = Props::default();
-        store.set("kind", Prop::new(kind.replace(' ', "_"), src.clone()).with_note(&basis));
+        store.set(key::KIND, Prop::new(kind.replace(' ', "_"), src.clone()).with_note(&basis));
         if !ld.circuit.is_empty() {
-            store.set("circuit", Prop::new(ld.circuit.clone(), Source::computed()).with_note(&format!("the circuit {} carries", ld.tag)));
+            store.set(key::CIRCUIT, Prop::new(ld.circuit.clone(), Source::computed()).with_note(&format!("the circuit {} carries", ld.tag)));
         } else {
             no_circuit += 1;
         }
         if !ld.panel.is_empty() {
-            store.set("panel", Prop::new(ld.panel.clone(), Source::computed()));
-            store.set("fed_from", Prop::new(format!("panel {}, circuit {}", ld.panel, ld.circuit), Source::computed()));
+            store.set(key::PANEL, Prop::new(ld.panel.clone(), Source::computed()));
+            store.set(key::FED_FROM, Prop::new(format!("panel {}, circuit {}", ld.panel, ld.circuit), Source::computed()));
         }
         if !ld.unit.is_empty() {
             store.set(
@@ -823,13 +831,13 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
                 Prop::new(ld.unit.clone(), Source::computed()).with_note(&format!("the unit panel {} is fed from", ld.tag)),
             );
         }
-        store.set("serves", Prop::new(ld.tag.clone(), src.clone()));
+        store.set(key::SERVES, Prop::new(ld.tag.clone(), src.clone()));
         store.set(SERVES_HANDLE, Prop::new(ld.handle.hex(), src.clone()));
         if let Some(cite) = says.as_deref() {
             store.set(DISCONNECT, Prop::new(INTEGRAL, Source::from_doc(SourceKind::Note, cite)).with_note(&basis));
         }
-        store.set("mount_height", Prop::new(((mid - floor) / inch * 100.0).round() / 100.0, src.clone()).with_unit("in"));
-        store.set("mounting", Prop::new("beside its equipment", src.clone()));
+        store.set(key::MOUNT_HEIGHT, Prop::new(((mid - floor) / inch * 100.0).round() / 100.0, src.clone()).with_unit("in"));
+        store.set(key::MOUNTING, Prop::new("beside its equipment", src.clone()));
         store.set(PLACED_BY, Prop::new(RULE, src.clone()));
         let xdata = props::write(&xdata, &store);
         let common = Common { layer: layer.into(), xdata: xdata.into(), ..Common::default() };
@@ -838,11 +846,11 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         if let Some(cite) = says.as_deref() {
             integral_n += 1;
             if integral.len() < MAX_LISTED {
-                integral.push(json!({"equipment": ld.tag, "level": ld.level, "handle": h.hex(), "said_by": cite}));
+                integral.push(json!({"equipment": ld.tag, key::LEVEL: ld.level, "handle": h.hex(), "said_by": cite}));
             }
         }
         if built.len() < MAX_LISTED {
-            built.push(json!({"equipment": ld.tag, "level": ld.level, "circuit": ld.circuit, "kind": kind, "handle": h.hex(), "made": "inferred", "basis": basis}));
+            built.push(json!({"equipment": ld.tag, key::LEVEL: ld.level, key::CIRCUIT: ld.circuit, key::KIND: kind, "handle": h.hex(), "made": "inferred", "basis": basis}));
         }
     }
     // The drawn disconnects that took their equipment's circuit.
@@ -851,15 +859,15 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         let src = Source::from_doc(SourceKind::Rule, RULE);
         let _ = d.modify_entity(*h, |e| {
             let mut ps = props::read(&e.common.xdata);
-            ps.set("circuit", Prop::new(ld.circuit.clone(), src.clone()).with_note(&why));
+            ps.set(key::CIRCUIT, Prop::new(ld.circuit.clone(), src.clone()).with_note(&why));
             if !ld.panel.is_empty() {
-                ps.set("panel", Prop::new(ld.panel.clone(), src.clone()).with_note(&why));
-                ps.set("fed_from", Prop::new(format!("panel {}, circuit {}", ld.panel, ld.circuit), src.clone()));
+                ps.set(key::PANEL, Prop::new(ld.panel.clone(), src.clone()).with_note(&why));
+                ps.set(key::FED_FROM, Prop::new(format!("panel {}, circuit {}", ld.panel, ld.circuit), src.clone()));
             }
             if !ld.unit.is_empty() {
                 ps.set(super::propfill::UNIT_PANEL, Prop::new(ld.unit.clone(), src.clone()).with_note(&why));
             }
-            ps.set("serves", Prop::new(ld.tag.clone(), src.clone()).with_note(&why));
+            ps.set(key::SERVES, Prop::new(ld.tag.clone(), src.clone()).with_note(&why));
             ps.set(SERVES_HANDLE, Prop::new(ld.handle.hex(), src.clone()));
             e.common.xdata = props::write(&e.common.xdata, &ps).into();
         });
@@ -874,8 +882,8 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
                 return;
             }
             ps.set(SERVES_HANDLE, Prop::new(ld.handle.hex(), Source::computed()).with_note(&why));
-            if ps.get("serves").is_none_or(|p| p.text().trim().is_empty()) {
-                ps.set("serves", Prop::new(ld.tag.clone(), Source::computed()).with_note(&why));
+            if ps.get(key::SERVES).is_none_or(|p| p.text().trim().is_empty()) {
+                ps.set(key::SERVES, Prop::new(ld.tag.clone(), Source::computed()).with_note(&why));
             }
             e.common.xdata = props::write(&e.common.xdata, &ps).into();
             whips_from += 1;

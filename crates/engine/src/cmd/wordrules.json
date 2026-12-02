@@ -1549,6 +1549,44 @@
     "air_conditioning"
    ]
   },
+  "equipment.control_kinds": {
+   "source": "drafting practice: the control a mark beside a unit's tag is (`T` a thermostat, `S` a space sensor); the first row with the mark (the whole mark) decides; it is built where its mark is, serving the unit the tag names (Q6897)",
+   "rules": [
+    {
+     "value": "thermostat",
+     "any": [
+      "T",
+      "TS",
+      "TSTAT",
+      "T-STAT",
+      "THERMOSTAT",
+      "TH"
+     ]
+    },
+    {
+     "value": "humidistat",
+     "any": [
+      "H",
+      "HS",
+      "HUMIDISTAT"
+     ]
+    },
+    {
+     "value": "co2_sensor",
+     "any": [
+      "CO2"
+     ]
+    },
+    {
+     "value": "space_sensor",
+     "any": [
+      "S",
+      "SS",
+      "SENSOR"
+     ]
+    }
+   ]
+  },
   "equipment.control_marks": {
    "source": "drafting practice: the marks of the controls and sensors a unit's tag labels when printed beside them (a thermostat, a humidistat, a sensor, a switch: `FCU-1 T` is the thermostat of FCU-1, not the unit) (fix-symbol-misread)",
    "words": [
@@ -1628,6 +1666,22 @@
     "SWITCHGEAR",
     "SWBD",
     "SWGR"
+   ]
+  },
+  "equipment.systems_by_kind": {
+   "source": "trade practice: the systems a kind of equipment is part of, its own first (a water heater makes domestic hot water from the cold water, fired by gas, its recirculation returning to it; an exhaust fan moves exhaust air): its own system where its schedule row names none, and the only drawn runs it is joined to, never the nearest run of another system (a duct or a drain passing it) (Q6876); codes as the readers print them (HW, CW, HWR, G, EA)",
+   "groups": [
+    {"value": "water_heater", "words": ["HW", "CW", "HWR", "G"]},
+    {"value": "exhaust_fan", "words": ["EA"]}
+   ]
+  },
+  "equipment.system_column_words": {
+   "source": "drafting convention: the words of an equipment schedule's column heading that say which system or fluid a unit serves (FLUID PUMPED: DHW; SERVICE: TOILET EXHAUST; SYSTEM): the unit's own system when its words name one system and no other (Q6876)",
+   "words": [
+    "FLUID",
+    "SYSTEM",
+    "SERVICE",
+    "MEDIUM"
    ]
   },
   "equipment.kind_by_tag_prefix": {
@@ -1997,6 +2051,46 @@
     ]
    ]
   },
+  "equipment.fixture_rough_in_columns": {
+   "source": "drafting convention: a plumbing fixture schedule prints each fixture's rough-in connections, a column to each (cold and hot water, waste, vent, trap: CW | HW | W | V); a table of two or more such columns, whose title names no equipment and which prints no equipment duty (equipment.duty_columns), lists plumbing fixtures, so its P- tags are fixtures, never pumps by their letters; a word of one letter is the whole column's name only (Q6928)",
+   "words": [
+    "CW",
+    "HW",
+    "DCW",
+    "DHW",
+    "COLD WATER",
+    "HOT WATER",
+    "WASTE",
+    "VENT",
+    "TRAP",
+    "SAN",
+    "SANITARY",
+    "SOIL",
+    "W",
+    "V"
+   ]
+  },
+  "equipment.duty_columns": {
+   "source": "trade practice: an equipment schedule prints what each unit does, a fixture schedule never: a pump's flow head, motor and fluid (HEAD, HP, RPM, FLUID PUMPED), a water heater's input, storage and recovery (MBH, BTUH, KW, GALLONS, RECOVERY), an air unit's air and cooling (CFM, TONS); a table with one of these columns is no fixture schedule by its rough-in columns (equipment.fixture_rough_in_columns, Q6928). A faucet's flow in GPM is a fixture's, so GPM alone says nothing",
+   "words": [
+    "HEAD",
+    "FT HD",
+    "HP",
+    "BHP",
+    "RPM",
+    "FLUID",
+    "PUMPED",
+    "MBH",
+    "BTU",
+    "BTUH",
+    "KW",
+    "GALLONS",
+    "GAL",
+    "RECOVERY",
+    "CFM",
+    "TONS"
+   ]
+  },
   "equipment.serves_generic_words": {
    "source": "plain English: words of a room's name or a schedule's SERVES column that say nothing about which room (ROOM, AREA), not counted when a schedule row is matched to the room a unit serves (schedequip.rs `type_built`, Q6316)",
    "words": [
@@ -2239,38 +2333,77 @@
     "SPLIT SYSTEM"
    ]
   },
+  "equipment.rooftop_marks": {
+   "source": "trade practice: the marks of equipment that stands on the roof (a rooftop unit, a make-up or outdoor air unit, a kitchen exhaust fan): a floor plan printing one names the unit above it (at its duct drop, by its sensor), never a unit on that floor; a schedule row whose location or mounting names a place inside the building overrides it. A condensing unit (CU) is not here: it stands on the roof or on a pad at grade, so only its schedule row's location (`equipment.rooftop_words`) puts it on the roof (Q6897)",
+   "words": [
+    "RTU",
+    "MAU",
+    "MUA",
+    "HMUA",
+    "OAU",
+    "DOAS",
+    "KEF"
+   ]
+  },
+  "equipment.rooftop_words": {
+   "source": "trade practice: the words a schedule row says a unit stands on the roof by (its location, mounting or type: ROOF, ROOFTOP, CURB, UPBLAST); `equipment.indoor_words` say it is inside the building (Q6897)",
+   "words": [
+    "ROOF",
+    "ROOFTOP",
+    "ROOF CURB",
+    "CURB",
+    "UPBLAST"
+   ]
+  },
+  "equipment.indoor_words": {
+   "source": "trade practice: the words of a schedule row's location or mounting that put a unit inside the building (a room, a ceiling, a closet), so a roof mark doesn't send it to the roof (Q6897)",
+   "words": [
+    "MECH ROOM",
+    "MECHANICAL ROOM",
+    "MECH. ROOM",
+    "CLOSET",
+    "CEILING",
+    "ABOVE CEILING",
+    "INDOOR",
+    "INTERIOR",
+    "ATTIC",
+    "MEZZANINE",
+    "FLOOR MOUNTED",
+    "BASEMENT"
+   ]
+  },
   "equipment.tag_kind": {
-   "source": "trade practice: the kind of equipment a tag beside a duct-plan box names; the first row whose word the tag has decides (`word:EF` a whole word, else a part of the tag) (moved from duct_reader.rs)",
+   "source": "trade practice: the kind of equipment a tag beside a duct-plan box names; the first row whose word the tag has decides (`word:EF` a whole word, digits after it allowed, else a part of the tag); a unit's mark is a whole word, never letters inside another word (`SERVICES` in a stamp holds no ERV, Q6897) (moved from duct_reader.rs)",
    "rules": [
     {
      "value": "ahu",
      "any": [
-      "AHU"
+      "word:AHU"
      ]
     },
     {
      "value": "rtu",
      "any": [
-      "RTU"
+      "word:RTU"
      ]
     },
     {
      "value": "ptac",
      "any": [
-      "PTAC"
+      "word:PTAC"
      ]
     },
     {
      "value": "vav",
      "any": [
-      "VAV",
-      "VB"
+      "word:VAV",
+      "word:VB"
      ]
     },
     {
      "value": "fan_coil_unit",
      "any": [
-      "FCU",
+      "word:FCU",
       "FAN COIL"
      ]
     },
@@ -2278,6 +2411,7 @@
      "value": "exhaust_fan",
      "any": [
       "word:EF",
+      "word:KEF",
       "EXHAUST FAN"
      ]
     },
@@ -2289,11 +2423,24 @@
      ]
     },
     {
+     "value": "duct_heater",
+     "any": [
+      "word:EDH"
+     ]
+    },
+    {
+     "value": "outdoor_air_unit",
+     "any": [
+      "word:OAU",
+      "word:DOAS"
+     ]
+    },
+    {
      "value": "ventilation_unit",
      "any": [
-      "ERV",
-      "HRV",
-      "MAU"
+      "word:ERV",
+      "word:HRV",
+      "word:MAU"
      ]
     }
    ]
@@ -2338,7 +2485,16 @@
      "value": "exhaust_fan",
      "any": [
       "EF-",
-      "EF "
+      "EF ",
+      "KEF-",
+      "KEF "
+     ]
+    },
+    {
+     "value": "duct_heater",
+     "any": [
+      "EDH-",
+      "EDH "
      ]
     },
     {
@@ -3163,6 +3319,72 @@
     "RAMP"
    ]
   },
+  "stairs.clear_words": {
+   "source": "drafting convention: a dimension's note that it is the clear (finished-face to finished-face) size (`6'-2\" CLEAR`, `4'-0\" CLR`); on a stair's landing it is the landing's depth (stairs.rs `read_build`, Q6923)",
+   "words": ["CLEAR", "CLR"]
+  },
+  "stairs.riser_words": {
+   "source": "drafting convention: the word or letter after a number that makes it a riser count (`18 EQ. RISERS`, `UP 18R`) (stairs.rs `read_build`, Q6923)",
+   "words": ["R", "RISER", "RISERS"]
+  },
+  "stairs.riser_skip_words": {
+   "source": "drafting convention: words between a riser count and its riser word (`18 EQ. RISERS`, `17 EQUAL RISERS`) (stairs.rs `read_build`, Q6923)",
+   "words": ["EQ", "EQUAL", "EQUALLY", "SPACED"]
+  },
+  "stairs.stringer_words": {
+   "source": "construction terms: the members a stair's treads bear on (stringers, carriages); a note naming them says the stair is built of treads and risers on stringers, open under the flights unless the underside is boarded (stairs.rs `read_build`, Q6923)",
+   "words": ["STRINGER", "STRINGERS", "STRINGR", "STRGR", "CARRIAGE", "CARRIAGES"]
+  },
+  "stairs.underside_words": {
+   "source": "construction terms: a note's word for the underside of a stair's flights (stairs.rs `read_build`, Q6923)",
+   "words": ["UNDERSIDE", "SOFFIT", "U/S"]
+  },
+  "stairs.board_words": {
+   "source": "construction terms and abbreviations: a board finish (gypsum board) a note puts on a stair's underside (stairs.rs `read_build`, Q6923)",
+   "words": ["GYP", "GYPSUM", "GWB", "DRYWALL", "BOARD", "BD"]
+  },
+  "layers.not_wall_words": {
+   "source": "drafting convention (layer standard, NCS minor and status codes, and plain words): a layer-name part saying the layer holds something other than walls: its dimensions, annotation, tags or symbols (`A-FLOR-DIMS`, `A-ROOF-ANNO`), the walls' fill pattern (`A-WALL-PATT`: a pattern inside a wall is its fill), fixtures, equipment, counters, casework or furniture (`P-FIXT`, `A-ROOF-EQUIP`, `A-Bar Counter`), a roof plan's linework (`A-ROOF-*`), glazing or doors, or a walk-in cooler or freezer box (prefab panels: equipment, not framed walls). However its lines pair up like wall faces, such a layer is never taken for a wall layer by what it holds (autospec.rs `not_wall_word`, Q6909)",
+   "words": [
+    "DIMS",
+    "DIM",
+    "DIMENSIONS",
+    "ANNO",
+    "TEXT",
+    "NOTE",
+    "NOTES",
+    "IDEN",
+    "TAG",
+    "TAGS",
+    "KEYN",
+    "SYMB",
+    "LEGN",
+    "TTLB",
+    "PATT",
+    "HATCH",
+    "HTCH",
+    "FIXT",
+    "FIXTURES",
+    "EQUIP",
+    "EQPM",
+    "EQUIPMENT",
+    "COUNTER",
+    "COUNTERS",
+    "CASEWORK",
+    "CASE",
+    "MILLWORK",
+    "MILL",
+    "FURN",
+    "FURNITURE",
+    "ROOF",
+    "GLAZ",
+    "DOOR",
+    "DOORS",
+    "COOLER",
+    "FREEZER",
+    "WALKIN"
+   ]
+  },
   "levels.finish_floor_mark_words": {
    "source": "drafting convention: a level marker on a section or elevation that names the finished floor without a level number (`FIN. FLR. EL. 100'-0\"`); in a building of one storey it is that storey's floor. Compared word for word, punctuation and EL/ELEV ignored (Q6286)",
    "words": [
@@ -3201,12 +3423,49 @@
    ]
   },
   "levels.open_below_words": {
-   "source": "drafting convention: a label on a mezzanine's (or any upper floor's) plan marking a space with no floor, open to the storey under it (`OPEN TO BELOW`); the space is left out of the level's floor slab (Q6322, wallgen.rs). Compared word for word, punctuation ignored",
+   "source": "drafting convention: a label on a mezzanine's (or any upper floor's) plan marking a space with no floor, open to the storey under it (`OPEN TO BELOW`), or no room of the deck (`UNOCCUPIED`, `VOID`, `OPEN`: Q6879); the space is left out of the level's floor slab (Q6322, wallgen.rs). Compared word for word, punctuation ignored",
    "words": [
     "OPEN TO BELOW",
     "OPEN BELOW",
     "OPEN TO FLOOR BELOW",
-    "OPEN TO LEVEL BELOW"
+    "OPEN TO LEVEL BELOW",
+    "OPEN",
+    "OPEN AREA",
+    "VOID",
+    "UNOCCUPIED",
+    "UNOCCUPIED SPACE",
+    "UNOCCUPIED AREA"
+   ]
+  },
+  "levels.printed_area_words": {
+   "source": "drafting convention: the heading a cover or code sheet prints each storey's floor area under (`ACTUAL AREA:` then `FIRST FLOOR: 4,814 SF`); the built floor is reported beside each storey's figure (Q6879, floorcheck.rs). The heading's words, punctuation ignored",
+   "words": [
+    "ACTUAL AREA",
+    "ACTUAL AREAS",
+    "ACTUAL BUILDING AREA",
+    "BUILDING AREA",
+    "BUILDING AREAS",
+    "GROSS AREA",
+    "GROSS FLOOR AREA",
+    "GROSS BUILDING AREA",
+    "FLOOR AREA",
+    "FLOOR AREAS"
+   ]
+  },
+  "levels.outdoor_room_words": {
+   "source": "drafting convention and trade practice: a room tagged with one of these words is an outdoor space with a slab or deck of its own where the plan draws it (`UPPER PATIO 126`), never part of the storey's floor inside its exterior walls (Q6879, wallgen.rs `outdoor_room`). A word of the room's name",
+   "words": [
+    "PATIO",
+    "TERRACE",
+    "PORCH",
+    "STOOP",
+    "BALCONY",
+    "VERANDA",
+    "VERANDAH",
+    "LANAI",
+    "COURTYARD",
+    "PLAZA",
+    "YARD"
    ]
   },
   "levels.plate_mark_words": {
@@ -3362,7 +3621,7 @@
   "wall_packs.wall_words": {"source": "structural typical details (Q6792, tradeatoms/wallpacks.rs): a kind of wall a pack is for (`INTERSECTION AT SHEAR WALLS`), matched to the wall types whose mark, description or notes name it", "words": ["SHEAR", "BEARING", "EXTERIOR", "RATED", "PARTY", "CORRIDOR", "DEMISING"]},
   "truss_layout.document_words": {"source": "truss manufacturers' submittals (Q6690, trusslayout.rs): the words on a document's first pages that make it a truss layout or truss design package", "words": ["TRUSS"]},
   "notes.reference_only": {"source": "drafting convention: a sheet's note that says its layout or its device spots are for reference only or diagrammatic (`LOW VOLTAGE LAYOUT IS FOR REFERENCE ONLY`, `DEVICE LOCATIONS ARE DIAGRAMMATIC`): its spots are not measured against (Q6262, validate_present.rs); a row matches when the note contains one of `any`, all of `all` and none of `none` (a background drawn for reference, raceways drawn diagrammatically are no such note)", "rules": [{"value": "locations", "any": ["REFERENCE ONLY", "FOR REFERENCE PURPOSES"], "all": [], "none": ["BACKGROUND", "XREF", "UNDERLAY"]}, {"value": "locations", "any": ["DIAGRAMMATIC", "SCHEMATIC"], "all": ["LOCATION"], "none": ["CONDUIT", "RACEWAY", "WIRING", "PIPING", "DUCT"]}]},
-  "openings.window_mark_prefixes": {"source": "drafting convention: a window's tag on a floor plan is its type letter and a number (`W5`, `W-2`, `W3A`); a mark so by a gap in an outside wall is a window there when the set has no window schedule to read the marks from (Q6293, wallgen.rs `is_window_mark`)", "words": ["W", "WIN", "WDW"]},   "openings.storefront_mark_prefixes": { "source": "drafting convention: a storefront's tag on a floor plan is its type letters and a number (`SF1`, `SF-2`); it is a window mark whose window is a storefront assembly (Q6311, wallgen.rs `storefront_mark`)", "words": ["SF"]}, "openings.type_title_words": {"source": "drafting convention: a window schedule drawn as elevations titles each type's elevation with its mark (`WINDOW TYPE 3`); the title names the type (Q6711, windowtypes.rs `titled_mark`)", "words": ["WINDOW TYPE", "STOREFRONT TYPE", "FRAME TYPE"]}, "openings.not_type_mark_prefixes": {"source": "drafting convention: a glass type's or a film's mark (`GL-1`, `VF-1`) is tagged on each pane of a window elevation, never a window type's mark (Q6711, windowtypes.rs `type_marks`)", "words": ["GL", "VF"]}, "openings.floor_mark_words": {"source": "drafting convention: an elevation marks the floor a window stands on with a level mark (`LEVEL 1`, `T.O. SLAB`, `FIN. FLOOR`); a type drawn standing on one starts at the floor (Q6711, windowtypes.rs `elevation_types`)", "words": ["LEVEL", "T.O. SLAB", "TOP OF SLAB", "FIN. FLOOR", "FIN FLOOR", "FINISH FLOOR", "FINISHED FLOOR", "F.F.", "T.O. CONC"]}, "openings.type_sheet_words": {"source": "sheet titles of a set's window types: window schedules, storefront and window elevations, door and frame types (Q6711, guided.rs `window_type_pages`)", "words": ["WINDOW", "STOREFRONT", "STORE FRONT", "GLAZING", "CURTAIN WALL", "FRAME TYPE"]}, "openings.storefront_words": {"source": "door and window schedules and legends: a type or frame of these words is a storefront or curtain-wall assembly, from the floor up when the schedule gives no sill (Q6311, wallgen.rs `storefront_mark`)", "words": ["STOREFRONT", "STORE FRONT", "CURTAIN WALL", "CURTAINWALL"]}, "pipes.drain_systems": {
+  "openings.window_mark_prefixes": {"source": "drafting convention: a window's tag on a floor plan is its type letter and a number (`W5`, `W-2`, `W3A`); a mark so by a gap in an outside wall is a window there when the set has no window schedule to read the marks from (Q6293, wallgen.rs `is_window_mark`)", "words": ["W", "WIN", "WDW"]}, "openings.storefront_mark_prefixes": {"source": "drafting convention: a storefront's tag on a floor plan is its type letters and a number (`SF1`, `SF-2`); it is a window mark whose window is a storefront assembly (Q6311, wallgen.rs `storefront_mark`)", "words": ["SF"]}, "openings.type_title_words": {"source": "drafting convention: a window schedule drawn as elevations titles each type's elevation with its mark (`WINDOW TYPE 3`); the title names the type (Q6711, windowtypes.rs `titled_mark`)", "words": ["WINDOW TYPE", "STOREFRONT TYPE", "FRAME TYPE"]}, "openings.not_type_mark_prefixes": {"source": "drafting convention: a glass type's or a film's mark (`GL-1`, `VF-1`) is tagged on each pane of a window elevation, never a window type's mark (Q6711, windowtypes.rs `type_marks`)", "words": ["GL", "VF"]}, "openings.floor_mark_words": {"source": "drafting convention: an elevation marks the floor a window stands on with a level mark (`LEVEL 1`, `T.O. SLAB`, `FIN. FLOOR`); a type drawn standing on one starts at the floor (Q6711, windowtypes.rs `elevation_types`)", "words": ["LEVEL", "T.O. SLAB", "TOP OF SLAB", "FIN. FLOOR", "FIN FLOOR", "FINISH FLOOR", "FINISHED FLOOR", "F.F.", "T.O. CONC"]}, "openings.type_sheet_words": {"source": "sheet titles of a set's window types: window schedules, storefront and window elevations, door and frame types (Q6711, guided.rs `window_type_pages`)", "words": ["WINDOW", "STOREFRONT", "STORE FRONT", "GLAZING", "CURTAIN WALL", "FRAME TYPE"]}, "openings.door_schedule_sheet_words": {"source": "sheet titles of a set's door schedule: a sheet titled for its doors (`DOOR SCHEDULE`, `DOOR AND FRAME SCHEDULE`, `DOORS AND HARDWARE`) prints the door schedule; read again off its file like the window type sheets (Q6874, schedule_tables.rs `window_type_sheet_rank`)", "words": ["DOOR", "DOORS"]}, "openings.type_region_words": {"source": "drafting convention: a region of a sheet holds window types when its title names them: a window, storefront, glazing or curtain-wall word (`openings.type_sheet_words`) with one of these (`WINDOW SCHEDULE`, `WINDOW TYPES`, `STOREFRONT ELEVATIONS`); interior elevations, finish schedules and details never type windows (Q6910, windowtypes.rs `names_window_types`)", "words": ["SCHEDULE", "SCHEDULES", "TYPE", "TYPES", "ELEVATION", "ELEVATIONS"]}, "openings.door_title_words": {"source": "drafting convention: a title naming doors (`DOOR FRAME TYPE SCHEDULE`) types doors and their frames; it names window types only by a window or glazing word of its own (Q6910, windowtypes.rs `names_window_types`)", "words": ["DOOR", "DOORS"]}, "openings.door_shared_type_words": {"source": "drafting convention: frame types are drawn for doors and storefront alike; under a title that names doors they are the doors' frames (Q6910, windowtypes.rs `names_window_types`)", "words": ["FRAME TYPE"]}, "openings.finish_code_prefixes": {"source": "finish legends and schedules: a finish or material code (`PT-4`, `WF-1`, `CPT-2`, `FT-1`) is tagged on elevations and plans, never a window type's mark (Q6910, windowtypes.rs `finish_code`)", "words": ["PT", "WF", "CPT", "CT", "FT", "VCT", "LVT", "RB", "WB", "ACT", "CLG", "EP", "WC", "WT", "FRP", "CG", "WG", "BF"]}, "openings.storefront_words": {"source": "door and window schedules and legends: a type or frame of these words is a storefront or curtain-wall assembly, from the floor up when the schedule gives no sill (Q6311, wallgen.rs `storefront_mark`)", "words": ["STOREFRONT", "STORE FRONT", "CURTAIN WALL", "CURTAINWALL"]}, "pipes.legend_service_phrases": {"source": "drafting convention: a plumbing legend's line type named so is this service, checked before the words that write a system out (`pipes.size_label_system_names`): an indirect waste or a condensate is no sanitary line, a hot water return no hot water (Q6872, linelegend.rs `service_of`)", "pairs": [["INDIRECT", "CD"], ["CONDENSATE", "CD"], ["HOT WATER RETURN", "HWR"], ["HOT WATER CIRCULATION", "HWR"], ["CHILLED WATER RETURN", "CHWR"]]}, "pipes.equipment_outline_marks": {"source": "trade practice: the marks of the equipment a plumbing or mechanical plan draws as an outline in a pipe's pen round its tag (an air handler's cassette, a water heater, a grease interceptor); a line going round one is the equipment's outline, not a pipe (Q6872, mep.rs `equipment_mark`)", "words": ["AHU", "RTU", "FCU", "CU", "HP", "MAU", "ERV", "DOAS", "UH", "WH", "EWH", "GWH", "IWH", "GI", "GT", "GTR"]}, "pipes.drain_systems": {
    "source": "The drainage services (sanitary, waste, storm) a stack base or a slab drain belongs to. (trade practice; moved from ugplan.rs `DRAINS`)",
    "words": [
     "SAN",
@@ -3531,6 +3790,10 @@
      "ST"
     ]
    ]
+  },
+  "pipes.legend_line_words": {
+   "source": "drafting convention: a plumbing or mechanical legend row naming a line type (`FW  FILTERED WATER PIPING`, `GW  GREASE WASTE PIPING`) keys the letters printed in that line's breaks and along it: the line's label, never a device or fixture mark (Q6894)",
+   "words": ["PIPING", "PIPE"]
   },
   "pipes.water_systems": {
    "source": "(trade practice: the water systems a floor's plumbing plan draws; moved from guided.rs `WATER`)",
@@ -3710,6 +3973,20 @@
     "MECHANICAL",
     "ELEC",
     "EQUIPMENT"
+   ]
+  },
+  "rooms.ceiling_height_words": {
+   "source": "drafting convention: the ceiling words a plan prints on their own beside a ceiling height (above finished floor, ceiling, ceiling height), so the height beside one is read as the room's ceiling (Q6898; moved from guided/walls_rooms.rs `is_ceiling_word`)",
+   "words": [
+    "AFF",
+    "AFF.",
+    "A.F.F.",
+    "A.F.F",
+    "CLG",
+    "CLG.",
+    "CEILING",
+    "CLG HT",
+    "CLG. HT."
    ]
   },
   "rooms.finish_codes": {
@@ -3927,7 +4204,8 @@
     "EQ",
     "SIM",
     "DN",
-    "SIZE"
+    "SIZE",
+    "UNOCCUPIED"
    ]
   },
   "rooms.no_fixture_rooms": {
@@ -3997,6 +4275,25 @@
     "APT",
     "APARTMENT",
     "DWELLING"
+   ]
+  },
+  "rooms.exterior_words": {
+   "source": "trade practice: a word of a room's label that makes it a room outside the building (a patio, a deck, a porch): its floor is outside the walls, bounded by its drawn slab edge, railing or fence and the building face it touches, never by the plan's border (Q6855, bspec.rs); and it counts for no storey's shell (Q6853, walls_rooms.rs). Compared word for word, punctuation ignored",
+   "words": [
+    "PATIO",
+    "PATIOS",
+    "DECK",
+    "TERRACE",
+    "PORCH",
+    "VERANDA",
+    "VERANDAH",
+    "BALCONY",
+    "COURTYARD",
+    "PLAZA",
+    "YARD",
+    "LANAI",
+    "OUTDOOR",
+    "EXTERIOR"
    ]
   },
   "rooms.space_kind_words": {
@@ -4694,6 +4991,28 @@
     "SPECIFICATION"
    ]
   },
+  "sheets.lighting_plan_title_words": {
+   "source": "A word of a sheet title that names a lighting plan (`LEVEL 1 LIGHTING PLAN`, `LTG PLAN`): its circuit labels are the lighting runs' wiring annotation, a homerun's or a fixture's circuit, and make no receptacle by themselves (Q6885). (drafting convention: general, no job's title)",
+   "words": [
+    "LIGHTING",
+    "LTG"
+   ]
+  },
+  "sheets.not_lighting_only_title_words": {
+   "source": "A word of a sheet title that names a power or device plan beside its lighting (`LIGHTING AND POWER PLAN`, `LIGHTING & DEVICE PLAN`): such a combined plan draws receptacles too, so its circuit labels may be receptacles' (Q6885). (drafting convention: general, no job's title)",
+   "words": [
+    "POWER",
+    "PWR",
+    "RECEPTACLE",
+    "RECEPTACLES",
+    "DEVICE",
+    "DEVICES",
+    "SYSTEM",
+    "SYSTEMS",
+    "SIGNAL",
+    "AUXILIARY"
+   ]
+  },
   "sheets.legend_notes_heading_words": {
    "source": "A heading word of a legend, a notes list, an abbreviation list or a specification printed on a sheet (`ELECTRICAL SYMBOL LEGEND`, `GENERAL NOTES`): a sheet of these with no plan view is a legend/notes sheet whatever its title or number says (Q6361). (drafting convention: general, no job's title)",
    "words": [
@@ -4891,6 +5210,20 @@
     "ACCESSORIES",
     "AIC",
     "DIRECTORY"
+   ]
+  },
+  "schedules.panel_designation_captions": {
+   "source": "(panel schedule convention: the caption of the cell a schedule prints its panel's name in, under or over the name, no colon: PANELBOARD DESIGNATION, PANEL NAME)",
+   "words": [
+    "PANELBOARD DESIGNATION",
+    "PANEL DESIGNATION",
+    "PANEL BOARD DESIGNATION",
+    "PANELBOARD NAME",
+    "PANEL NAME",
+    "PANELBOARD TAG",
+    "PANEL TAG",
+    "PANEL ID",
+    "PANELBOARD ID"
    ]
   },
   "schedules.panel_circuit_headings": {
@@ -5148,6 +5481,18 @@
     "FINISH PLAN",
     "SLAB PENETRATION PLAN",
     "SLAB PLAN"
+   ]
+  },
+  "sheets.reference_plan_title_words": {
+   "source": "A plan view title that names a reference plan: it draws the floor again for review (life safety, egress, code, occupancy, a key plan), never the level's plan; a sheet of several plans none titled as the floor plan is read in its one plan that is none of these, nor an enlarged or other plan of the outline (Q6892). (drafting convention: general, no job's title)",
+   "words": [
+    "LIFE SAFETY",
+    "EGRESS",
+    "CODE",
+    "OCCUPANCY",
+    "KEY PLAN",
+    "SITE KEY",
+    "ACCESSIBILITY"
    ]
   },
   "sheets.other_level_view_title_words": {

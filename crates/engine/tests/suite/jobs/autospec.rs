@@ -249,3 +249,43 @@ fn a_layer_that_is_off_is_not_read_for_walls() {
     let sp = s.execute("bspec.draft", &json!({})).unwrap()["spec"].clone();
     assert!(role(&sp, "P1").is_none(), "{sp}");
 }
+
+/// Q6909: a layer whose name says it holds something else (dimensions, the walls' fill pattern,
+/// fixtures, a counter, a walk-in box, a roof plan's lines) is no wall layer, however its lines
+/// pair up like wall faces; an imported print's bound reference layers keep their drawing's name
+/// glued on (`_Ref_PlanCOOLER` for `_Ref_Plan|COOLER`). A layer with a neutral name still takes
+/// the wall role from its face pairs, and a wall layer named as such keeps it.
+#[test]
+fn layers_named_for_other_things_take_no_wall_role_from_their_pairs() {
+    let mut s = Session::new();
+    layer(&mut s, "A-WALL");
+    rect(&mut s, [0.0, 0.0], [480.0, 240.0]);
+    rect(&mut s, [6.0, 6.0], [474.0, 234.0]);
+    let pairs = |s: &mut Session, x: f64| {
+        line(s, [x, 20.0], [x, 200.0]);
+        line(s, [x + 6.0, 20.0], [x + 6.0, 200.0]);
+        line(s, [x + 30.0, 20.0], [x + 30.0, 200.0]);
+        line(s, [x + 36.0, 20.0], [x + 36.0, 200.0]);
+    };
+    let named = [
+        "_Ref_PlanA-FLOR-DIMS",
+        "_Ref_PlanA-WALL-PATT",
+        "_Ref_PlanCOOLER",
+        "_Ref_PlanA-Bar Counter",
+        "_Ref_PlanP-FIXT",
+        "_Ref_PlanA-ROOF-EQUIP",
+        "Details A-WALL-PATT",
+        "PLAN LINES",
+    ];
+    for (i, name) in named.iter().enumerate() {
+        layer(&mut s, name);
+        pairs(&mut s, 20.0 + 50.0 * i as f64);
+    }
+    let r = s.execute("bspec.draft", &json!({})).unwrap();
+    let sp = &r["spec"];
+    for name in &named[..named.len() - 1] {
+        assert!(role(sp, name).is_none_or(|l| l["role"] != "wall"), "{name}: no wall layer: {sp}");
+    }
+    assert_eq!(role(sp, "PLAN LINES").unwrap()["role"], "wall", "{sp}");
+    assert_eq!(role(sp, "A-WALL").unwrap()["role"], "wall", "{sp}");
+}

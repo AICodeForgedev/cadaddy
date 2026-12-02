@@ -17,6 +17,7 @@
 //! - `model.clashes` ([`super::mep`]) also reports MEP runs that cut into a reference object
 //!   (`kind: reference`), with the object's class, GlobalId, name and storey.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, HashMap};
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Handle, Insert, XrefStatus};
@@ -422,7 +423,8 @@ fn run_refs(s: &mut Session, _p: &Value) -> Result<Value> {
 fn run_elements(s: &mut Session, p: &Value) -> Result<Value> {
     let d = s.doc()?;
     let want = |k: &str| str_param(p, k).map(str::trim).filter(|t| !t.is_empty());
-    let (name, class, level, guid, system, property) = (want("name"), want("class"), want("level"), want("guid"), want("system"), want("property"));
+    let (name, class, level, guid, system, property) =
+        (want("name"), want("class"), want(key::LEVEL), want("guid"), want(key::SYSTEM), want("property"));
     if let Some(n) = name
         && !n.eq_ignore_ascii_case(MODEL_REF)
         && !ref_names(d).iter().any(|r| r.eq_ignore_ascii_case(n))
@@ -457,7 +459,7 @@ fn run_elements(s: &mut Session, p: &Value) -> Result<Value> {
         let props: serde_json::Map<String, Value> = t.props.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
         out.push(json!({
             "ref": pl.xref, "handle": pl.e.handle.hex(), "insert": pl.insert.hex(), "class": t.class, "guid": t.guid, "name": t.name,
-            "level": t.level, "elevation": t.elevation, "type": t.ty, "systems": t.systems, "properties": props,
+            key::LEVEL: t.level, "elevation": t.elevation, "type": t.ty, "systems": t.systems, "properties": props,
             "min": [r6(lo.x), r6(lo.y), r6(lo.z)], "max": [r6(hi.x), r6(hi.y), r6(hi.z)],
         }));
     }
@@ -483,7 +485,7 @@ fn run_elements(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let (lo, hi) = bounds3(&m.vertices).unwrap_or_default();
             out.push(json!({
-                "ref": MODEL_REF, "handle": e.handle.hex(), "class": info.class, "guid": "", "name": info.name, "level": info.level,
+                "ref": MODEL_REF, "handle": e.handle.hex(), "class": info.class, "guid": "", "name": info.name, key::LEVEL: info.level,
                 "systems": info.systems, "properties": {}, "min": [r6(lo.x), r6(lo.y), r6(lo.z)], "max": [r6(hi.x), r6(hi.y), r6(hi.z)],
             }));
         }
@@ -854,10 +856,10 @@ pub(crate) fn clashes(d: &Drawing, pieces: &[RunPiece], tol: f64, upf: f64, igno
             let mut handles = pc.handles.clone();
             handles.push(so.insert.hex());
             out.push(json!({
-                "kind": "reference", "systems": [pc.system],
+                key::KIND: "reference", "systems": [pc.system],
                 "message": format!("{} runs into {what} of reference {}", pc.system, so.xref),
                 "at": [r3(at.x), r3(at.y)], "by_in": r3(by), "handles": handles,
-                "reference": {"ref": so.xref, "class": so.tag.class, "guid": so.tag.guid, "name": so.tag.name, "level": so.tag.level},
+                "reference": {"ref": so.xref, "class": so.tag.class, "guid": so.tag.guid, "name": so.tag.name, key::LEVEL: so.tag.level},
             }));
             if out.len() >= 5_000 {
                 return out;

@@ -21,6 +21,7 @@
 //! to lay where the trade installs them.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 const RULES: &str = include_str!("../unitcodes.json");
 
@@ -349,8 +350,8 @@ pub(super) fn read_codes(d: &cadaddy_doc::Drawing, job: &GuidedJob, r: &CodeRule
                 return;
             }
             list.push(json!({
-                "room": stamped_room(name, number, ri),
-                "level": level,
+                key::ROOM: stamped_room(name, number, ri),
+                key::LEVEL: level,
                 "plan_at": [(q.x * 100.0).round() / 100.0, (q.y * 100.0).round() / 100.0],
             }));
             type_of.entry(key).or_insert_with(|| type_words(name, None));
@@ -370,10 +371,10 @@ pub(super) fn read_codes(d: &cadaddy_doc::Drawing, job: &GuidedJob, r: &CodeRule
             .enumerate()
             .filter(|(_, (n, _, _, _))| type_words(n, None) == words)
             .take(MAX_ROOMS_PER_CODE)
-            .map(|(ri, (name, level, _, number))| json!({"room": stamped_room(name, number, ri), "level": level}))
+            .map(|(ri, (name, level, _, number))| json!({key::ROOM: stamped_room(name, number, ri), key::LEVEL: level}))
             .collect();
         plan.push(json!({
-            "code": code, "kind": k.kind, "at": k.at, "by": by, "said": said, "material": material,
+            "code": code, key::KIND: k.kind, "at": k.at, "by": by, "said": said, "material": material,
             "sheet": sheet, "view": view, "rooms": at_rooms, "type_rooms": type_rooms,
         }));
     }
@@ -386,7 +387,7 @@ pub(super) fn read_codes(d: &cadaddy_doc::Drawing, job: &GuidedJob, r: &CodeRule
             .enumerate()
             .filter(|(_, (nm, _, _, _))| type_words(nm, None) == *words)
             .take(MAX_ROOMS_PER_CODE)
-            .map(|(ri, (name, level, _, number))| json!({"room": stamped_room(name, number, ri), "level": level}))
+            .map(|(ri, (name, level, _, number))| json!({key::ROOM: stamped_room(name, number, ri), key::LEVEL: level}))
             .collect();
         for k in r.kinds.iter().filter(|k| k.at == "window") {
             let Some((note, material)) = n.get(&k.kind) else { continue };
@@ -394,7 +395,7 @@ pub(super) fn read_codes(d: &cadaddy_doc::Drawing, job: &GuidedJob, r: &CodeRule
                 continue;
             }
             plan.push(json!({
-                "code": "", "kind": k.kind, "at": k.at, "by": "note", "said": format!("{sheet} note: {note}"), "material": material,
+                "code": "", key::KIND: k.kind, "at": k.at, "by": "note", "said": format!("{sheet} note: {note}"), "material": material,
                 "sheet": sheet, "view": view, "rooms": [], "type_rooms": type_rooms,
             }));
         }
@@ -418,7 +419,7 @@ pub(super) fn read_codes(d: &cadaddy_doc::Drawing, job: &GuidedJob, r: &CodeRule
             .enumerate()
             .filter(|(_, (n, _, _, _))| type_words(n, None) == e.words)
             .take(MAX_ROOMS_PER_CODE)
-            .map(|(ri, (name, level, _, number))| json!({"room": stamped_room(name, number, ri), "level": level}))
+            .map(|(ri, (name, level, _, number))| json!({key::ROOM: stamped_room(name, number, ri), key::LEVEL: level}))
             .collect();
         if type_rooms.is_empty() {
             continue;
@@ -428,7 +429,7 @@ pub(super) fn read_codes(d: &cadaddy_doc::Drawing, job: &GuidedJob, r: &CodeRule
             continue;
         }
         elevation.push(json!({
-            "code": e.code, "kind": k.kind, "at": k.at, "by": by, "said": said, "material": material,
+            "code": e.code, key::KIND: k.kind, "at": k.at, "by": by, "said": said, "material": material,
             "sheet": e.sheet, "view": e.title, "band_in": e.band.map(|b| json!([b.0, b.1])), "band_by": e.band_by,
             "width_in": e.width_in, "type_rooms": type_rooms,
         }));

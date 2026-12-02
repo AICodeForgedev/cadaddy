@@ -4,6 +4,7 @@
 //! decision that makes it the design: its pieces replace the design's and the router and the
 //! atom builder keep its method on every rebuild.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cadaddy_doc::props::{self, Prop, Props, Source};
@@ -160,9 +161,9 @@ pub(crate) fn store(s: &mut Session, built: &[Built]) -> Result<Value> {
             if matches!(a.kind, "cable" | "conduit" | "wire") {
                 ps.set("length_ft", Prop::new(format!("{:.4}", a.length_ft), Source::computed()).with_unit("ft"));
             }
-            ps.set("level", Prop::new(level.clone(), Source::computed()));
-            ps.set("circuit", Prop::new(circuit.clone(), Source::computed()));
-            ps.set("system", Prop::new(system, Source::computed()));
+            ps.set(key::LEVEL, Prop::new(level.clone(), Source::computed()));
+            ps.set(key::CIRCUIT, Prop::new(circuit.clone(), Source::computed()));
+            ps.set(key::SYSTEM, Prop::new(system, Source::computed()));
             ps.set("scenario", Prop::new(b.alt.id.clone(), Source::computed()));
             ps.set("of", Prop::new(of.clone(), Source::computed()));
             if !a.source.is_empty() {
@@ -182,7 +183,13 @@ pub(crate) fn store(s: &mut Session, built: &[Built]) -> Result<Value> {
         for it in b.items.iter().filter(|i| i.kind == "branch") {
             // The circuits as read: a homerun's members, a split part's circuit.
             let ids: Vec<String> = if it.members.is_empty() {
-                vec![sp.tags.iter().find(|t| t.id == it.id).and_then(|t| t.fields.get("split_of")).map_or_else(|| it.id.clone(), |f| f.value.clone())]
+                vec![
+                    sp.tags
+                        .iter()
+                        .find(|t| t.id == it.id)
+                        .and_then(|t| t.fields.get(key::SPLIT_OF))
+                        .map_or_else(|| it.id.clone(), |f| f.value.clone()),
+                ]
             } else {
                 sp.tags
                     .iter()
@@ -190,9 +197,9 @@ pub(crate) fn store(s: &mut Session, built: &[Built]) -> Result<Value> {
                         t.kind == "circuit"
                             && t.level.eq_ignore_ascii_case(&it.level)
                             && !t.fields.contains_key("circuits")
-                            && it.members.iter().any(|(l, _)| t.fields.get("circuit").is_some_and(|f| f.value.trim() == l))
+                            && it.members.iter().any(|(l, _)| t.fields.get(key::CIRCUIT).is_some_and(|f| f.value.trim() == l))
                     })
-                    .map(|t| t.fields.get("split_of").map_or_else(|| t.id.clone(), |f| f.value.clone()))
+                    .map(|t| t.fields.get(key::SPLIT_OF).map_or_else(|| t.id.clone(), |f| f.value.clone()))
                     .collect()
             };
             for id in ids {
@@ -449,7 +456,7 @@ pub(crate) fn draft_rfis(
         }
         let j = json!({
             "id": id, "status": r.status.name(), "question": question, "conflict": conflict, "citations": b.alt.code,
-            "building": building, "intent": intent, "savings": savings, "sketch": sketch_path, "level": level, "extent": extent,
+            "building": building, "intent": intent, "savings": savings, "sketch": sketch_path, key::LEVEL: level, "extent": extent,
         });
         b.value["rfi"] = j.clone();
         out.insert(b.alt.id.clone(), j);
@@ -474,7 +481,7 @@ fn find(st: &State, id: &str) -> Option<usize> {
 
 fn sc_json(x: &Sc) -> Value {
     json!({
-        "id": x.id, "name": x.name, "tier": x.tier, "kind": x.kind, "cable": x.cable, "layer": x.layer, "shown": x.shown,
+        "id": x.id, "name": x.name, "tier": x.tier, key::KIND: x.kind, "cable": x.cable, "layer": x.layer, "shown": x.shown,
         "pieces": x.pieces.len(), "replaces": x.replaces.len(), "circuits": x.circuits.len(), "feeders": x.feeders.len(),
         "rfi": x.rfi, "decision": x.decision, "adopted": x.adopted,
     })
@@ -516,10 +523,10 @@ fn adopt(d: &mut Drawing, x: &mut Sc) -> usize {
         let Some(e) = d.model.get(h) else { continue };
         let ps = props::read(&e.common.xdata);
         let g = |k: &str| ps.get(k).map(Prop::text).unwrap_or_default();
-        let (kind, level, system) = (g(VE_ATOM), g("level"), g("system"));
+        let (kind, level, system) = (g(VE_ATOM), g(key::LEVEL), g(key::SYSTEM));
         let mut out = Props::default();
         for (key, prop) in ps.iter() {
-            if !matches!(key, "ve_atom" | "scenario" | "of" | "level") {
+            if !matches!(key, "ve_atom" | "scenario" | "of" | key::LEVEL) {
                 out.set(key, prop.clone());
             }
         }
@@ -604,7 +611,7 @@ pub(crate) fn decide(s: &mut Session, id: &str, decision: &str, by: &str, note: 
         // The circuits keep the method on every rebuild (the tags' raceway, the router's choice).
         let mut tags = 0usize;
         for t in sp.tags.iter_mut().filter(|t| t.kind == "circuit") {
-            let label = t.fields.get("circuit").map(|f| f.value.trim().to_string()).unwrap_or_default();
+            let label = t.fields.get(key::CIRCUIT).map(|f| f.value.trim().to_string()).unwrap_or_default();
             if x.labels.iter().any(|(l, c)| l.eq_ignore_ascii_case(&t.level) && *c == label) || x.circuits.contains(&t.id) {
                 t.set("conduit", x.cable.clone(), "rule");
                 t.set("value_engineering", why.clone(), "rule");

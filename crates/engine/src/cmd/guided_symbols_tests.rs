@@ -244,7 +244,7 @@ fn a_legends_loose_symbols_are_found_on_an_ordinary_floor_plan() {
     let found = set.search(&shipped(), None);
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
     for dv in &found.added {
-        *kinds.entry(dv.kind.clone()).or_default() += 1;
+        *kinds.entry(dv.kind.to_string()).or_default() += 1;
     }
     assert_eq!(
         kinds,
@@ -269,7 +269,7 @@ fn a_legends_loose_symbols_are_found_on_an_ordinary_floor_plan() {
         assert!(super::super::forms::template_for(&ts, k).is_some(), "no form for {k}");
     }
     // The objects drawing them are objects of their kinds in the print inventory.
-    assert!(found.added.iter().all(|dv| job_fate_is_object(&set.job, &dv.handle, &dv.kind)), "{:?}", set.job.mark_fates);
+    assert!(found.added.iter().all(|dv| job_fate_is_object(&set.job, &dv.handle, dv.kind.as_str())), "{:?}", set.job.mark_fates);
     // Searched again with what it found: no more.
     set.job.devices.extend(found.added.iter().cloned());
     let again = set.search(&shipped(), None);
@@ -331,7 +331,7 @@ fn a_device_found_by_its_drawing_alone_has_no_expected_tag() {
     let mut set = Set::new();
     library_plan(&mut set);
     let found = set.search(&shipped(), None);
-    let receptacles: Vec<&ReadDevice> = found.added.iter().filter(|dv| dv.kind == "receptacle").collect();
+    let receptacles: Vec<&ReadDevice> = found.added.iter().filter(|dv| dv.kind == "receptacle".into()).collect();
     assert_eq!(receptacles.len(), 3, "{:#?}", found.added);
     assert!(receptacles.iter().all(|dv| dv.tag.eq_ignore_ascii_case("receptacle") && dv.printed_mark().is_none()), "{receptacles:#?}");
     set.job.devices = found.added.clone();
@@ -380,12 +380,12 @@ fn a_library_copy_by_a_switch_read_by_its_mark_is_read_already() {
     // The switch read by its mark, between the two `S`; the three-way switch by its `S3`.
     set.job.devices = vec![read("S", [x0, y + 0.35]), read("S3", [12.0, SHEET_H - 4.0 - 0.06 - 0.15 - 0.3])];
     let found = set.search(&shipped(), None);
-    let mut got: Vec<String> = found.added.iter().map(|dv| dv.kind.clone()).collect();
+    let mut got: Vec<String> = found.added.iter().map(|dv| dv.kind.to_string()).collect();
     got.sort();
     assert_eq!(got, ["receptacle", "receptacle", "receptacle", "switch"], "{:#?}", found.added);
     assert_eq!(found.read_already, 2);
     // The new switch is the second `S`, not the one read.
-    let sw = found.added.iter().find(|dv| dv.kind == "switch").map(|dv| dv.at).unwrap_or_default();
+    let sw = found.added.iter().find(|dv| dv.kind == "switch".into()).map(|dv| dv.at).unwrap_or_default();
     assert!(sw[1] > y + 0.5, "{sw:?}");
 }
 
@@ -395,23 +395,23 @@ fn a_library_copy_by_a_switch_read_by_its_mark_is_read_already() {
 fn turning_a_symbol_off_on_one_set_leaves_another_set_unchanged() {
     let mut one = Set::new();
     library_plan(&mut one);
-    assert_eq!(one.search(&shipped(), None).added.iter().filter(|dv| dv.kind == "receptacle").count(), 3);
+    assert_eq!(one.search(&shipped(), None).added.iter().filter(|dv| dv.kind == "receptacle".into()).count(), 3);
     let r = one
         .s
         .execute("bim.symbol.set", &json!({"action": "off", "id": "library:duplex-receptacle", "reason": "the bars are a wall's hatch here"}))
         .unwrap();
     let change = r["change"].as_u64().unwrap();
     let off = one.search(&shipped(), None);
-    assert_eq!(off.added.iter().filter(|dv| dv.kind == "receptacle").count(), 0, "{:#?}", off.added);
-    assert_eq!(off.added.iter().filter(|dv| dv.kind.contains("switch")).count(), 2);
+    assert_eq!(off.added.iter().filter(|dv| dv.kind == "receptacle".into()).count(), 0, "{:#?}", off.added);
+    assert_eq!(off.added.iter().filter(|dv| dv.kind.as_str().contains("switch")).count(), 2);
     let log = one.s.execute("bim.symbol.log", &json!({"id": "library:duplex-receptacle"})).unwrap();
     assert!(log["changes"].as_array().is_some_and(|c| c.iter().any(|x| x["action"] == "off" && x["who"] == "user")), "{log}");
     let mut two = Set::new();
     library_plan(&mut two);
-    assert_eq!(two.search(&shipped(), None).added.iter().filter(|dv| dv.kind == "receptacle").count(), 3);
+    assert_eq!(two.search(&shipped(), None).added.iter().filter(|dv| dv.kind == "receptacle".into()).count(), 3);
     // Reverted: back.
     one.s.execute("bim.symbol.revert", &json!({"change": change})).unwrap();
-    assert_eq!(one.search(&shipped(), None).added.iter().filter(|dv| dv.kind == "receptacle").count(), 3);
+    assert_eq!(one.search(&shipped(), None).added.iter().filter(|dv| dv.kind == "receptacle".into()).count(), 3);
 }
 
 /// A set's legend that draws a receptacle its own odd way, gives the library's duplex drawing
@@ -456,7 +456,7 @@ fn a_sets_own_drawings_win_and_universal_kinds_are_shown_with_the_librarys_symbo
         found.added
     );
     let odd_sig = symtable::signature(&odd);
-    assert!(found.added.iter().filter(|dv| dv.kind == "receptacle").all(|dv| dv.symbol.as_ref().is_some_and(|y| y.as_drawn == odd_sig)));
+    assert!(found.added.iter().filter(|dv| dv.kind == "receptacle".into()).all(|dv| dv.symbol.as_ref().is_some_and(|y| y.as_drawn == odd_sig)));
     let t = symtable::stored(set.s.doc().unwrap());
     assert!(
         t.get("library:duplex-receptacle").is_some_and(|e| e.off && e.off_reason.contains("another meaning")),
@@ -467,7 +467,7 @@ fn a_sets_own_drawings_win_and_universal_kinds_are_shown_with_the_librarys_symbo
     let mut s2 = crate::Session::new();
     let sp = cadaddy_walk3d::BuildingSpec { units_per_foot: 12.0, ..Default::default() };
     s2.doc_mut().unwrap().building_spec = Some(sp.to_json()).into();
-    let recs: Vec<super::super::readers::ReadDevice> = found.added.iter().filter(|dv| dv.kind == "receptacle").cloned().collect();
+    let recs: Vec<super::super::readers::ReadDevice> = found.added.iter().filter(|dv| dv.kind == "receptacle".into()).cloned().collect();
     super::super::readers::place_devices(&mut s2, &recs, "test").unwrap();
     let sp = cadaddy_walk3d::BuildingSpec::from_json(s2.doc().unwrap().building_spec.as_deref().unwrap()).unwrap();
     let tags: Vec<&cadaddy_walk3d::tags::ElementTag> = sp.tags.iter().filter(|t| t.id.starts_with("device:")).collect();
@@ -512,7 +512,7 @@ fn an_unexplained_repeating_symbol_is_asked_once_and_its_answer_carries_to_the_n
     learn_from_answer(&mut set.job, &q);
     assert_eq!(answer_effect(&mut set.job, &q).unwrap().0, Some(StageName::BimBuild));
     let after = set.search(&shipped(), Some(&dir));
-    assert_eq!(after.added.iter().filter(|dv| dv.kind == "card_reader").count(), 4, "{:#?}", after.added);
+    assert_eq!(after.added.iter().filter(|dv| dv.kind == "card_reader".into()).count(), 4, "{:#?}", after.added);
     assert!(after.added.iter().all(|dv| dv.kind_source == format!("answer {}", q.id) && dv.derived.is_empty()));
     let lib = symtable::library(Some(&dir));
     assert!(lib.iter().any(|(s, learned)| *learned && s.kind == "card_reader" && s.sets == 1), "{lib:?}");
@@ -525,7 +525,7 @@ fn an_unexplained_repeating_symbol_is_asked_once_and_its_answer_carries_to_the_n
         }
     });
     let carried = next.search(&lib, None);
-    assert_eq!(carried.added.iter().filter(|dv| dv.kind == "card_reader").count(), 3, "{:#?}", carried.added);
+    assert_eq!(carried.added.iter().filter(|dv| dv.kind == "card_reader".into()).count(), 3, "{:#?}", carried.added);
     assert!(
         carried.added.iter().all(|dv| dv.kind_source == "symbol library: card reader" && dv.symbol.as_ref().is_some_and(|y| y.status == "derived"))
     );
@@ -726,7 +726,7 @@ fn a_low_voltage_sets_own_legend_finds_its_unmarked_symbols_on_each_floor_view()
         let found = run(true, notes);
         let mut got: BTreeMap<(String, String), usize> = BTreeMap::new();
         for dv in &found.added {
-            *got.entry((dv.level.clone(), dv.kind.clone())).or_default() += 1;
+            *got.entry((dv.level.clone(), dv.kind.to_string())).or_default() += 1;
         }
         assert_eq!(got, want, "{notes}: {:#?}", found.added);
         assert!(found.added.iter().all(|dv| dv.sheet == "QL-2" && dv.kind_source.starts_with("QL-1 legend: ")), "{:#?}", found.added);
@@ -857,43 +857,134 @@ fn receptacles_drawn_with_bars_of_any_length_are_found_by_the_librarys_form() {
     set.job.devices.clear();
     set.s.execute("bim.symbol.set", &json!({"action": "off", "id": "library:duplex-receptacle", "reason": "not receptacles here"})).unwrap();
     let off = set.search(&shipped(), None);
-    assert_eq!(off.added.iter().filter(|dv| dv.kind == "receptacle").count(), 0, "{:#?}", off.added);
-    assert_eq!(off.added.iter().filter(|dv| dv.kind == "quad_receptacle").count(), 1);
+    assert_eq!(off.added.iter().filter(|dv| dv.kind == "receptacle".into()).count(), 0, "{:#?}", off.added);
+    assert_eq!(off.added.iter().filter(|dv| dv.kind == "quad_receptacle".into()).count(), 1);
 }
 
 /// Inside a registered enlarged plan's boundary on its overall plan the enlarged plan is the
-/// authority (Q6767): the devices stage moved its devices there and left the overall plan's own
-/// copies out, so the form search takes a copy it finds there for one read already, not a new
-/// device. A boundary of an enlarged plan that shows no devices, one that registered nowhere, and
-/// one on another overall plan leave the copies under them alone.
+/// authority (Q6767): the devices stage moved its devices there, so the form search takes a copy
+/// it finds there of a device of the same kind the view shows at that spot for one read already,
+/// not a new device (Q6873: only then). A boundary where the view shows nothing, a view that shows
+/// only another kind there (a power plan registered onto a data plan), one whose device of the
+/// kind is far off, one on another overall plan and one registered nowhere leave the copies under
+/// them alone.
 #[test]
 fn a_copy_inside_an_enlarged_plans_boundary_on_its_overall_plan_is_read_already() {
     let mut set = Set::new();
     form_plan(&mut set);
-    let view = |overall: &str, registered: bool, devices: usize, boundary: [f64; 4]| {
-        json!({"on_sheet": "E-501", "target_sheet": overall, "detail": "1", "title": "ENLARGED POWER PLAN", "level": "1",
+    let view = |on: &str, overall: &str, registered: bool, devices: usize, boundary: [f64; 4]| {
+        json!({"on_sheet": on, "target_sheet": overall, "detail": "1", "title": "ENLARGED POWER PLAN", "level": "1",
                "registered": registered, "devices": devices, "boundary": boundary})
     };
     set.job.links = Some(json!({"enlarged": [
-        // Round the ring on the left wall (2.16, 8.0): the enlarged plan shows its devices.
-        view("E-101", true, 2, [1.0, 6.0, 4.0, 10.0]),
+        // Round the ring on the left wall (2.16, 8.0): the enlarged plan shows a receptacle there.
+        view("E-501", "E-101", true, 2, [1.0, 6.0, 4.0, 10.0]),
         // Round the ring on the top wall (6.0, 19.82): an enlarged plan that shows no devices.
-        view("E-101", true, 0, [5.0, 18.0, 7.0, 21.0]),
-        // Round the ring on the bottom wall (12.0, 2.19): registered onto another overall plan.
-        view("E-102", true, 2, [11.0, 1.0, 13.0, 4.0]),
+        view("E-502", "E-101", true, 0, [5.0, 18.0, 7.0, 21.0]),
+        // Round the ring on the bottom wall (12.0, 2.19): a plan that shows a data outlet there.
+        view("E-503", "E-101", true, 2, [11.0, 1.0, 13.0, 4.0]),
+        // ... and registered onto another overall plan.
+        view("E-501", "E-102", true, 2, [11.0, 1.0, 13.0, 4.0]),
         // Round the quad on the right wall (29.84, 14.0): registered nowhere.
-        view("E-101", false, 2, [28.0, 12.0, 31.0, 16.0]),
+        view("E-504", "E-101", false, 2, [28.0, 12.0, 31.0, 16.0]),
     ]}));
+    // The devices the devices stage moved off the enlarged plans onto E-101.
+    let moved = |sheet: &str, kind: &str, at: [f64; 2], h: &str| crate::cmd::readers::ReadDevice {
+        tag: kind.to_ascii_uppercase(),
+        kind: kind.into(),
+        at,
+        sheet: sheet.into(),
+        handle: h.into(),
+        level: "1".into(),
+        ..Default::default()
+    };
+    set.job.devices = vec![moved("E-501", "receptacle", [2.3, 8.1], "AA1"), moved("E-503", "data_outlet", [12.0, 2.3], "AA2")];
     let found = set.search(&shipped(), None);
     assert_eq!(found.enlarged_authority, 1, "{:#?}", found.added);
+    assert_eq!(found.enlarged_by.get("receptacle on E-101"), Some(&1), "{:?}", found.enlarged_by);
     assert!(!found.added.iter().any(|dv| (dv.at[0] - 2.16).abs() < 0.01), "{:#?}", found.added);
     let mut at: Vec<[i64; 2]> = found.added.iter().map(|dv| [(dv.at[0] * 100.0).round() as i64, (dv.at[1] * 100.0).round() as i64]).collect();
     at.sort_unstable();
     assert_eq!(at, [[600, 1982], [1200, 219], [2984, 1400]], "{:#?}", found.added);
+    // With the enlarged plan's receptacle gone, the copy stays.
+    set.job.devices = vec![moved("E-503", "data_outlet", [12.0, 2.3], "AA2")];
+    let none = set.search(&shipped(), None);
+    assert_eq!((none.added.len(), none.enlarged_authority), (4, 0), "{:#?}", none.added);
     // With no sheet map, all four as before.
     set.job.links = None;
     let all = set.search(&shipped(), None);
     assert_eq!((all.added.len(), all.enlarged_authority), (4, 0), "{:#?}", all.added);
+}
+
+/// Q6920: one decision per overall plan's device inside a registered enlarged view's boundary.
+/// The devices stage read the receptacle on the left wall and left it out as a copy of the
+/// enlarged plan's (which lands farther off than a copy found by its drawing alone may be): its
+/// symbol is that device, read already, never put back into the model by the symbol search.
+#[test]
+fn an_overall_plans_copy_the_devices_stage_left_out_stays_out() {
+    let mut set = Set::new();
+    form_plan(&mut set);
+    set.job.links = Some(json!({"enlarged": [
+        {"on_sheet": "E-501", "target_sheet": "E-101", "detail": "1", "title": "ENLARGED POWER PLAN", "level": "1",
+         "registered": true, "devices": 1, "boundary": [1.0, 6.0, 4.0, 10.0]}
+    ]}));
+    let read = |sheet: &str, at: [f64; 2], h: &str| crate::cmd::readers::ReadDevice {
+        tag: "A".into(),
+        kind: "receptacle".into(),
+        at,
+        sheet: sheet.into(),
+        handle: h.into(),
+        level: "1".into(),
+        ..Default::default()
+    };
+    // Nothing decided by the devices stage: the copy is found, as before.
+    let before = set.search(&shipped(), None);
+    assert_eq!(before.added.len(), 4, "{:#?}", before.added);
+    assert!(before.added.iter().any(|dv| (dv.at[0] - 2.16).abs() < 0.01), "{:#?}", before.added);
+    // The stage left the overall plan's receptacle there out (read by its mark, beside the ring).
+    set.job.enlarged_left_out = vec![read("E-101", [2.18, 8.02], "BB1")];
+    let found = set.search(&shipped(), None);
+    assert!(!found.added.iter().any(|dv| (dv.at[0] - 2.16).abs() < 0.01), "{:#?}", found.added);
+    assert_eq!(found.added.len(), 3, "{:#?}", found.added);
+    assert_eq!(found.enlarged_authority, 0, "{:#?}", found.added);
+    // A copy the stage left out on another sheet decides nothing here.
+    set.job.enlarged_left_out = vec![read("E-102", [2.18, 8.02], "BB1")];
+    assert_eq!(set.search(&shipped(), None).added.len(), 4);
+}
+
+/// Q6873: a detail of a part of the floor at a larger scale beside the overall plan on its own
+/// sheet, which the overall plan calls out (the sheet map registered it into the callout's
+/// boundary), is searched for devices though the sheet is read in its overall plan's view only,
+/// and the overall plan's copy at the spot the detail's device lands on is left out. With no
+/// sheet map, only the overall plan's device is found.
+#[test]
+fn a_called_out_detail_on_the_overall_plans_sheet_is_searched_and_its_copies_left_out() {
+    let mut set = Set::new();
+    set.sheet("E-101", "plan", true, |set, x0| {
+        let r = 0.055;
+        // The overall plan (x 2..18) and the detail (x 22..34), a room each, a
+        // receptacle on each room's left wall.
+        for (lo, hi) in [([x0 + 2.0, 2.0], [x0 + 18.0, 20.0]), ([x0 + 22.0, 4.0], [x0 + 34.0, 20.0])] {
+            let (lo, _) = set.room(lo, hi);
+            let b = [lo[0] + 0.1, 8.0];
+            set.ring_outline(b, r, 24, true);
+            set.bars(b, 0.035, -0.1, 0.1, false);
+        }
+    });
+    if let Some(r) = set.job.sheet_regions.last_mut() {
+        r.area = Some([0.0, 0.0, 20.0, 24.0]);
+    }
+    let alone = set.search(&shipped(), None);
+    assert_eq!(alone.added.len(), 1, "{:#?}", alone.added);
+    // The detail (x 21..35) laid onto the overall plan's left wall: one to one, 20 to the left.
+    set.job.links = Some(json!({"enlarged": [
+        {"on_sheet": "E-101", "target_sheet": "E-101", "detail": "2", "title": "POWER PLAN - SERVICE COUNTER DETAIL", "level": "1",
+         "registered": true, "devices": 0, "boundary": [1.0, 1.0, 15.0, 21.0], "reach": [21.0, 2.5, 35.0, 21.0], "fit": [1.0, 0.0, -20.0, 0.0]}
+    ]}));
+    let found = set.search(&shipped(), None);
+    assert_eq!((found.added.len(), found.enlarged_authority), (1, 1), "{:#?}", found.added);
+    let dv = found.added.first().map(|d| d.at).unwrap_or_default();
+    assert!((dv[0] - 22.16).abs() < 0.05 && (dv[1] - 8.0).abs() < 0.05, "the detail's device, at its sheet point: {dv:?}");
 }
 
 /// A switch is a lighting or power plan's (Q6707): an `S` on a mechanical or plumbing plan (a
@@ -983,7 +1074,7 @@ fn a_receptacle_deep_in_a_symbol_block_is_found() {
         d.add(&Space::Model, Common::default(), EntityKind::Insert(ins)).ok();
     });
     let found = set.search(&shipped(), None);
-    let recs: Vec<[f64; 2]> = found.added.iter().filter(|dv| dv.kind == "receptacle").map(|dv| dv.at).collect();
+    let recs: Vec<[f64; 2]> = found.added.iter().filter(|dv| dv.kind == "receptacle".into()).map(|dv| dv.at).collect();
     assert_eq!(recs.len(), 1, "{:#?}", found.added);
     assert!(recs.iter().all(|a| (a[0] - 2.18).abs() < 0.005 && (a[1] - 9.0).abs() < 0.005), "{recs:?}");
 }
@@ -1050,7 +1141,7 @@ fn a_library_drawing_with_a_scheduled_luminaire_mark_by_it_is_that_luminaire() {
     let mut pages = legend_pages(set.s.doc().unwrap(), &set.job);
     pages.push(("E-601".into(), fixture_schedule_page(&[("K1B", "TRACK HEAD", "4"), ("K2", "TRACK HEAD, WIDE", "1"), ("A1", "2X4 TROFFER", "6")])));
     let found = plan_symbols(&mut set.s, &mut set.job, &pages, &TypicalMarks::default(), &shipped(), None).unwrap();
-    let lum: Vec<&super::super::readers::ReadDevice> = found.added.iter().filter(|dv| dv.kind == "luminaire").collect();
+    let lum: Vec<&super::super::readers::ReadDevice> = found.added.iter().filter(|dv| dv.kind == "luminaire".into()).collect();
     assert_eq!(lum.len(), heads.len() + 2, "{:#?}", found.added);
     let at = |y: f64| lum.iter().find(|dv| (dv.at[1] - y).abs() < 0.05).map(|dv| dv.tag.as_str());
     assert_eq!((at(4.0), at(4.3)), (Some("K1B"), Some("K2")), "{lum:#?}");
@@ -1064,11 +1155,11 @@ fn a_library_drawing_with_a_scheduled_luminaire_mark_by_it_is_that_luminaire() {
     }
     assert_eq!(lum.iter().filter(|dv| dv.tag == "K1B").count(), heads.len() + 1);
     assert_eq!(found.by_schedule_mark, heads.len() + 2);
-    let mut others: Vec<&str> = found.added.iter().filter(|dv| dv.kind != "luminaire").map(|dv| dv.kind.as_str()).collect();
+    let mut others: Vec<&str> = found.added.iter().filter(|dv| dv.kind != "luminaire".into()).map(|dv| dv.kind.as_str()).collect();
     others.sort_unstable();
     assert_eq!(others, ["data_outlet", "data_outlet", "data_outlet", "switch"], "{:#?}", found.added);
-    assert!(found.added.iter().any(|dv| dv.sheet == "T-101" && dv.kind == "data_outlet"), "{:#?}", found.added);
-    assert!(found.added.iter().filter(|dv| dv.kind == "data_outlet").all(|dv| dv.derived.starts_with("derived: ")));
+    assert!(found.added.iter().any(|dv| dv.sheet == "T-101" && dv.kind == "data_outlet".into()), "{:#?}", found.added);
+    assert!(found.added.iter().filter(|dv| dv.kind == "data_outlet".into()).all(|dv| dv.derived.starts_with("derived: ")));
 }
 
 /// Q6887: a track head drawn like the shared library's data outlet beside a tagged symbol block
@@ -1155,7 +1246,7 @@ fn a_library_copy_typed_by_a_read_symbols_tag_is_that_device() {
     let mut pages = legend_pages(set.s.doc().unwrap(), &set.job);
     pages.push(("E-601".into(), fixture_schedule_page(&[("T7", "TRACK HEAD", "2")])));
     let found = plan_symbols(&mut set.s, &mut set.job, &pages, &TypicalMarks::default(), &shipped(), None).unwrap();
-    let lum: Vec<&ReadDevice> = found.added.iter().filter(|dv| dv.kind == "luminaire").collect();
+    let lum: Vec<&ReadDevice> = found.added.iter().filter(|dv| dv.kind == "luminaire".into()).collect();
     assert_eq!(lum.len(), 1, "{:#?}", found.added);
     assert!(lum.iter().all(|dv| dv.tag == "T7" && (dv.at[1] - 10.0).abs() < 0.05), "{lum:#?}");
     assert!(found.read_already >= 1, "{}", found.read_already);
@@ -1259,7 +1350,7 @@ fn a_low_voltage_legends_keyed_lines_find_its_cameras_drawn_the_way_they_aim() {
         set.text([x0 + 5.3, 10.05], "C");
     });
     let found = set.search(&shipped(), None);
-    let mut got: Vec<(String, String, String)> = found.added.iter().map(|dv| (dv.sheet.clone(), dv.tag.clone(), dv.kind.clone())).collect();
+    let mut got: Vec<(String, String, String)> = found.added.iter().map(|dv| (dv.sheet.clone(), dv.tag.clone(), dv.kind.to_string())).collect();
     got.sort();
     let want: Vec<(String, String, String)> =
         [("QL-2", "C"), ("QL-2", "W"), ("QL-2", "W/B")].iter().map(|(s, t)| (s.to_string(), t.to_string(), "camera".to_string())).collect();
@@ -1293,7 +1384,7 @@ fn a_camera_found_by_its_drawing_takes_the_key_printed_by_it_from_its_kinds_keye
     let lv = cadaddy_mepfix::printset::title_trade_discipline("L", "LOW VOLTAGE PLAN - LEVEL 1");
     set.retag(&lv, &[]);
     let found = set.search(&shipped(), None);
-    let got: Vec<(String, String, Option<f64>)> = found.added.iter().map(|dv| (dv.tag.clone(), dv.kind.clone(), dv.aff_in)).collect();
+    let got: Vec<(String, String, Option<f64>)> = found.added.iter().map(|dv| (dv.tag.clone(), dv.kind.to_string(), dv.aff_in)).collect();
     assert_eq!(got, [("W".to_string(), "camera".to_string(), Some(108.0))], "{:#?}", found.added);
 }
 
@@ -1395,7 +1486,7 @@ fn legend_rows_drawn_alike_are_told_apart_by_the_letters_in_their_drawing() {
         set.symbol_block("PDF-SYM-9", &box_on_stem(), [x0 + 21.0, lo[1] + 0.07], "P", [0.0, 0.025]);
     });
     let found = set.search(&shipped(), None);
-    let mut got: Vec<(i64, String)> = found.added.iter().map(|dv| ((dv.at[0] * 10.0).round() as i64, dv.kind.clone())).collect();
+    let mut got: Vec<(i64, String)> = found.added.iter().map(|dv| ((dv.at[0] * 10.0).round() as i64, dv.kind.to_string())).collect();
     got.sort();
     let x0 = SHEET_W + 4.0;
     let want: Vec<(i64, String)> =
@@ -1468,4 +1559,87 @@ fn many_plan_sheets_never_crowd_out_a_low_voltage_legend_page() {
     let got: Vec<(&str, &str)> = found.added.iter().map(|dv| (dv.sheet.as_str(), dv.kind.as_str())).collect();
     assert_eq!(got, [("QL-2", "wireless_access_point"), ("QL-2", "wireless_access_point")], "{:#?}", found.added);
     assert!(found.added.iter().all(|dv| dv.kind_source.starts_with("QL-1 legend: ")), "{:#?}", found.added);
+}
+
+// ─── Q6884: circuit labels set off their devices on leaders ─────────────────
+
+/// Four receptacles along a wall 6 ft apart, each one's circuit printed as the panel's name over
+/// the number on a leader drawn to it (Q6884): three labels printed under the next receptacle
+/// along, so the nearest receptacle to each label is its neighbour; the fourth set far below, its
+/// leader a plumb line ending in an arrowhead; a fifth's label 5 ft off to its side, its leader a
+/// plain level line ending on the ring (no arrowhead: a leader because it ends on the symbol).
+/// Each receptacle takes the label its leader ends on.
+#[test]
+fn a_circuit_label_on_a_leader_names_the_device_it_ends_on_not_the_nearest() {
+    let mut set = Set::new();
+    let mut spots: Vec<[f64; 2]> = Vec::new();
+    set.sheet("E-101", "plan", true, |set, x0| {
+        let (_, hi) = set.room([x0 + 2.0, 2.0], [x0 + 30.0, 20.0]);
+        let y = hi[1] - 0.12;
+        let xs: Vec<f64> = (0..4).map(|k| x0 + 6.0 + 0.75 * f64::from(k)).collect();
+        for &x in &xs {
+            set.circle([x, y], 0.055);
+            set.bars([x, y], 0.035, 0.12, -0.052, true);
+            spots.push([x, y]);
+        }
+        let stacked = |set: &mut Set, at: [f64; 2], number: &str| {
+            set.text(at, "Q");
+            set.text([at[0], at[1] - 0.14], number);
+        };
+        for (k, number) in ["1", "3", "5"].iter().enumerate() {
+            let (here, next) = (xs[k], xs[k + 1]);
+            stacked(set, [next - 0.03, y - 0.35], number);
+            set.line([next - 0.06, y - 0.29], [here + 0.06, y - 0.07]);
+        }
+        // The fourth: 0.8" (6 ft) below, a plumb leader up to it, an arrowhead at its tip.
+        let x = xs[3];
+        stacked(set, [x - 0.03, y - 0.9], "7");
+        set.line([x, y - 0.76], [x, y - 0.09]);
+        set.s.execute("pline", &json!({"vertices": [[x - 0.02, y - 0.11], [x + 0.02, y - 0.11], [x, y - 0.07]], "closed": true})).unwrap();
+        // The fifth, its label 0.6" to the right, a plain level line from it to the ring.
+        let x = xs[3] + 1.5;
+        set.circle([x, y], 0.055);
+        set.bars([x, y], 0.035, 0.12, -0.052, true);
+        spots.push([x, y]);
+        stacked(set, [x + 0.6, y - 0.03], "9");
+        set.line([x + 0.56, y - 0.02], [x + 0.07, y - 0.02]);
+    });
+    let found = set.search(&shipped(), None);
+    let circuit = |p: [f64; 2]| {
+        found.added.iter().find(|dv| (dv.at[0] - p[0]).hypot(dv.at[1] - p[1]) <= 0.01).map(|dv| dv.circuit.clone()).unwrap_or_else(|| "none".into())
+    };
+    let got: Vec<String> = spots.iter().map(|p| circuit(*p)).collect();
+    assert_eq!(got, ["Q-1", "Q-3", "Q-5", "Q-7", "Q-9"], "{:#?}", found.added);
+    assert_eq!((found.circuits_by_leader, found.circuits_by_distance, found.circuit_labels_unread), (5, 0, 0));
+}
+
+/// Without a leader a circuit label is the nearest device's within its reach on paper (Q6884:
+/// printed a foot or three off it, past three of the symbol's sizes), one label to one device: two
+/// receptacles 6 ft apart, each label 5 ft under its own; a third label 2" (16 ft) off any names
+/// none.
+#[test]
+fn a_circuit_label_without_a_leader_names_the_nearest_device_within_its_reach() {
+    let mut set = Set::new();
+    let mut spots: Vec<[f64; 2]> = Vec::new();
+    set.sheet("E-101", "plan", true, |set, x0| {
+        let (_, hi) = set.room([x0 + 2.0, 2.0], [x0 + 30.0, 20.0]);
+        let y = hi[1] - 0.12;
+        for (k, number) in ["11", "13"].iter().enumerate() {
+            let x = x0 + 6.0 + 0.75 * k as f64;
+            set.circle([x, y], 0.055);
+            set.bars([x, y], 0.035, 0.12, -0.052, true);
+            spots.push([x, y]);
+            set.text([x - 0.03, y - 0.6], "Q");
+            set.text([x - 0.06, y - 0.74], number);
+        }
+        set.text([x0 + 6.4, y - 2.6], "Q");
+        set.text([x0 + 6.37, y - 2.74], "15");
+    });
+    let found = set.search(&shipped(), None);
+    let circuit = |p: [f64; 2]| {
+        found.added.iter().find(|dv| (dv.at[0] - p[0]).hypot(dv.at[1] - p[1]) <= 0.01).map(|dv| dv.circuit.clone()).unwrap_or_else(|| "none".into())
+    };
+    let got: Vec<String> = spots.iter().map(|p| circuit(*p)).collect();
+    assert_eq!(got, ["Q-11", "Q-13"], "{:#?}", found.added);
+    assert_eq!((found.circuits_by_leader, found.circuits_by_distance, found.circuit_labels_unread), (0, 2, 1));
 }

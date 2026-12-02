@@ -7,6 +7,7 @@
 use cadaddy_doc::lighting::{Attenuation, Light, LightKind, Look, Sun, ToneMap};
 use cadaddy_doc::{EntityKind, Handle};
 use cadaddy_geom::{Vec2, Vec3};
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 
 use super::*;
@@ -72,7 +73,7 @@ fn point3(p: &Value, key: &str) -> Result<Option<Vec3>> {
 
 /// Apply the light fields of `p` to `l`.
 fn apply(l: &mut Light, p: &Value) -> Result<()> {
-    if let Some(k) = str_param(p, "kind") {
+    if let Some(k) = str_param(p, key::KIND) {
         l.kind = LightKind::parse(k).ok_or_else(|| bad("light", format!("unknown light kind `{k}` (point, spot, distant or area)")))?;
     }
     for (key, field) in [("width", &mut l.width), ("length", &mut l.length)] {
@@ -184,7 +185,7 @@ fn run_light(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn run_kind(s: &mut Session, p: &Value, kind: LightKind) -> Result<Value> {
-    if str_param(p, "kind").is_some() {
+    if str_param(p, key::KIND).is_some() {
         return Err(bad("light", "`kind` is the command's own"));
     }
     make(s, p, Some(kind))
@@ -225,7 +226,7 @@ fn run_list(s: &mut Session, _p: &Value) -> Result<Value> {
         .filter_map(|e| {
             let EntityKind::Light(l) = &e.kind else { return None };
             let mut v = json!({
-                "handle": e.handle.hex(), "name": l.name, "kind": l.kind.as_str(), "on": l.on,
+                "handle": e.handle.hex(), "name": l.name, key::KIND: l.kind.as_str(), "on": l.on,
                 "position": [l.position.x, l.position.y, l.position.z], "target": [l.target.x, l.target.y, l.target.z],
                 "intensity": l.intensity, "color": serde_json::to_value(e.common.color).unwrap_or(Value::Null),
             });
@@ -433,7 +434,7 @@ impl LightM {
     }
     fn place(&mut self, s: &mut Session, target: Option<Vec3>) -> Result<Step> {
         let Some(pos) = self.position else { return Ok(Step::Continue) };
-        let mut p = json!({ "kind": self.kind.unwrap_or_default().as_str(), "position": [pos.x, pos.y, pos.z] });
+        let mut p = json!({ key::KIND: self.kind.unwrap_or_default().as_str(), "position": [pos.x, pos.y, pos.z] });
         if let Some(t) = target {
             p["target"] = json!([t.x, t.y, t.z]);
         }

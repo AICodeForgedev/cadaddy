@@ -31,6 +31,8 @@
 //! `build`). Packets for areas holding gear carry each piece's facts, its gear submittal pages,
 //! the riser (one-line) and the panel and feeder schedules ([`for_packet`]).
 
+use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::{Drawing, EntityKind};
@@ -114,7 +116,10 @@ pub(crate) fn wanted(rules: &[Effective], only: &[String]) -> bool {
 /// Electrical gear: an equipment kind that is one, or anything with terminations.
 pub(crate) fn is_gear(e: &MepEquipment) -> bool {
     super::gear::is_gear(e)
-        || matches!(e.kind.to_ascii_lowercase().as_str(), "load_center" | "mdp" | "distribution_panel" | "panel_board" | "mcc" | "meter_center")
+        || Kind::text_is_any(
+            e.kind.to_ascii_lowercase().as_str(),
+            &[Kind::LoadCenter, Kind::Mdp, Kind::DistributionPanel, Kind::PanelBoard, Kind::Mcc, Kind::MeterCenter],
+        )
 }
 
 /// The gear tags of the spec: its gear and the panels its schedules list.
@@ -902,7 +907,7 @@ pub(crate) fn as_the_build_sets_it(
 ) -> ([f64; 2], [f64; 2]) {
     let kind = e.kind.to_ascii_lowercase();
     let (lo, hi) = (Vec2::new(e.min[0].min(e.max[0]), e.min[1].min(e.max[1])), Vec2::new(e.min[0].max(e.max[0]), e.min[1].max(e.max[1])));
-    if e.round || !matches!(kind.as_str(), "panel" | "panelboard" | "load_center") {
+    if e.round || !Kind::text_is_any(kind.as_str(), &[Kind::Panel, Kind::Panelboard, Kind::LoadCenter]) {
         return (e.min, e.max);
     }
     let z_mid = floor + (e.bottom_ft + e.height_ft / 2.0) * upf;
@@ -1128,7 +1133,7 @@ fn built_boxes(d: &Drawing, frame: &Frame) -> BTreeMap<(String, String), (String
     let upf = frame.upf();
     let mut out = BTreeMap::new();
     for e in d.model.iter().take(super::validate::MAX_ENTITIES) {
-        if super::bimlook::made_tag(e, "kind") != Some("equipment") {
+        if super::bimlook::made_tag(e, key::KIND) != Some("equipment") {
             continue;
         }
         let Some(tag) = super::bimlook::made_tag(e, "tag").map(|t| t.trim().to_ascii_uppercase()).filter(|t| !t.is_empty()) else { continue };
@@ -1253,7 +1258,7 @@ fn level_things(cx: &Ctx, gear: &[Placed]) -> (BTreeMap<String, Vec<Obstacle>>, 
             (lv, at, t)
         })
         .collect();
-    for o in cx.model.openings.iter().filter(|o| o.kind == "door").take(MAX_OBSTACLES) {
+    for o in cx.model.openings.iter().filter(|o| Kind::Door.is(&o.kind)).take(MAX_OBSTACLES) {
         let c = [(o.min[0] + o.max[0]) / 2.0, (o.min[1] + o.max[1]) / 2.0];
         let reach = (o.max[0] - o.min[0]).abs().max((o.max[1] - o.min[1]).abs()).max(3.0);
         let tag = tags
@@ -1368,10 +1373,10 @@ pub(crate) fn check(cx: &Ctx, space: Option<&Effective>, fill: Option<&Effective
                 rule,
                 verdict,
                 json!({
-                    "id": id, "rule": rule, "handle": g.handle, "kind": g.e.kind, "tag": tag, "verdict": verdict,
+                    "id": id, "rule": rule, "handle": g.handle, key::KIND: g.e.kind, "tag": tag, "verdict": verdict,
                     "issue": issue, "expected": expected, "found": found, "measured": m, "evidence": [],
-                    "confidence": match verdict { "unsure" => 0.5, _ if proposed || g.from == "spec" => 0.8, _ => 1.0 },
-                    "severity": r.rule.severity, "area": area.map(|a| a.id.clone()), "level": g.level, "at": pt([r2(at[0]), r2(at[1])]),
+                    key::CONFIDENCE: match verdict { "unsure" => 0.5, _ if proposed || g.from == "spec" => 0.8, _ => 1.0 },
+                    "severity": r.rule.severity, "area": area.map(|a| a.id.clone()), key::LEVEL: g.level, "at": pt([r2(at[0]), r2(at[1])]),
                     "source": "prescreen",
                 }),
             ));
@@ -1489,7 +1494,7 @@ pub(crate) fn check(cx: &Ctx, space: Option<&Effective>, fill: Option<&Effective
                 }
                 let bottom = run.bottoms_ft.iter().copied().filter(|b| b.is_finite()).fold(None, |m: Option<f64>, b| Some(m.map_or(b, |m| m.min(b))));
                 let id = if run.id.is_empty() { format!("mep.runs[{i}]") } else { run.id.clone() };
-                let j = json!({"run": id, "system": run.system, "bottom_in": bottom.map(|b| r2(b * 12.0))});
+                let j = json!({"run": id, key::SYSTEM: run.system, "bottom_in": bottom.map(|b| r2(b * 12.0))});
                 match bottom {
                     Some(b) if b * 12.0 < top => through.push(j),
                     Some(_) => {}
@@ -1812,7 +1817,7 @@ fn fill_checks(
         let wireway = (!fits && *side == "top")
             .then(|| {
                 let want = super::gearbuild::wireway_tag(tag);
-                cx.sp.mep.equipment.iter().find(|e| e.kind == "wireway" && e.tag.trim().eq_ignore_ascii_case(&want))
+                cx.sp.mep.equipment.iter().find(|e| Kind::Wireway.is(&e.kind) && e.tag.trim().eq_ignore_ascii_case(&want))
             })
             .flatten();
         if let Some(w) = wireway {
@@ -1951,7 +1956,7 @@ fn fill_checks(
         issue,
         format!("conductors at most {}% of the gutter's cross-section (NEC 312.8)", r2(tables.gutter_fill * 100.0)),
         found,
-        json!({"conductor_sq_in": r2(fill_sq), "gutter_in": gutter, "allowed_sq_in": gutter.map(|g| r2(g[0] * g[1] * tables.gutter_fill)), "conductors": conductors, "not_read": unread}),
+        json!({"conductor_sq_in": r2(fill_sq), "gutter_in": gutter, "allowed_sq_in": gutter.map(|g| r2(g[0] * g[1] * tables.gutter_fill)), key::CONDUCTORS: conductors, "not_read": unread}),
     );
     // ---- Lugs and bending space, per feeder end.
     for (f, incoming) in &ends {
@@ -2134,9 +2139,9 @@ fn carried(cx: &Ctx, space: Option<&Effective>, fill: Option<&Effective>, size: 
             json!({
                 "id": format!("PS-{}", super::validate_run::hash8(&format!("build|{id}|{key}"))),
                 "rule": id, "verdict": "conflict", "issue": quote(&item.issue), "expected": "the documents agree", "found": quote(&item.about),
-                "measured": {"review_item": item.id, "kind": item.kind_name(), "assumed": quote(&item.assumed)},
+                "measured": {"review_item": item.id, key::KIND: item.kind_name(), "assumed": quote(&item.assumed)},
                 "documents": item.sheets.iter().take(8).map(|s| json!({"document": s})).collect::<Vec<_>>(),
-                "evidence": [], "confidence": 1.0, "severity": r.rule.severity, "area": area.map(|a| a.id.clone()), "level": item.level,
+                "evidence": [], key::CONFIDENCE: 1.0, "severity": r.rule.severity, "area": area.map(|a| a.id.clone()), key::LEVEL: item.level,
                 "at": at.map(|p| pt([r2(p[0]), r2(p[1])])), "source": "build",
             }),
         ));
@@ -2270,11 +2275,11 @@ pub(crate) fn for_packet(
             }
         }
         let sub = docs.and_then(|d| d.of(tag)).map(|s| {
-            json!({"size_in": s.size_in, "feed": s.feed, "main_lugs": s.main_lugs, "branch_lug": s.branch_lug, "top_plate_in": s.top_plate_in, "bottom_plate_in": s.bottom_plate_in, "kind": s.kind, "source": s.source})
+            json!({"size_in": s.size_in, "feed": s.feed, "main_lugs": s.main_lugs, "branch_lug": s.branch_lug, "top_plate_in": s.top_plate_in, "bottom_plate_in": s.bottom_plate_in, key::KIND: s.kind, "source": s.source})
         });
         let props: BTreeMap<&String, &String> = g.e.properties.iter().take(60).collect();
         list.push(json!({
-            "tag": tag, "kind": g.e.kind, "handle": g.handle, "level": g.level, "at_ft": pt([r2(g.obb.c[0]), r2(g.obb.c[1])]),
+            "tag": tag, key::KIND: g.e.kind, "handle": g.handle, key::LEVEL: g.level, "at_ft": pt([r2(g.obb.c[0]), r2(g.obb.c[1])]),
             "model_in": {"height": r2(g.z_in[1] - g.z_in[0]), "width": r2(g.obb.hw * 24.0), "depth": r2(g.obb.hd * 24.0), "bottom": r2(g.z_in[0])},
             "model_from": g.from, "properties": props, "sources": g.e.sources, "submittal": sub,
             "terminations": g.e.terminations.iter().take(20).map(|t| json!({"point": t.point, "lugs": t.lugs, "wires_per_lug": t.wires_per_lug, "range": t.range, "material": t.material, "bending_in": t.bending_in, "source": t.source})).collect::<Vec<_>>(),
@@ -2342,7 +2347,7 @@ pub(crate) fn for_packet(
     let v = json!({
         "about": "the electrical gear in this area: its box as built (`model_in`) and as the gear submittal gives it (`submittal`, re-read; `properties.BOX` the build's record), its working space and placement (`properties`, `sources.status`: proposed when CADaddy laid it out), its lugs and enclosure, and every feeder that lands on it with its source (schedule row, one-line tag). E-GEAR-SPACE, E-GEAR-FILL and E-GEAR-SIZE in `prescreen` recomputed space, fill and size from these; the riser, the panel and feeder schedules (`gear_riser`, `panel_schedule`, `feeder_schedule` prints) and the gear submittal pages are in the packet",
         "gear": list,
-        "sheets": sheets.iter().map(|(n, k, w)| json!({"sheet": n, "kind": k, "why": w})).collect::<Vec<_>>(),
+        "sheets": sheets.iter().map(|(n, k, w)| json!({"sheet": n, key::KIND: k, "why": w})).collect::<Vec<_>>(),
         "submittal_pages": pages.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
         "submittals_read": docs.map(|d| d.read.clone()).unwrap_or_default(),
         "submittals_unread": docs.map(|d| d.unread.iter().map(|(n, w)| json!({"submittal": n, "why": w})).collect::<Vec<_>>()).unwrap_or_default(),

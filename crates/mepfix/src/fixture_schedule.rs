@@ -17,7 +17,7 @@
 //! sizes, its headers on one or more lines (`COLD` over `WATER`, `WASTE` over `ABOVE GRADE` and
 //! `BELOW GRADE`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::sheet_facts::TextItem;
 use cadaddy_doc::{Drawing, EntityKind};
@@ -86,6 +86,38 @@ pub struct FixtureSchedule {
     pub rows: Vec<ScheduledFixture>,
     pub extent: [f64; 4],
     pub headers: Vec<String>,
+}
+
+impl ScheduledFixture {
+    /// Whether its row fills connection column `col` (`cw`, `waste`): a size or other mark in the
+    /// cell, not a blank one (`-`, `—`, `N/A`, nothing) nor a zero size (`0"`: none).
+    pub fn fills(&self, col: &str) -> bool {
+        self.connections.get(col).is_some_and(|v| !blank(v) && !zero_size(v))
+    }
+}
+
+impl FixtureSchedule {
+    /// The connection columns (`cw`, `hw`, `waste`, `vent`, `trap`) the schedule has: the ones its
+    /// headers name, and any one of its rows fills (a schedule put together from rows keeps no
+    /// headers). A blank cell in one of these is no connection of that service (Q6877).
+    pub fn connection_columns(&self) -> BTreeSet<String> {
+        connection_columns(&self.headers, &self.rows)
+    }
+}
+
+/// [`FixtureSchedule::connection_columns`] of a schedule's headers and rows.
+pub fn connection_columns(headers: &[String], rows: &[ScheduledFixture]) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = headers
+        .iter()
+        .filter_map(|h| match col_of(h) {
+            Col::Conn(k) => Some(k.to_string()),
+            _ => None,
+        })
+        .collect();
+    for r in rows.iter().take(100_000) {
+        out.extend(r.connections.keys().filter(|k| r.fills(k)).cloned());
+    }
+    out
 }
 
 /// One row of a rough-in table: the fixture it names and its connection sizes (`trap`, `waste`,
@@ -243,9 +275,16 @@ fn header_cells(band: &[&TextItem]) -> Vec<TextItem> {
 }
 
 /// Whether a cell says no value (`--`, `-`, `N/A`).
+/// Whether a cell is a size of zero (`0"`, `0`, `0.0 IN`): a schedule's way to say no connection.
+fn zero_size(v: &str) -> bool {
+    let t = v.trim().trim_end_matches(['"', '”', '″']).trim();
+    let t = t.strip_suffix("IN").or_else(|| t.strip_suffix("in")).unwrap_or(t).trim();
+    !t.is_empty() && t.contains('0') && t.chars().all(|c| c == '0' || c == '.')
+}
+
 fn blank(v: &str) -> bool {
     let t = v.trim();
-    t.is_empty() || t.chars().all(|c| c == '-' || c == '–') || t.eq_ignore_ascii_case("N/A") || t.eq_ignore_ascii_case("NA")
+    t.is_empty() || t.chars().all(|c| matches!(c, '-' | '–' | '—')) || t.eq_ignore_ascii_case("N/A") || t.eq_ignore_ascii_case("NA")
 }
 
 /// Whether a text is a pipe size cell (`1/2"`, `1-1/2"`, `3"`, `2 IN`) or a blank one (`--`).
@@ -284,10 +323,47 @@ pub fn is_fixture_tag(t: &str) -> bool {
     let t = bare_mark(t);
     let letters = t.chars().take_while(char::is_ascii_uppercase).count();
     (1..=4).contains(&letters)
-        && t.len() <= 12
+        // (a list of the type's numbers, `WH-2,3,4,5,6`, is longer)
+        && (t.len() <= 12 || (t.contains(',') && t.len() <= MAX_LIST_TAG))
         && t.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-' || c == ',')
         && !t.ends_with(['-', ','])
 }
+
+/// Longest tag that lists several numbers of one type (`WH-1,2,3`).
+const MAX_LIST_TAG: usize = 32;
+
+/// A tag column's marks top down with a mark wrapped onto two lines joined: a line ending in `-`
+/// (`WH-`) and the line right under it that goes on with its number or list of numbers
+/// (`2,3,4,5,6`) are one mark, `WH-2,3,4,5,6`, where the first line is.
+fn join_wrapped_marks(below: Vec<&TextItem>, h: f64) -> Vec<TextItem> {
+    let mut out: Vec<TextItem> = Vec::with_capacity(below.len());
+    let mut i = 0usize;
+    while let Some(t) = below.get(i) {
+        let v = t.value.trim();
+        let next = below.get(i + 1).filter(|n| {
+            let nv = n.value.trim();
+            v.ends_with('-')
+                && t.at.y - n.at.y > 0.5 * h
+                && t.at.y - n.at.y <= WRAPPED_MARK_H * h
+                && nv.starts_with(|c: char| c.is_ascii_digit())
+                && nv.chars().all(|c| c.is_ascii_digit() || c == ',' || c == ' ')
+        });
+        match next {
+            Some(n) => {
+                out.push(TextItem { value: format!("{v}{}", n.value.trim().replace(' ', "")), ..(*t).clone() });
+                i += 2;
+            }
+            None => {
+                out.push((*t).clone());
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// A mark wrapped onto a second line lies within this many heights under its first.
+const WRAPPED_MARK_H: f64 = 3.0;
 
 /// The tags a schedule tag stands for: itself, and each number of a list (`WH-1,2,3` → `WH-1`,
 /// `WH-2`, `WH-3`).
@@ -531,6 +607,72 @@ fn heading_stack<'a>(texts: &'a [TextItem], low: &'a TextItem) -> Option<Vec<&'a
 /// tags.
 const TAGS_UNDER_HEAD: usize = 2;
 
+/// Columns of a group heading's at most, read off a header's second line.
+const MAX_SUB_COLUMNS: usize = 24;
+
+/// A schedule's second header line's connection columns (`W`, `V`, `CW`, `HW` under a `ROUGH IN`
+/// heading, Q6877): its connection labels in no column of the header's first line, or two or more
+/// in one unruled column (a group heading's sub-columns its neighbour's halfway bounds reach
+/// over). Each is `(header, lo, hi, ruled, label)`: between the rules crossing its label's line beside it,
+/// else halfway to its neighbours (the outer ones as wide each side), and whether ruled.
+fn sub_columns<'a>(
+    second_line: &[&'a TextItem],
+    bounds: &[(String, f64, f64, bool)],
+    inside: &dyn Fn(&TextItem, (f64, f64, bool)) -> bool,
+    verticals: &[(f64, f64, f64)],
+    h: f64,
+) -> Vec<(String, f64, f64, bool, &'a TextItem)> {
+    let in_bound = |t: &TextItem| bounds.iter().position(|b| inside(t, (b.1, b.2, b.3)));
+    let labels: Vec<&TextItem> = second_line.iter().copied().filter(|t| matches!(col_of(&t.value), Col::Conn(_))).collect();
+    let mut picked: Vec<&TextItem> = labels
+        .iter()
+        .copied()
+        .filter(|t| match in_bound(t) {
+            None => true,
+            Some(i) => {
+                bounds.get(i).is_some_and(|b| !b.3 && !matches!(col_of(&b.0), Col::Conn(_)))
+                    && labels.iter().filter(|o| in_bound(o) == Some(i)).count() >= 2
+            }
+        })
+        .take(MAX_SUB_COLUMNS)
+        .collect();
+    picked.sort_by(|a, b| middle_of(a).total_cmp(&middle_of(b)));
+    let xs: Vec<f64> = picked.iter().map(|t| middle_of(t)).collect();
+    picked
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let x = xs.get(i).copied().unwrap_or(t.at.x);
+            let prev = i.checked_sub(1).and_then(|j| xs.get(j)).copied();
+            let next = xs.get(i + 1).copied();
+            let half = match (prev, next) {
+                (Some(p), _) => (x - p) / 2.0,
+                (None, Some(n)) => (n - x) / 2.0,
+                (None, None) => 2.0 * h,
+            };
+            let lo_half = prev.map_or(x - half, |p| (p + x) / 2.0);
+            let hi_half = next.map_or(x + half, |n| (x + n) / 2.0);
+            let crossing = |r: &&(f64, f64, f64)| r.1 <= t.at.y && r.2 >= t.at.y;
+            let lo = verticals
+                .iter()
+                .filter(crossing)
+                .map(|r| r.0)
+                .filter(|rx| *rx < x && *rx >= lo_half - 0.5 * h)
+                .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))));
+            let hi = verticals
+                .iter()
+                .filter(crossing)
+                .map(|r| r.0)
+                .filter(|rx| *rx > x && *rx <= hi_half + 0.5 * h)
+                .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.min(v))));
+            match (lo, hi) {
+                (Some(lo), Some(hi)) => (t.value.trim().to_ascii_uppercase(), lo, hi, true, *t),
+                _ => (t.value.trim().to_ascii_uppercase(), lo_half, hi_half, false, *t),
+            }
+        })
+        .collect()
+}
+
 /// The first plumbing fixture schedule among a sheet's texts ([`read_lettering`]) that `accept`
 /// takes: a table it turns down is passed over for the next one. `titled`: the texts are a
 /// fixture schedule's (under its title, or its sheet's title names it), so every header is read
@@ -692,6 +834,7 @@ fn read_lettering_where(texts: &[TextItem], sheet_rules: &Rules, titled: bool, a
         let mut below: Vec<&TextItem> =
             texts.iter().filter(|t| inside(t, tag_col) && t.at.y < tag_head.at.y - 0.5 * h && t.at.y > tag_head.at.y - MAX_DEPTH_H * h).collect();
         below.sort_by(|a, b| b.at.y.total_cmp(&a.at.y));
+        let below = join_wrapped_marks(below, h);
         // Its marks are lettered (`P-1`) or numbered (`1`, the plans tagging fixtures so), as its
         // first one is: a list of numbered notes under lettered marks is no more rows.
         let numbered = below.first().is_some_and(|t| is_numbered_tag(&t.value));
@@ -700,17 +843,46 @@ fn read_lettering_where(texts: &[TextItem], sheet_rules: &Rules, titled: bool, a
         let tag_like =
             |v: &str| (if numbered { is_numbered_tag(v) } else { is_fixture_tag(v) }) && !matches!(col_of(v), Col::Tag | Col::Fixture { .. });
         let stop_y = below.iter().find(|t| !tag_like(&t.value)).map(|t| t.at.y);
-        let tags: Vec<&TextItem> = below.into_iter().take_while(|t| tag_like(&t.value)).take(MAX_ROWS).collect();
+        let tags: Vec<&TextItem> = below.iter().take_while(|t| tag_like(&t.value)).take(MAX_ROWS).collect();
         // A header's second line (`MODEL` over `NO.`), between the header row and the first row:
         // its column's name goes on.
         let first_row = tags.first().map_or(tag_head.at.y - 2.0 * h, |t| t.at.y);
-        for t in texts.iter().filter(|t| {
-            let dy = tag_head.at.y - t.at.y;
-            dy > 0.5 * h && dy <= 1.6 * h && t.at.y > first_row + 0.5 * h && (0.7 * h..=1.4 * h).contains(&t.height) && !is_fixture_tag(&t.value)
-        }) {
+        let second_line: Vec<&TextItem> = texts
+            .iter()
+            .filter(|t| {
+                let dy = tag_head.at.y - t.at.y;
+                dy > 0.5 * h
+                    && dy <= 1.6 * h
+                    && t.at.y > first_row + 0.5 * h
+                    && (0.7 * h..=1.4 * h).contains(&t.height)
+                    // (A connection label is lettered like a tag: `CW`, `V`.)
+                    && (!is_fixture_tag(&t.value) || matches!(col_of(&t.value), Col::Conn(_)))
+                    && t.at.x >= lo
+                    && t.at.x < hi
+            })
+            .take(MAX_SUB_COLUMNS * 4)
+            .collect();
+        // A group heading's columns (`ROUGH IN` over `W`, `V`, `CW`, `HW`, the header's other
+        // cells centred on both lines, Q6877): connection labels on the second line in no
+        // column of the first, or two or more in one unruled column, are columns of their own.
+        let subs = sub_columns(&second_line, &bounds, &inside, verticals, h);
+        for t in second_line.iter().filter(|t| !is_fixture_tag(&t.value) && !subs.iter().any(|(.., from)| std::ptr::eq(*from, **t))) {
             if let Some(b) = bounds.iter_mut().find(|b| inside(t, (b.1, b.2, b.3))) {
                 b.0 = format!("{} {}", b.0, t.value.trim().to_ascii_uppercase());
             }
+        }
+        if let (Some(g0), Some(g1)) = (subs.iter().map(|s| s.1).reduce(f64::min), subs.iter().map(|s| s.2).reduce(f64::max)) {
+            // The first line's unruled columns either side stop at the group.
+            for b in bounds.iter_mut().filter(|b| !b.3) {
+                let mid = (b.1 + b.2) / 2.0;
+                if b.1 < g0 && b.2 > g0 && mid < g0 {
+                    b.2 = g0;
+                } else if b.1 < g1 && b.2 > g1 && mid > g1 {
+                    b.1 = g1;
+                }
+            }
+            bounds.extend(subs.iter().map(|(name, lo, hi, ruled, _)| (name.clone(), *lo, *hi, *ruled)));
+            bounds.sort_by(|a, b| a.1.total_cmp(&b.1));
         }
         let headers: Vec<String> = bounds.iter().map(|b| b.0.clone()).collect();
         // A column besides the tags' own (a FIXTURE column holding the tags names no fixture).
@@ -794,6 +966,18 @@ fn read_lettering_where(texts: &[TextItem], sheet_rules: &Rules, titled: bool, a
             lines.sort_by(|a, b| b.total_cmp(a));
             lines.dedup_by(|a, b| (*a - *b).abs() <= 0.5 * h);
             for ly in lines.into_iter().take(40) {
+                // A part's line giving a connection the tag's line leaves blank (a toilet's supply
+                // stop the cold water, a sink's faucet the hot): the fixture's connection (Q6877).
+                for (c, col) in &keyed {
+                    if let Col::Conn(k) = c
+                        && !row.fills(k)
+                    {
+                        let v = cell_in(Some(*col), ly);
+                        if !blank(&v) && !zero_size(&v) {
+                            row.connections.insert((*k).to_string(), v);
+                        }
+                    }
+                }
                 let (m, model, desc, rem) = (cell_in(maker_col, ly), cell_in(model_col, ly), cell_in(desc_col, ly), cell_in(remarks_col, ly));
                 if !rem.is_empty() {
                     row.remarks = format!("{} {rem}", row.remarks).trim().to_string();
@@ -1020,6 +1204,42 @@ mod tests {
         assert!(s.extent[1] < 20.18 && s.extent[3] > 28.7);
         // A header without a FIXTURE column (a door schedule's TAG) is no plumbing schedule.
         assert!(read_lettering(&[t("TAG", 0.0, 10.0), t("WIDTH", 2.0, 10.0), t("D1", 0.0, 9.0), t("D2", 0.0, 8.0)], &[]).is_none());
+    }
+
+    /// Q6895: a mark wrapped onto two lines in its cell (`WH-` over `2,3,4,5,6`, a schedule read
+    /// off a picture prints it so) is one row's mark, the list of its numbers; the rows under it
+    /// are still read.
+    #[test]
+    fn a_mark_wrapped_onto_two_lines_is_one_rows_list_of_marks() {
+        let texts = [
+            t("PLUMBING FIXTURE SCHEDULE", 12.0, 29.0),
+            t("TAG", 11.46, 28.7),
+            t("DESCRIPTION", 13.05, 28.7),
+            t("MANUF.", 17.4, 28.7),
+            t("MODEL", 18.5, 28.7),
+            t("WH-1", 11.47, 28.4),
+            t("TANKLESS WATER HEATER", 12.9, 28.4),
+            t("MAKERA", 17.4, 28.4),
+            t("WH16", 18.5, 28.4),
+            t("WH-", 11.47, 28.1),
+            t("POINT OF USE WATER HEATER", 12.9, 28.1),
+            t("MAKERA", 17.4, 28.1),
+            t("WH3", 18.5, 28.1),
+            t("2,3,4,5,6", 11.42, 27.85),
+            t("FD-1", 11.47, 27.5),
+            t("FLOOR DRAIN", 12.9, 27.5),
+            t("MAKERB", 17.4, 27.5),
+            t("FD200", 18.5, 27.5),
+        ];
+        let rules: Vec<(f64, f64, f64)> = [11.3, 12.18, 17.2, 18.3, 19.86].iter().map(|x| (*x, 27.3, 28.86)).collect();
+        // (before Q6895 the column stopped at `WH-`: no mark, the end of the tags)
+        let s = read_lettering(&texts, &rules).expect("schedule");
+        let tags: Vec<&str> = s.rows.iter().map(|r| r.tag.as_str()).collect();
+        assert_eq!(tags, ["WH-1", "WH-2,3,4,5,6", "FD-1"], "{s:#?}");
+        assert_eq!(s.rows[1].model, "WH3");
+        assert_eq!(tags_of(&s.rows[1].tag)[1..], ["WH-2", "WH-3", "WH-4", "WH-5", "WH-6"]);
+        // a line ending in a dash with words under it is no wrapped mark
+        assert!(is_fixture_tag("WH-2,3,4,5,6") && !is_fixture_tag("WH-"));
     }
 
     #[test]
@@ -1562,5 +1782,99 @@ mod tests {
             t("WALL HUNG", 3.0, 9.0),
         ];
         assert!(read_lettering_where(&rough, &Rules::default(), true, &|_| true).is_none());
+    }
+
+    /// A schedule's connection columns are the ones its headers name and any its rows fill; a
+    /// dash of either kind is a blank cell, no connection (Q6877).
+    #[test]
+    fn a_schedules_connection_columns_are_its_headers_and_filled_cells() {
+        let row = |tag: &str, cells: &[(&str, &str)]| ScheduledFixture {
+            tag: tag.into(),
+            connections: cells.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect(),
+            ..ScheduledFixture::default()
+        };
+        let sink = row("S-9", &[("waste", "—"), ("cw", "1/2\""), ("hw", "–"), ("vent", "N/A")]);
+        assert!(sink.fills("cw"));
+        assert!(!sink.fills("waste") && !sink.fills("hw") && !sink.fills("vent") && !sink.fills("trap"));
+        // A zero size is no connection either (`0"` in a column the schedule has).
+        let drain = row("D-9", &[("waste", "4\""), ("vent", "0\""), ("cw", "0"), ("hw", "0.0 IN")]);
+        assert!(drain.fills("waste") && !drain.fills("vent") && !drain.fills("cw") && !drain.fills("hw"));
+        assert!(row("X-9", &[("cw", "10\"")]).fills("cw"), "a size with a zero in it is a size");
+        let s = FixtureSchedule {
+            rows: vec![sink, row("Q-2", &[("waste", "3\""), ("vent", "2\"")])],
+            extent: [0.0; 4],
+            headers: vec!["MARK".into(), "FIXTURE".into(), "H.W.".into()],
+        };
+        let cols: Vec<String> = s.connection_columns().into_iter().collect();
+        assert_eq!(cols, ["cw", "hw", "vent", "waste"]);
+        // A schedule put together from rows only (no headers): the columns its rows fill.
+        let bare = FixtureSchedule { headers: Vec::new(), ..s };
+        assert_eq!(bare.connection_columns().into_iter().collect::<Vec<_>>(), ["cw", "vent", "waste"]);
+    }
+
+    /// A group heading over its columns (`ROUGH IN` over `W`, `V`, `CW`, `HW`, the other headers
+    /// centred on both lines) reads each as a connection column, ruled or not, and a part's line
+    /// under a row (its supply stop, its faucet) gives the connections its tag's line leaves
+    /// blank (Q6877).
+    #[test]
+    fn a_group_headings_columns_and_the_part_lines_give_the_connections() {
+        let mut texts = vec![
+            t("PLUMBING FIXTURE SCHEDULE", 3.0, 10.5),
+            t("MARK", 0.0, 10.0),
+            t("DESCRIPTION", 1.0, 10.0),
+            t("ROUGH IN", 5.9, 10.085),
+            t("MANUFACTURER", 8.0, 10.0),
+        ];
+        for (v, x) in [("W", 5.45), ("V", 5.95), ("CW", 6.4), ("HW", 6.9)] {
+            texts.push(t(v, x, 9.915));
+        }
+        // Rows: tag, description, W, V, CW, HW, maker; a part line: description, cells, maker.
+        let lines: [(&str, &str, [&str; 4], &str, f64); 6] = [
+            ("Q-1", "WATER CLOSET", ["4\"", "2\"", "-", "-"], "MAKER A", 9.7),
+            ("", "SUPPLY AND STOP", ["-", "-", "1/2\"", "-"], "MAKER B", 9.55),
+            ("Q-2", "LAVATORY", ["2\"", "1-1/2\"", "-", "-"], "MAKER C", 9.3),
+            ("", "FAUCET", ["-", "-", "1/2\"", "1/2\""], "MAKER D", 9.15),
+            ("Q-3", "FLOOR SINK", ["-", "-", "1/2\"", "—"], "MAKER E", 8.9),
+            ("Q-4", "CLEANOUT", ["-", "-", "-", "-"], "MAKER F", 8.6),
+        ];
+        for (tag, desc, cells, maker, y) in lines {
+            if !tag.is_empty() {
+                texts.push(t(tag, 0.0, y));
+            }
+            texts.push(t(desc, 1.0, y));
+            for (v, x) in cells.iter().zip([5.45, 5.95, 6.4, 6.9]) {
+                texts.push(t(v, x, y));
+            }
+            texts.push(t(maker, 8.0, y));
+        }
+        // Unruled, and ruled: the group's sides and the outer columns' rules through the header
+        // row, the group's own rules from under its heading down.
+        let ruled = vec![
+            (-0.2, 8.4, 10.2),
+            (0.8, 8.4, 10.2),
+            (5.3, 8.4, 10.2),
+            (7.3, 8.4, 10.2),
+            (11.0, 8.4, 10.2),
+            (5.8, 8.4, 9.98),
+            (6.3, 8.4, 9.98),
+            (6.8, 8.4, 9.98),
+        ];
+        for verticals in [Vec::new(), ruled] {
+            let s = read_lettering(&texts, &verticals).unwrap_or_else(|| panic!("read with {verticals:?}"));
+            assert_eq!(s.connection_columns().into_iter().collect::<Vec<_>>(), ["cw", "hw", "vent", "waste"], "{:?}", s.headers);
+            let conn = |tag: &str| {
+                s.rows
+                    .iter()
+                    .find(|r| r.tag == tag)
+                    .map(|r| r.connections.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "))
+                    .unwrap_or_else(|| panic!("{tag}: {:?}", s.rows))
+            };
+            assert_eq!(conn("Q-1"), "cw 1/2\", vent 2\", waste 4\"", "{verticals:?}");
+            assert_eq!(conn("Q-2"), "cw 1/2\", hw 1/2\", vent 1-1/2\", waste 2\"", "{verticals:?}");
+            assert_eq!(conn("Q-3"), "cw 1/2\"", "{verticals:?}");
+            assert_eq!(conn("Q-4"), "", "{verticals:?}");
+            let q1 = s.rows.iter().find(|r| r.tag == "Q-1").map(|r| (r.manufacturer.clone(), r.parts.len()));
+            assert_eq!(q1, Some(("MAKER A".to_string(), 1)), "the maker column still its own: {verticals:?}");
+        }
     }
 }

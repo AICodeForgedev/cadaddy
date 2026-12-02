@@ -26,6 +26,7 @@
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Handle, Mesh, MeshFace, MeshKind, RawTag, Space};
 use cadaddy_geom::{Bounds2, Polyline, Vec2, Vec3};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::levels::DatumKind;
 use cadaddy_walk3d::{
     Band, BandKind, BuildingSpec, Cricket, Equipment, Exterior, Facade, LevelParapet, Role, Roof, RoofDrain, RoofFraming, RoofSlope, Side,
@@ -251,7 +252,7 @@ fn settle_parapet(r: &mut Roof, elevation_ft: f64, conflicts: &mut Vec<Value>) -
         if let Some(own) = r.parapet_ft.filter(|own| (own - elevation_ft).abs() > 1e-6) {
             conflicts.push(json!({
                 "roof": r.name,
-                "level": r.level,
+                key::LEVEL: r.level,
                 "roof_plan_ft": own,
                 "elevation_ft": elevation_ft,
                 "kept_ft": own,
@@ -567,7 +568,7 @@ fn run_elev(s: &mut Session, p: &Value) -> Result<Value> {
                 sp.exterior.roofs = roofs;
                 sp.exterior.parapets = after;
             }
-            json!({ "level": level, "height_ft": pp, "applied": apply, "roofs": given, "kept": kept })
+            json!({ key::LEVEL: level, "height_ft": pp, "applied": apply, "roofs": given, "kept": kept })
         }
     };
     if apply {
@@ -594,7 +595,7 @@ fn run_elev(s: &mut Session, p: &Value) -> Result<Value> {
 fn run_roof(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut sp, _) = current(s, "roof.read")?;
     let upf = units(&sp);
-    let level = match str_param(p, "level") {
+    let level = match str_param(p, key::LEVEL) {
         Some(n) => sp.level(n).map(|l| l.name.clone()).ok_or_else(|| bad("roof.read", format!("there is no level named {n}")))?,
         None => sp
             .levels
@@ -765,7 +766,7 @@ fn run_roof(s: &mut Session, p: &Value) -> Result<Value> {
     let (scuppers, hatches) = (items.scuppers, items.hatches);
     let apply = bool_or(p, "apply", false);
     let result = json!({
-        "level": level,
+        key::LEVEL: level,
         "roofs": serde_json::to_value(&roofs).unwrap_or(Value::Null),
         "crickets": serde_json::to_value(&crickets).unwrap_or(Value::Null),
         "equipment": serde_json::to_value(&equipment).unwrap_or(Value::Null),
@@ -1033,13 +1034,7 @@ fn note_slope(q: &[Vec2], notes: &[(Handle, String, Vec2, f64)], segs: &[(Vec2, 
     let direction_status = Some(if sa == sb { ValueStatus::Default } else { ValueStatus::Read });
     Some(RoofSlope { down: [dir.x / len, dir.y / len], rise_per_ft: rise, direction_status })
 }
-
-fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let d = b - a;
-    let l2 = d.dot(d);
-    let t = if l2 > 1e-18 { ((p - a).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    p.dist(a + d * t)
-}
+use crate::cmd::helpers::seg_dist;
 
 // ---------------- roof framing ----------------
 
@@ -1760,7 +1755,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
                 let r2 = |v: f64| (v * 100.0).round() / 100.0;
                 tops_report.push(json!({
                     "roof": r.name,
-                    "level": level.name,
+                    key::LEVEL: level.name,
                     "facade": pc.facade.map(|f| f.name().to_ascii_lowercase()),
                     "from_ft": r2(pc.from_ft),
                     "to_ft": r2(pc.to_ft),
@@ -2416,7 +2411,7 @@ fn roof_members(
                 upf,
             );
             check["roof"] = json!(r.name);
-            check["level"] = json!(r.level);
+            check[key::LEVEL] = json!(r.level);
             check["grids_from"] = json!(if grids.is_empty() { String::new() } else { grids_from });
             notes.push(format!(
                 "{}: {} trusses as the truss layout {} draws them ({} designs; quantities off: {}; truss ends on no bearing: {}).",
@@ -2691,10 +2686,18 @@ fn with_plan_roofs(d: &Drawing, sp: &BuildingSpec) -> PlanRoofs {
             notes.push(format!("{}: no roof outline on its plan and no walls under it, so no roof is built.", level.name));
             continue;
         };
-        // As far from the roof plan's corner as the walls are from their plan's.
-        let shift = match (level.region, under.region) {
+        // Where the roof plan draws the building: its outline laid on the walls' (Q6940), else as
+        // far from the roof plan's corner as the walls are from their plan's.
+        let corner = match (level.region, under.region) {
             (Some(a), Some(b)) => rect(a).min - rect(b).min,
             _ => Vec2::ZERO,
+        };
+        let shift = match super::roofstack::roof_on_storey(d, sp, &level.name, &under.name, Some(-corner)) {
+            Some(f) => {
+                notes.push(roof_fit_note(&level.name, &under.name, &f, "its plan's corner"));
+                -f.off
+            }
+            None => corner,
         };
         let (lo, hi) = (bb.min + shift, bb.max + shift);
         // Over each piece of the storey's floor plate as its slab has it (each building on the
@@ -2836,7 +2839,12 @@ fn cover_storey(d: &Drawing, sp: &BuildingSpec, level: &str, roofs: &mut Vec<Roo
     }
     let area = |r: &Roof| cadaddy_geom::shoelace(&r.outline.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>()).abs();
     let main = roofs.iter().max_by(|a, b| area(a).total_cmp(&area(b)))?.clone();
-    let shift = rb.center() - pb.center();
+    // The plate where the roof plan draws the building: its outline laid on the walls' (Q6940: a
+    // roof area read off part of the plan has its middle off the building's), else on the middle
+    // of the roofs read.
+    let middle = rb.center() - pb.center();
+    let fit = super::roofstack::roof_on_storey(d, sp, level, &under.name, Some(-middle));
+    let shift = fit.map_or(middle, |f| -f.off);
     let size = |b: &Bounds2| format!("{} x {}", cadaddy_walk3d::feet(b.width() / upf), cadaddy_walk3d::feet(b.height() / upf));
     let rule = super::provenance::rule(COVER_RULE);
     let reason = format!(
@@ -2855,7 +2863,19 @@ fn cover_storey(d: &Drawing, sp: &BuildingSpec, level: &str, roofs: &mut Vec<Roo
         rule: rule.id.clone(),
     };
     *roofs = vec![Roof { outline: plate.iter().map(|p| [p.x + shift.x, p.y + shift.y]).collect(), ..main.clone() }];
-    Some((format!("{level}: {reason} ({}).", rule.id), (main.name, c)))
+    let placed = fit.map_or(String::new(), |f| format!(" {}", roof_fit_note(level, &under.name, &f, "the middle of the roofs read")));
+    Some((format!("{level}: {reason} ({}).{placed}", rule.id), (main.name, c)))
+}
+
+/// What a roof plan laid on its storey's walls by its outline says (Q6940): where the roof the
+/// build makes over the storey goes on the roof plan, against the placement it replaced.
+fn roof_fit_note(level: &str, storey: &str, f: &super::roofstack::RoofFit, instead: &str) -> String {
+    format!(
+        "{level}: the roof over {storey} stands where its roof plan draws the building: {storey}'s walls laid on the roof plan's lines ({:.0}% of their outline on them, {:.0} points over any placement 10 ft away; by {instead}, {:.0}%).",
+        f.on * 100.0,
+        f.margin * 100.0,
+        f.was * 100.0
+    )
 }
 
 /// The trade practice rule every storey is roofed by where no roof plan gives its roof (Q6772).

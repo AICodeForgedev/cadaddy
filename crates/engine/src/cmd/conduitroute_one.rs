@@ -7,7 +7,8 @@
 //!
 //! - **Every other run stays as it is.** Only the named run's points change in the stored spec;
 //!   the pieces are cut again from the spec as it stands ([`super::cut_pieces`]), so each other
-//!   run's pieces come out where they were. No other run is routed again.
+//!   run's pieces come out where they were, a leg whose sticks were erased by hand left out
+//!   (Q6926). No other run is routed again.
 //! - **The run keeps its circuit, size and conductors.** Its id (the circuit it carries), its
 //!   raceway size and size source, its system and level stay; its ends (the boxes, the gear) stay
 //!   where they are, with the drops at them; only its travel between them is laid again. Its
@@ -24,6 +25,7 @@
 //!   spec's `shells`) stand on all four sides of it; a run leaves the outline by the farthest
 //!   any of its travel goes from the nearest exterior wall. A storey with no shells has no check.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeSet;
 
 use cadaddy_doc::{Drawing, Handle};
@@ -277,7 +279,7 @@ pub(crate) fn replay(d: &Drawing, sp: &BuildingSpec, routed: &mut Routed) {
             } else {
                 ""
             };
-            rows.push(json!({"edit": e.id, "op": e.op, "run": e.run, "circuit": e.circuit, "level": e.level, "status": status, "why": why}));
+            rows.push(json!({"edit": e.id, "op": e.op, "run": e.run, key::CIRCUIT: e.circuit, key::LEVEL: e.level, "status": status, "why": why}));
         }
     }
     if let Some(o) = routed.report.as_object_mut() {
@@ -648,8 +650,8 @@ fn routed_spec(s: &mut Session, cmd: &str) -> Result<(BuildingSpec, bool)> {
 /// it), `circuit` (its label or tag; one run of it, else `at` or `outside` picks), `at` (the
 /// nearest run), with `level` and `system` narrowing.
 fn target(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value) -> Result<usize> {
-    let level = text(cmd, p, "level")?;
-    let system = text(cmd, p, "system")?;
+    let level = text(cmd, p, key::LEVEL)?;
+    let system = text(cmd, p, key::SYSTEM)?;
     let at = super::super::point_param(p, "at").map(|q| [q.x, q.y]);
     let on = |r: &MepRun| {
         editable(r)
@@ -664,14 +666,14 @@ fn target(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value) -> Result<usize>
             .position(|r| r.id == id && on(r))
             .ok_or_else(|| bad(cmd, format!("no routed run `{id}` (conduit.runs lists them; a riser has nothing to lay in plan)")));
     }
-    let mut circuit = text(cmd, p, "circuit")?;
+    let mut circuit = text(cmd, p, key::CIRCUIT)?;
     let mut near = at;
     if let Some(h) = text(cmd, p, "handle")? {
         let hd = Handle::parse_hex(h.trim()).ok_or_else(|| bad(cmd, "`handle` must be a hex handle"))?;
         let d = s.doc()?;
         let e = d.model.get(hd).ok_or_else(|| bad(cmd, format!("no element {h}")))?;
         let off = super::super::bspec::stacked_by(e);
-        if let Some(base) = super::super::bimlook::made_tag(e, "mepid").map(|id| id.rsplit_once('/').map_or(id, |(b, _)| b)) {
+        if let Some(base) = super::super::bimlook::made_tag(e, key::MEPID).map(|id| id.rsplit_once('/').map_or(id, |(b, _)| b)) {
             let hit = runs
                 .iter()
                 .enumerate()
@@ -682,7 +684,7 @@ fn target(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value) -> Result<usize>
             return hit.ok_or_else(|| bad(cmd, format!("element {h} is no piece of a routed run")));
         }
         let ps = cadaddy_doc::props::read(&e.common.xdata);
-        let c = ps.get("circuit").map(cadaddy_doc::props::Prop::text).unwrap_or_default();
+        let c = ps.get(key::CIRCUIT).map(cadaddy_doc::props::Prop::text).unwrap_or_default();
         if c.trim().is_empty() {
             return Err(bad(cmd, format!("element {h} is neither a piece of a run nor a device on a circuit")));
         }
@@ -750,8 +752,8 @@ fn circuit_keys(sp: &BuildingSpec, c: &str) -> BTreeSet<String> {
     let c = c.trim();
     let mut out = BTreeSet::new();
     for t in sp.tags.iter().filter(|t| t.kind == "circuit") {
-        let label = t.fields.get("circuit").map(|f| f.value.trim()).unwrap_or_default();
-        let of = t.fields.get("split_of").map(|f| f.value.as_str()).unwrap_or_default();
+        let label = t.fields.get(key::CIRCUIT).map(|f| f.value.trim()).unwrap_or_default();
+        let of = t.fields.get(key::SPLIT_OF).map(|f| f.value.as_str()).unwrap_or_default();
         let list = t.fields.get("circuits").map(|f| f.value.as_str()).unwrap_or_default();
         let in_list = !list.is_empty()
             && super::super::printcond::parse_circuit_list(list)
@@ -780,7 +782,7 @@ fn run_json(sp: &BuildingSpec, r: &MepRun, with_points: bool) -> Value {
     let upf = upf(sp);
     let (far, len) = run_outside(sp, r);
     let mut v = json!({
-        "run": r.id, "system": r.system, "level": r.level, "circuit": carried(r), "size_in": r.size_in[0],
+        "run": r.id, key::SYSTEM: r.system, key::LEVEL: r.level, key::CIRCUIT: carried(r), "size_in": r.size_in[0],
         "length_ft": round2(super::run_ft(r, upf)), "bends": bends(&r.points, upf),
         "outside_ft": round2(far), "outside_len_ft": round2(len), "edited_by": r.edited_by,
     });
@@ -792,7 +794,9 @@ fn run_json(sp: &BuildingSpec, r: &MepRun, with_points: bool) -> Value {
 }
 
 /// The pieces cut again from `sp` (stored), the routing's report kept with the edits' line.
-fn cut_and_store(s: &mut Session, sp: &BuildingSpec, delta_ft: f64, line: Value) -> Result<Value> {
+/// The pieces cut again from `sp` (stored), the edit `line` in the stored report; the runs `laid`
+/// (laid again by name) are cut whole, every other run as its sticks stand (Q6926).
+fn cut_and_store(s: &mut Session, sp: &BuildingSpec, delta_ft: f64, line: Value, laid: &[String]) -> Result<Value> {
     let d = s.doc_mut()?;
     let mut report = super::stored_report(d).unwrap_or_else(|| json!({}));
     if let Some(ft) = report.get("routed_ft").and_then(Value::as_f64) {
@@ -828,11 +832,13 @@ fn cut_and_store(s: &mut Session, sp: &BuildingSpec, delta_ft: f64, line: Value)
         report["box_fill"]["pending"] = p;
     }
     d.building_spec = Some(sp.to_json()).into();
-    let cut = super::cut_pieces(d, sp, &report);
+    let cut = super::cut_pieces(d, sp, &report, laid);
     s.touch();
-    Ok(
-        json!({"removed": cut.removed, "atoms": cut.atoms["atoms"], "open_ends": cut.atoms["openEnds"], "ends_at_equipment": cut.atoms["endsAtEquipment"]}),
-    )
+    let mut out = json!({"removed": cut.removed, "atoms": cut.atoms["atoms"], "open_ends": cut.atoms["openEnds"], "ends_at_equipment": cut.atoms["endsAtEquipment"]});
+    if !cut.left_out.is_null() {
+        out["erased_legs_left_out"] = cut.left_out;
+    }
+    Ok(out)
 }
 
 // ─── Commands ───────────────────────────────────────────────────────────────
@@ -855,7 +861,7 @@ pub fn specs() -> Vec<CommandSpec> {
             target_doc!(),
             ", ",
             lay_doc!(),
-            "} → {edit, run: {run, system, level, circuit, size_in, length_ft, bends, outside_ft, outside_len_ft, points, bottoms_ft}, before: {length_ft, bends, outside_ft, outside_len_ft}, other_runs_kept, routing_stored?, removed, atoms}: ONE routed run (a branch circuit's leg, a low-voltage pathway, a fire alarm cable or a feeder's conduit) laid again between its ends (its boxes or gear and the drops at them stay), keeping its circuit, size and conductors; every other run stays as it is (only the pieces are cut again from the spec). The routed path is kept beside it as a correction (`route`). Kept in the drawing and laid again after every routing (conduit.reroute, model.build): found by its circuit and ends, else listed as orphaned (conduit.run_edits)"
+            "} → {edit, run: {run, system, level, circuit, size_in, length_ft, bends, outside_ft, outside_len_ft, points, bottoms_ft}, before: {length_ft, bends, outside_ft, outside_len_ft}, other_runs_kept, routing_stored?, removed, atoms, erased_legs_left_out?: {sticks, pieces, rule}}: ONE routed run (a branch circuit's leg, a low-voltage pathway, a fire alarm cable or a feeder's conduit) laid again between its ends (its boxes or gear and the drops at them stay), keeping its circuit, size and conductors; every other run stays as it is (only the pieces are cut again from the spec, a leg whose sticks were erased by hand left out). The routed path is kept beside it as a correction (`route`). Kept in the drawing and laid again after every routing (conduit.reroute, model.build): found by its circuit and ends, else listed as orphaned (conduit.run_edits)"
         )),
         CommandSpec::new("conduit.add_run", "Add Conduit Run", run_add_run).params(concat!(
             "{from: equipment tag (where the run starts), to: equipment tag (where it ends), level?: name (when tags repeat on several levels; both on it), system?: feeder|branch (default feeder when the spec's feeders list one between them), feeder?: tag (which of several feeders between them), circuit?: label or tag (a branch link's circuit: its conductors), size_in?: inches (default the feeder's conduit, a branch circuit's routed size, else 3/4), ",
@@ -916,8 +922,8 @@ fn run_reroute_run(s: &mut Session, p: &Value) -> Result<Value> {
     let kept = before_runs.iter().enumerate().filter(|(k, x)| *k != i && sp.mep.runs.get(*k) == Some(*x)).count();
     list.push(e.clone());
     store_edits(s.doc_mut()?, &list);
-    let line = json!({"edit": e.id, "op": e.op, "run": e.run, "circuit": e.circuit, "level": e.level, "status": "applied", "why": ""});
-    let cut = cut_and_store(s, &sp, after_ft - before_ft, line)?;
+    let line = json!({"edit": e.id, "op": e.op, "run": e.run, key::CIRCUIT: e.circuit, key::LEVEL: e.level, "status": "applied", "why": ""});
+    let cut = cut_and_store(s, &sp, after_ft - before_ft, line, &[super::super::mep::run_base(&r)])?;
     s.echo(format!(
         "{} reroute: run {} laid again ({:.1} ft → {:.1} ft), every other run kept; kept in the drawing and laid again after every routing.",
         e.id, e.run, before_ft, after_ft
@@ -926,6 +932,9 @@ fn run_reroute_run(s: &mut Session, p: &Value) -> Result<Value> {
         "edit": serde_json::to_value(&e).unwrap_or(Value::Null), "run": after, "before": before,
         "other_runs_kept": kept, "removed": cut["removed"], "atoms": cut["atoms"], "open_ends": cut["open_ends"],
     });
+    if let Some(v) = cut.get("erased_legs_left_out") {
+        out["erased_legs_left_out"] = v.clone();
+    }
     if stored_now {
         out["routing_stored"] = json!(true);
     }
@@ -969,13 +978,13 @@ fn run_add_run(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "conduit.add_run";
     let from = text(C, p, "from")?.filter(|t| !t.is_empty()).ok_or_else(|| bad(C, "`from` (an equipment tag) is required"))?;
     let to = text(C, p, "to")?.filter(|t| !t.is_empty()).ok_or_else(|| bad(C, "`to` (an equipment tag) is required"))?;
-    let level = text(C, p, "level")?;
+    let level = text(C, p, key::LEVEL)?;
     let how = how(C, p)?;
     let bottom = feet(C, p, "bottom_ft", MAX_BOTTOM_FT)?;
     let size = feet(C, p, "size_in", 12.0)?.filter(|v| *v > 0.0);
     let by = by_param(C, p)?;
     let reason = text(C, p, "reason")?.unwrap_or_default();
-    let system = text(C, p, "system")?;
+    let system = text(C, p, key::SYSTEM)?;
     let (mut sp, stored_now) = routed_spec(s, C)?;
     let upf = upf(&sp);
     let a = equipment(C, &sp, &from, level.as_deref())?.clone();
@@ -1004,7 +1013,7 @@ fn run_add_run(s: &mut Session, p: &Value) -> Result<Value> {
         Some("feeder") => true,
         Some("branch") => false,
         Some(_) => return Err(bad(C, "`system` is feeder or branch")),
-        None => !feeder.is_empty() && text(C, p, "circuit")?.is_none(),
+        None => !feeder.is_empty() && text(C, p, key::CIRCUIT)?.is_none(),
     };
     let mut list = edits(s.doc()?);
     if list.len() >= MAX_EDITS {
@@ -1080,7 +1089,7 @@ fn run_add_run(s: &mut Session, p: &Value) -> Result<Value> {
             runs.push(r);
         }
     } else {
-        let c = text(C, p, "circuit")?.ok_or_else(|| bad(C, "a branch link needs its `circuit` (label or tag)"))?;
+        let c = text(C, p, key::CIRCUIT)?.ok_or_else(|| bad(C, "a branch link needs its `circuit` (label or tag)"))?;
         let keys = circuit_keys(&sp, &c);
         let tag: &ElementTag = sp
             .tags
@@ -1132,14 +1141,17 @@ fn run_add_run(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let kept = before_runs.iter().enumerate().filter(|(k, x)| sp.mep.runs.get(*k) == Some(*x)).count();
     store_edits(s.doc_mut()?, &list);
-    let line = json!({"edit": id, "op": "add", "run": runs.first().map(|r| r.id.clone()).unwrap_or_default(), "circuit": runs.first().map(carried).unwrap_or_default(), "level": a.level, "status": "applied", "why": ""});
-    let cut = cut_and_store(s, &sp, added_ft, line)?;
+    let line = json!({"edit": id, "op": "add", "run": runs.first().map(|r| r.id.clone()).unwrap_or_default(), key::CIRCUIT: runs.first().map(carried).unwrap_or_default(), key::LEVEL: a.level, "status": "applied", "why": ""});
+    let cut = cut_and_store(s, &sp, added_ft, line, &[])?;
     s.echo(format!("{id} add: {} run(s) from {} to {} ({added_ft:.1} ft), every other run kept.", runs.len(), a.tag, b.tag));
     let mut out = json!({
         "edit": id, "run": runs.first().map(|r| run_json(&sp, r, true)).unwrap_or(Value::Null), "conduits": runs.len(),
-        "system": if as_feeder { "feeder" } else { "branch" }, "other_runs_kept": kept,
+        key::SYSTEM: if as_feeder { "feeder" } else { "branch" }, "other_runs_kept": kept,
         "removed": cut["removed"], "atoms": cut["atoms"], "open_ends": cut["open_ends"], "ends_at_equipment": cut["ends_at_equipment"],
     });
+    if let Some(v) = cut.get("erased_legs_left_out") {
+        out["erased_legs_left_out"] = v.clone();
+    }
     if stored_now {
         out["routing_stored"] = json!(true);
     }
@@ -1152,12 +1164,12 @@ fn run_runs(s: &mut Session, p: &Value) -> Result<Value> {
     if !stored {
         return Ok(json!({"runs": [], "total": 0, "note": "the drawing has no building spec: model.build first"}));
     }
-    let level = text(C, p, "level")?;
-    let system = text(C, p, "system")?;
+    let level = text(C, p, key::LEVEL)?;
+    let system = text(C, p, key::SYSTEM)?;
     let only_out = bool_param(C, p, "outside")?.unwrap_or(false);
     let with_points = bool_param(C, p, "points")?.unwrap_or(false);
     let max = p.get("max").and_then(Value::as_u64).map_or(200, |v| v.min(MAX_LIST as u64) as usize);
-    let keys = match text(C, p, "circuit")? {
+    let keys = match text(C, p, key::CIRCUIT)? {
         Some(c) => {
             let k = circuit_keys(&sp, &c);
             if k.is_empty() {
@@ -1217,11 +1229,13 @@ fn run_edits(s: &mut Session, p: &Value) -> Result<Value> {
         reverted = json!({"edit": e.id, "op": e.op, "run": e.run, "note": if e.op == "add" { "the added run is gone" } else { "the run keeps this path until conduit.reroute lays it as the router does" }});
         if changed {
             if bool_param(C, p, "rebuild")?.unwrap_or(true) {
-                let line =
-                    json!({"edit": e.id, "op": "revert", "run": e.run, "circuit": e.circuit, "level": e.level, "status": "reverted", "why": ""});
-                let cut = cut_and_store(s, &sp, 0.0, line)?;
+                let line = json!({"edit": e.id, "op": "revert", "run": e.run, key::CIRCUIT: e.circuit, key::LEVEL: e.level, "status": "reverted", "why": ""});
+                let cut = cut_and_store(s, &sp, 0.0, line, &[])?;
                 reverted["removed"] = cut["removed"].clone();
                 reverted["atoms"] = cut["atoms"].clone();
+                if let Some(v) = cut.get("erased_legs_left_out") {
+                    reverted["erased_legs_left_out"] = v.clone();
+                }
             } else {
                 s.doc_mut()?.building_spec = Some(sp.to_json()).into();
                 s.touch();
@@ -1247,7 +1261,7 @@ fn run_edits(s: &mut Session, p: &Value) -> Result<Value> {
                     None => "orphaned",
                 },
             };
-            json!({"edit": e.id, "op": e.op, "run": e.run, "circuit": e.circuit, "system": e.system, "level": e.level, "how": e.how, "by": e.by, "reason": e.reason, "status": status})
+            json!({"edit": e.id, "op": e.op, "run": e.run, key::CIRCUIT: e.circuit, key::SYSTEM: e.system, key::LEVEL: e.level, "how": e.how, "by": e.by, "reason": e.reason, "status": status})
         })
         .collect();
     let mut out = json!({"edits": rows});

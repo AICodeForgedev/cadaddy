@@ -929,12 +929,40 @@ pub struct Stair {
     /// ≤ 7¾″, treads ≥ 10″).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    /// Its turning landings' clear depth, inches, as drawn (the landing's CLEAR dimension or its
+    /// outline); none = as deep as the stair is wide (IBC 1011.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_depth_in: Option<f64>,
+    /// How it is built: `solid` (each step a block to the floor; the default) or `open_stringer`
+    /// (tread and riser boards on stringers, open under the flights).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub construction: Option<String>,
+    /// An open stringer stair's stringers per flight, as the documents give them; none = by the
+    /// trade rule (their spacing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stringers: Option<u32>,
+    /// An open stringer stair boarded under its flights (gypsum board on the underside).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub soffit: bool,
+    /// Where each of those came from, by field name: `drawn: …` (the documents), `derived: …`,
+    /// `inferred: …` (code or trade practice) or `user: …` (stairs.edit).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub basis: BTreeMap<String, String>,
 }
+
+/// The construction names a stair takes (`Stair::construction`).
+pub const STAIR_SOLID: &str = "solid";
+pub const STAIR_OPEN_STRINGER: &str = "open_stringer";
 
 impl Stair {
     /// Checked against the residential code (`code: "irc"`) rather than the commercial one.
     pub fn residential(&self) -> bool {
         self.code.as_deref().is_some_and(|c| c.trim().eq_ignore_ascii_case("irc"))
+    }
+
+    /// Built as tread and riser boards on stringers (`construction: "open_stringer"`).
+    pub fn open_stringer(&self) -> bool {
+        !self.ramp && self.construction.as_deref().is_some_and(|c| c.trim().eq_ignore_ascii_case(STAIR_OPEN_STRINGER))
     }
 }
 
@@ -1367,6 +1395,10 @@ pub struct Schedule {
     /// The tags on the plans (a mark at a place: the opening nearest it is that row's).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<OpeningTag>,
+    /// The set's window tag symbol, as its window schedule draws the types' marks (`circle`,
+    /// `sides:6` for a hexagon): a plan's tag of a type's mark is a window's only in it (Q6910).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_tag: Option<String>,
 }
 
 impl Schedule {
@@ -2675,6 +2707,9 @@ pub struct MepTerminal {
     /// Its airflow, CFM, as its plan tag gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cfm: Option<f64>,
+    /// Its outline is drawn dashed on its plan: above the ceiling or concealed (in a chase).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub concealed: bool,
 }
 
 /// One type of air device (diffuser, register, grille) as the air device schedule prints it.
@@ -3794,6 +3829,9 @@ impl BuildingSpec {
             z_bottom_ft: z0,
             z_top_ft: z1,
             ramp: st.ramp,
+            landing_depth: st.landing_depth_in.filter(|d| d.is_finite() && *d > 0.0).map(|d| d / 12.0 * self.units_per_foot),
+            // An open stringer stair's pieces are the build's (its trade rule's sizes).
+            open: None,
         })
     }
 

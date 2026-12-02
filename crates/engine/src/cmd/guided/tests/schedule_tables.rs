@@ -121,7 +121,7 @@ fn a_fixture_schedule_on_another_trades_sheet_types_the_plans_luminaires() {
     assert_eq!(dt["legend_samples"], json!(1), "{dt:#}");
     assert_eq!(r["devices"]["by_type"], json!({"A": 4, "BE": 3}), "{r:#}");
     let on_e: Vec<_> = job.devices.iter().filter(|d| d.sheet == "E-1").collect();
-    assert!(on_e.iter().all(|d| d.kind == "luminaire" && d.ifc_class == "IfcLightFixture"), "{on_e:?}");
+    assert!(on_e.iter().all(|d| d.kind == "luminaire".into() && d.ifc_class == "IfcLightFixture"), "{on_e:?}");
     let a = on_e.iter().find(|d| d.tag == "A").unwrap_or_else(|| panic!("{on_e:?}"));
     assert_eq!(a.kind_source, "A-1 LIGHT FIXTURE SCHEDULE: A 2X4 LED TROFFER MAKER ONE");
     let be = on_e.iter().find(|d| d.tag == "BE").unwrap_or_else(|| panic!("{on_e:?}"));
@@ -307,10 +307,10 @@ fn a_schedule_on_a_sheet_not_loaded_types_the_plans_luminaires_by_its_first_type
     assert!(legends.iter().all(|(n, l)| n == "X-602" && l.regions.is_empty()), "another page's extents: {legends:?}");
     let census = device_census(&s, &job, &[], &legends);
     let of = |tag: &str| census.placed.iter().filter(|d| d.tag == tag).collect::<Vec<_>>();
-    assert!(before.placed.iter().filter(|d| d.tag == "S").all(|d| d.kind != "luminaire"), "S: a switch by its mark alone");
+    assert!(before.placed.iter().filter(|d| d.tag == "S").all(|d| d.kind != "luminaire".into()), "S: a switch by its mark alone");
     assert_eq!((of("A").len(), of("B").len(), of("S").len()), (4, 3, 2), "{:?}", census.placed);
     assert!(
-        of("A").iter().chain(of("B").iter()).chain(of("S").iter()).all(|d| d.kind == "luminaire" && d.ifc_class == "IfcLightFixture"),
+        of("A").iter().chain(of("B").iter()).chain(of("S").iter()).all(|d| d.kind == "luminaire".into() && d.ifc_class == "IfcLightFixture"),
         "{:?}",
         census.placed
     );
@@ -469,13 +469,17 @@ fn a_keynote_names_its_first_device() {
 /// another trade's schedule sheet is not read for window types.
 #[test]
 fn a_window_schedule_sheet_the_drawing_lacks_gives_the_window_types() {
-    let loaded: BTreeSet<String> = ["QA-101".to_string()].into();
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-601", "a", "schedule", "WINDOW SCHEDULE"), Some(0));
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-602", "a", "elevation", "STOREFRONT ELEVATIONS"), Some(0));
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-603", "a", "schedule", "SCHEDULES"), Some(1));
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-101", "a", "schedule", "WINDOW SCHEDULE"), None);
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-102", "a", "plan", "WINDOW PLAN"), None);
-    assert_eq!(window_type_sheet_rank(&loaded, "QM-601", "m", "schedule", "SCHEDULES"), None);
+    let loaded: BTreeSet<String> = ["QA-101".to_string(), "QA-103".to_string()].into();
+    // QA-103: a loaded floor plan sheet that prints a window schedule's title (Q6910).
+    let heads: BTreeSet<String> = ["QA-103".to_string()].into();
+    let rank = |n: &str, disc: &str, kind: &str, title: &str| window_type_sheet_rank(&loaded, &heads, n, disc, kind, title);
+    assert_eq!(rank("QA-601", "a", "schedule", "WINDOW SCHEDULE"), Some(0));
+    assert_eq!(rank("QA-602", "a", "elevation", "STOREFRONT ELEVATIONS"), Some(0));
+    assert_eq!(rank("QA-603", "a", "schedule", "SCHEDULES"), Some(1));
+    assert_eq!(rank("QA-101", "a", "schedule", "WINDOW SCHEDULE"), None);
+    assert_eq!(rank("QA-102", "a", "plan", "WINDOW PLAN"), None);
+    assert_eq!(rank("QM-601", "m", "schedule", "SCHEDULES"), None);
+    assert_eq!(rank("QA-103", "a", "plan", "FLOOR PLAN / SCHEDULES"), Some(0));
     let mut d = cadaddy_doc::Drawing::default();
     let mut put = |v: &str, x: f64, y: f64| {
         let t = cadaddy_doc::Text {
@@ -509,6 +513,53 @@ fn a_window_schedule_sheet_the_drawing_lacks_gives_the_window_types() {
     let got: Vec<(&str, Option<f64>, Option<f64>)> = sc.rows.iter().map(|r| (r.mark.as_str(), r.width_in, r.height_in)).collect();
     assert_eq!(got, [("W5", Some(48.0), Some(60.0)), ("W6", Some(72.0), Some(36.0)), ("W7", Some(144.0), Some(120.0))]);
     assert!(sc.rows.iter().all(|r| r.kind == cadaddy_walk3d::FamilyKind::Window));
+}
+
+/// Q6874: a door schedule printed on a sheet the job's drawing doesn't hold is the set's door
+/// schedule: its rows come back with the window types, a mark an earlier sheet gave once; a
+/// sheet titled for doors is read first.
+#[test]
+fn a_door_schedule_sheet_the_drawing_lacks_gives_the_door_rows() {
+    let loaded: BTreeSet<String> = ["QA-101".to_string()].into();
+    assert_eq!(window_type_sheet_rank(&loaded, &BTreeSet::new(), "QA-611", "a", "detail", "DOOR SCHEDULE AND DETAILS"), Some(0));
+    // A sheet of no type (its title misread off a note) is read after the typed ones.
+    assert_eq!(window_type_sheet_rank(&loaded, &BTreeSet::new(), "QA-002", "a", "unknown", "BOTTOM OF SOFFIT"), Some(2));
+    assert_eq!(window_type_sheet_rank(&loaded, &BTreeSet::new(), "QM-002", "m", "unknown", "BOTTOM OF SOFFIT"), None);
+    let page = |marks: &[(&str, &str, &str)]| {
+        let mut d = cadaddy_doc::Drawing::default();
+        let mut put = |v: &str, x: f64, y: f64| {
+            let t = cadaddy_doc::Text {
+                insert: cadaddy_geom::Vec3::new(x, y, 0.0),
+                align_pt: None,
+                height: 0.1,
+                value: v.into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: cadaddy_doc::HAlign::default(),
+                valign: cadaddy_doc::VAlign::default(),
+            };
+            d.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), cadaddy_doc::EntityKind::Text(t)).ok();
+        };
+        put("DOOR SCHEDULE", 21.5, 19.0);
+        for (v, x) in [("DOOR NO.", 21.0), ("WIDTH", 22.0), ("HEIGHT", 23.0)] {
+            put(v, x, 18.3);
+        }
+        for (i, (m, w, h)) in marks.iter().enumerate() {
+            for (v, x) in [(*m, 21.0), (*w, 22.0), (*h, 23.0)] {
+                put(v, x, 18.0 - 0.3 * i as f64);
+            }
+        }
+        d
+    };
+    let a = page(&[("101", "3'-0\"", "8'-0\""), ("102", "3'-0\"", "7'-0\"")]);
+    let b = page(&[("102", "2'-8\"", "7'-0\""), ("103", "6'-0\"", "7'-0\"")]);
+    let typed = window_types_on(&[("QA-611".into(), "DOOR SCHEDULE".into(), &a), ("QA-612".into(), "SCHEDULES".into(), &b)]);
+    assert!(typed.iter().all(|t| t["kind"] == "door"), "{typed:#?}");
+    let sc = super::super::schedules::read_back(&json!({"schedules": typed, "tags": []})).unwrap_or_default();
+    let got: Vec<(&str, Option<f64>, Option<f64>)> = sc.rows.iter().map(|r| (r.mark.as_str(), r.width_in, r.height_in)).collect();
+    assert_eq!(got, [("101", Some(36.0), Some(96.0)), ("102", Some(36.0), Some(84.0)), ("103", Some(72.0), Some(84.0))]);
 }
 
 /// A fire alarm symbol list as E-7 prints it: each row's letters (an `S` with its subscript
@@ -811,7 +862,7 @@ fn a_fixture_tag_with_two_leaders_is_two_fixtures_at_their_ends() {
     let mut got: Vec<[i64; 2]> = found.iter().map(|f| [f.at[0].round() as i64, f.at[1].round() as i64]).collect();
     got.sort();
     assert_eq!(got, [[264, 262], [350, 262], [600, 300], [800, 300]], "left out: {left:?}");
-    assert!(found.iter().all(|f| f.tag == "ZZ-8" && f.kind == "plumbing fixture"), "{found:?}");
+    assert!(found.iter().all(|f| f.tag == "ZZ-8" && f.kind == "plumbing fixture".into()), "{found:?}");
 }
 
 /// Q6705: a plumbing sheet with a floor plan and a riser diagram beside it, and a keynote
@@ -1251,7 +1302,7 @@ fn a_legend_row_of_no_known_kind_mints_its_kind() {
     assert!(!unresolved_mark(&a), "a minted kind is a kind");
     let mut b = dv("QG");
     resolve_mark(&mut b, Some(("QE-0", &row("SYMBOL LEGEND", "DUPLEX RECEPTACLE"))), false, &[], None);
-    assert_eq!(b.kind, "receptacle");
+    assert_eq!(b.kind, "receptacle".into());
     // Words of no letter mint nothing: still unresolved, a question.
     let mut c = dv("QG");
     resolve_mark(&mut c, Some(("QE-0", &row("SYMBOL LEGEND", "-- 24 --"))), false, &[], None);
@@ -1334,4 +1385,40 @@ fn an_item_numbered_equipment_schedule_types_the_plans_prefixed_marks() {
     let got = item_marks(marks.iter().copied(), &items, &|m| m == "K36");
     assert_eq!(got.keys().map(String::as_str).collect::<Vec<_>>(), ["K12", "K21B", "K30"], "{got:?}");
     assert!(got.get("K21B").is_some_and(|(sh, r)| sh == "QE-2" && r.description.starts_with("SOUP WELL")), "{got:?}");
+}
+
+/// Q6895: a schedule whose lettering was read off its picture (a raster table, read by the PDF
+/// import into texts of the picture style) carries how it was read: derived, read off a
+/// picture, on its sheet; one lettered as text carries nothing of the kind.
+#[test]
+fn a_panel_schedule_read_off_a_picture_says_so() {
+    let page = |style: &str| {
+        let mut d = cadaddy_doc::Drawing::default();
+        for t in crate::cmd::panelsched::tests::designated_panel() {
+            let text = cadaddy_doc::Text {
+                insert: cadaddy_geom::Vec3::new(t.at.x, t.at.y, 0.0),
+                align_pt: None,
+                height: t.height,
+                value: t.value.clone(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: style.into(),
+                halign: cadaddy_doc::HAlign::default(),
+                valign: cadaddy_doc::VAlign::default(),
+            };
+            d.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), cadaddy_doc::EntityKind::Text(text)).expect("text");
+        }
+        d
+    };
+    let read = super::super::schedule_tables::panel_schedules(&[("E-6".to_string(), page(cadaddy_io::pdf_pictures::PICTURE_TEXT_STYLE))]);
+    let bg = read.iter().find(|p| p.panel == "LP3").expect("LP3 read");
+    let how = bg.header.get(super::super::schedule_tables::PICTURE_READ).expect("read off a picture");
+    assert!(how.starts_with("derived: read off a picture") && how.contains("E-6"), "{how}");
+    let text = super::super::schedule_tables::panel_schedules(&[("E-6".to_string(), page("Standard"))]);
+    assert!(text.iter().all(|p| !p.header.contains_key(super::super::schedule_tables::PICTURE_READ)), "{text:#?}");
+    // the share and sureness of a page's picture lettering
+    let (all, picture, sure, values) = super::super::schedule_tables::picture_texts(&page(cadaddy_io::pdf_pictures::PICTURE_UNSURE_STYLE), None);
+    assert_eq!((picture, sure), (all, 0));
+    assert!(values.contains("WATER HEATER WH-2"));
 }

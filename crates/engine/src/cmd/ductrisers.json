@@ -1,0 +1,29 @@
+{
+  "about": "Duct risers up through the roof (Q6875, fix-duct-runouts-systems-and-roof-risers): a duct the plan marks going up (a note saying it goes up through the roof, keyed to its end or led to it, or the turn-up symbol at its end on the storey under the roof) rises from its height on the plan through the roof to its cap or unit; its riser is built, with what it is and why.",
+  "up_words": ["UP THROUGH ROOF", "UP THRU ROOF", "THROUGH ROOF", "THRU ROOF", "UP TO ROOF", "UP TO THE ROOF", "UP THROUGH THE ROOF", "TO ROOF CAP", "UP TO ROOF CAP", "UP TO RTU", "UP TO UNIT ON ROOF"],
+  "not_words": ["DOWN THROUGH ROOF", "DOWN THRU ROOF", "CONDENSATE", "SANITARY", "VTR", "VENT THROUGH ROOF", "PLUMBING", "GAS PIPE", "GAS LINE", "PIPE", "PIPING", "CONDUIT", "REFRIGERANT", "FLUE"],
+  "system_words": [
+    ["OUTDOOR AIR", "OA"],
+    ["OUTSIDE AIR", "OA"],
+    ["FRESH AIR", "OA"],
+    ["MAKE UP AIR", "OA"],
+    ["MAKEUP AIR", "OA"],
+    ["EXHAUST", "EA"],
+    ["SUPPLY AIR", "SA"],
+    ["RETURN AIR", "RA"]
+  ],
+  "system_basis": "drafting convention: a note naming what a duct carries (OUTDOOR AIR DUCT, EXHAUST DUCT) names its system, over a guess from the unit it is near",
+  "note_basis": "drafting convention: a note keyed or led to a duct's end saying it goes up through the roof: the duct rises there from its height on the plan through the roof to its cap",
+  "symbol_basis": "drafting convention: the turn-up symbol at a duct's end (a circle with an X on a round duct, a box with a diagonal on a rectangular one) on the storey under the roof: the duct rises there through the roof to the unit or cap the roof plan draws",
+  "above_roof_in": 12.0,
+  "above_roof_basis": "trade practice: a duct through the roof rises through its curb to the cap or unit on it, about 1 ft over the roof deck (curbs at least 8 in over the roof surface, NRCA; company default)",
+  "note_reach_ft": 5.0,
+  "leader_reach_ft": 1.0,
+  "joint_ft": 1.0,
+  "symbol_reach_ft": 1.0,
+  "symbol_carry_ft": 6.0,
+  "symbol_carry_basis": "trade practice: a duct read short of the turn-up symbol it points at, within 6 ft, runs on to it (the fittings drawn on its last feet break its two sides; company default)",
+  "device_reach_ft": 1.5,
+  "connect_ft": 3.0,
+  "connect_basis": "trade practice: a turn-up a note marks within 3 ft of a unit is that unit's duct going up (an exhaust fan's discharge, a unit's outdoor-air intake): the duct between them is laid (company default)"
+}

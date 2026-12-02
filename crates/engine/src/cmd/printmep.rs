@@ -8,6 +8,7 @@
 //! (same sheet size: the same title block and plan placement) so a level's trades line up.
 
 use cadaddy_doc::{Drawing, EntityStore, Space};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, Level, Mep, MepKind, MepRun};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -123,14 +124,7 @@ fn invert_notes(sub: &Drawing) -> Vec<InvertNote> {
     }
     out.into_iter().map(|(n, _)| n).collect()
 }
-
-/// The distance from `p` to the segment `a`–`b`.
-fn seg_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    let l2 = dx * dx + dy * dy;
-    let t = if l2 > 1e-18 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    (p[0] - a[0] - dx * t).hypot(p[1] - a[1] - dy * t)
-}
+use crate::cmd::helpers::seg_dist_pts as seg_dist;
 
 /// Feet to one decimal (never `-0.0`).
 pub(crate) fn r1(v: f64) -> f64 {
@@ -223,15 +217,24 @@ pub(crate) struct SheetRead {
     pub followed_ft: f64,
     /// Pipe sheets: the plan's marks its pipe reading left out (Q6890).
     pub marks: super::mep::Marks,
+    /// Duct sheets: the air device tags naming no drawn device or duct end, none built for
+    /// them (Q6871), as `WG7 (10x10, 200 CFM)`.
+    pub unbuilt_air_tags: Vec<String>,
+    /// Pipe sheets read over a screened background: the self-check's line (its pipe on its pipe
+    /// pen, else nothing built from it: [`super::mep::PenCheck`]).
+    pub pen_check: Option<String>,
 }
 
 impl SheetRead {
     pub fn to_json(&self) -> Value {
         let mut out = json!({
-            "sheet": self.sheet, "level": self.level, "trade": self.trade, "runs": self.runs,
+            "sheet": self.sheet, key::LEVEL: self.level, "trade": self.trade, "runs": self.runs,
             "length_ft": r1(self.length_ft), "terminals": self.terminals,
             "equipment": self.equipment, "warnings": self.warnings,
         });
+        if !self.unbuilt_air_tags.is_empty() {
+            out["unbuilt_air_device_tags"] = json!(self.unbuilt_air_tags);
+        }
         if self.trade == "pipe" {
             out["by_system"] = json!(
                 self.by_system
@@ -251,13 +254,16 @@ impl SheetRead {
                     "outlines": r1(m.outlines_ft), "hatching": r1(m.hatch_ft),
                 });
             }
+            if let Some(c) = &self.pen_check {
+                out["pen_check"] = json!(c);
+            }
         }
         out
     }
 }
 
 /// A pipe's size as a plan prints it (`4"`, `1-1/2"`, `0.75"`).
-fn size_label(inches: f64) -> String {
+pub(crate) fn size_label(inches: f64) -> String {
     let whole = inches.trunc();
     let frac = inches - whole;
     let eighths = (frac * 8.0).round();
@@ -386,6 +392,14 @@ pub(crate) fn placement(sh: &SheetRef, k: f64) -> Placement {
     Placement { from, to: from, k }
 }
 
+/// A run's length, feet: along its path, or up a riser from its bottom to its top.
+fn run_ft(r: &MepRun, upf: f64) -> f64 {
+    match (r.top_ft, r.bottoms_ft.first()) {
+        (Some(top), Some(bottom)) if top.is_finite() && bottom.is_finite() => (top - bottom).max(0.0),
+        _ => path_ft(&r.points, upf),
+    }
+}
+
 fn path_ft(points: &[[f64; 2]], upf: f64) -> f64 {
     let mut total = 0.0;
     for w in points.windows(2) {
@@ -479,7 +493,7 @@ fn plan_title(sub: &Drawing) -> super::mep::PlanTitle {
         let has = |w: &str| up.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| x == w);
         has("VENT") && cadaddy_mepfix::wordrules::words("pipes.sanitary_title_words").iter().any(|w| has(w))
     });
-    super::mep::PlanTitle { system, dashed_vent }
+    super::mep::PlanTitle { system, dashed_vent, ..Default::default() }
 }
 
 /// The regions of a sheet's riser and isometric diagrams (titled with no scale line,
@@ -499,6 +513,28 @@ pub(crate) fn diagram_regions(sub: &Drawing) -> Vec<[f64; 4]> {
         .filter(|r| r.iter().all(|x| x.is_finite()) && r[2] > r[0] && r[3] > r[1])
         .take(MAX_DIAGRAM_REGIONS)
         .collect()
+}
+
+/// Where the schedules a sheet prints are (`[x0, y0, x1, y1]`): each table whose key column is a
+/// tag's (`TAG`, `MARK`) or a number's (`FAN NO.`, `UNIT #`).
+pub(crate) fn schedule_tables(sub: &Drawing, sheet: &str) -> Vec<[f64; 4]> {
+    cadaddy_mepfix::equip_reader::read_tables_placed_keyed(sub, sheet, schedule_key)
+        .into_iter()
+        .map(|(_, b)| b)
+        .filter(|b| b.iter().all(|v| v.is_finite()) && b[2] > b[0] && b[3] > b[1])
+        .take(MAX_DIAGRAM_REGIONS)
+        .collect()
+}
+
+/// A schedule's key column: a tag column ([`cadaddy_mepfix::equip_reader::is_tag_column`]) or a
+/// word and its number sign (`FAN NO.`, `UNIT #`, `PUMP NUMBER`).
+fn schedule_key(n: &str) -> bool {
+    if cadaddy_mepfix::equip_reader::is_tag_column(n) {
+        return true;
+    }
+    let up = n.trim().to_ascii_uppercase();
+    let words: Vec<&str> = up.split(|c: char| !c.is_ascii_alphanumeric() && c != '#').filter(|w| !w.is_empty()).collect();
+    matches!(words.as_slice(), [w, "NO" | "NUMBER" | "#"] if w.chars().all(|c| c.is_ascii_alphabetic()) && w.len() >= 2)
 }
 
 /// Most diagram regions weighed on one sheet (a guard on hostile files).
@@ -539,8 +575,38 @@ pub(crate) fn runs_off_diagrams(runs: Vec<MepRun>, diagrams: &[[f64; 4]], upf: f
     (kept, left)
 }
 
+/// The most unbuilt air device tags listed for one sheet.
+const MAX_UNBUILT_LISTED: usize = 50;
+
+/// An air device tag no device was built for, as listed: `WG7 (10x10, 200 CFM)`.
+fn unbuilt_air_tag(t: &cadaddy_mepfix::duct_reader::UnbuiltAirTag) -> String {
+    let mut what: Vec<String> = Vec::new();
+    if let Some([w, h]) = t.size_in.filter(|s| s.iter().all(|v| v.is_finite())) {
+        what.push(if h > 0.0 { format!("{w}x{h}") } else { format!("{w} round") });
+    }
+    if let Some(c) = t.cfm.filter(|c| c.is_finite()) {
+        what.push(format!("{c} CFM"));
+    }
+    if what.is_empty() { t.mark.clone() } else { format!("{} ({})", t.mark, what.join(", ")) }
+}
+
 /// Read one sheet's trade into spec parts in `d`'s units (`upf` per foot).
+#[cfg(test)]
 fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, SheetRead) {
+    read_sheet_with(d, sh, trade, upf, &super::linelegend::LineLegend::default(), None)
+}
+
+/// [`read_sheet`], with the line-type codes the set's legend gives (Q6872); `roof_ft` the roof's
+/// height over the sheet's floor where its storey is right under the roof (its ducts' turn-up
+/// symbols then rise to the roof: [`super::ductrisers`]).
+fn read_sheet_with(
+    d: &Drawing,
+    sh: &SheetRef,
+    trade: MepKind,
+    upf: f64,
+    legend: &super::linelegend::LineLegend,
+    roof_ft: Option<f64>,
+) -> (Mep, SheetRead) {
     let level = level_name(&sh.level);
     let mut read = SheetRead {
         sheet: sh.number.clone(),
@@ -597,7 +663,24 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
             // scale (its printed plan scale when left at paper size), so a pair's gap is a duct
             // width its size tag can confirm.
             let net = if plain.runs.is_empty() { cadaddy_mepfix::duct_reader::read_ducts_any_layer_at(&sub, Some(sheet_upf)) } else { plain };
+            // The air device tags that name no drawn device or duct end (Q6871): none is built
+            // for them, so each is reported.
+            read.unbuilt_air_tags = net.unbuilt_tags.iter().take(MAX_UNBUILT_LISTED).map(unbuilt_air_tag).collect();
             let mut m = super::readers::duct_mep(&net, &level, &sh.number, &spec);
+            // A tag in a schedule the plan sheet prints (its tag or number column) is that row,
+            // never a unit on the plan (Q6897: a fan schedule's `EF-1` cell beside the plan).
+            let tables = schedule_tables(&sub, &sh.number);
+            if !tables.is_empty() {
+                let before = m.equipment.len();
+                m.equipment.retain(|e| {
+                    let c = [(e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0];
+                    !tables.iter().any(|b| c[0] >= b[0] && c[0] <= b[2] && c[1] >= b[1] && c[1] <= b[3])
+                });
+                let dropped = before - m.equipment.len();
+                if dropped > 0 {
+                    read.warnings.push(format!("{}: {dropped} equipment tag(s) in the sheet's own schedules: rows, not units", sh.number));
+                }
+            }
             // A fuel-burning appliance's vent and combustion-air intake the mechanical plan
             // draws (Q6813): read by the pipe reader, kept as the appliance venting systems (its
             // other piping is left to its own readers).
@@ -622,10 +705,29 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
             // The terminations its notes name at its ducts' open ends (Q6918): a keynote or a
             // plan note naming a wall cap, dryer hood or intake hood there (TYP: its like ends).
             m.equipment.extend(duct_end_notes(&sub, &m, &level, &sh.number, sheet_upf));
+            // The risers its ducts go up through the roof in (Q6875): where its notes say so, and
+            // on the storey under the roof where its turn-up symbols are.
+            let whole = sh.view.map(|_| sheet_drawing(d, &SheetRef { view: None, ..sh.clone() }));
+            let place = super::ductrisers::Place {
+                level: level.clone(),
+                sheet: sh.number.clone(),
+                roof_ft,
+                storey_ft: spec.levels.first().map_or(10.0, |l| l.height_ft),
+                duct_bottom_ft: spec.mep.band_bottom_ft("duct").unwrap_or(10.0),
+                whole: whole.as_ref(),
+            };
+            let devices: Vec<[f64; 2]> = m.terminals.iter().map(|t| t.at).collect();
+            let (risers, named) = super::ductrisers::risers(&sub, &mut m.runs, &m.systems, &m.equipment, &devices, sheet_upf, &place);
+            for name in named {
+                if !m.systems.iter().any(|x| x.name == name) {
+                    m.systems.push(super::readers::duct_system(&name, [6.0, 0.0]));
+                }
+            }
+            m.runs.extend(risers);
             m
         }
         _ => {
-            let title = plan_title(&sub);
+            let title = super::mep::PlanTitle { legend: legend.clone(), ..plan_title(&sub) };
             // The inverts the sheet prints (`24" INVERT`): where its drains' depths come from.
             let invert_notes: Vec<InvertNote> = invert_notes(&sub);
             // The manifold bars it draws (fix-manifolds-not-from-plan-symbols): a plan of one
@@ -644,8 +746,15 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
             let mut t = Session::empty();
             t.open_drawing(sub, &sh.number, None);
             match super::mep::read_with_marks(&t, &spec, None, title) {
-                Ok((systems, runs, marks)) => {
+                Ok((systems, runs, marks, check)) => {
                     read.marks = marks;
+                    if let Some(c) = check {
+                        let line = c.line(&sh.number);
+                        if !c.kept {
+                            read.warnings.push(line.clone());
+                        }
+                        read.pen_check = Some(line);
+                    }
                     let pipes: Vec<String> = systems.iter().filter(|s| s.kind == MepKind::Pipe).map(|s| s.name.clone()).collect();
                     let mut m = Mep {
                         runs: runs.into_iter().filter(|r| pipes.contains(&r.system)).collect(),
@@ -664,6 +773,20 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
                         }
                     }
                     m.runs = super::runtidy::tidy_runs(std::mem::take(&mut m.runs), sheet_upf);
+                    // What was read as drainage too small to be one (Q6872).
+                    let small: Vec<&MepRun> = m.runs.iter().filter(|r| r.corrections.iter().any(|c| c.key == key::SYSTEM)).collect();
+                    if let Some(c) = small.first().and_then(|r| r.corrections.first()) {
+                        let ft: f64 = small.iter().map(|r| path_ft(&r.points, sheet_upf)).sum();
+                        read.warnings.push(format!(
+                            "{}: {} ft read as drainage under the least drain size taken for {} ({} -> {}: {})",
+                            sh.number,
+                            r1(ft),
+                            c.corrected.split_whitespace().next().unwrap_or(""),
+                            c.design,
+                            c.corrected,
+                            c.rule
+                        ));
+                    }
                     // Each drawn manifold bar and its valve, the pipe feeding it joined to it.
                     m.equipment.extend(super::manifolds::equipment(bars, &mut m.runs, &level, &sh.number, sheet_upf));
                     // An invert is a drain's: one by a drainage run (within reach of its text or
@@ -730,13 +853,13 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
         super::runtidy::drop_repeats(&mut mep.runs, upf, &|_| true);
     }
     read.runs = mep.runs.len();
-    read.length_ft = mep.runs.iter().map(|r| path_ft(&r.points, upf)).sum();
+    read.length_ft = mep.runs.iter().map(|r| run_ft(r, upf)).sum();
     read.terminals = mep.terminals.len();
     read.equipment = mep.equipment.len();
     let piped = |sys: &str| trade != MepKind::Duct || mep.systems.iter().any(|x| x.name == sys && x.kind == MepKind::Pipe);
     {
         for r in mep.runs.iter().filter(|r| piped(&r.system)) {
-            let ft = path_ft(&r.points, upf);
+            let ft = run_ft(r, upf);
             *read.by_system.entry(r.system.clone()).or_default().entry(size_label(r.size_in[0])).or_insert(0.0) += ft;
             if r.size_source.starts_with("followed from") {
                 read.followed_runs += 1;
@@ -790,12 +913,27 @@ pub(crate) fn duct_end_notes(sub: &Drawing, mep: &Mep, level: &str, sheet: &str,
 /// Read every mechanical plan's ducts and plumbing plan's pipes among `sheets` of `d` (`upf`
 /// drawing units per foot); `only`: one trade.
 pub(crate) fn read_sheets(d: &Drawing, sheets: &[SheetRef], upf: f64, only: Option<MepKind>) -> SetRead {
+    read_sheets_with(d, sheets, upf, only, &super::linelegend::LineLegend::default(), None)
+}
+
+/// [`read_sheets`], the pipe plans read with the line-type codes the set's legend gives (Q6872:
+/// `—— D —— CONDENSATE LINE (D)`), for the building `spec` describes (its levels' heights: a
+/// duct's riser goes up to its roof).
+pub(crate) fn read_sheets_with(
+    d: &Drawing,
+    sheets: &[SheetRef],
+    upf: f64,
+    only: Option<MepKind>,
+    legend: &super::linelegend::LineLegend,
+    spec: Option<&BuildingSpec>,
+) -> SetRead {
     let upf = if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
     let mut out = SetRead::default();
     let mine: Vec<&SheetRef> = sheets.iter().filter(|s| s.trade().is_some_and(|t| only.is_none_or(|o| o == t))).take(MAX_SHEETS).collect();
     for sh in mine {
         let Some(trade) = sh.trade() else { continue };
-        let (mep, read) = read_sheet(d, sh, trade, upf);
+        let roof_ft = spec.and_then(|sp| roof_over(sp, &level_name(&sh.level)));
+        let (mep, read) = read_sheet_with(d, sh, trade, upf, legend, roof_ft);
         out.warnings.extend(read.warnings.iter().cloned());
         // Typical-floor replication: if the sheet covers several levels, clone the MEP
         // for each additional level (the first is the primary, already read).
@@ -815,8 +953,10 @@ pub(crate) fn read_sheets(d: &Drawing, sheets: &[SheetRef], upf: f64, only: Opti
                 by_system: read.by_system.clone(),
                 followed_runs: read.followed_runs,
                 followed_ft: read.followed_ft,
-                // (Its marks are counted once, with the level it was read for.)
+                // (Its marks are counted once, with the level it was read for, as its tags.)
                 marks: super::mep::Marks::default(),
+                unbuilt_air_tags: Vec::new(),
+                pen_check: read.pen_check.clone(),
             });
             let room = MAX_SET_RUNS.saturating_sub(out.mep.runs.len());
             if room == 0 {
@@ -833,6 +973,24 @@ pub(crate) fn read_sheets(d: &Drawing, sheets: &[SheetRef], upf: f64, only: Opti
         add(&mut out.mep, mep, room);
     }
     out
+}
+
+/// The roof's height over `level`'s floor (feet) where the storey is right under the roof: the
+/// next level up is the roof, or none is above it (up its own height); none for a storey under
+/// another storey, or a level the spec does not have.
+fn roof_over(sp: &BuildingSpec, level: &str) -> Option<f64> {
+    let me = sp.level(level)?;
+    let above = sp
+        .levels
+        .iter()
+        .take(1_000)
+        .filter(|l| l.elevation_ft.is_finite() && l.elevation_ft > me.elevation_ft + 0.5)
+        .min_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft));
+    match above {
+        Some(l) if super::schedequip::is_roof(&l.name) => Some(l.elevation_ft - me.elevation_ft),
+        Some(_) => None,
+        None => (me.height_ft.is_finite() && me.height_ft > 0.0).then_some(me.height_ft),
+    }
 }
 
 /// The air devices each mechanical plan of `sheets` draws tagged with a mark of the set's air
@@ -880,6 +1038,7 @@ pub(crate) fn marked_air_devices(d: &Drawing, sheets: &[SheetRef], upf: f64, mar
                     corrections: Vec::new(),
                     tag: t.mark.clone(),
                     cfm: t.cfm.filter(|c| c.is_finite() && *c > 0.0),
+                    concealed: t.concealed,
                 });
             }
         }
@@ -1031,6 +1190,10 @@ fn ensure_levels(sp: &mut BuildingSpec) {
     }
 }
 
+/// A plan view titled as another level beside a sheet's floor plan is that level's view when its
+/// region is at least this share of the floor plan's (Q6892): a roof hatch's plan is a detail.
+const OWN_LEVEL_VIEW_SHARE: f64 = 0.25;
+
 /// Most plan sheets looked at for several level views in one drawing (a guard on hostile sets).
 const MAX_VIEW_SHEETS: usize = 400;
 
@@ -1104,7 +1267,25 @@ pub(crate) fn sheet_views(d: &Drawing, sheets: &[Option<([f64; 4], [f64; 4], Vec
                 && rect[3] > rect[1]
                 && let Some(slot) = out.get_mut(*i)
             {
-                *slot = vec![SheetViewRead { title: v.title, level: String::new(), levels: Vec::new(), rect }];
+                let mut read = vec![SheetViewRead { title: v.title.clone(), level: String::new(), levels: Vec::new(), rect }];
+                // Its plans titled as a level of their own (a roof plan beside the floor's, Q6892):
+                // each on its level, never the sheet's floor.
+                // A plan of a few square feet (a roof hatch's, a detail titled as a plan) is no
+                // level's view: at least a share of the floor plan's.
+                let area = |r: &[f64; 4]| (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
+                for (o, cell) in cadaddy_mepfix::sheet_reader::own_level_views_in(&sub, Some(a)) {
+                    let r = [cell[0].max(a[0]), cell[1].max(a[1]), cell[2].min(a[2]), cell[3].min(a[3])];
+                    let Some(level) = o.levels.first().cloned() else { continue };
+                    if o.title != v.title
+                        && r.iter().all(|x| x.is_finite())
+                        && r[2] > r[0]
+                        && r[3] > r[1]
+                        && area(&r) >= OWN_LEVEL_VIEW_SHARE * area(&rect)
+                    {
+                        read.push(SheetViewRead { title: o.title, level, levels: if o.levels.len() > 1 { o.levels } else { Vec::new() }, rect: r });
+                    }
+                }
+                *slot = read;
             }
             continue;
         }
@@ -1244,6 +1425,12 @@ fn split_sheet_refs(sheets: Vec<SheetRef>, views: Vec<Vec<SheetViewRead>>) -> Ve
         }
         let base = r.number.split('/').next().unwrap_or(&r.number).to_string();
         for v in vs {
+            // The storey's own plan beside another level's (a roof plan, Q6892) keeps the sheet's
+            // number and level.
+            if v.level.is_empty() {
+                split.push(SheetRef { view: Some(v.rect), ..r.clone() });
+                continue;
+            }
             split.push(SheetRef { number: format!("{base}/{}", v.level), level: v.level, levels: v.levels, view: Some(v.rect), ..r.clone() });
         }
     }
@@ -1322,6 +1509,60 @@ mod tests {
         assert!((left - 120.0 / 12.0).abs() < 1e-9, "{left}");
         let (none, zero) = runs_off_diagrams(vec![run("P1", "1", vec![[10.0, 10.0], [20.0, 10.0]])], &[], 12.0);
         assert_eq!((none.len(), zero), (1, 0.0));
+    }
+
+    /// Q6897: a fan schedule printed on the plan sheet (ruled cells, its key column `FAN NO.`) is
+    /// a schedule area: its `EF-1` cell is that row, never a unit on the plan.
+    #[test]
+    fn a_plan_sheets_own_schedule_with_a_number_column_is_a_schedule_area() {
+        use cadaddy_geom::Vec3;
+        let mut d = Drawing::default();
+        let add = |d: &mut Drawing, kind: cadaddy_doc::EntityKind| {
+            let _ = d.add(&Space::Model, cadaddy_doc::Common { layer: "0".into(), ..Default::default() }, kind);
+        };
+        let line = |d: &mut Drawing, a: [f64; 2], b: [f64; 2]| {
+            add(d, cadaddy_doc::EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a[0], a[1], 0.0), b: Vec3::new(b[0], b[1], 0.0) }));
+        };
+        let text = |d: &mut Drawing, s: &str, x: f64, y: f64| {
+            add(
+                d,
+                cadaddy_doc::EntityKind::Text(cadaddy_doc::Text {
+                    insert: Vec3::new(x, y, 0.0),
+                    align_pt: None,
+                    height: 4.0,
+                    value: s.into(),
+                    rotation: 0.0,
+                    width_factor: 1.0,
+                    oblique: 0.0,
+                    style: "Standard".into(),
+                    halign: cadaddy_doc::HAlign::Left,
+                    valign: cadaddy_doc::VAlign::Baseline,
+                }),
+            );
+        };
+        // Three columns, a header row and two rows, 60 x 12 cells.
+        for k in 0..=3 {
+            line(&mut d, [1000.0, 500.0 - 12.0 * k as f64], [1180.0, 500.0 - 12.0 * k as f64]);
+        }
+        for k in 0..=3 {
+            line(&mut d, [1000.0 + 60.0 * k as f64, 500.0], [1000.0 + 60.0 * k as f64, 464.0]);
+        }
+        text(&mut d, "FAN SCHEDULE", 1050.0, 505.0);
+        for (col, words) in [["FAN NO.", "EF-1", "EF-2"], ["SERVICE", "TOILET EXHAUST", "JANITOR"], ["CFM", "150", "75"]].iter().enumerate() {
+            for (row, w) in words.iter().enumerate() {
+                text(&mut d, w, 1002.0 + 60.0 * col as f64, 491.0 - 12.0 * row as f64);
+            }
+        }
+        let got = schedule_tables(&d, "M-1");
+        assert_eq!(got.len(), 1, "{got:?}");
+        let b = got[0];
+        assert!(b[0] <= 1002.0 && b[2] >= 1062.0 && b[1] <= 467.0 && b[3] >= 491.0, "{b:?}");
+        for key in ["FAN NO.", "UNIT #", "PUMP NUMBER", "TAG", "MARK"] {
+            assert!(schedule_key(key), "{key}");
+        }
+        for not in ["SERVICE", "CFM", "NO.", "1 NO", "ROOM"] {
+            assert!(!schedule_key(not), "{not}");
+        }
     }
 
     /// Q6896: a riser diagram titled over a NOT TO SCALE line is a diagram region of the sheet

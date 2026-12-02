@@ -15,6 +15,7 @@
 
 use cadaddy_doc::{Common, Drawing, EntityKind, Handle, RawTag, Space};
 use cadaddy_geom::Vec2;
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, MepKind, MepRun, MepSystem};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -133,12 +134,15 @@ fn gauges_param(cmd: &str, v: Option<&Value>, default: &[Gauge]) -> Result<Vec<G
 }
 
 fn settings(cmd: &str, p: &Value) -> Result<Settings> {
-    let mut st =
-        Settings { level: str_param(p, "level").map(str::to_string), system: str_param(p, "system").map(str::to_string), ..Settings::default() };
+    let mut st = Settings {
+        level: str_param(p, key::LEVEL).map(str::to_string),
+        system: str_param(p, key::SYSTEM).map(str::to_string),
+        ..Settings::default()
+    };
     match str_param(p, "group_by").unwrap_or("level_system") {
         "level_system" => {}
-        "system" => st.by_level = false,
-        "level" => st.by_system = false,
+        key::SYSTEM => st.by_level = false,
+        key::LEVEL => st.by_system = false,
         "none" => (st.by_level, st.by_system) = (false, false),
         g => return Err(bad(cmd, format!("`group_by` is level_system, system, level or none (not {g})"))),
     }
@@ -775,7 +779,7 @@ fn takeoff(sp: &BuildingSpec, st: &Settings, types: &cadaddy_doc::bimspec::BimTy
             format!("{} x {} x {} H", ft_in(w), ft_in(dp), ft_in(e.height_ft))
         };
         let mut row = json!({
-            "tag": e.tag, "kind": e.kind, "level": e.level, "systems": e.systems, "size": size,
+            "tag": e.tag, key::KIND: e.kind, key::LEVEL: e.level, "systems": e.systems, "size": size,
             "title": e.title, "properties": e.properties,
         });
         // What a piece no plan draws is by the documents (a duct's termination, Q6918), and why.
@@ -793,7 +797,7 @@ fn takeoff(sp: &BuildingSpec, st: &Settings, types: &cadaddy_doc::bimspec::BimTy
         }
         t.equipment.push(row);
     }
-    t.equipment.sort_by(|a, b| (a["level"].as_str(), a["tag"].as_str()).cmp(&(b["level"].as_str(), b["tag"].as_str())));
+    t.equipment.sort_by(|a, b| (a[key::LEVEL].as_str(), a["tag"].as_str()).cmp(&(b[key::LEVEL].as_str(), b["tag"].as_str())));
     let gear_level = |tag: &str| sp.mep.equipment.iter().find(|e| e.tag == tag).map(|e| e.level.clone()).unwrap_or_default();
     let on_level = |tag: &str| st.level.as_deref().is_none_or(|l| l.eq_ignore_ascii_case(&gear_level(tag)));
     if st.system.is_none() {
@@ -810,29 +814,32 @@ impl Takeoff {
             .ducts
             .iter()
             .map(|((l, s, size), r)| {
-                json!({"level": l, "system": s, "shape": r.shape, "size": size, "gauge": r.gauge, "length_ft": r2(r.length_ft),
+                json!({key::LEVEL: l, key::SYSTEM: s, "shape": r.shape, "size": size, "gauge": r.gauge, "length_ft": r2(r.length_ft),
                     "area_sqft": r2(r.area_sqft), "weight_lb": r2(r.weight_lb), "runs": r.runs})
             })
             .collect();
         let pipes: Vec<Value> = self
             .pipes
             .iter()
-            .map(|((l, s, k, size), r)| json!({"level": l, "system": s, "kind": k, "size": size, "length_ft": r2(r.length_ft), "runs": r.runs}))
+            .map(|((l, s, k, size), r)| json!({key::LEVEL: l, key::SYSTEM: s, key::KIND: k, "size": size, "length_ft": r2(r.length_ft), "runs": r.runs}))
             .collect();
         let fittings: Vec<Value> =
-            self.fittings.iter().map(|((l, s, ty, size), n)| json!({"level": l, "system": s, "type": ty, "size": size, "count": n})).collect();
-        let terminals: Vec<Value> =
-            self.terminals.iter().map(|((l, s, k, size), n)| json!({"level": l, "system": s, "kind": k, "size": size, "count": n})).collect();
+            self.fittings.iter().map(|((l, s, ty, size), n)| json!({key::LEVEL: l, key::SYSTEM: s, "type": ty, "size": size, "count": n})).collect();
+        let terminals: Vec<Value> = self
+            .terminals
+            .iter()
+            .map(|((l, s, k, size), n)| json!({key::LEVEL: l, key::SYSTEM: s, key::KIND: k, "size": size, "count": n}))
+            .collect();
         let hangers: Vec<Value> = self
             .hangers
             .iter()
             .filter(|(_, r)| r.count > 0)
-            .map(|((l, s, k, size), r)| json!({"level": l, "system": s, "kind": k, "size": size, "spacing_ft": r.spacing_ft, "count": r.count, "rod_ft": r2(r.rod_ft)}))
+            .map(|((l, s, k, size), r)| json!({key::LEVEL: l, key::SYSTEM: s, key::KIND: k, "size": size, "spacing_ft": r.spacing_ft, "count": r.count, "rod_ft": r2(r.rod_ft)}))
             .collect();
         let sum_len = |k: &str| r2(self.pipes.iter().filter(|((_, _, x, _), _)| *x == k).map(|(_, r)| r.length_ft).sum());
         let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
         for e in &self.equipment {
-            *by_kind.entry(e["kind"].as_str().unwrap_or("").to_string()).or_default() += 1;
+            *by_kind.entry(e[key::KIND].as_str().unwrap_or("").to_string()).or_default() += 1;
         }
         let gauge_json = |g: &[Gauge]| -> Vec<Value> {
             g.iter().map(|g| json!({"max_in": if g.max_in.is_finite() { json!(g.max_in) } else { Value::Null }, "gauge": g.gauge, "lb_per_sqft": g.lb_per_sqft})).collect()
@@ -864,7 +871,7 @@ impl Takeoff {
         let mut out = json!({
             "ducts": ducts, "pipes": pipes, "fittings": fittings, "terminals": terminals,
             "equipment": self.equipment, "hangers": hangers, "lug_kits": self.lug_kits, "labor_conditions": self.labor, "labels": self.labels, "grounding": self.grounding,
-            "concrete": self.concrete.iter().map(|r| json!({"category": r.first(), "level": r.get(1), "element": r.get(2), "item": r.get(3), "size": r.get(4), "quantity": r.get(6).and_then(|q| q.parse::<f64>().ok()), "unit": r.get(7)})).collect::<Vec<_>>(),
+            "concrete": self.concrete.iter().map(|r| json!({"category": r.first(), key::LEVEL: r.get(1), "element": r.get(2), "item": r.get(3), "size": r.get(4), "quantity": r.get(6).and_then(|q| q.parse::<f64>().ok()), "unit": r.get(7)})).collect::<Vec<_>>(),
             "totals": {
                 "duct_length_ft": r2(self.ducts.values().map(|r| r.length_ft).sum()),
                 "duct_area_sqft": r2(self.ducts.values().map(|r| r.area_sqft).sum()),
@@ -962,10 +969,10 @@ impl Takeoff {
         if all || part == "equipment" {
             for e in &self.equipment {
                 let sys = e["systems"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-                let item = format!("{} {}", e["tag"].as_str().unwrap_or(""), e["kind"].as_str().unwrap_or("")).trim().to_string();
+                let item = format!("{} {}", e["tag"].as_str().unwrap_or(""), e[key::KIND].as_str().unwrap_or("")).trim().to_string();
                 out.push(vec![
                     "Equipment".into(),
-                    e["level"].as_str().unwrap_or("").into(),
+                    e[key::LEVEL].as_str().unwrap_or("").into(),
                     sys,
                     item,
                     e["size"].as_str().unwrap_or("").into(),
@@ -1054,7 +1061,7 @@ impl Takeoff {
 
 /// The level of the equipment tagged `tag` in the takeoff's equipment list.
 fn sp_level(equipment: &[Value], tag: &str) -> String {
-    equipment.iter().find(|e| e["tag"].as_str() == Some(tag)).and_then(|e| e["level"].as_str()).unwrap_or_default().to_string()
+    equipment.iter().find(|e| e["tag"].as_str() == Some(tag)).and_then(|e| e[key::LEVEL].as_str()).unwrap_or_default().to_string()
 }
 
 /// A CSV field: quoted when it holds a comma, quote or line break; text a spreadsheet would run
@@ -1108,7 +1115,7 @@ fn read_json_tags(tags: &[(&str, &str)], prefix: &str) -> Option<Value> {
 /// The settings a linked table keeps (in its xdata), to count again with.
 fn link_xdata(p: &Value, part: &str) -> Vec<RawTag> {
     let mut x = vec![RawTag { code: 1001, value: APP.into() }, tag(format!("part:{part}"))];
-    for k in ["level", "system", "group_by"] {
+    for k in [key::LEVEL, key::SYSTEM, "group_by"] {
         if let Some(v) = str_param(p, k) {
             x.push(tag(format!("{k}:{v}")));
         }
@@ -1135,7 +1142,7 @@ fn link_params(xdata: &[RawTag]) -> Option<(Value, String)> {
     for &(k, v) in &tags {
         match k {
             "part" => part = v.to_string(),
-            "level" | "system" | "group_by" => p[k] = json!(v),
+            key::LEVEL | key::SYSTEM | "group_by" => p[k] = json!(v),
             "allowance_pct" => p[k] = json!(v.parse::<f64>().unwrap_or(0.0)),
             _ => {}
         }
@@ -1154,7 +1161,7 @@ fn link_params(xdata: &[RawTag]) -> Option<(Value, String)> {
 
 fn table_title(p: &Value) -> String {
     let mut t = "MEP Quantities".to_string();
-    for k in ["level", "system"] {
+    for k in [key::LEVEL, key::SYSTEM] {
         if let Some(v) = str_param(p, k) {
             t.push_str(&format!(" — {v}"));
         }

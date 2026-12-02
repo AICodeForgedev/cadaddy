@@ -265,7 +265,7 @@ pub(crate) fn lay_out(devices: &mut [super::readers::ReadDevice], reads: &BTreeM
     let ids: Vec<usize> = devices
         .iter()
         .enumerate()
-        .filter(|(_, d)| !d.connection.trim().is_empty() && d.kind.contains("luminaire") && d.at.iter().all(|v| v.is_finite()))
+        .filter(|(_, d)| !d.connection.trim().is_empty() && d.kind.as_str().contains("luminaire") && d.at.iter().all(|v| v.is_finite()))
         .map(|(i, _)| i)
         .take(MAX_LUMINAIRES)
         .collect();

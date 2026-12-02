@@ -3,6 +3,7 @@
 use cadaddy_color::Color;
 use cadaddy_doc::{Common, DimKind, Dimension, Drawing, EntityKind, Hatch, HatchLoop, Layer, Lineweight, MText, Space, Text};
 use cadaddy_geom::{PolyVertex, Vec2, Vec3, arc_to_bulge};
+use cadaddy_mepfix::key;
 
 use crate::cmd::helpers::{arc, circle, line, lwpoly, rect_vertices, v3};
 
@@ -657,7 +658,7 @@ pub fn job_print_set(sheets: usize, per_sheet: usize) -> Drawing {
         for (c, k) in ents {
             let _ = d.add(&m, c, k);
         }
-        regions.push(serde_json::json!({ "number": number, "level": "", "rect": [x0, 0.0, x0 + w, h] }));
+        regions.push(serde_json::json!({ "number": number, key::LEVEL: "", "rect": [x0, 0.0, x0 + w, h] }));
         index.push(serde_json::json!({ "number": number, "title": title }));
     }
     d.agent = Some(serde_json::json!({ "guided_job": { "sheet_regions": regions, "index": { "sheets": index } } }).to_string()).into();

@@ -22,6 +22,7 @@
 use super::printmep::SheetRef;
 use cadaddy_doc::{Drawing, EntityKind};
 use cadaddy_mepfix::equip_reader::{self, Scheduled};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, Made, MepEquipment, MepRun};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -133,7 +134,7 @@ impl Read {
             "tables": self.tables,
             "scheduled": self.scheduled,
             "already_built": self.already,
-            "built": by.iter().map(|((l, k), n)| json!({"level": l, "kind": k, "count": n})).collect::<Vec<_>>(),
+            "built": by.iter().map(|((l, k), n)| json!({key::LEVEL: l, key::KIND: k, "count": n})).collect::<Vec<_>>(),
             "unplaced": self.unplaced.iter().take(50).map(|(t, why)| json!({"tag": t, "why": why})).collect::<Vec<_>>(),
             "not_placeable": self.not_placeable.iter().take(50).collect::<Vec<_>>(),
             "every_tag_not_placed": self.every_not_placed,
@@ -541,6 +542,14 @@ fn squash(t: &str) -> String {
     t.trim().to_ascii_uppercase().chars().filter(char::is_ascii_alphanumeric).collect()
 }
 
+/// A tag in the one spelling every reading of it is matched by (Q6876): the mark without the
+/// quotes, brackets or sub-tag round it ([`cadaddy_walk3d::marks::bare_mark`]), its spaces and
+/// dashes out, upper case: `WH-1`, `WH1`, `"WH1"`, `(WH1)` and `wh 1` are one tag, one unit
+/// unless its row's quantity says more.
+pub(crate) fn tag_key(t: &str) -> String {
+    squash(cadaddy_walk3d::marks::bare_mark(t))
+}
+
 /// A tag's letters (`AHU-1` → `AHU`).
 fn letters_of(t: &str) -> String {
     t.trim().to_ascii_uppercase().chars().take_while(char::is_ascii_alphabetic).collect()
@@ -681,6 +690,127 @@ pub(crate) fn join_runs(sp: &mut BuildingSpec, from: usize) -> usize {
     joined
 }
 
+/// What [`own_systems`] did.
+#[derive(Default, Debug, Clone, PartialEq)]
+pub(crate) struct Owned {
+    /// Units whose systems changed: their own put first, the ones they are no part of taken off.
+    pub changed: usize,
+    /// What changed, unit by unit (`WH1 (Level 1): HW; off RA, SA`).
+    pub list: Vec<String>,
+    /// Systems added to the spec for a unit's own (none had it).
+    pub added: Vec<String>,
+}
+
+/// Most changes [`own_systems`] lists.
+const MAX_OWNED_LIST: usize = 50;
+
+/// A unit's own system code, the codes it may be part of, and why (Q6876): its schedule row's
+/// system column (`equipment.system_column_words`: `FLUID PUMPED: DHW` → `HW`) when its words
+/// name one system and its kind may be part of it, the row's system alone then for a kind the
+/// rules data doesn't name; else its kind's own (`equipment.systems_by_kind`: a water heater
+/// `HW`, joining `CW`, `HWR` and `G` too). None when neither tells.
+fn own_code(e: &MepEquipment) -> Option<(&'static str, Vec<&'static str>, String)> {
+    let joins = cadaddy_mepfix::wordrules::group("equipment.systems_by_kind", &e.kind);
+    let cols = cadaddy_mepfix::wordrules::words("equipment.system_column_words");
+    let heading = |k: &str| {
+        let up = k.to_ascii_uppercase();
+        up.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| cols.iter().any(|c| c.eq_ignore_ascii_case(w)))
+    };
+    let row = e
+        .properties
+        .iter()
+        .take(MAX_ITEMS)
+        .filter(|(k, _)| heading(k))
+        .find_map(|(k, v)| equip_reader::system_code_named(v).map(|c| (c, k.clone(), v.clone())))
+        .filter(|(c, ..)| joins.is_empty() || joins.iter().any(|j| j.eq_ignore_ascii_case(c)));
+    if let Some((c, k, v)) = row {
+        let allowed = if joins.is_empty() { vec![c] } else { joins.to_vec() };
+        return Some((c, allowed, format!("its schedule's {} reads {}", k.trim(), v.trim())));
+    }
+    let own = *joins.first()?;
+    Some((own, joins.to_vec(), format!("a {} is part of {} (rules data equipment.systems_by_kind)", e.kind.replace('_', " "), joins.join(", "))))
+}
+
+/// Each unit's systems from what it is, never from the runs passing it (Q6876): its own system
+/// ([`own_code`]) first, the spec's system of that code (a new one, `P-<code>` or `M-<code>`,
+/// when the spec has none), and a system it is no part of (a return duct or a drain ending by a
+/// water heater, the duct reader's `M-DUCT` for any unit it reads) taken off, said on it
+/// (`sources.systems`). Units neither their row nor their kind tells are left as they are.
+pub(crate) fn own_systems(sp: &mut BuildingSpec) -> Owned {
+    use cadaddy_walk3d::MepKind;
+    let trade = |k: MepKind| match k {
+        MepKind::Duct => "duct",
+        MepKind::Pipe => "pipe",
+        _ => "",
+    };
+    let mut have: Vec<(String, &'static str)> = sp.mep.systems.iter().map(|s| (s.name.clone(), trade(s.kind))).collect();
+    let mut out = Owned::default();
+    for e in sp.mep.equipment.iter_mut().take(MAX_ITEMS) {
+        if matches!(e.kind.as_str(), "roof_curb" | "equipment_stand") {
+            continue;
+        }
+        let Some((own, allowed, why)) = own_code(e) else { continue };
+        let Some(own_trade) = equip_reader::system_code_trade(own) else { continue };
+        let code_of = |name: &str, have: &[(String, &'static str)]| {
+            let k = have.iter().find(|(n, _)| n == name).map(|(_, k)| *k)?;
+            equip_reader::system_code_of_name(name, k)
+        };
+        let own_name = have
+            .iter()
+            .find(|(n, k)| *k == own_trade && equip_reader::system_code_of_name(n, k) == Some(own))
+            .map(|(n, _)| n.clone())
+            .unwrap_or_else(|| own.to_string());
+        if !have.iter().any(|(n, _)| *n == own_name) {
+            sp.mep.systems.push(cadaddy_walk3d::MepSystem {
+                name: own_name.clone(),
+                layer: format!("{}-{own_name}", if own_trade == "duct" { "M" } else { "P" }),
+                kind: if own_trade == "duct" { MepKind::Duct } else { MepKind::Pipe },
+                size_in: [1.0, 0.0],
+                bottom_ft: 0.0,
+                show: true,
+                duct_type: None,
+                color_index: 0,
+            });
+            have.push((own_name.clone(), own_trade));
+            out.added.push(own_name.clone());
+        }
+        let mut systems = vec![own_name.clone()];
+        let mut off: Vec<String> = Vec::new();
+        for s in e.systems.iter().take(MAX_ITEMS) {
+            if systems.contains(s) {
+                continue;
+            }
+            if code_of(s, &have).is_some_and(|c| allowed.contains(&c)) {
+                systems.push(s.clone());
+            } else if !off.contains(s) {
+                off.push(s.clone());
+            }
+        }
+        if systems == e.systems {
+            continue;
+        }
+        let mut basis = format!("its own system {own_name}: {why}");
+        if !off.is_empty() {
+            basis.push_str(&format!(
+                "; {} taken off: no system a {} is part of (a run of it ending by the unit is passing it)",
+                off.join(", "),
+                e.kind.replace('_', " ")
+            ));
+        }
+        if let Some(was) = e.sources.get("systems").filter(|w| !w.trim().is_empty()) {
+            basis.push_str(&format!(" (was {was})"));
+        }
+        e.sources.insert("systems".to_string(), basis);
+        if out.list.len() < MAX_OWNED_LIST {
+            let off_s = if off.is_empty() { String::new() } else { format!("; off {}", off.join(", ")) };
+            out.list.push(format!("{} ({}): {}{off_s}", e.tag.trim(), e.level, systems.join(", ")));
+        }
+        e.systems = systems;
+        out.changed += 1;
+    }
+    out
+}
+
 /// What [`type_built`] did.
 #[derive(Default, Debug, Clone, PartialEq)]
 pub(crate) struct Typed {
@@ -731,17 +861,17 @@ fn serves_many(serves: &str) -> bool {
 /// type said derived with the reason. `room_name` gives a room's name from its level and number.
 pub(crate) fn type_built(rows: &[Scheduled], equipment: &mut [MepEquipment], room_name: &dyn Fn(&str, &str) -> String) -> Typed {
     let mut out = Typed::default();
-    let by_tag: BTreeMap<String, &Scheduled> = rows.iter().flat_map(|x| tag_variants(&x.tag).into_iter().map(move |t| (t, x))).collect();
+    let by_tag: BTreeMap<String, &Scheduled> = rows.iter().flat_map(|x| tag_variants(&x.tag).into_iter().map(move |t| (tag_key(&t), x))).collect();
     for e in equipment.iter_mut() {
         // Built from its row already.
         if e.sources.contains_key("schedule") {
             continue;
         }
-        let tag = e.tag.trim().to_ascii_uppercase();
+        let tag = cadaddy_walk3d::marks::bare_mark(&e.tag).to_ascii_uppercase();
         if tag.is_empty() {
             continue;
         }
-        if let Some(x) = by_tag.get(&tag) {
+        if let Some(x) = by_tag.get(&tag_key(&tag)) {
             put_row(e, x);
             out.by_tag += 1;
             continue;
@@ -755,7 +885,7 @@ pub(crate) fn type_built(rows: &[Scheduled], equipment: &mut [MepEquipment], roo
         if same.is_empty() {
             continue;
         }
-        let room = e.properties.get("room").cloned().unwrap_or_default();
+        let room = e.properties.get(key::ROOM).cloned().unwrap_or_default();
         // The room's name and its view's title (less the words naming the drawing), less the
         // words that say nothing about the room.
         let stem = |w: &str| stem_words(w).into_iter().next().unwrap_or_default();
@@ -870,7 +1000,7 @@ pub(crate) fn merge_tag_variants(equipment: &mut Vec<MepEquipment>, upf: f64) ->
                 (Some(x), Some(y)) => !x.trim().is_empty() && !y.trim().is_empty() && !x.trim().eq_ignore_ascii_case(y.trim()),
                 _ => false,
             };
-            if differ(a.sources.get("sheet"), b.sources.get("sheet")) || differ(a.properties.get("room"), b.properties.get("room")) {
+            if differ(a.sources.get("sheet"), b.sources.get("sheet")) || differ(a.properties.get(key::ROOM), b.properties.get(key::ROOM)) {
                 continue;
             }
             let reach = MERGE_GAP_FT * upf;
@@ -945,13 +1075,13 @@ pub(crate) fn merge_tag_variants(equipment: &mut Vec<MepEquipment>, upf: f64) ->
 /// the schedule) and kinds with no usual size (electrical gear) are left. Returns how many.
 pub(crate) fn fit_oversized(rows: &[Scheduled], equipment: &mut [MepEquipment], upf: f64) -> usize {
     let upf = if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
-    let by_tag: BTreeMap<String, &Scheduled> = rows.iter().flat_map(|x| tag_variants(&x.tag).into_iter().map(move |t| (t, x))).collect();
+    let by_tag: BTreeMap<String, &Scheduled> = rows.iter().flat_map(|x| tag_variants(&x.tag).into_iter().map(move |t| (tag_key(&t), x))).collect();
     let mut n = 0usize;
     for e in equipment.iter_mut() {
         if e.sources.contains_key("position") && e.sources.contains_key("outline") {
             continue;
         }
-        let row = by_tag.get(&e.tag.trim().to_ascii_uppercase()).copied();
+        let row = by_tag.get(&tag_key(&e.tag)).copied();
         let (want, from, made) = match row.and_then(|x| x.size_ft).filter(|s| s[0] > 0.0 && s[1] > 0.0) {
             Some(s) => {
                 (s, format!("the schedule's size ({})", row.map(|x| format!("{} {}", x.sheet, x.title)).unwrap_or_default().trim()), Made::Derived)
@@ -1041,8 +1171,11 @@ fn place(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], levels: &
 /// not looked at for tags.
 fn place_off(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], levels: &[cadaddy_walk3d::Level], off: &[Vec<[f64; 4]>]) -> Read {
     let mut out = Read { scheduled: sched.len(), ..Read::default() };
-    let built: BTreeSet<String> = have.iter().map(|e| e.tag.trim().to_ascii_uppercase()).collect();
-    let all_tags: BTreeSet<String> = sched.iter().flat_map(|x| tag_variants(&x.tag)).chain(built.iter().cloned()).collect();
+    // What is built, by its tag in one spelling (Q6876: `"WH1"` on one plan is the `WH1` its
+    // schedule lists, built already).
+    let built: BTreeSet<String> = have.iter().map(|e| tag_key(&e.tag)).filter(|k| !k.is_empty()).collect();
+    let built_marks = have.iter().map(|e| cadaddy_walk3d::marks::bare_mark(&e.tag).to_ascii_uppercase());
+    let all_tags: BTreeSet<String> = sched.iter().flat_map(|x| tag_variants(&x.tag)).chain(built_marks).collect();
     // A mark's texts: a tag, a tag's letters, a bare number (a keynote's, a tag's number).
     let tag_letters: BTreeSet<String> = all_tags.iter().map(|t| letters_of(t)).filter(|l| !l.is_empty()).collect();
     let is_mark = |v: &str| bare_number(v) || all_tags.contains(v) || tag_letters.contains(v);
@@ -1053,14 +1186,13 @@ fn place_off(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], level
     // A row told by the one unit of its kind tagged with its letters alone ([`qualify_numbers`])
     // is that unit, built already.
     let alone = |t: &str, x: &Scheduled| {
-        !x.tag_basis.is_empty()
-            && have.iter().any(|e| e.kind == x.kind && e.tag.trim().eq_ignore_ascii_case(&letters_of(t)) && !e.tag.trim().is_empty())
+        !x.tag_basis.is_empty() && have.iter().any(|e| e.kind == x.kind && !tag_key(&e.tag).is_empty() && tag_key(&e.tag) == letters_of(t))
     };
     for x in sched {
         for t in tag_variants(&x.tag) {
-            if built.contains(&t) || alone(&t, x) {
+            if built.contains(&tag_key(&t)) || alone(&t, x) {
                 out.already += 1;
-            } else if !todo.iter().any(|(o, _)| *o == t) {
+            } else if !todo.iter().any(|(o, _)| tag_key(o) == tag_key(&t)) {
                 todo.push((t, x));
             }
         }
@@ -1387,12 +1519,12 @@ pub(crate) fn line_sets(sp: &mut BuildingSpec) -> usize {
         let top_of_to = to.bottom_ft + to.height_ft;
         let sheet = e.sources.get("sheet").cloned().unwrap_or_default();
         let mut pieces: Vec<serde_json::Value> = vec![json!({
-            "system": REFRIGERANT, "level": e.level, "points": [from, over], "size_in": [suction.size_in, 0.0], "bottoms_ft": [e.bottom_ft],
+            key::SYSTEM: REFRIGERANT, key::LEVEL: e.level, "points": [from, over], "size_in": [suction.size_in, 0.0], "bottoms_ft": [e.bottom_ft],
             "height_source": "rule: at the unit's connections, on its support", "source_sheet": sheet, "id": id,
         })];
         if (roof.name != below.name) && up.is_finite() && up > top_of_to {
             pieces.push(json!({
-                "system": REFRIGERANT, "level": to.level, "points": [at_to], "size_in": [suction.size_in, 0.0], "bottoms_ft": [top_of_to], "top_ft": up,
+                key::SYSTEM: REFRIGERANT, key::LEVEL: to.level, "points": [at_to], "size_in": [suction.size_in, 0.0], "bottoms_ft": [top_of_to], "top_ft": up,
                 "height_source": "rule: down to the unit it serves", "source_sheet": sheet, "id": id,
             }));
         }
@@ -2588,5 +2720,122 @@ mod tests {
         let wh = sp.mep.equipment.first().unwrap_or_else(|| panic!("no unit"));
         assert_eq!(wh.systems, vec!["CW".to_string(), "HW".to_string()]);
         assert!(wh.sources.get("systems").is_some_and(|s| s.contains("drawn runs")));
+    }
+
+    #[test]
+    fn a_tag_is_one_tag_however_it_is_lettered() {
+        for t in ["WH1", "WH-1", "\"WH1\"", "“WH-1”", "(WH1)", "[WH 1]", " wh1 "] {
+            assert_eq!(tag_key(t), "WH1", "{t}");
+        }
+        assert_ne!(tag_key("WH1"), tag_key("WH2"));
+        assert_ne!(tag_key("EF1"), tag_key("EF"));
+    }
+
+    fn built(tag: &str, kind: &str, systems: &[&str]) -> MepEquipment {
+        MepEquipment {
+            tag: tag.into(),
+            kind: kind.into(),
+            level: "Level 1".into(),
+            min: [0.0, 0.0],
+            max: [24.0, 24.0],
+            height_ft: 5.0,
+            systems: systems.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_unit_built_from_its_quoted_or_bracketed_tag_is_the_scheduled_one_not_a_second() {
+        // The plan letters the water heaters in quotes and the fan in brackets with a dash; the
+        // schedule lists them plain. Each is built already: none twice.
+        let mut d = Drawing::default();
+        text(&mut d, "\"WH1\"", 100.0, 100.0);
+        text(&mut d, "WH1", 300.0, 100.0);
+        rect(&mut d, [290.0, 60.0], [320.0, 90.0]);
+        text(&mut d, "(EF-2)", 500.0, 100.0);
+        text(&mut d, "EF2", 700.0, 100.0);
+        rect(&mut d, [690.0, 60.0], [710.0, 80.0]);
+        let sheet = SheetRef {
+            number: "M-1".into(),
+            level: "1".into(),
+            discipline: "M".into(),
+            kind: "plan".into(),
+            rect: [0.0, -500.0, 1000.0, 500.0],
+            ..Default::default()
+        };
+        let row = |tag: &str, kind: &str, title: &str| Scheduled {
+            tag: tag.into(),
+            kind: kind.into(),
+            kind_from: "title".into(),
+            sheet: "P-0".into(),
+            title: title.into(),
+            ..Default::default()
+        };
+        let rows = [row("WH1", "water_heater", "WATER HEATER SCHEDULE"), row("EF-2", "exhaust_fan", "FAN SCHEDULE")];
+        let have = [built("\"WH1\"", "water_heater", &["M-DUCT"]), built("(EF2)", "exhaust_fan", &["EA"])];
+        let plan = PlanIn { sheet: &sheet, drawing: &d, sheet_upf: 12.0, upf: 12.0 };
+        let r = chosen(place(&rows, std::slice::from_ref(&plan), &have, &[]));
+        assert_eq!(r.already, 2, "both built already");
+        assert!(r.equipment.is_empty(), "built again: {:?}", r.equipment.iter().map(|e| &e.tag).collect::<Vec<_>>());
+        // Their rows' data go on them, matched by the one spelling.
+        let mut eq = have.to_vec();
+        let typed = type_built(&rows, &mut eq, &|_, r| r.to_string());
+        assert_eq!(typed.by_tag, 2);
+        assert!(eq.iter().all(|e| e.sources.get("schedule").is_some_and(|s| s.contains("SCHEDULE"))));
+    }
+
+    fn system(name: &str, kind: cadaddy_walk3d::MepKind) -> cadaddy_walk3d::MepSystem {
+        cadaddy_walk3d::MepSystem {
+            name: name.into(),
+            layer: format!("X-{name}"),
+            kind,
+            size_in: [1.0, 0.0],
+            bottom_ft: 0.0,
+            show: true,
+            duct_type: None,
+            color_index: 0,
+        }
+    }
+
+    #[test]
+    fn a_unit_takes_its_own_system_from_its_row_or_kind_never_a_run_passing_it() {
+        use cadaddy_walk3d::MepKind::{Duct, Pipe};
+        let mut sp = BuildingSpec::default();
+        sp.mep.systems = vec![
+            system("RA", Duct),
+            system("M-DUCT-SUPP", Duct),
+            system("M-EXH", Duct),
+            system("SAN", Pipe),
+            system("P-DOMW-CW", Pipe),
+            system("GAS", Pipe),
+        ];
+        let mut wh = built("WH1", "water_heater", &["RA", "M-DUCT-SUPP", "SAN", "P-DOMW-CW", "GAS"]);
+        wh.sources.insert("systems".into(), "the drawn runs ending at it (RA, SAN)".into());
+        let mut pump = built("P-1", "pump", &["SAN"]);
+        pump.properties.insert("FLUID PUMPED".into(), "DHW".into());
+        let mut fan = built("EF-1", "exhaust_fan", &["SAN", "M-DUCT-SUPP"]);
+        fan.properties.insert("SERVICE".into(), "TOILET EXHAUST".into());
+        let unknown = built("XU-1", "rtu", &["M-DUCT-SUPP", "GAS"]);
+        // The duct reader's default for a unit it reads, on a water heater.
+        let read = built("WH2", "water_heater", &["M-DUCT"]);
+        sp.mep.equipment = vec![wh, pump, fan, unknown, read];
+        let o = own_systems(&mut sp);
+        let sys = |i: usize| sp.mep.equipment.get(i).map(|e| e.systems.clone()).unwrap_or_default();
+        // Hot water first (a new system, the spec had none), its cold water and gas kept.
+        assert_eq!(sys(0), ["HW", "P-DOMW-CW", "GAS"]);
+        let why = sp.mep.equipment.first().and_then(|e| e.sources.get("systems")).cloned().unwrap_or_default();
+        assert!(why.contains("RA, M-DUCT-SUPP, SAN taken off") && why.contains("equipment.systems_by_kind"), "{why}");
+        // The row's fluid names its system (no rules data for its kind): it alone.
+        assert_eq!(sys(1), ["HW"]);
+        // The row's service names exhaust: the spec's exhaust system by its words.
+        assert_eq!(sys(2), ["M-EXH"]);
+        // A kind neither its row nor the data tells is left.
+        assert_eq!(sys(3), ["M-DUCT-SUPP", "GAS"]);
+        assert_eq!(sys(4), ["HW"]);
+        assert_eq!(o.changed, 4);
+        assert_eq!(o.added, ["HW"]);
+        assert!(sp.mep.systems.iter().any(|s| s.name == "HW" && s.layer == "P-HW" && s.kind == Pipe));
+        // Again: nothing more to change.
+        assert_eq!(own_systems(&mut sp).changed, 0);
     }
 }

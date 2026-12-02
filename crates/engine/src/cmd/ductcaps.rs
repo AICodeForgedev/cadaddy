@@ -26,6 +26,7 @@
 //! Every termination and through-wall piece carries what it is and why (`made`, `basis`), and
 //! `by` [`MARK`], so a rebuild replaces them; each is a piece of equipment, so the takeoff lists it.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -133,12 +134,12 @@ impl Rules {
 }
 
 /// Text as whole words: upper case, anything not a letter or digit a space, padded with spaces.
-fn spaced(s: &str) -> String {
+pub(crate) fn spaced(s: &str) -> String {
     let w: Vec<String> = s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_ascii_uppercase).collect();
     format!(" {} ", w.join(" "))
 }
 
-fn has_any(text_spaced: &str, phrases: &[String]) -> bool {
+pub(crate) fn has_any(text_spaced: &str, phrases: &[String]) -> bool {
     phrases.iter().map(|p| spaced(p)).any(|p| !p.trim().is_empty() && text_spaced.contains(&p))
 }
 
@@ -180,11 +181,11 @@ fn units(upf: f64) -> f64 {
 
 /// One open end of a duct run: the run (its index), which end, where, and the way it points.
 #[derive(Clone, Copy, Debug)]
-struct End {
-    run: usize,
-    first: bool,
-    at: P,
-    dir: P,
+pub(crate) struct End {
+    pub run: usize,
+    pub first: bool,
+    pub at: P,
+    pub dir: P,
 }
 
 /// The pieces of runs by grid cell, to find what is near a point fast.
@@ -254,7 +255,7 @@ impl Grid {
 
 /// The ends of `runs` (level ducts; risers have none) that no other of them is joined at
 /// (within `joint` of any of its pieces, or half the duct's width).
-fn open_ends(runs: &[&MepRun], joint: f64, upf: f64) -> Vec<End> {
+pub(crate) fn open_ends(runs: &[&MepRun], joint: f64, upf: f64) -> Vec<End> {
     let grid = Grid::of(runs, (joint * 8.0).max(upf));
     let mut out = Vec::new();
     for (i, r) in runs.iter().enumerate() {
@@ -321,9 +322,20 @@ fn text_box(t: &TextItem) -> [f64; 4] {
 /// does (not in a keynote list's area), its lines below it joined.
 pub(crate) fn end_notes(texts: &[TextItem], segs: &[(Vec2, Vec2)], keyed: &[(String, String, P)], list_areas: &[[f64; 4]]) -> Vec<EndNote> {
     let r = rules();
+    notes_naming(texts, segs, keyed, list_areas, &|t| r.names_termination(t))
+}
+
+/// [`end_notes`] for the notes whose text `names` says (a riser's `UP THROUGH ROOF`: Q6875).
+pub(crate) fn notes_naming(
+    texts: &[TextItem],
+    segs: &[(Vec2, Vec2)],
+    keyed: &[(String, String, P)],
+    list_areas: &[[f64; 4]],
+    names: &dyn Fn(&str) -> bool,
+) -> Vec<EndNote> {
     let mut out = Vec::new();
     for (number, text, at) in keyed.iter().take(MAX_NOTES) {
-        if !r.names_termination(text) || !finite(*at) {
+        if !names(text) || !finite(*at) {
             continue;
         }
         let h = texts
@@ -344,7 +356,7 @@ pub(crate) fn end_notes(texts: &[TextItem], segs: &[(Vec2, Vec2)], keyed: &[(Str
         if out.len() >= MAX_NOTES {
             break;
         }
-        if in_list(t) || !r.names_termination(&t.value) {
+        if in_list(t) || !names(&t.value) {
             continue;
         }
         // Its lines below it (a note printed over several lines), as tall, from its left edge.
@@ -769,7 +781,7 @@ pub(crate) fn cap_ends(sp: &mut BuildingSpec) -> Value {
                     inferred += 1;
                 }
                 if let Some(f) = from.first() {
-                    e.sources.insert("serves".into(), f.tag.clone());
+                    e.sources.insert(key::SERVES.into(), f.tag.clone());
                 }
                 e.sources.insert("by".into(), MARK.into());
                 e.sources.insert("position".into(), format!("{}: {basis}", made.as_str()));

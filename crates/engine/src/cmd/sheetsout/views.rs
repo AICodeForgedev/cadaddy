@@ -3,6 +3,7 @@
 //! elevations at cut lines, the 3D view, and the annotation every view has (title, scale bar,
 //! north arrow, keynotes).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, HashSet};
 
 use cadaddy_doc::{Drawing, Handle, Space};
@@ -206,7 +207,7 @@ fn size_text(it: &Item, upf: f64) -> String {
 }
 
 fn system_abbrev(it: &Item) -> String {
-    it.first(&["system", "service"]).map(str::to_string).unwrap_or_default()
+    it.first(&[key::SYSTEM, "service"]).map(str::to_string).unwrap_or_default()
 }
 
 /// The walls of a plan, as background (screened, no tags) or the plan's own.
@@ -234,7 +235,7 @@ fn walls(pen: &mut Pen, ctx: &PlanCtx, items: &[&Item], own: bool) {
 fn wall_tags(pen: &mut Pen, ctx: &PlanCtx, items: &[&Item]) {
     pen.layer("A-WALL-IDEN");
     for it in items.iter().filter(|it| it.kind == "wall") {
-        if let Some(t) = it.first(&["type", "type_mark", "wall_type"]) {
+        if let Some(t) = it.first(&["type", key::TYPE_MARK, "wall_type"]) {
             pen.tag(ctx.f.p(it.center()), t, TXT, TagShape::Diamond);
             pen.count("wall_tags");
         }
@@ -274,7 +275,7 @@ fn windows(pen: &mut Pen, ctx: &PlanCtx, items: &[&Item]) {
         let (u, long, short) = it.axis();
         let c = it.center();
         pen.line(f.p(add(c, mul(u, -long / 2.0))), f.p(add(c, mul(u, long / 2.0))));
-        if let Some(t) = it.first(&["type_mark", "type", "number"]) {
+        if let Some(t) = it.first(&[key::TYPE_MARK, "type", "number"]) {
             pen.layer("A-GLAZ-IDEN");
             let n = inward([-u[1], u[0]], c, ctx.mid);
             pen.tag(f.p(add(c, mul(n, short / 2.0 + ctx.upf * 1.5))), t, TXT, TagShape::Hexagon);
@@ -498,7 +499,7 @@ fn panels(pen: &mut Pen, ctx: &PlanCtx, items: &[&Item]) {
     pen.layer("E-POWR-EQPM");
     for it in items.iter().filter(|it| it.kind == "equipment") {
         outline(pen, &ctx.f, it, 0.12);
-        if let Some(t) = it.tag.as_deref().or(it.p("type_mark")) {
+        if let Some(t) = it.tag.as_deref().or(it.p(key::TYPE_MARK)) {
             let (_, hi) = it.bounds();
             let c = ctx.f.p([it.center()[0], hi[1]]);
             pen.ctext([c[0], c[1] + 0.06], t, TAG);
@@ -515,7 +516,7 @@ fn equipment(pen: &mut Pen, ctx: &PlanCtx, items: &[&Item], layer: &str) {
     for it in items.iter().filter(|it| it.kind == "equipment") {
         outline(pen, &ctx.f, it, 0.12);
         pen.count("equipment");
-        if let Some(t) = it.tag.as_deref().or(it.p("type_mark")) {
+        if let Some(t) = it.tag.as_deref().or(it.p(key::TYPE_MARK)) {
             pen.ctext(ctx.f.p(it.center()), t, TAG);
             pen.count("equipment_tags");
         }
@@ -550,7 +551,7 @@ pub(super) fn plan(pen: &mut Pen, ctx: &PlanCtx, items: &[&Item], kind: PlanKind
                     .first(&["ceiling_height", "height", "elevation"])
                     .map(str::to_string)
                     .unwrap_or_else(|| ft_in((it.z[0] - ctx.floor_z) / ctx.upf));
-                let what = it.first(&["type", "type_mark", "finish", "ceiling_finish"]).unwrap_or("CLG");
+                let what = it.first(&["type", key::TYPE_MARK, "finish", "ceiling_finish"]).unwrap_or("CLG");
                 pen.layer("A-CLNG-IDEN");
                 pen.tag(f.p(it.center()), &format!("{what} @ {height}"), TXT * 0.8, TagShape::Box);
                 pen.count("ceiling_tags");
@@ -578,7 +579,7 @@ pub(super) fn plan(pen: &mut Pen, ctx: &PlanCtx, items: &[&Item], kind: PlanKind
             pen.layer("E-POWR");
             let lib = super::super::symtable::library(None);
             for it in mine.iter().filter(|it| it.kind == "device") {
-                symbol(pen, ctx, it, it.first(&["type_mark", "symbol"]), &lib);
+                symbol(pen, ctx, it, it.first(&[key::TYPE_MARK, "symbol"]), &lib);
                 pen.count("devices");
             }
             for it in mine.iter().filter(|it| it.kind == "conduit") {
@@ -599,7 +600,7 @@ pub(super) fn plan(pen: &mut Pen, ctx: &PlanCtx, items: &[&Item], kind: PlanKind
                 let c = f.p(it.center());
                 pen.pline(&[[c[0], c[1] + 0.07], [c[0] + 0.07, c[1] - 0.05], [c[0] - 0.07, c[1] - 0.05]], true);
                 pen.layer("E-SYST-IDEN");
-                pen.text([c[0] + 0.09, c[1]], it.first(&["type_mark", "type"]).unwrap_or(""), TXT * 0.8);
+                pen.text([c[0] + 0.09, c[1]], it.first(&[key::TYPE_MARK, "type"]).unwrap_or(""), TXT * 0.8);
                 pen.layer("E-SYST");
                 pen.count("devices");
             }
@@ -634,7 +635,7 @@ pub(super) fn plan(pen: &mut Pen, ctx: &PlanCtx, items: &[&Item], kind: PlanKind
             for it in mine.iter().filter(|it| matches!(it.kind.as_str(), "fixture" | "plumbing_fixture" | "device")) {
                 outline(pen, f, it, 0.12);
                 pen.count("fixtures");
-                if let Some(t) = it.first(&["type_mark", "tag", "type"]) {
+                if let Some(t) = it.first(&[key::TYPE_MARK, "tag", "type"]) {
                     pen.layer("P-FIXT-IDEN");
                     let c = f.p(it.center());
                     pen.text([c[0] + 0.1, c[1] + 0.05], t, TXT);
@@ -681,7 +682,7 @@ fn lights(pen: &mut Pen, ctx: &PlanCtx, items: &[&Item], tags: bool) {
         pen.layer("E-LITE");
         outline(pen, f, it, 0.14);
         pen.count("light_fixtures");
-        if tags && let Some(t) = it.first(&["type_mark", "type"]) {
+        if tags && let Some(t) = it.first(&[key::TYPE_MARK, "type"]) {
             pen.layer("E-LITE-IDEN");
             let c = f.p(it.center());
             pen.text([c[0] - 0.05, c[1] + 0.1], t, TXT * 0.8);
@@ -706,7 +707,7 @@ fn terminals(pen: &mut Pen, ctx: &PlanCtx, items: &[&Item]) {
         pen.line(a, b);
         pen.line([a[0], b[1]], [b[0], a[1]]);
         pen.count("terminals");
-        let label = [it.p("type_mark"), it.p("cfm").map(|c| c.trim_end_matches(" cfm"))].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let label = [it.p(key::TYPE_MARK), it.p("cfm").map(|c| c.trim_end_matches(" cfm"))].into_iter().flatten().collect::<Vec<_>>().join(" ");
         if !label.is_empty() {
             pen.layer("M-HVAC-IDEN");
             let label = if it.p("cfm").is_some() { format!("{label} CFM") } else { label };
@@ -722,14 +723,14 @@ fn keynotes(pen: &mut Pen, ctx: &PlanCtx, items: &[&Item], kind: PlanKind) -> Ve
     let mut notes: Vec<String> = Vec::new();
     let layer = format!("{}-ANNO-KEYN", kind.disc().prefix());
     for it in items {
-        let note = if let Some(n) = it.first(&["keynote", "note"]) {
+        let note = if let Some(n) = it.first(&[key::KEYNOTE, "note"]) {
             Some(n.to_ascii_uppercase())
         } else if matches!(it.kind.as_str(), "wall" | "door")
             && matches!(kind, PlanKind::Floor | PlanKind::Enlarged)
             && let Some(r) = it.p("fire_rating").filter(|r| !matches!(r.to_ascii_lowercase().as_str(), "none" | "0" | "n/a" | "-"))
         {
             Some(format!("{} FIRE-RATED {} ASSEMBLY", r.to_ascii_uppercase(), it.kind.to_ascii_uppercase()))
-        } else if kind == PlanKind::Power && it.words.contains("gfci") {
+        } else if kind == PlanKind::Power && it.words.contains(key::GFCI) {
             Some("GFCI PROTECTED RECEPTACLE".into())
         } else if kind == PlanKind::Mechanical && it.kind == "duct" {
             it.first(&["damper", "fire_damper"]).map(|d| format!("{} DAMPER", d.to_ascii_uppercase()))

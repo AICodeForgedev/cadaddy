@@ -39,6 +39,8 @@ pub(super) struct Numbers {
     pub over_share: f64,
     /// A flat top this shallow (or shallower) is a tread; this deep both ways, a landing.
     pub tread_max_in: f64,
+    /// A flat top shallower than this is a board's edge (a riser's), not a tread.
+    pub tread_min_in: f64,
     pub landing_min_in: f64,
     /// The highest riser between two treads of one flight.
     pub riser_max_in: f64,
@@ -55,6 +57,7 @@ impl Numbers {
             pad_in: num("pad_in", 3.0),
             over_share: num("over_share", 0.75).min(1.0),
             tread_max_in: num("tread_max_in", 18.0),
+            tread_min_in: num("tread_min_in", 4.0),
             landing_min_in: num("landing_min_in", 30.0),
             riser_max_in: num("riser_max_in", 9.0),
             top_reach_in: num("top_reach_in", 12.0),
@@ -230,6 +233,11 @@ fn flights_of(treads: &[Top], n: &Numbers, k: f64) -> Vec<Flight> {
     out
 }
 
+/// A flat top is a tread: as deep as one (not a riser board's edge) and wider across than deep.
+fn is_tread(t: &Top, n: &Numbers, k: f64) -> bool {
+    2.0 * t.hd <= n.tread_max_in * k && 2.0 * t.hd >= n.tread_min_in * k && t.hw >= t.hd
+}
+
 /// The model's stairs as their built bodies give them (`k` sheet units per inch).
 pub(super) fn stairs_of(d: &Drawing, upf: f64, n: &Numbers) -> Vec<Stair> {
     let k = upf / 12.0;
@@ -240,7 +248,7 @@ pub(super) fn stairs_of(d: &Drawing, upf: f64, n: &Numbers) -> Vec<Stair> {
         }
         let EntityKind::Mesh(m) = &e.kind else { continue };
         let all = tops(m, 0.01 * k);
-        let treads: Vec<Top> = all.iter().filter(|t| 2.0 * t.hd <= n.tread_max_in * k && t.hw >= t.hd).copied().collect();
+        let treads: Vec<Top> = all.iter().filter(|t| is_tread(t, n, k)).copied().collect();
         let landings: Vec<Top> = all.iter().filter(|t| 2.0 * t.hd >= n.landing_min_in * k).copied().collect();
         let flights = flights_of(&treads, n, k);
         if flights.is_empty() {
@@ -376,6 +384,10 @@ mod tests {
     /// A switchback in inches (12 units per foot): two 8-tread runs of 11" side by side, a 44"
     /// landing between, 10' floor to floor; its body as the model build makes it.
     fn switchback() -> Stair {
+        switchback_built(None)
+    }
+
+    fn switchback_built(open: Option<cadaddy_walk3d::stairs::OpenBuild>) -> Stair {
         let r = StairRule {
             name: "S1".into(),
             level: "1".into(),
@@ -387,15 +399,25 @@ mod tests {
             z_bottom_ft: 0.0,
             z_top_ft: 10.0,
             ramp: false,
+            landing_depth: None,
+            open,
         };
         let g = r.geometry(Vec2::new(0.0, 0.0), 12.0);
         let mut m = super::super::super::wallgen::empty_mesh();
         for b in &g.blocks {
             super::super::super::wallgen::add_box(&mut m, b.a * 12.0, b.b * 12.0, b.width * 12.0, b.z0 * 12.0, b.z1 * 12.0);
         }
+        // An open stair's stringers: sloped bodies, no flat top among them.
+        for st in &g.stringers {
+            let sb =
+                sloped_box(st.a * 12.0, st.b * 12.0, st.width * 12.0, (st.za * 12.0, st.zb * 12.0), st.dv * 12.0, (st.floor * 12.0, st.floor * 12.0));
+            let base = u32::try_from(m.vertices.len()).unwrap_or(u32::MAX);
+            m.vertices.extend(sb.vertices.iter().copied());
+            m.faces.extend(sb.faces.iter().map(|f| cadaddy_doc::MeshFace { v: f.v.iter().map(|i| base + i).collect(), hidden: 0 }));
+        }
         let n = Numbers::of_rule();
         let all = tops(&m, 0.01);
-        let treads: Vec<Top> = all.iter().filter(|t| 2.0 * t.hd <= n.tread_max_in && t.hw >= t.hd).copied().collect();
+        let treads: Vec<Top> = all.iter().filter(|t| is_tread(t, &n, 1.0)).copied().collect();
         let landings: Vec<Top> = all.iter().filter(|t| 2.0 * t.hd >= n.landing_min_in).copied().collect();
         let flights = flights_of(&treads, &n, 1.0);
         let top = treads.iter().chain(landings.iter()).map(|t| t.z).fold(f64::NEG_INFINITY, f64::max);
@@ -414,6 +436,27 @@ mod tests {
         assert!((f.nosing_at(Vec2::new(180.0, 60.0)) - h).abs() < 1e-6);
         assert!((f.nosing_at(Vec2::new(180.0, 148.0)) - 60.0).abs() < 1e-6);
         assert!((f.beta - h / 11.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_open_stringer_stairs_body_reads_as_the_same_flights_and_landing() {
+        // Tread and riser boards on stringers (Q6923): the riser boards' edges are no treads,
+        // the treads' undersides no tops; the flights and landing read as the solid stair's.
+        let open = cadaddy_walk3d::stairs::OpenBuild {
+            tread_in: 1.5,
+            riser_in: 0.75,
+            stringers: 3,
+            stringer_depth_in: 11.875,
+            stringer_in: 1.75,
+            soffit_in: 0.0,
+        };
+        let (solid, open) = (switchback(), switchback_built(Some(open)));
+        assert_eq!((open.flights.len(), open.landings.len()), (2, 1), "{open:?}");
+        assert!((open.top - solid.top).abs() < 1e-6, "{} {}", open.top, solid.top);
+        for (a, b) in solid.flights.iter().zip(open.flights.iter()) {
+            assert_eq!(a.treads.len(), b.treads.len());
+            assert!((a.beta - b.beta).abs() < 1e-9 && (a.alpha - b.alpha).abs() < 1e-6, "{a:?} {b:?}");
+        }
     }
 
     #[test]

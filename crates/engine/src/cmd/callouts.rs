@@ -2,6 +2,7 @@
 //!
 //! - `callouts.list {level?, kind?, status?}`: the callout list, paged;
 
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 
 use super::*;
@@ -47,9 +48,9 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
     let summary = cadaddy_mepfix::callout_reader::callout_summary(&resolved, &broken);
 
     // Apply filters.
-    let kind_filter = str_param(p, "kind");
+    let kind_filter = str_param(p, key::KIND);
     let status_filter = str_param(p, "status");
-    let level_filter = str_param(p, "level");
+    let level_filter = str_param(p, key::LEVEL);
     let filtered: Vec<_> = summary
         .iter()
         .filter(|s| kind_filter.is_none_or(|k| s.kind == k))
@@ -74,7 +75,7 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|s| {
             json!({
                 "on_sheet": s.on_sheet,
-                "kind": s.kind,
+                key::KIND: s.kind,
                 "detail": s.detail,
                 "target": s.target,
                 "status": s.status,

@@ -17,6 +17,7 @@
 //! edited in the workbook reprices the takeoff without CADaddy. Material only: labour is the cost
 //! table's (`cost_table`) or the estimate's (`estimate.*`).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
@@ -238,7 +239,7 @@ pub(super) fn run(p: &Value, lines: &[Value]) -> Result<Value> {
             continue;
         }
         let mut line = json!({
-            "key": l["key"], "level": l["level"], "trade": l["trade"], "category": l["category"], "item": l["item"], "size": l["size"],
+            "key": l["key"], key::LEVEL: l[key::LEVEL], "trade": l["trade"], "category": l["category"], "item": l["item"], "size": l["size"],
             "unit": l["unit"], "qty": r3(qty), "waste_pct": r3(pct), "qty_total": r3(total), "elements": l["element_count"],
         });
         for k in super::takeoff::PRODUCT_FIELDS {
@@ -307,11 +308,12 @@ pub(super) fn run(p: &Value, lines: &[Value]) -> Result<Value> {
     let by_group: Vec<Value> = groups.iter().map(|((t, c), (n, x))| json!({"trade": t, "category": c, "lines": n, "extended": cents(*x)})).collect();
     let mut warnings = Vec::new();
     if !unpriced.is_empty() {
-        warnings.push(json!({"kind": "unpriced_lines", "message": format!("{} lines have no price: they are not in the total", unpriced.len()),
+        warnings.push(json!({key::KIND: "unpriced_lines", "message": format!("{} lines have no price: they are not in the total", unpriced.len()),
             "fix": "add their catalog numbers to the Price List, or Item Map rows for their items"}));
     }
     if stale_lines > 0 {
-        warnings.push(json!({"kind": "stale_prices", "message": format!("{stale_lines} lines are priced from a quote older than {stale_days} days"),
+        warnings
+            .push(json!({key::KIND: "stale_prices", "message": format!("{stale_lines} lines are priced from a quote older than {stale_days} days"),
             "fix": "update those Price List rows' prices and dates"}));
     }
     let by_catalog_n = priced.iter().filter(|l| l["matched_by"] == "catalog").count();
@@ -375,12 +377,12 @@ pub(super) fn workbook(
             t(&l["category"]),
             t(&l["item"]),
             t(&l["size"]),
-            t(&l["type_mark"]),
+            t(&l[key::TYPE_MARK]),
             t(&l["manufacturer"]),
             t(&l["catalog"]),
-            t(&l["dimming"]),
+            t(&l[key::DIMMING]),
             t(&l["product_source"]),
-            t(&l["level"]),
+            t(&l[key::LEVEL]),
             t(&l["unit"]),
             Cell::Number(l["qty_total"].as_f64().unwrap_or(0.0)),
             Cell::text(status),
@@ -436,7 +438,7 @@ pub(super) fn workbook(
             t(&l["category"]),
             t(&l["item"]),
             t(&l["size"]),
-            t(&l["type_mark"]),
+            t(&l[key::TYPE_MARK]),
             t(&l["catalog"]),
             t(&l["unit"]),
             Cell::Number(l["qty_total"].as_f64().unwrap_or(0.0)),

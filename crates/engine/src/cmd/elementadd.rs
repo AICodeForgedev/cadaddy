@@ -27,6 +27,7 @@
 //! How it was placed is kept on it (XDATA `CADADDY_PLACED`), so `element.edit` and
 //! `element.move` lay its body out again from the changed values.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_doc::overrides::{self, Author};
@@ -57,6 +58,8 @@ const PLACED: &str = "placed";
 /// input), largest size (inches), farthest coordinate, largest plan move (drawing units) and
 /// elements listed per page.
 const MAX_POINTS: usize = 500;
+/// Openings one outline element takes.
+const MAX_HOLES: usize = 200;
 const MAX_PROPS: usize = 64;
 const MAX_TEXT: usize = 200;
 const MAX_KEY: usize = 64;
@@ -77,6 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "{family: text (joist, rim, blocking, truss, rafter, header, plate, stud, beam, column, footing, brace, wall, floor, ceiling, roof, soffit, railing, door, window, base_cabinet, wall_cabinet, tall_cabinet, countertop, shelving, casework, bed, desk, table, chair, sofa, dresser, wardrobe, furniture, equipment, device, light, plumbing_fixture, door_hardware (an item of a door's hardware set: hinge, lockset, closer… by `kind`), or any other name: a generic element of that name, taken off by the piece; ducts, pipes, terminals and conduit go in with mep.add / conduit.route), ",
             "level?: name (default the host's), ",
             "start?: [x, y], end?: [x, y] | points?: [[x, y], ...] (a member, wall, railing or cabinet run along a line; a slab, ceiling or roof by its closed outline) | at?: [x, y] (a column, piece, device, door or window; with rotation_deg), unit?: drawing|ft|in (of every plan coordinate; default drawing units), ",
+            "holes?: [[[x, y], ...], ...] (an outline's openings, each a closed outline inside it: a pit, a shaft, a stair well, a hatch; its body, area and volume are the outline's less them), cut_by?: [hex] (elements whose plan outline is an opening in it: a shaft, pit, stair or hoistway, a closed polyline drawn round one), ",
             "host?: hex (a wall: a door or window in it, a piece against its face on the side of `at`, turned along it; a ceiling: hung under it; a floor, slab or roof: set on it; a door or window: an item of its hardware on it, at its middle unless `at`), justify?: center|left|right (a line's body beside its line, left = to the left going start to end; default center), rotation_deg?: degrees (a point's, counter-clockwise from +x), ",
             "size?: text (nominal lumber \"2x10\", or inches \"36x24x30\"), size_in?: [across, vertical] (a line) | [width, depth, height] or [width, depth] (a point) | [width, height] or [width, depth, height] (a door or window; depth default the wall's) | [thickness] (an outline): inches, a height of 0 = to the level above, ",
             "bottom_ft?: feet (its underside over its level's floor) | top_ft?: feet (its top over the floor) | elevation_ft?: feet (its underside, absolute); default the family's (a joist's top under the floor above, a cabinet on the floor, a light in the ceiling), ",
@@ -87,8 +91,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "} → {element: {handle, family, part, kind, level, type, size_in, bottom_ft, top_ft, length_ft, override}, elements: [handle], count}: a normal model element, kept through every build (an add override, override.list)"
         )),
         CommandSpec::new(EDIT, "Edit", run_edit).params(concat!(
-            "{handle: hex (an element element.add placed), and any of element.add's values to change, type, kind, tag, size, size_in, start, end, points, at, rotation_deg, justify, bottom_ft, top_ft, elevation_ft, level, properties (null removes one), truss, made, sheet, basis, unsure, note, by, unit}",
-            " → {element}: laid out again from the changed values; its other properties stay"
+            "{handle: hex (an element element.add placed), and any of element.add's values to change, type, kind, tag, size, size_in, start, end, points, at, rotation_deg, justify, bottom_ft, top_ft, elevation_ft, level, properties (null removes one), truss, made, sheet, basis, unsure, note, by, unit, holes (all of an outline's openings; [] fills them in), cut_by, add_holes?: [[[x, y], ...], ...] (openings added to the ones it has), remove_holes?: [[x, y], ...] (each opening round one of these points is filled back in)}",
+            " → {element}: laid out again from the changed values in place (its handle, properties and takeoff line kept); its other properties stay"
         )),
         CommandSpec::new(MOVE, "Move", run_move).params(concat!(
             "{handle: hex, delta_ft?: [dx, dy, dz?] (feet), to?: [x, y] (where its start or point goes; with unit), rotate_deg?: degrees (about its start or point), level?: name (onto another level, the same height over its floor), by?: user|agent (who a generated one's move override is recorded for; default the caller)}",
@@ -249,6 +253,10 @@ struct Placement {
     nominal: String,
     /// Its underside over its level's floor, feet.
     bottom_ft: f64,
+    /// An outline's openings (Q6924: a pit, a shaft, a stair well), each a closed plan outline
+    /// in drawing units; the body and its area and volume are the outline's less them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    holes: Vec<Vec<[f64; 2]>>,
     host: String,
     ty: String,
     kind: String,
@@ -502,6 +510,143 @@ fn points_param(cmd: &str, p: &Value, f: f64) -> Result<Option<Vec<[f64; 2]>>> {
     }
 }
 
+/// Closed plan outlines (`holes`, `add_holes`): `[[[x, y], ...], ...]`.
+fn outlines_param(cmd: &str, p: &Value, key: &str, f: f64) -> Result<Option<Vec<Vec<[f64; 2]>>>> {
+    let Some(raw) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let a = raw
+        .as_array()
+        .filter(|a| a.len() <= MAX_HOLES)
+        .ok_or_else(|| bad(cmd, format!("`{key}` is at most {MAX_HOLES} closed outlines [[[x, y], ...], ...]")))?;
+    a.iter()
+        .map(|o| {
+            let q = o
+                .as_array()
+                .filter(|q| (3..=MAX_POINTS).contains(&q.len()))
+                .ok_or_else(|| bad(cmd, format!("each of `{key}` is a closed outline of 3 to {MAX_POINTS} points [[x, y], ...]")))?;
+            q.iter().map(|v| point(cmd, v, key, f)).collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
+/// The plan outline an opening is cut for round a model element (`cut_by`, drawing units): a
+/// placed outline element's, a closed polyline's, else its body's seen from above (the convex
+/// hull of its points: a shaft's, a pit's, a stair's), else its plan extents.
+fn plan_outline(d: &Drawing, e: &Entity) -> Option<Vec<[f64; 2]>> {
+    if let Some(pl) = placement_of(e).filter(|pl| pl.shape == "outline") {
+        return Some(pl.points);
+    }
+    let loop_of = |pts: Vec<Vec2>| (pts.len() >= 3).then(|| pts.iter().take(MAX_POINTS).map(|q| [q.x, q.y]).collect::<Vec<_>>());
+    match &e.kind {
+        EntityKind::LwPolyline(pl) if pl.closed => loop_of(pl.vertices.iter().map(|v| v.p).collect()),
+        EntityKind::Polyline3d(pl) if pl.closed => loop_of(pl.points.iter().map(|v| Vec2::new(v.x, v.y)).collect()),
+        EntityKind::Mesh(m) => loop_of(super::mep::hull(&m.vertices.iter().map(|v| Vec2::new(v.x, v.y)).collect::<Vec<_>>())),
+        _ => {
+            let b = cadaddy_doc::entity_bounds(d, e, 0);
+            let ok = !b.is_empty() && b.width() > 0.0 && b.height() > 0.0;
+            ok.then(|| vec![[b.min.x, b.min.y], [b.max.x, b.min.y], [b.max.x, b.max.y], [b.min.x, b.max.y]])
+        }
+    }
+}
+
+/// Loops' area: outer ones (counter-clockwise) less holes (clockwise).
+fn loops_area(loops: &[Vec<Vec2>]) -> f64 {
+    loops.iter().map(|l| cadaddy_geom::shoelace(l)).sum()
+}
+
+/// An outline less its openings (drawing units): its loops, outer ones counter-clockwise and
+/// holes clockwise, and the plan area each opening took out (none: it cuts nothing, lying
+/// outside the outline or in an earlier opening). None when too complex to cut.
+fn net_region(pl: &Placement, upf: f64) -> Option<(Vec<Vec<Vec2>>, Vec<f64>)> {
+    let mut ring: Vec<Vec2> = pl.points.iter().map(|q| v2(*q)).collect();
+    if cadaddy_geom::shoelace(&ring) < 0.0 {
+        ring.reverse();
+    }
+    let mut left = vec![ring];
+    let mut cut = Vec::with_capacity(pl.holes.len());
+    let tol = upf / 12.0 * 1e-3;
+    for h in &pl.holes {
+        let hole: Vec<Vec2> = h.iter().map(|q| v2(*q)).collect();
+        let before = loops_area(&left);
+        left = super::ceilings::boolean_loops(&left, &[hole], cadaddy_geom::boolean::BoolOp::Difference, tol)?;
+        cut.push((before - loops_area(&left)).max(0.0));
+    }
+    Some((left, cut))
+}
+
+/// An outline element's plan area (drawing units²): net of its openings, and gross.
+fn outline_areas(pl: &Placement, upf: f64) -> (f64, f64) {
+    let ring: Vec<Vec2> = pl.points.iter().map(|q| v2(*q)).collect();
+    let gross = cadaddy_geom::shoelace(&ring).abs();
+    if pl.holes.is_empty() {
+        return (gross, gross);
+    }
+    (net_region(pl, upf).map_or(gross, |(l, _)| loops_area(&l).max(0.0)), gross)
+}
+
+/// The openings a call gives an outline element (Q6924): all of them (`holes`), more of them
+/// (`add_holes`), cut round other elements (`cut_by`: a shaft, a pit, a stair well), or filled
+/// back in round points (`remove_holes`). Each must cut something, and leave something.
+fn holes_param(cmd: &str, d: &Drawing, p: &Value, f: f64, upf: f64, pl: &mut Placement) -> Result<()> {
+    let all = outlines_param(cmd, p, "holes", f)?;
+    let more = outlines_param(cmd, p, "add_holes", f)?;
+    let cut_by = p.get("cut_by").filter(|v| !v.is_null());
+    let fill = p.get("remove_holes").filter(|v| !v.is_null());
+    if all.is_none() && more.is_none() && cut_by.is_none() && fill.is_none() {
+        return Ok(());
+    }
+    if pl.shape != "outline" {
+        return Err(bad(
+            cmd,
+            format!("{} ({}) takes no openings: only an outline element (a slab, pour, floor, ceiling or roof) does", pl.family, pl.shape),
+        ));
+    }
+    if let Some(h) = all {
+        pl.holes = h;
+    }
+    pl.holes.extend(more.into_iter().flatten());
+    if let Some(v) = cut_by {
+        let a =
+            v.as_array().filter(|a| a.len() <= MAX_HOLES).ok_or_else(|| bad(cmd, format!("`cut_by` is at most {MAX_HOLES} handles [hex, ...]")))?;
+        for x in a {
+            let hx = x.as_str().unwrap_or_default();
+            let e =
+                Handle::parse_hex(hx).and_then(|h| d.model.get(h)).ok_or_else(|| bad(cmd, format!("`cut_by`: no element {hx:?} in the model")))?;
+            let o = plan_outline(d, e).ok_or_else(|| bad(cmd, format!("`cut_by`: {hx} has no plan outline to cut round")))?;
+            pl.holes.push(o);
+        }
+    }
+    if let Some(v) = fill {
+        let a = v
+            .as_array()
+            .filter(|a| a.len() <= MAX_HOLES)
+            .ok_or_else(|| bad(cmd, format!("`remove_holes` is at most {MAX_HOLES} points [[x, y], ...]")))?;
+        for q in a {
+            let at = v2(point(cmd, q, "remove_holes", f)?);
+            let n = pl.holes.len();
+            pl.holes.retain(|h| !cadaddy_geom::point_in_polygon(&h.iter().map(|q| v2(*q)).collect::<Vec<_>>(), at));
+            if pl.holes.len() == n {
+                return Err(bad(cmd, format!("`remove_holes`: no opening round [{}, {}]", at.x / f, at.y / f)));
+            }
+        }
+    }
+    if pl.holes.len() > MAX_HOLES {
+        return Err(bad(cmd, format!("an outline takes at most {MAX_HOLES} openings")));
+    }
+    if pl.holes.is_empty() {
+        return Ok(());
+    }
+    let (left, cut) = net_region(pl, upf).ok_or_else(|| bad(cmd, "its openings are too complex to cut from its outline"))?;
+    let gross = cadaddy_geom::shoelace(&pl.points.iter().map(|q| v2(*q)).collect::<Vec<_>>()).abs();
+    if let Some(i) = cut.iter().position(|c| *c <= gross * 1e-9) {
+        return Err(bad(cmd, format!("opening {} cuts nothing: it lies outside the outline or inside another opening", i + 1)));
+    }
+    if loops_area(&left) <= gross * 1e-9 {
+        return Err(bad(cmd, "its openings take out the whole outline"));
+    }
+    Ok(())
+}
+
 /// `size_in`: 1 to 3 inch values, each from 0 to the cap (the first above 0).
 fn size_in_param(cmd: &str, p: &Value) -> Result<Option<Vec<f64>>> {
     let Some(v) = p.get("size_in").filter(|v| !v.is_null()) else { return Ok(None) };
@@ -542,7 +687,7 @@ fn by_param(cmd: &str, s: &Session, p: &Value) -> Result<String> {
 /// The named properties and `properties`: name → value (text, number or bool; null removes one
 /// on an edit).
 fn props_param(cmd: &str, p: &Value, into: &mut BTreeMap<String, Value>) -> Result<()> {
-    for key in ["type_mark", "material", "spec_section", "circuit", "panel"] {
+    for key in [key::TYPE_MARK, "material", "spec_section", "circuit", "panel"] {
         if let Some(v) = text(cmd, p, key)? {
             into.insert(key.to_string(), Value::String(v));
         }
@@ -749,6 +894,11 @@ fn body(pl: &Placement, sp: &BuildingSpec) -> Option<Mesh> {
             }
         }
         "outline" => {
+            if !pl.holes.is_empty() {
+                // Its openings (Q6924): a pit, a shaft, a stair well.
+                let (loops, _) = net_region(pl, upf)?;
+                return super::bspec::prism_loops(&loops, z0, z1);
+            }
             let ring: Vec<Vec2> = pl.points.iter().map(|q| v2(*q)).collect();
             return super::bspec::prism(&ring, z0, z1);
         }
@@ -846,7 +996,7 @@ fn xdata_of(pl: &Placement, sp: &BuildingSpec, old: &[RawTag]) -> Vec<RawTag> {
         if pl.part == "door" {
             tags.push(t(format!("opening:{},{},{},{}", a.x, a.y, b.x, b.y)));
         }
-        let mark = pl.props.get("type_mark").map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_else(|| pl.tag.clone());
+        let mark = pl.props.get(key::TYPE_MARK).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_else(|| pl.tag.clone());
         if !mark.is_empty() {
             tags.push(t(format!("mark:{}", mark.chars().take(40).collect::<String>())));
         }
@@ -891,7 +1041,7 @@ fn props_of(pl: &Placement, sp: &BuildingSpec, mut ps: Props) -> Props {
             ps.set("type", Prop::new(pl.ty.clone(), given.clone()));
         }
     } else {
-        ps.set("kind", Prop::new(pl.kind.clone(), given.clone()));
+        ps.set(key::KIND, Prop::new(pl.kind.clone(), given.clone()));
         ps.set("type", Prop::new(if pl.ty.is_empty() { title(&pl.family) } else { pl.ty.clone() }, given.clone()));
     }
     ps.set("family", Prop::new(pl.family.clone(), given.clone()));
@@ -930,10 +1080,22 @@ fn props_of(pl: &Placement, sp: &BuildingSpec, mut ps: Props) -> Props {
         }
         "outline" => {
             ps.set("thickness", inches(at(0), src("size"), "its thickness"));
-            let ring: Vec<Vec2> = pl.points.iter().map(|q| v2(*q)).collect();
-            let area = cadaddy_geom::shoelace(&ring).abs() / (upf * upf);
+            // Its area and volume less its openings (Q6924), and what they take out.
+            let (net, gross) = outline_areas(pl, upf);
+            let (area, gross) = (net / (upf * upf), gross / (upf * upf));
             if area > 0.0 && area.is_finite() {
                 ps.set("area_sf", Prop::new(super::tradeatoms::num_text(area), c()).with_unit("sf"));
+                let cf = area * at(0) / 12.0;
+                ps.set("volume_cf", Prop::new(super::tradeatoms::num_text(cf), c()).with_unit("cf"));
+            }
+            if pl.holes.is_empty() {
+                for k in ["openings", "openings_area_sf", "gross_area_sf"] {
+                    ps.remove(k);
+                }
+            } else {
+                ps.set("openings", Prop::new(pl.holes.len(), c()));
+                ps.set("openings_area_sf", Prop::new(super::tradeatoms::num_text(gross - area), c()).with_unit("sf"));
+                ps.set("gross_area_sf", Prop::new(super::tradeatoms::num_text(gross), c()).with_unit("sf"));
             }
         }
         _ => {
@@ -944,11 +1106,11 @@ fn props_of(pl: &Placement, sp: &BuildingSpec, mut ps: Props) -> Props {
     }
     let mut b = Prop::new(round2(pl.bottom_ft * 12.0), src("height")).with_unit("in");
     b.note = Some("its bottom above the floor".into());
-    ps.set("mount_height", b);
+    ps.set(key::MOUNT_HEIGHT, b);
     let mut top = Prop::new(round2(pl.top_ft() * 12.0), src("height")).with_unit("in");
     top.note = Some("its top above the floor".into());
     ps.set("top_height", top);
-    ps.set("level", Prop::new(pl.level.clone(), c()));
+    ps.set(key::LEVEL, Prop::new(pl.level.clone(), c()));
     for (k, v) in &pl.props {
         if k.starts_with('_') {
             continue;
@@ -972,6 +1134,76 @@ fn props_of(pl: &Placement, sp: &BuildingSpec, mut ps: Props) -> Props {
 }
 
 /// Make sure the element's layer is there (on: a piece placed by hand is meant to be seen).
+/// Lay a placement out as a family of the rules data: its shape, part, layer and basis.
+fn adopt(pl: &mut Placement, fam: &Family) {
+    pl.family = fam.family.clone();
+    pl.shape = fam.shape.clone();
+    pl.part = fam.part.clone();
+    pl.trade = fam.trade.clone();
+    pl.atom = fam.atom.clone();
+    pl.element = fam.element.clone();
+    pl.layer = fam.layer.clone();
+    pl.rule_basis = fam.basis.clone();
+}
+
+/// What a name says a piece is: a run piece that goes in with mep.add, or a family of the rules data.
+enum Named<'a> {
+    Mep,
+    Family(&'a Family),
+}
+
+fn named_as<'a>(r: &'a Rules, words: &str) -> Option<Named<'a>> {
+    if r.is_mep(words) {
+        return Some(Named::Mep);
+    }
+    r.family(words).map(Named::Family)
+}
+
+/// The name a type starts with (`Cleanout C-1`, `Floor Drain FD-3`, `Register R-2`): the longest
+/// of its first one to three words the rules data names, and those words.
+fn type_leader<'a>(r: &'a Rules, ty: &str) -> Option<(String, Named<'a>)> {
+    let n = norm(ty);
+    let w: Vec<&str> = n.split(' ').take(3).collect();
+    (1..=w.len()).rev().find_map(|k| {
+        let lead = w.get(..k)?.join(" ");
+        named_as(r, &lead).map(|x| (lead, x))
+    })
+}
+
+/// Q6921: the kind a call names (else, for a family asked for by an alias, the name its type
+/// starts with) says what the piece is, and an alias never outranks it. `fixture` is the light's
+/// alias, so a cleanout or drain asked for as one is a plumbing fixture, and an air terminal asked
+/// for as one is refused like `family: air_terminal`. A family named by its own name (or an
+/// edit) with a kind of another family is an error, never a silent piece of the wrong trade. Only
+/// pieces placed at a point are compared, and only families that are different things (another
+/// part or another element); a kind of the same thing (a chair as furniture) stays a kind.
+fn named_family(cmd: &str, r: &Rules, pl: &mut Placement, fresh: bool, kind: Option<&str>, ty: Option<&str>) -> Result<()> {
+    let Some(cur) = r.family(&pl.family).cloned() else { return Ok(()) };
+    if cur.shape != "point" {
+        return Ok(());
+    }
+    let by_alias = fresh && norm(&pl.asked) != norm(&cur.family);
+    let named = match (kind, ty) {
+        (Some(k), _) => named_as(r, k).map(|n| (format!("kind {k:?}"), norm(k), n)),
+        (None, Some(t)) if by_alias => type_leader(r, t).map(|(w, n)| (format!("type {t:?}"), w, n)),
+        _ => None,
+    };
+    let Some((what, word, n)) = named else { return Ok(()) };
+    let asked = if pl.asked.is_empty() { pl.family.clone() } else { pl.asked.clone() };
+    match n {
+        Named::Mep => Err(bad(cmd, format!("family {asked:?} is a {}; {what} names {word:?}: {}", cur.family, r.mep.use_))),
+        Named::Family(f) if f.family == cur.family || f.shape != cur.shape || (f.part == cur.part && f.element == cur.element) => Ok(()),
+        Named::Family(f) if by_alias => {
+            adopt(pl, f);
+            if kind.is_none() {
+                pl.kind = word.replace(' ', "_");
+            }
+            Ok(())
+        }
+        Named::Family(f) => Err(bad(cmd, format!("family {asked:?} is a {}; {what} is a {}: use family {}", cur.family, f.family, f.family))),
+    }
+}
+
 fn ensure_layer(d: &mut Drawing, name: &str) {
     if d.layer(name).is_none() {
         d.ensure_layer(name);
@@ -995,16 +1227,7 @@ fn resolve(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value, mut pl: Placeme
         }
         pl.asked = asked.clone();
         match r.family(&asked) {
-            Some(fam) => {
-                pl.family = fam.family.clone();
-                pl.shape = fam.shape.clone();
-                pl.part = fam.part.clone();
-                pl.trade = fam.trade.clone();
-                pl.atom = fam.atom.clone();
-                pl.element = fam.element.clone();
-                pl.layer = fam.layer.clone();
-                pl.rule_basis = fam.basis.clone();
-            }
+            Some(fam) => adopt(&mut pl, fam),
             None => {
                 let slug: String = norm(&asked).chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(40).collect();
                 let slug = slug.trim_matches('_').to_string();
@@ -1023,12 +1246,12 @@ fn resolve(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value, mut pl: Placeme
     }
     let fam = r.family(&pl.family).cloned();
     // Where: the level and the plan points.
-    if let Some(l) = text(cmd, p, "level")?.filter(|x| !x.is_empty()) {
+    if let Some(l) = text(cmd, p, key::LEVEL)?.filter(|x| !x.is_empty()) {
         pl.level = sp.level(&l).map(|x| x.name.clone()).ok_or_else(|| bad(cmd, format!("no level {l:?} in the building spec")))?;
     }
     let mut pts = points_param(cmd, p, f)?;
     let d = s.doc()?;
-    let host = match text(cmd, p, "host")? {
+    let host = match text(cmd, p, key::HOST)? {
         Some(h) if !h.is_empty() => {
             let hh = Handle::parse_hex(&h).ok_or_else(|| bad(cmd, "`host` is a handle (hex)"))?;
             let e = d.model.get(hh).ok_or_else(|| bad(cmd, format!("no element {h} in the model")))?;
@@ -1088,6 +1311,7 @@ fn resolve(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value, mut pl: Placeme
     if pl.shape == "outline" && cadaddy_geom::shoelace(&pl.points.iter().map(|q| v2(*q)).collect::<Vec<_>>()).abs() <= 1e-9 {
         return Err(bad(cmd, "the outline encloses no area"));
     }
+    holes_param(cmd, d, p, f, upf, &mut pl)?;
     if let Some(j) = text(cmd, p, "justify")? {
         let j = j.to_ascii_lowercase();
         if !matches!(j.as_str(), "center" | "centre" | "left" | "right") {
@@ -1099,12 +1323,16 @@ fn resolve(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value, mut pl: Placeme
         pl.rotation_deg = a.rem_euclid(360.0);
     }
     // What: type, kind, tag, properties.
-    if let Some(t) = text(cmd, p, "type")? {
-        pl.ty = t;
+    let ty_given = text(cmd, p, "type")?;
+    if let Some(t) = &ty_given {
+        pl.ty = t.clone();
     }
-    if let Some(k) = text(cmd, p, "kind")?.filter(|k| !k.is_empty()) {
-        pl.kind = norm(&k).replace(' ', "_");
+    let kind_given = text(cmd, p, key::KIND)?.filter(|k| !k.is_empty());
+    if let Some(k) = &kind_given {
+        pl.kind = norm(k).replace(' ', "_");
     }
+    named_family(cmd, &r, &mut pl, fresh, kind_given.as_deref(), ty_given.as_deref())?;
+    let fam = r.family(&pl.family).cloned();
     if fam.as_ref().is_some_and(|fm| fm.atom_from_kind) && !pl.kind.is_empty() && pl.kind != pl.family {
         pl.atom = pl.kind.chars().take(MAX_KEY).collect();
     }
@@ -1329,11 +1557,11 @@ fn element_json(d: &Drawing, h: Handle, pl: &Placement, sp: &BuildingSpec) -> Va
     let ov = d.model.get(h).map(|e| overrides::applied_ids(&e.common.xdata)).unwrap_or_default();
     json!({
         "handle": h.hex(), "family": pl.family, "part": if pl.part == "atom" { format!("atom:{}", pl.atom) } else { pl.part.clone() },
-        "kind": if pl.part == "atom" { pl.atom.clone() } else { pl.kind.clone() }, "level": pl.level,
+        key::KIND: if pl.part == "atom" { pl.atom.clone() } else { pl.kind.clone() }, key::LEVEL: pl.level,
         "type": if pl.part == "atom" { item_of(pl) } else if pl.ty.is_empty() { title(&pl.family) } else { pl.ty.clone() },
-        "tag": pl.tag, "size_in": pl.size_in, "size": size_label(pl), "points": pl.points, "rotation_deg": round2(pl.rotation_deg),
+        "tag": pl.tag, "size_in": pl.size_in, "size": size_label(pl), "points": pl.points, "holes": pl.holes, "rotation_deg": round2(pl.rotation_deg),
         "bottom_ft": round2(pl.bottom_ft), "top_ft": round2(pl.top_ft()), "length_ft": round2(pl.length_units() / upf),
-        "host": if pl.host.is_empty() { Value::Null } else { json!(pl.host) }, "made": pl.made, "basis": pl.basis, "sheet": pl.sheet,
+        key::HOST: if pl.host.is_empty() { Value::Null } else { json!(pl.host) }, "made": pl.made, "basis": pl.basis, "sheet": pl.sheet,
         "unsure": pl.unsure, "by": pl.by, "defaulted": pl.defaulted,
         "override": ov.first().map(|id| overrides::label(*id)),
     })
@@ -1402,7 +1630,7 @@ fn run_add(s: &mut Session, p: &Value) -> Result<Value> {
     for i in 0..count {
         let mut one = pl.clone();
         let off = step * (i as f64);
-        for q in &mut one.points {
+        for q in one.points.iter_mut().chain(one.holes.iter_mut().flatten()) {
             *q = [q[0] + off.x, q[1] + off.y];
         }
         let h = put(s, ADD, &one, &sp)?;
@@ -1490,7 +1718,7 @@ fn run_move(s: &mut Session, p: &Value) -> Result<Value> {
         let by = by_param(MOVE, s, p)?;
         let r = super::overrides::record(
             s,
-            &json!({"handle": h.hex(), "kind": "move", "delta": [dl[0] * upf, dl[1] * upf, dl[2] * upf], "author": by, "note": "moved by hand (element.move)"}),
+            &json!({"handle": h.hex(), key::KIND: "move", "delta": [dl[0] * upf, dl[1] * upf, dl[2] * upf], "author": by, "note": "moved by hand (element.move)"}),
         )?;
         return Ok(json!({"element": {"handle": h.hex(), "generated": true}, "override": r["override"]}));
     };
@@ -1505,15 +1733,17 @@ fn run_move(s: &mut Session, p: &Value) -> Result<Value> {
         shift += v2(point(MOVE, to, "to", f)?) - anchor;
     }
     let turn = num(MOVE, p, "rotate_deg", -36_000.0, 36_000.0)?.unwrap_or(0.0);
-    for q in &mut pl.points {
+    for q in pl.points.iter_mut().chain(pl.holes.iter_mut().flatten()) {
         let r = v2(*q).rotate_about(anchor, turn.to_radians()) + shift;
         *q = [r.x, r.y];
     }
     pl.rotation_deg = (pl.rotation_deg + turn).rem_euclid(360.0);
-    if let Some(l) = text(MOVE, p, "level")?.filter(|x| !x.is_empty()) {
+    if let Some(l) = text(MOVE, p, key::LEVEL)?.filter(|x| !x.is_empty()) {
         pl.level = sp.level(&l).map(|x| x.name.clone()).ok_or_else(|| bad(MOVE, format!("no level {l:?} in the building spec")))?;
     }
-    if !(-MAX_UNDER_FT..=MAX_OVER_FT).contains(&pl.bottom_ft) || pl.points.iter().any(|q| !(q[0].abs() <= MAX_COORD && q[1].abs() <= MAX_COORD)) {
+    if !(-MAX_UNDER_FT..=MAX_OVER_FT).contains(&pl.bottom_ft)
+        || pl.points.iter().chain(pl.holes.iter().flatten()).any(|q| !(q[0].abs() <= MAX_COORD && q[1].abs() <= MAX_COORD))
+    {
         return Err(bad(MOVE, "that moves it out of reach"));
     }
     // A door or window moved along its wall stays in it: its jambs follow.
@@ -1527,7 +1757,7 @@ fn run_delete(s: &mut Session, p: &Value) -> Result<Value> {
     if placed(DELETE, s, h)?.is_none() {
         let by = by_param(DELETE, s, p)?;
         let note = text(DELETE, p, "note")?.filter(|n| !n.is_empty()).unwrap_or_else(|| "deleted by hand (element.delete)".into());
-        let r = super::overrides::record(s, &json!({"handle": h.hex(), "kind": "delete", "author": by, "note": note}))?;
+        let r = super::overrides::record(s, &json!({"handle": h.hex(), key::KIND: "delete", "author": by, "note": note}))?;
         return Ok(json!({"deleted": h.hex(), "generated": true, "override": r["override"]}));
     }
     let d = s.doc_mut()?;
@@ -1542,7 +1772,7 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
     // A drawing with no spec lists nothing (no element could be placed in it).
     let (sp, _) = super::bspec::current(s, LIST)?;
     let fam = text(LIST, p, "family")?.filter(|x| !x.is_empty()).map(|f| norm(&f));
-    let lvl = text(LIST, p, "level")?.filter(|x| !x.is_empty());
+    let lvl = text(LIST, p, key::LEVEL)?.filter(|x| !x.is_empty());
     let cursor = p.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize;
     let limit = p.get("limit").and_then(Value::as_u64).map_or(100, |n| (n as usize).clamp(1, MAX_PAGE));
     let d = s.doc()?;

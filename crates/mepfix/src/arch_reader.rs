@@ -25,6 +25,7 @@
 
 use crate::arch::{hand, outside_side};
 use crate::ceiling_reader::CeilingResult;
+use crate::key;
 use crate::sheet_reader::{self, Alignment, SheetMap};
 use crate::truth::{FinishCode, HardwareGroup, Truth, WindowType};
 use cadaddy_doc::{Drawing, EntityKind};
@@ -1444,7 +1445,7 @@ pub fn spec_patch_named(r: &ArchResult, to_plan: &dyn Fn(&str, [f64; 2]) -> Opti
         .iter()
         .filter(|rm| to_plan(&rm.level, rm.at_ft).is_some())
         .map(|rm| {
-            let mut v = json!({"name": rm.name, "number": rm.number, "level": level_name(&rm.level)});
+            let mut v = json!({"name": rm.name, "number": rm.number, key::LEVEL: level_name(&rm.level)});
             if let Some(c) = rm.ceiling_ft {
                 v["ceiling_ft"] = json!(c);
             }
@@ -1475,7 +1476,7 @@ pub fn spec_patch_named(r: &ArchResult, to_plan: &dyn Fn(&str, [f64; 2]) -> Opti
         .door_rows
         .iter()
         .map(|d| {
-            let mut v = json!({"kind": "door", "mark": d.mark, "type": d.door_type, "frame": d.frame, "hardware": d.hardware});
+            let mut v = json!({key::KIND: "door", "mark": d.mark, "type": d.door_type, "frame": d.frame, "hardware": d.hardware});
             if let Some(w) = d.width_in {
                 v["width_in"] = json!(w);
             }
@@ -1489,13 +1490,13 @@ pub fn spec_patch_named(r: &ArchResult, to_plan: &dyn Fn(&str, [f64; 2]) -> Opti
         })
         .collect();
     rows.extend(r.window_types.iter().map(|w| {
-        json!({"kind": "window", "mark": w.mark, "width_in": w.width_in, "height_in": w.height_in, "sill_ft": w.sill_in / 12.0, "type": w.description, "frame": w.frame})
+        json!({key::KIND: "window", "mark": w.mark, "width_in": w.width_in, "height_in": w.height_in, "sill_ft": w.sill_in / 12.0, "type": w.description, "frame": w.frame})
     }));
     let mut tags: Vec<Value> = Vec::new();
     for d in &r.doors {
         if let (Some(m), Some(p)) = (&d.mark, to_plan(&d.level, d.at_ft)) {
             let mut v =
-                json!({"mark": m, "at": p, "level": level_name(&d.level), "hand": d.hand, "source": d.source.sheet, "status": d.source.status});
+                json!({"mark": m, "at": p, key::LEVEL: level_name(&d.level), "hand": d.hand, "source": d.source.sheet, "status": d.source.status});
             if let Some(h) = to_plan(&d.level, d.hinge_ft) {
                 v["hinge"] = json!(h);
             }
@@ -1516,7 +1517,7 @@ pub fn spec_patch_named(r: &ArchResult, to_plan: &dyn Fn(&str, [f64; 2]) -> Opti
     }
     for w in &r.windows {
         if let (Some(m), Some(p)) = (&w.mark, to_plan(&w.level, w.at_ft)) {
-            tags.push(json!({"mark": m, "at": p, "level": level_name(&w.level), "source": w.source.sheet, "status": w.source.status}));
+            tags.push(json!({"mark": m, "at": p, key::LEVEL: level_name(&w.level), "source": w.source.sheet, "status": w.source.status}));
         }
     }
     let mut stairs: Vec<Value> = Vec::new();
@@ -1531,7 +1532,7 @@ pub fn spec_patch_named(r: &ArchResult, to_plan: &dyn Fn(&str, [f64; 2]) -> Opti
         if !(st.width_in.is_finite() && st.width_in > 0.0) {
             continue;
         }
-        let mut v = json!({"name": st.tag, "level": level_name(first), "runs": runs, "width_in": st.width_in});
+        let mut v = json!({"name": st.tag, key::LEVEL: level_name(first), "runs": runs, "width_in": st.width_in});
         if let Some(top) = st.levels.last().filter(|l| *l != first) {
             v["to_level"] = json!(level_name(top));
         }

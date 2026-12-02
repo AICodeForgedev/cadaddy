@@ -23,6 +23,7 @@
 use cadaddy_doc::library::models3d::{self, Model};
 use cadaddy_doc::{Drawing, EntityKind, Handle, RawTag};
 use cadaddy_geom::{Bounds2, Vec2};
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 
 use super::*;
@@ -59,19 +60,7 @@ struct Source {
     /// An outline: its back side is unknown (decided by the nearest wall).
     free: bool,
 }
-
-/// A model's plan in inches: its bounds.
-fn plan_bounds(m: &Model) -> Bounds2 {
-    let d = Drawing::new_imperial();
-    let mut b = Bounds2::EMPTY;
-    for e in m.plan() {
-        let eb = cadaddy_doc::entity_bounds(&d, &e, 0);
-        if !eb.is_empty() {
-            b = b.union(&eb);
-        }
-    }
-    b
-}
+use crate::cmd::helpers::plan_bounds;
 
 /// Whether `layer` is one of `layers` (comma-separated wildcards).
 fn on_layers(layer: &str, layers: &str) -> bool {
@@ -328,7 +317,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let Some((m, msize, mcenter, by)) = named.or_else(by_size) else {
             unmatched.push(json!({
-                "source": src.handle.hex(), "kind": src.kind, "name": src.name, "layer": src.layer,
+                "source": src.handle.hex(), key::KIND: src.kind, "name": src.name, "layer": src.layer,
                 "size": [super::perceive::round(src.size.0), super::perceive::round(src.size.1)], "at": [src.center.x, src.center.y],
             }));
             continue;

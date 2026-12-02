@@ -20,6 +20,7 @@
 //!   not revised for a revision that moved what it supports. Each such sheet and revision is one
 //!   RFI naming both sheets and the revision; the model keeps the revised sheet's places.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
@@ -789,7 +790,7 @@ impl Report {
             "clouded_marks": self.clouded_marks,
             "rfis": self.rfis.len(),
             "sheets": self.sheets.iter().filter(|s| s["revisions"].as_array().is_some_and(|a| a.len() > 1) || s["clouds"].as_u64().is_some_and(|n| n > 0)).take(60).collect::<Vec<_>>(),
-            "findings": self.rfis.iter().map(|r| json!({"id": r.id, "level": r.level, "sheets": r.sheets, "about": r.about})).collect::<Vec<_>>(),
+            "findings": self.rfis.iter().map(|r| json!({"id": r.id, key::LEVEL: r.level, "sheets": r.sheets, "about": r.about})).collect::<Vec<_>>(),
         })
     }
 }

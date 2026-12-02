@@ -21,6 +21,7 @@
 //!   line ([`super::pricebook`]: the Item Map's keys, the chosen quote) or why it has none.
 //! - `pull.sheets`: all of it per floor as CSV files and printable paper space sheets (and PDF).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use cadaddy_doc::props::{self, Prop};
@@ -281,10 +282,10 @@ fn scan(d: &Drawing) -> Scan {
                 size: text("size"),
                 ty: text("type"),
                 level: super::bspec::made_level(e).unwrap_or_default(),
-                room: text("room"),
-                circuit: text("circuit"),
-                panel: text("panel"),
-                system: text("system"),
+                room: text(key::ROOM),
+                circuit: text(key::CIRCUIT),
+                panel: text(key::PANEL),
+                system: text(key::SYSTEM),
                 run: text("run"),
                 feeder: text("feeder"),
                 length_ft: pos(num("length_ft").unwrap_or(0.0)),
@@ -299,7 +300,7 @@ fn scan(d: &Drawing) -> Scan {
                 color: text("color"),
                 conductor: text("conductor"),
                 estimated: text("estimated") == "true",
-                box_of: Handle::parse_hex(&text("box_of")),
+                box_of: Handle::parse_hex(&text(key::BOX_OF)),
                 junction: ps.get("junction").is_some(),
                 kind,
             };
@@ -308,13 +309,13 @@ fn scan(d: &Drawing) -> Scan {
         } else if super::wallgen::made_as(e).is_some_and(|m| m.eq_ignore_ascii_case("device")) {
             let ps = props::read(&e.common.xdata);
             let text = |k: &str| ps.get(k).map(Prop::text).unwrap_or_default();
-            let kind = Some(text("kind")).filter(|k| !k.trim().is_empty()).unwrap_or_else(|| "device".into());
+            let kind = Some(text(key::KIND)).filter(|k| !k.trim().is_empty()).unwrap_or_else(|| "device".into());
             sc.device_kind.insert(e.handle, kind.replace('_', " "));
             sc.devices.push(Device {
                 level: super::bspec::made_level(e).unwrap_or_default(),
-                room: text("room"),
+                room: text(key::ROOM),
                 kind: kind.replace(' ', "_").to_ascii_lowercase(),
-                mark: text("type_mark"),
+                mark: text(key::TYPE_MARK),
             });
         }
     }
@@ -1243,9 +1244,9 @@ fn path_json(p: &PullPath, upf: f64) -> Value {
         })
         .collect();
     let mut j = json!({
-        "kind": p.kind,
-        "level": p.level,
-        "panel": p.panel,
+        key::KIND: p.kind,
+        key::LEVEL: p.level,
+        key::PANEL: p.panel,
         "runs": p.runs,
         "from": p.from.label,
         "to": p.to.label,
@@ -1257,7 +1258,7 @@ fn path_json(p: &PullPath, upf: f64) -> Value {
         "max_bends_source": p.max_source,
         "pull_boxes": boxes,
         "pulls": p.pulls().into_iter().map(|(a, b, f, d)| json!({"from": a, "to": b, "ft": r2(f), "bends_deg": r2(d)})).collect::<Vec<_>>(),
-        "conductors": p.conductors.iter().map(|c| json!({"size": c.size, "type": c.ty, "item": c.item, "color": c.color, "role": c.role, "count": c.count, "cut_ft": r2(c.cut_ft)})).collect::<Vec<_>>(),
+        key::CONDUCTORS: p.conductors.iter().map(|c| json!({"size": c.size, "type": c.ty, "item": c.item, "color": c.color, "role": c.role, "count": c.count, "cut_ft": r2(c.cut_ft)})).collect::<Vec<_>>(),
         "conduits": p.conduits,
         "conductor_ft": r2(p.conductor_ft()),
         "takeoff_ft": r2(p.takeoff_ft),
@@ -1474,7 +1475,7 @@ fn reel_json(g: &ReelGroup) -> Value {
     let reel_ft: f64 = g.reels.iter().map(|r| r.length).sum();
     let used: f64 = g.reels.iter().map(|r| r.used).sum();
     json!({
-        "level": g.level, "kind": g.kind, "size": g.size, "type": g.ty, "color": g.color,
+        key::LEVEL: g.level, key::KIND: g.kind, "size": g.size, "type": g.ty, "color": g.color,
         "cuts": g.cuts.len(), "cut_ft": r2(g.cuts.iter().map(|c| c.1).sum()),
         "reels": g.reels.iter().enumerate().map(|(k, r)| json!({
             "reel": k + 1, "length_ft": r2(r.length), "used_ft": r2(r.used), "left_ft": r2(r.length - r.used),
@@ -1491,11 +1492,11 @@ fn reel_json(g: &ReelGroup) -> Value {
 // ─── Filters ─────────────────────────────────────────────────────────────────
 
 fn level_ok(p: &Value, level: &str) -> bool {
-    str_param(p, "level").map(str::trim).filter(|l| !l.is_empty()).is_none_or(|l| l.eq_ignore_ascii_case(level))
+    str_param(p, key::LEVEL).map(str::trim).filter(|l| !l.is_empty()).is_none_or(|l| l.eq_ignore_ascii_case(level))
 }
 
 fn circuit_ok(p: &Value, id: &str) -> bool {
-    str_param(p, "circuit").map(str::trim).filter(|c| !c.is_empty()).is_none_or(|c| id.to_ascii_uppercase().contains(&c.to_ascii_uppercase()))
+    str_param(p, key::CIRCUIT).map(str::trim).filter(|c| !c.is_empty()).is_none_or(|c| id.to_ascii_uppercase().contains(&c.to_ascii_uppercase()))
 }
 
 fn max_of(cmd: &str, p: &Value) -> Result<usize> {
@@ -1557,8 +1558,8 @@ fn no_runs_reason(d: &Drawing, sp: &BuildingSpec) -> String {
 // ─── pull.schedule ───────────────────────────────────────────────────────────
 
 const PULL_COLUMNS: [&str; 17] = [
-    "level",
-    "kind",
+    key::LEVEL,
+    key::KIND,
     "circuit or feeder",
     "panel",
     "from",
@@ -1570,7 +1571,7 @@ const PULL_COLUMNS: [&str; 17] = [
     "bends deg",
     "pull boxes",
     "pulls (ft/deg)",
-    "conductors",
+    key::CONDUCTORS,
     "cut ft each",
     "conductor ft",
     "runs",
@@ -1599,7 +1600,8 @@ fn pull_row(p: &PullPath) -> Vec<String> {
     ]
 }
 
-const REEL_COLUMNS: [&str; 11] = ["level", "kind", "size", "type", "color", "reel", "reel ft", "used ft", "left ft", "cut to length", "cuts (ft)"];
+const REEL_COLUMNS: [&str; 11] =
+    [key::LEVEL, key::KIND, "size", "type", "color", "reel", "reel ft", "used ft", "left ft", "cut to length", "cuts (ft)"];
 
 fn reel_rows(g: &ReelGroup) -> Vec<Vec<String>> {
     g.reels
@@ -1654,7 +1656,7 @@ fn run_schedule(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = json!({
         "pulls": paths.iter().take(max).map(|x| path_json(x, pl.upf)).collect::<Vec<_>>(),
         "circuits": circuits.iter().take(max).map(|((level, panel, id), (n, rf, cf, b))| json!({
-            "circuit": id, "level": level, "panel": panel, "paths": n, "raceway_ft": r2(*rf), "conductor_ft": r2(*cf), "pull_boxes": b,
+            key::CIRCUIT: id, key::LEVEL: level, key::PANEL: panel, "paths": n, "raceway_ft": r2(*rf), "conductor_ft": r2(*cf), "pull_boxes": b,
         })).collect::<Vec<_>>(),
         "reels": reels.iter().take(max).map(reel_json).collect::<Vec<_>>(),
         "wire": wire,
@@ -1797,7 +1799,7 @@ fn angles_text(m: &BTreeMap<String, u32>) -> String {
 
 fn cut_json(rp: &RunPlan) -> Value {
     json!({
-        "run": rp.run, "level": rp.level, "circuit": rp.circuit, "system": rp.system,
+        "run": rp.run, key::LEVEL: rp.level, key::CIRCUIT: rp.circuit, key::SYSTEM: rp.system,
         "raceway": rp.raceway_text(), "stock_ft": rp.stock_ft, "raceway_ft": r2(rp.raceway_ft), "vertical_ft": r2(rp.vertical_ft),
         "full_sticks": rp.full_sticks, "cut_pieces": rp.cut_pieces.iter().map(|c| r2(*c)).collect::<Vec<_>>(),
         "couplings": rp.count("coupling"), "connectors": rp.count("connector"),
@@ -1809,7 +1811,7 @@ fn cut_json(rp: &RunPlan) -> Value {
 }
 
 const CUT_COLUMNS: [&str; 17] = [
-    "level",
+    key::LEVEL,
     "run",
     "circuit",
     "raceway",
@@ -1874,7 +1876,7 @@ fn compare(
         let (a, b) = (mine.get(*k).copied().unwrap_or(0.0), theirs.get(*k).copied().unwrap_or(0.0));
         let tol = 0.005 * lines.get(*k).copied().unwrap_or(0).max(1) as f64 + 1e-6;
         if (a - b).abs() > tol && diffs.len() < 50 {
-            diffs.push(json!({"level": k.0, "kind": k.1, "item": k.2, "size": k.3, "cut_list": r2(a), "takeoff": r2(b)}));
+            diffs.push(json!({key::LEVEL: k.0, key::KIND: k.1, "item": k.2, "size": k.3, "cut_list": r2(a), "takeoff": r2(b)}));
         }
     }
     json!({"matches": diffs.is_empty(), "compared": keys.len(), "diffs": diffs})
@@ -1890,16 +1892,16 @@ fn run_cutlist(s: &mut Session, p: &Value) -> Result<Value> {
     // index (what bim.takeoff and the bill of materials read).
     let mut theirs: BTreeMap<(String, String, String, String), f64> = BTreeMap::new();
     let mut lines_of: BTreeMap<(String, String, String, String), usize> = BTreeMap::new();
-    let by_circuit = str_param(p, "circuit").is_some_and(|c| !c.trim().is_empty());
-    let groups = if by_circuit { json!(["level", "circuit"]) } else { json!(["level"]) };
+    let by_circuit = str_param(p, key::CIRCUIT).is_some_and(|c| !c.trim().is_empty());
+    let groups = if by_circuit { json!([key::LEVEL, "circuit"]) } else { json!([key::LEVEL]) };
     let ct = s.execute("conduit.takeoff", &json!({"group_by": groups, "price": false}))?;
     for l in ct["lines"].as_array().map(Vec::as_slice).unwrap_or_default() {
         let g = |k: &str| l[k].as_str().unwrap_or_default().to_string();
-        let kind = g("kind");
-        if !CUT_KINDS.contains(&kind.as_str()) || !level_ok(p, &g("level")) || !circuit_ok(p, &g("circuit")) {
+        let kind = g(key::KIND);
+        if !CUT_KINDS.contains(&kind.as_str()) || !level_ok(p, &g(key::LEVEL)) || !circuit_ok(p, &g(key::CIRCUIT)) {
             continue;
         }
-        let key = (g("level"), kind, g("item"), g("size"));
+        let key = (g(key::LEVEL), kind, g("item"), g("size"));
         *lines_of.entry(key.clone()).or_insert(0) += 1;
         *theirs.entry(key).or_insert(0.0) += l["qty"].as_f64().unwrap_or(0.0);
     }
@@ -1920,7 +1922,7 @@ fn run_cutlist(s: &mut Session, p: &Value) -> Result<Value> {
     let by_size: Vec<Value> = mine
         .iter()
         .map(|((level, kind, item, size), q)| {
-            json!({"level": level, "kind": kind, "item": item, "size": size, "unit": if kind == "conduit" { "ft" } else { "each" }, "qty": r2(*q),
+            json!({key::LEVEL: level, key::KIND: kind, "item": item, "size": size, "unit": if kind == "conduit" { "ft" } else { "each" }, "qty": r2(*q),
                    "labor_only": super::mepatoms::is_labor_item(item)})
         })
         .collect();
@@ -2037,7 +2039,7 @@ fn release_lines(pl: &Plan, p: &Value, by_room: bool, book: &super::pricebook::B
 
 fn release_json(l: &Release) -> Value {
     let mut j = json!({
-        "level": l.level, "area": l.area, "phase": l.phase, "category": l.category, "item": l.item, "size": l.size,
+        key::LEVEL: l.level, "area": l.area, "phase": l.phase, "category": l.category, "item": l.item, "size": l.size,
         "unit": l.unit, "qty": r2(l.qty),
     });
     match &l.price {
@@ -2054,7 +2056,7 @@ fn release_json(l: &Release) -> Value {
 }
 
 const RELEASE_COLUMNS: [&str; 12] =
-    ["level", "area", "phase", "category", "item", "size", "unit", "qty", "price keys", "unit price", "extended", "price source / why unpriced"];
+    [key::LEVEL, "area", "phase", "category", "item", "size", "unit", "qty", "price keys", "unit price", "extended", "price source / why unpriced"];
 
 fn release_row(l: &Release) -> Vec<String> {
     let (keys, unit, ext, src) = match &l.price {
@@ -2082,7 +2084,7 @@ fn run_release(s: &mut Session, p: &Value) -> Result<Value> {
     let max = max_of(CMD_RELEASE, p)?;
     let by_room = match str_param(p, "by").map(|x| x.trim().to_ascii_lowercase()) {
         None => false,
-        Some(b) if b.is_empty() || b == "level" || b == "floor" => false,
+        Some(b) if b.is_empty() || b == key::LEVEL || b == "floor" => false,
         Some(b) if b == "room" || b == "area" => true,
         Some(_) => return Err(bad(CMD_RELEASE, "`by` is level (per floor) or room (per floor and room)")),
     };
@@ -2106,7 +2108,7 @@ fn run_release(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = json!({
         "lines": lines.iter().take(max).map(release_json).collect::<Vec<_>>(),
         "totals": totals.iter().map(|((level, area, phase), (n, priced, ext))| {
-            let mut j = json!({"level": level, "phase": phase, "lines": n, "priced": priced, "unpriced": n - priced, "extended": r2(*ext)});
+            let mut j = json!({key::LEVEL: level, "phase": phase, "lines": n, "priced": priced, "unpriced": n - priced, "extended": r2(*ext)});
             if by_room {
                 j["area"] = json!(area);
             }
@@ -2255,7 +2257,7 @@ fn run_sheets_inner(s: &mut Session, p: &Value) -> Result<Value> {
     let mut floors = Vec::new();
     let levels: Vec<String> = pl.levels.iter().filter(|l| level_ok(p, l)).cloned().collect();
     for level in levels.iter().take(200) {
-        let at = json!({ "level": level });
+        let at = json!({ key::LEVEL: level });
         let paths: Vec<&PullPath> = pl.paths.iter().filter(|x| x.level.eq_ignore_ascii_case(level)).collect();
         let runs: Vec<&RunPlan> = pl.runs.iter().filter(|r| !r.cable && r.level.eq_ignore_ascii_case(level)).collect();
         let release = release_lines(&pl, &at, false, &book);
@@ -2294,7 +2296,7 @@ fn run_sheets_inner(s: &mut Session, p: &Value) -> Result<Value> {
             Table { title: format!("CONDUIT CUT AND BEND LIST - {level}"), columns: widths(&CUT_COLUMNS, &cut_rows), rows: cut_rows.clone() },
             Table {
                 title: format!("CONDUIT TOTALS BY SIZE - {level} (EQUAL TO THE TAKEOFF)"),
-                columns: widths(&["kind", "item", "size", "unit", "qty"], &total_rows),
+                columns: widths(&[key::KIND, "item", "size", "unit", "qty"], &total_rows),
                 rows: total_rows,
             },
             Table { title: format!("MATERIAL RELEASE - {level}"), columns: widths(&RELEASE_COLUMNS, &release_rows), rows: release_rows.clone() },
@@ -2342,7 +2344,7 @@ fn run_sheets_inner(s: &mut Session, p: &Value) -> Result<Value> {
             }
             layouts.push(layout);
         }
-        let mut f = json!({"level": level, "layouts": layouts, "rows": {"pulls": paths.len(), "reels": reel_rows_all.len(), "cuts": cut_rows.len(), "release": release_rows.len()}, "files": files});
+        let mut f = json!({key::LEVEL: level, "layouts": layouts, "rows": {"pulls": paths.len(), "reels": reel_rows_all.len(), "cuts": cut_rows.len(), "release": release_rows.len()}, "files": files});
         if pdf && let Some(dir) = &folder {
             let path = dir.join(format!("field-paperwork-{}.pdf", safe(level))).to_string_lossy().into_owned();
             super::exchange::guard_output(s, CMD_SHEETS, p, &path)?;

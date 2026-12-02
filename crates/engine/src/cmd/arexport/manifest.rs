@@ -7,6 +7,7 @@
 //! an open drawing; an existing file that is not an earlier manifest is replaced only with
 //! `force: true`).
 
+use cadaddy_mepfix::key;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -198,7 +199,7 @@ fn package(root: &Path, rel: &str) -> std::result::Result<Option<(Value, u64, us
     pkg.insert("name".into(), json!(format!("{folder}{stem}")));
     pkg.insert("label".into(), json!(label(&side, &stem)));
     if let Some(l) = level(&side) {
-        pkg.insert("level".into(), json!(l));
+        pkg.insert(key::LEVEL.into(), json!(l));
     }
     pkg.insert("exported".into(), json!(exported(&side, &path)));
     let n = files.len();

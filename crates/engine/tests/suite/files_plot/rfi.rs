@@ -139,7 +139,7 @@ fn wall_at(s: &Session, x: f64, y: f64) -> cadaddy_engine::doc::Handle {
     let at = cadaddy_engine::geom::Vec2::new(x, y);
     d.model
         .iter()
-        .filter(|e| cadaddy_engine::cmd::elemprops::element_kind(e).as_deref() == Some("wall"))
+        .filter(|e| cadaddy_engine::cmd::elemprops::element_kind(e).is_some_and(|k| k.as_str() == "wall"))
         .map(|e| (cadaddy_engine::doc::entity_bounds(d, e, 0).center().dist(at), e.handle))
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .unwrap()

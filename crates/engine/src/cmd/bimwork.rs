@@ -27,6 +27,7 @@
 //! What a run keeps (the last clash run per `a`/`b`, the last takeoff, saved estimates) is the
 //! drawing's embedded file `bimwork.json`, so it travels in `.cdy` files.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -107,7 +108,7 @@ impl El {
         (self.lo + self.hi) * 0.5
     }
     pub fn json(&self) -> Value {
-        json!({"handle": self.handle.hex(), "trade": self.trade, "category": self.category, "system": self.system, "level": self.level})
+        json!({"handle": self.handle.hex(), "trade": self.trade, "category": self.category, key::SYSTEM: self.system, key::LEVEL: self.level})
     }
 }
 
@@ -159,8 +160,8 @@ pub(crate) fn classify(e: &Entity) -> Option<(&'static str, String, String, Stri
                 ("architecture", part.to_string(), layer, level)
             }
             "mep" => {
-                let kind = super::fieldview::tag_value(&tags, "kind").unwrap_or("mep");
-                let system = super::fieldview::tag_value(&tags, "system").unwrap_or_default().to_string();
+                let kind = super::fieldview::tag_value(&tags, key::KIND).unwrap_or("mep");
+                let system = super::fieldview::tag_value(&tags, key::SYSTEM).unwrap_or_default().to_string();
                 let p = super::fieldview::tag_value(&tags, "part").unwrap_or_default();
                 // A piece of a run (Q6157): sticks are its conduit, the rest its fittings, boxes,
                 // supports, cable and wire.
@@ -219,7 +220,7 @@ pub(crate) fn classify(e: &Entity) -> Option<(&'static str, String, String, Stri
                 (t, format!("piece:{kind}"), trade, level)
             }
             other => {
-                let kind = super::fieldview::tag_value(&tags, "kind").unwrap_or(other);
+                let kind = super::fieldview::tag_value(&tags, key::KIND).unwrap_or(other);
                 (long_trade(cadaddy_walk3d::field::trade_of(kind, &layer)), other.to_string(), layer, level)
             }
         });

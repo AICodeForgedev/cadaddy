@@ -8,6 +8,7 @@
 //! drawings before moving on, so peak memory stays proportional to the largest single sheet.
 //! The project state (JSON) is the only thing kept fully in memory.
 
+use crate::key;
 use crate::sheet_facts;
 use crate::sheet_reader::{self, RecognisedSheet, SheetMap};
 use serde::{Deserialize, Serialize};
@@ -3624,7 +3625,7 @@ impl PrintSetProject {
             "stages_completed": self.dashboard.stages_completed,
             "stages_total": self.dashboard.stages_total,
             "items": self.dashboard.total_items,
-            "confidence": (self.dashboard.mean_confidence * 1000.0).round() / 1000.0,
+            key::CONFIDENCE: (self.dashboard.mean_confidence * 1000.0).round() / 1000.0,
             "gaps": self.dashboard.open_gaps,
             "rfis": self.dashboard.open_rfis,
             "clashes": self.dashboard.total_clashes,
@@ -3643,7 +3644,7 @@ impl PrintSetProject {
                         "title": s.title,
                         "discipline": s.discipline,
                         "type": s.sheet_type,
-                        "level": s.level,
+                        key::LEVEL: s.level,
                         "scale": s.scale_text,
                         "file": s.file,
                         "dirty": s.dirty,

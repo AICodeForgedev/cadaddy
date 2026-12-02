@@ -113,6 +113,20 @@ fn bridge(p: &[Vec2], outer: Vec<usize>, hole: &[usize]) -> Vec<usize> {
             k = j;
         }
     }
+    // A point the ring passes more than once (an earlier hole's bridge ends there): the bridge
+    // leaves from the pass whose inside wedge M lies in, else the bridges cross (Q6924).
+    let pk = p[outer[k]];
+    if outer.iter().filter(|&&v| p[v] == pk).count() > 1 {
+        let ang = |v: Vec2| v.y.atan2(v.x);
+        let sweep = |from: Vec2, to: Vec2| (ang(to) - ang(from)).rem_euclid(std::f64::consts::TAU);
+        let wedge = |j: usize| {
+            let (prev, next) = (p[outer[(j + n - 1) % n]], p[outer[(j + 1) % n]]);
+            sweep(next - pk, pm - pk) < sweep(next - pk, prev - pk)
+        };
+        if let Some(j) = (0..n).find(|&j| p[outer[j]] == pk && wedge(j)) {
+            k = j;
+        }
+    }
     let mut ring = Vec::with_capacity(n + hole.len() + 2);
     ring.extend_from_slice(&outer[..=k]);
     for t in 0..=hole.len() {
@@ -204,5 +218,34 @@ mod tests {
         // An island inside a hole is a region of its own.
         let loops = vec![sq(0.0, 10.0), sq(2.0, 8.0), sq(4.0, 6.0)];
         assert!((area(&loops, &triangulate(&loops)) - (100.0 - 36.0 + 4.0)).abs() < 1e-9);
+    }
+
+    /// How many of the triangles hold `q`.
+    fn cover(loops: &[Vec<Vec2>], t: &[[usize; 3]], q: Vec2) -> usize {
+        let pts: Vec<Vec2> = loops.iter().flatten().copied().collect();
+        t.iter().filter(|[a, b, c]| in_triangle(q, [pts[*a], pts[*b], pts[*c]])).count()
+    }
+
+    #[test]
+    fn holes_bridged_to_one_corner_cover_the_region_once() {
+        // Q6924: two holes whose rays to +x both reach the outline's same corner (a floor deck
+        // with a stair well and a shaft, the holes clockwise as a boolean leaves them).
+        let r = |x0: f64, y0: f64, x1: f64, y1: f64| vec![Vec2::new(x1, y0), Vec2::new(x0, y0), Vec2::new(x0, y1), Vec2::new(x1, y1)];
+        let outer = vec![Vec2::new(0.0, 0.0), Vec2::new(60.0, 0.0), Vec2::new(60.0, 60.0), Vec2::new(0.0, 60.0)];
+        for loops in [
+            vec![outer.clone(), r(40.0, 20.0, 50.0, 40.0), r(7.0, 46.0, 13.0, 54.0)],
+            vec![outer.clone(), r(7.0, 46.0, 13.0, 54.0), r(40.0, 20.0, 50.0, 40.0), r(20.0, 2.0, 22.0, 4.0)],
+            vec![outer.clone(), r(10.0, 10.0, 20.0, 20.0), r(30.0, 10.0, 40.0, 20.0), r(10.0, 30.0, 20.0, 40.0), r(30.0, 30.0, 40.0, 40.0)],
+        ] {
+            let t = triangulate(&loops);
+            let inside_holes = |q: Vec2| loops.iter().skip(1).any(|h| cadaddy_geom::point_in_polygon(h, q));
+            for i in 0..60 {
+                for j in 0..60 {
+                    let q = Vec2::new(i as f64 + 0.37, j as f64 + 0.61);
+                    let want = usize::from(!inside_holes(q));
+                    assert_eq!(cover(&loops, &t, q), want, "{q:?} covered once outside the holes, never in one ({} triangles)", t.len());
+                }
+            }
+        }
     }
 }
