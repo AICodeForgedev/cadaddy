@@ -130,7 +130,7 @@ pub(super) fn open_side_plates(walls: &[(Vec2, Vec2, f64)], shut: &[(Vec2, Vec2,
     let mut out = Vec::new();
     let shut_whole = if shut.is_empty() { None } else { building_whole(&all, lo, hi, upf) };
     let mut tally = OpenTally::default();
-    let across = plate_with(&all, lo, hi, upf, false, true, &OpenBelow::default(), &mut tally);
+    let across = plate_with(&all, lo, hi, upf, false, true, &PlateHints::default(), &mut tally);
     for o in [shut_whole, across].into_iter().flatten() {
         let a = o.area();
         if a.is_finite() && a > last * OPEN_SIDE_GROWS {
