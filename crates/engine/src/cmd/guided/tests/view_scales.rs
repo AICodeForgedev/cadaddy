@@ -779,7 +779,7 @@ fn a_titled_views_linework_stops_short_of_the_notes_and_schedules_beyond_it() {
         line([x, 600.0], [x, 880.0]);
     }
     let rects: Vec<[f64; 4]> = (0..4).map(|i| [2000.0 * f64::from(i), 0.0, 2000.0 * f64::from(i) + 1728.0, 1152.0]).collect();
-    let lines = crate::cmd::sheetreg::SheetLines::new(&d, &rects, 1.0, &[]);
+    let lines = crate::cmd::sheetreg::SheetLines::new(&d, &rects, 1.0);
     let plan = [100.0, 100.0, 700.0, 500.0];
     let table = [900.0, 600.0, 1400.0, 880.0];
     let views: TitledViews = (vec![(plan, "MECHANICAL PLAN".to_string())], bounding_tables(&[(plan, "MECHANICAL PLAN".to_string())], &[table]));
@@ -842,7 +842,7 @@ fn a_titled_view_never_grows_into_most_of_its_sheet_and_the_block_it_stops_at_bo
         line([x, 100.0], [x, 526.0]);
     }
     let rects: Vec<[f64; 4]> = (0..4).map(|i| [2000.0 * f64::from(i), 0.0, 2000.0 * f64::from(i) + 1728.0, 1152.0]).collect();
-    let lines = crate::cmd::sheetreg::SheetLines::new(&d, &rects, 1.0, &[]);
+    let lines = crate::cmd::sheetreg::SheetLines::new(&d, &rects, 1.0);
     let (first_row, second_row, schedule) = ([100.0, 100.0, 700.0, 300.0], [100.0, 330.0, 700.0, 530.0], [740.0, 100.0, 1500.0, 526.0]);
     let all = lines.count(0, None) as f64;
     assert!(lines.count(0, Some(&schedule)) as f64 >= VIEW_OF_ITS_SHEET * all, "the schedule is most of the sheet");
