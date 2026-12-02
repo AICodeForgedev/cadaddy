@@ -501,8 +501,12 @@ where
 
 /// Each storey's shell ([`super::wallgen::shells`]) the rooms stage's rooms confirm: one holding
 /// fewer than [`SHELL_ROOMS`] of its level's rooms is walls the plan didn't close round the
-/// building (a part of it), no shell. And the corridors, stairs and hoistways traced inside the
-/// shells. With a progress line per level.
+/// building (a part of it). Then the shell closed across the side the plan leaves open (Q6853: a
+/// storefront's glazing or doors shut across it, else the outline the walls give round it,
+/// [`super::wallgen::open_side_shells`]) is the storey's when it holds them; else it has no
+/// shell. Exterior rooms (a patio, a terrace: [`exterior_room_name`]) and labels outside the
+/// walls' extents are outside the building, so they count for no shell. And the corridors, stairs
+/// and hoistways traced inside the shells. With a progress line per level.
 pub(super) fn building_shells(
     s: &Session,
     sp: &cadaddy_walk3d::BuildingSpec,
@@ -511,7 +515,7 @@ pub(super) fn building_shells(
     let Ok(d) = s.doc() else { return (Vec::new(), Vec::new(), Vec::new()) };
     let started = web_time::Instant::now();
     let key = |l: &str| l.chars().filter(char::is_ascii_digit).collect::<String>();
-    let rooms: Vec<(String, [f64; 2])> = job
+    let rooms: Vec<(String, [f64; 2], bool)> = job
         .stage(StageName::Rooms)
         .and_then(|st| st.result.as_ref())
         .and_then(|r| r.get("rooms"))
@@ -519,24 +523,58 @@ pub(super) fn building_shells(
         .into_iter()
         .flatten()
         .filter(|r| r.get("other_trade").and_then(Value::as_bool) != Some(true))
-        .filter_map(|r| Some((key(r.get(key::LEVEL)?.as_str()?), [r.get("at")?.get(0)?.as_f64()?, r.get("at")?.get(1)?.as_f64()?])))
+        .filter_map(|r| {
+            let exterior = r.get("name").and_then(Value::as_str).is_some_and(exterior_room_name);
+            Some((key(r.get(key::LEVEL)?.as_str()?), [r.get("at")?.get(0)?.as_f64()?, r.get("at")?.get(1)?.as_f64()?], exterior))
+        })
         .collect();
     let storeys = super::wallgen::shells(d, sp);
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let mut untrusted = Vec::new();
+    let mut across = Vec::new();
+    let mut outdoors = 0usize;
     let mut circulation = Vec::new();
     let mut missed = Vec::new();
     let mut shells = Vec::new();
     let mut corners = Vec::new();
-    for storey in storeys {
-        let (l, rects) = (&storey.level, &storey.shell);
+    for mut storey in storeys {
+        let l = storey.level.clone();
+        let l = &l;
         // The level's rooms on its own plan (the rooms stage also reads its other sheets: a
         // schedule's cells, an elevation's notes).
         let region = sp.levels.iter().find(|x| x.name.eq_ignore_ascii_case(l)).and_then(|x| x.region);
         let on_plan = |at: &[f64; 2]| {
             region.is_some_and(|r| at[0] >= r[0].min(r[2]) && at[0] <= r[0].max(r[2]) && at[1] >= r[1].min(r[3]) && at[1] <= r[1].max(r[3]))
         };
-        let mine: Vec<[f64; 2]> = rooms.iter().filter(|(k, at)| !k.is_empty() && *k == key(l) && on_plan(at)).map(|(_, at)| *at).collect();
-        let (ok, held) = shell_holds_rooms(rects, &mine);
+        let [lo, hi] = storey.extents;
+        let pad = EXTENTS_PAD_FT * upf;
+        let in_walls = |at: &[f64; 2]| at[0] >= lo.x - pad && at[0] <= hi.x + pad && at[1] >= lo.y - pad && at[1] <= hi.y + pad;
+        let level_rooms: Vec<&(String, [f64; 2], bool)> = rooms.iter().filter(|(k, at, _)| !k.is_empty() && *k == key(l) && on_plan(at)).collect();
+        let indoor: Vec<[f64; 2]> = level_rooms.iter().filter(|(_, _, ext)| !ext).map(|(_, at, _)| *at).collect();
+        let within: Vec<[f64; 2]> = indoor.iter().copied().filter(|at| in_walls(at)).collect();
+        // Most of the labels past the walls: the walls are a part of the building (a stair's, a
+        // core's), not the building with labels outside it; they all count.
+        let mine = if within.len() * 2 >= indoor.len() { within } else { indoor };
+        outdoors += level_rooms.len() - mine.len();
+        let (mut ok, held) = shell_holds_rooms(&storey.shell, &mine);
+        if !ok {
+            // The walls close round a part of the building: the shell across its open side.
+            let sf = |r: &[[cadaddy_geom::Vec2; 2]]| r.iter().map(|[a, b]| (b.x - a.x) * (b.y - a.y)).sum::<f64>() / (upf * upf);
+            for rects in super::wallgen::open_side_shells(d, sp, l) {
+                let (k, h) = shell_holds_rooms(&rects, &mine);
+                if k {
+                    across.push(format!(
+                        "{l} {:.0} sf (holds {h} of {} rooms; its walls alone {:.0} sf, {held})",
+                        sf(&rects),
+                        mine.len(),
+                        sf(&storey.shell)
+                    ));
+                    storey.shell = rects;
+                    ok = true;
+                    break;
+                }
+            }
+        }
         if !ok {
             untrusted.push(format!("{l} (holds {held} of {} rooms)", mine.len()));
             continue;
@@ -550,10 +588,18 @@ pub(super) fn building_shells(
         }
         shells.push((storey.level, storey.shell));
     }
+    if !across.is_empty() {
+        progress_line(&format!(
+            "  building shell closed across the side the plan leaves open (its doors and glazing shut, else the walls' outline round it): {}",
+            across.join(", ")
+        ));
+    }
+    if outdoors > 0 {
+        progress_line(&format!("  rooms outside the walls (a patio, a label past them) not counted for the shell: {outdoors}"));
+    }
     if !untrusted.is_empty() {
         progress_line(&format!("  building shell not used (the walls don't close round the building): {}", untrusted.join(", ")));
     }
-    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let each: Vec<String> =
         shells.iter().map(|(l, r)| format!("{l} {:.0} sf", r.iter().map(|[a, b]| (b.x - a.x) * (b.y - a.y)).sum::<f64>() / (upf * upf))).collect();
     progress_line(&format!("  building shell (exterior walls) in {:.1} s: {}", started.elapsed().as_secs_f64(), each.join(", ")));
@@ -581,16 +627,38 @@ pub(super) fn tags_read_vs_built(s: &Session, job: &GuidedJob) -> BTreeMap<Strin
     let sp = d.building_spec.as_deref().and_then(|t| cadaddy_walk3d::BuildingSpec::from_json(t).ok());
     let model = super::bspec::room_elements(d);
     let read = job.stage(StageName::Rooms).and_then(|st| st.result.as_ref()).and_then(|r| r.get("rooms")).and_then(Value::as_array);
-    for r in read.into_iter().flatten().filter(|r| r.get("other_trade").and_then(Value::as_bool) != Some(true)) {
-        let Some(number) = r.get("number").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else { continue };
-        let level = r.get(key::LEVEL).and_then(Value::as_str).unwrap_or("?").to_string();
-        let spec_level = sp.as_ref().and_then(|sp| sp.level(&level)).map_or_else(|| level.clone(), |l| l.name.clone());
-        let built = model
-            .iter()
-            .any(|m| m.level.eq_ignore_ascii_case(&spec_level) && m.number.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(number)));
-        let e = out.entry(level).or_default();
+    // Each room element answers one tag (two tags of one number are two rooms, Q6941): the one
+    // of its name first, then any of its number.
+    let read: Vec<&Value> = read.into_iter().flatten().filter(|r| r.get("other_trade").and_then(Value::as_bool) != Some(true)).collect();
+    let mut used = vec![false; model.len()];
+    let mut answered = vec![false; read.len()];
+    for by_name in [true, false] {
+        for (r, done) in read.iter().zip(answered.iter_mut()) {
+            let Some(number) = r.get("number").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else { continue };
+            if *done {
+                continue;
+            }
+            let name = r.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            let level = r.get(key::LEVEL).and_then(Value::as_str).unwrap_or("?").to_string();
+            let spec_level = sp.as_ref().and_then(|sp| sp.level(&level)).map_or_else(|| level.clone(), |l| l.name.clone());
+            let found = model.iter().zip(used.iter()).position(|(m, u)| {
+                !*u && m.level.eq_ignore_ascii_case(&spec_level)
+                    && m.number.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(number))
+                    && (!by_name || (!name.is_empty() && m.name.trim().eq_ignore_ascii_case(name)))
+            });
+            if let Some(u) = found.and_then(|i| used.get_mut(i)) {
+                *u = true;
+                *done = true;
+            }
+        }
+    }
+    for (r, done) in read.iter().zip(answered.iter()) {
+        if r.get("number").and_then(Value::as_str).is_none_or(|n| n.trim().is_empty()) {
+            continue;
+        }
+        let e = out.entry(r.get(key::LEVEL).and_then(Value::as_str).unwrap_or("?").to_string()).or_default();
         e.0 += 1;
-        e.1 += usize::from(built);
+        e.1 += usize::from(*done);
     }
     out
 }
@@ -599,6 +667,12 @@ pub(super) fn tags_read_vs_built(s: &Session, job: &GuidedJob) -> BTreeMap<Strin
 pub(super) const MAX_KEPT_ROOMS: usize = 5_000;
 /// The share of the smaller box two rooms' boxes must overlap to be one room.
 pub(super) const SAME_ROOM_OVERLAP: f64 = 0.5;
+/// A room element laid again on its own trace only when that trace is at least this share of
+/// what is left of it once the room it ran over is out (a smaller trace is a scrap of it, Q6941).
+pub(super) const RELAY_KEEPS: f64 = 0.5;
+/// The least share of a room's outline inside the room it is cut out of (else it is beside it,
+/// not in it).
+pub(super) const CARVE_INSIDE: f64 = 0.9;
 
 /// Each room the rooms stage kept with an outline (not another trade's, not one taken from the
 /// model) that no room element of its level is. A numbered room is in the model when a room
@@ -699,11 +773,18 @@ pub(super) fn build_kept_rooms(
         // (Q6856).
         let middle = Some(b.center()).filter(|c| cadaddy_geom::point_in_polygon(&outline, *c));
         let inside = |o: &[cadaddy_geom::Vec2]| cadaddy_geom::point_in_polygon(o, at) || middle.is_some_and(|c| cadaddy_geom::point_in_polygon(o, c));
-        let same_number = |m: &ModelRoom| !number.is_empty() && m.number.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(&number));
         // Over it: holding its label's point or its middle, or (an unnumbered element: the same
         // room traced again) overlapping its box; another number's room only by holding it (a
         // small room inside its box is beside it, not over it).
         let holds = |m: &ModelRoom| inside(&m.outline);
+        // Its number's room. Where the stage traced two rooms of its number on its level (two
+        // names, two loops: Q6941), the one of its name or holding its label, never the other.
+        let shared = traced.iter().filter(|(l, n, _, _)| l.eq_ignore_ascii_case(&spec_level) && n.eq_ignore_ascii_case(&number)).count() > 1;
+        let same_number = |m: &ModelRoom| {
+            !number.is_empty()
+                && m.number.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(&number))
+                && (!shared || (!name.is_empty() && m.name.trim().eq_ignore_ascii_case(&name)) || holds(m))
+        };
         let over = |m: &ModelRoom| holds(m) || overlap(&bounds(&m.outline), &b);
         let on_level: Vec<usize> = (0..model.len()).filter(|i| model.get(*i).is_some_and(|m| m.level.eq_ignore_ascii_case(&spec_level))).collect();
         let have = on_level
@@ -714,24 +795,47 @@ pub(super) fn build_kept_rooms(
             continue;
         }
         // Room elements of another number over it: each laid again on its own trace when that
-        // trace leaves this room's label out; any left over it, this room is not built.
+        // trace leaves this room's label out and is the room's size (what is left of it once this
+        // room is out: a trace through the plan's clutter is a scrap of it, Q6941); else, this
+        // room's outline cut out of it (its floor ran on into this room's loop); any left over
+        // it, this room is not built.
         let mut blocked: Option<String> = None;
+        let area = |o: &[cadaddy_geom::Vec2]| cadaddy_geom::shoelace(o).abs();
         let overs: Vec<usize> = on_level.iter().copied().filter(|i| model.get(*i).is_some_and(holds)).collect();
         for i in overs {
             let Some(m) = model.get(i) else { continue };
             let (m_name, other) = (m.name.clone(), m.number.clone().unwrap_or_default());
-            let own = traced.iter().find(|(l, n, o, _)| l.eq_ignore_ascii_case(&spec_level) && n.eq_ignore_ascii_case(other.trim()) && !inside(o));
-            let relaid = match own {
-                Some((_, _, o, own_sheet)) => relay_room(s, &sp, m, o, off, own_sheet, &number)?,
-                None => false,
+            let rest = (area(&m.outline) - area(&outline)).max(0.0);
+            let own = traced.iter().find(|(l, n, o, _)| {
+                l.eq_ignore_ascii_case(&spec_level) && n.eq_ignore_ascii_case(other.trim()) && !inside(o) && area(o) >= RELAY_KEEPS * rest
+            });
+            let laid_on = match own {
+                Some((_, _, o, own_sheet)) => {
+                    let why = format!(
+                        "basis:drawn: the closed outline round the room's label on {own_sheet}; the build's own trace ran over room {number} beside it"
+                    );
+                    relay_room(s, &sp, m, o, off, &why)?.then(|| o.clone())
+                }
+                None => None,
             };
-            match (relaid, own) {
-                (true, Some((_, _, o, _))) => {
+            let laid_on = match laid_on {
+                Some(o) => Some(o),
+                None => match carve_room(&m.outline, &outline) {
+                    Some(o) => {
+                        let why =
+                            format!("basis:derived: its floor less room {number}'s closed outline on {sheet} (the build's trace ran on into it)");
+                        relay_room(s, &sp, m, &o, off, &why)?.then_some(o)
+                    }
+                    None => None,
+                },
+            };
+            match laid_on {
+                Some(o) => {
                     if let Some(m) = model.get_mut(i) {
-                        m.outline = o.clone();
+                        m.outline = o;
                     }
                 }
-                _ => blocked = Some(format!("inside room {m_name} {} (its outline runs over this room's)", other.trim())),
+                None => blocked = Some(format!("inside room {m_name} {} (its outline runs over this room's)", other.trim())),
             }
         }
         if let Some(why) = blocked {
@@ -765,6 +869,55 @@ pub(super) fn build_kept_rooms(
     Ok((built, not_built))
 }
 
+/// `host` less `room` (both on one plan): the room's loop cut out of the floor it lies in (Q6941:
+/// an alcove the build's trace took into the dining room beside it). None unless the room lies
+/// in it ([`CARVE_INSIDE`] of its area) and what is left is one piece bigger than the room. The
+/// host's holes (the rooms its floor goes round) are joined to its outline again as the build's
+/// outlines carry them, and bits left inside the room's loop smaller than it (a column's box
+/// its trace went round) are no floor of the host's.
+pub(super) fn carve_room(host: &[cadaddy_geom::Vec2], room: &[cadaddy_geom::Vec2]) -> Option<Vec<cadaddy_geom::Vec2>> {
+    use cadaddy_geom::boolean::BoolOp;
+    let area = |o: &[cadaddy_geom::Vec2]| cadaddy_geom::shoelace(o).abs();
+    let (host_a, room_a) = (area(host), area(room));
+    if host.len() < 3 || room.len() < 3 || !(room_a > 0.0 && host_a > room_a) {
+        return None;
+    }
+    let scale = cadaddy_geom::Bounds2::from_points(host.iter().copied()).width().max(1.0);
+    let tol = scale * 1e-6;
+    let common = crate::cmd::ceilings::boolean_loops(&[host.to_vec()], &[room.to_vec()], BoolOp::Intersection, tol)?;
+    if common.iter().map(|l| cadaddy_geom::shoelace(l)).sum::<f64>().abs() < CARVE_INSIDE * room_a {
+        return None;
+    }
+    let left = crate::cmd::ceilings::boolean_loops(&[host.to_vec()], &[room.to_vec()], BoolOp::Difference, tol)?;
+    let (outer, holes): (Vec<Vec<cadaddy_geom::Vec2>>, Vec<Vec<cadaddy_geom::Vec2>>) =
+        left.into_iter().partition(|l| cadaddy_geom::shoelace(l) > 0.0);
+    let mut big = outer.into_iter().filter(|l| area(l) >= room_a);
+    let (Some(main), None) = (big.next(), big.next()) else { return None };
+    let holes: Vec<Vec<cadaddy_geom::Vec2>> =
+        holes.into_iter().filter(|h| h.first().is_some_and(|p| cadaddy_geom::point_in_polygon(&main, *p))).collect();
+    let kept = area(&main) - holes.iter().map(|h| area(h)).sum::<f64>();
+    (kept > room_a).then(|| keyhole(main, &holes))
+}
+
+/// One loop of `outer` and the `holes` inside it, each hole joined to the outline at its
+/// nearest corners (out along the join, round the hole, back the same way): the area and the
+/// inside (even-odd) of the outline with its holes.
+pub(super) fn keyhole(outer: Vec<cadaddy_geom::Vec2>, holes: &[Vec<cadaddy_geom::Vec2>]) -> Vec<cadaddy_geom::Vec2> {
+    let mut out = outer;
+    for h in holes.iter().filter(|h| h.len() >= 3) {
+        let best =
+            out.iter().enumerate().flat_map(|(i, p)| h.iter().enumerate().map(move |(j, q)| (i, j, p.dist(*q)))).min_by(|a, b| a.2.total_cmp(&b.2));
+        let Some((i, j, _)) = best else { continue };
+        let Some(at) = out.get(i).copied() else { continue };
+        let ring: Vec<cadaddy_geom::Vec2> = h.iter().skip(j).chain(h.iter().take(j + 1)).copied().collect();
+        let tail = out.split_off(i + 1);
+        out.extend(ring);
+        out.push(at);
+        out.extend(tail);
+    }
+    out
+}
+
 /// A room element as [`build_kept_rooms`] compares it: back on its level's plan.
 pub(super) struct ModelRoom {
     pub(super) handle: cadaddy_doc::Handle,
@@ -776,15 +929,15 @@ pub(super) struct ModelRoom {
 
 /// Lay room element `m` again on `outline` (its own trace on the floor plan, on its level's plan;
 /// `off` stacks it): the element is replaced by one of the same name, number and tags on that
-/// outline, its basis saying why. False when the new outline makes no floor (the old one kept).
+/// outline, `basis` (its `basis:` tag) saying why. False when the new outline makes no floor (the
+/// old one kept).
 pub(super) fn relay_room(
     s: &mut Session,
     sp: &cadaddy_walk3d::BuildingSpec,
     m: &ModelRoom,
     outline: &[cadaddy_geom::Vec2],
     off: cadaddy_geom::Vec2,
-    sheet: &str,
-    over: &str,
+    basis: &str,
 ) -> Result<bool> {
     // Its own tags but the ones the new outline gives (name, area, the fixed ones).
     let old: Vec<String> = s
@@ -802,8 +955,7 @@ pub(super) fn relay_room(
                 .collect()
         })
         .unwrap_or_default();
-    let basis = format!("basis:drawn: the closed outline round the room's label on {sheet}; the build's own trace ran over room {over} beside it");
-    let Some(h) = super::bspec::add_room_element(s.doc_mut()?, sp, &m.level, outline, &m.name, off, &[basis]) else { return Ok(false) };
+    let Some(h) = super::bspec::add_room_element(s.doc_mut()?, sp, &m.level, outline, &m.name, off, &[basis.to_string()]) else { return Ok(false) };
     // Its number, ceiling, finish and the rest as they were (the new element's defaults replaced).
     let _ = s.doc_mut()?.modify_entity(h, |e| {
         let mut x = e.common.xdata.to_vec();
@@ -1846,6 +1998,17 @@ pub(super) fn crosses_rect(a: [f64; 2], b: [f64; 2], r: &[f64; 4]) -> bool {
 
 /// The share of its level's rooms a shell must hold to be the building's.
 pub(super) const SHELL_ROOMS: f64 = 0.8;
+/// A room label this far past its level's walls' extents, feet, is outside the building.
+const EXTENTS_PAD_FT: f64 = 1.0;
+
+/// Whether a room's name makes it an exterior space (a patio, a terrace, a porch: wordrules
+/// `rooms.exterior_words`, a word of its name): outside the building's walls, never a share of
+/// what its shell must hold.
+pub(super) fn exterior_room_name(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    let words = cadaddy_mepfix::wordrules::words("rooms.exterior_words");
+    up.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| !w.is_empty() && words.contains(&w))
+}
 
 /// Whether a shell (rectangles) holds [`SHELL_ROOMS`] of its level's rooms (their label points),
 /// and how many it holds. A level with no rooms read takes its shell as it is.

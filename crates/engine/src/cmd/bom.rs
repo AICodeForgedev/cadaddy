@@ -89,6 +89,9 @@ const STICK_FT: f64 = 10.0;
 const STRAP_SPACING_FT: f64 = 10.0;
 /// Wire left at each end for makeup, feet.
 const MAKEUP_FT: f64 = 1.0;
+/// Why an outdoor room's slab is a line of its own (Q6943).
+const OUTDOOR_SLAB_RULE: &str = "an outdoor room's slab (a patio, a terrace) is exterior flatwork of its own beside the building, \
+     never part of the building's floor slab, which follows its shell";
 
 /// Default waste, percent, by category.
 /// The spec as the bill of materials counts it: with several buildings from one set of plans
@@ -2059,21 +2062,50 @@ fn built_model(s: &Session, lines: &mut Vec<Line>, pieces: &TradePieces) -> Resu
         if part != "floor" {
             continue;
         }
+        // An outdoor room's slab of its own (a patio's, Q6879) is exterior flatwork on a line of
+        // its own, never part of the building's floor slab (Q6943).
+        let (outdoor, building): (Vec<String>, Vec<String>) = handles
+            .iter()
+            .cloned()
+            .partition(|hx| cadaddy_doc::Handle::parse_hex(hx).and_then(|h| d.entity(h)).is_some_and(|e| super::wallgen::outdoor_slab(e).is_some()));
+        let outdoor_n = outdoor.len().min(*n);
         // Compute from the actual floor slab mesh plan area; fall back to 100 sf per element.
-        let mesh_area = mesh_plan_area(d, handles) / (upf * upf);
-        let area = if mesh_area > 0.0 { mesh_area } else { *n as f64 * 100.0 };
-        floor_sf_total += area;
+        let mesh_area = mesh_plan_area(d, &building) / (upf * upf);
+        let area = if mesh_area > 0.0 { mesh_area } else { n.saturating_sub(outdoor_n) as f64 * 100.0 };
+        if area > 0.0 {
+            floor_sf_total += area;
+            add(
+                lines,
+                Line {
+                    trade: "general",
+                    category: "floors".into(),
+                    item: "Floor slab".into(),
+                    unit: "sq ft",
+                    net: area,
+                    status: "model",
+                    level: level.clone(),
+                    elements: building,
+                    ..Line::default()
+                },
+            );
+        }
+        if outdoor.is_empty() {
+            continue;
+        }
+        let outdoor_area = mesh_plan_area(d, &outdoor) / (upf * upf);
         add(
             lines,
             Line {
                 trade: "general",
                 category: "floors".into(),
-                item: "Floor slab".into(),
+                item: "Exterior slab".into(),
                 unit: "sq ft",
-                net: area,
+                net: if outdoor_area > 0.0 { outdoor_area } else { outdoor_n as f64 * 100.0 },
                 status: "model",
+                rule: Some(OUTDOOR_SLAB_RULE.into()),
                 level: level.clone(),
-                elements: handles.clone(),
+                elements: outdoor,
+                made: "derived",
                 ..Line::default()
             },
         );
@@ -4576,6 +4608,49 @@ mod tests {
                 cadaddy_doc::EntityKind::Mesh(m),
             )
             .unwrap();
+    }
+
+    /// A built slab (inches) over the plan rectangle `lo`–`hi`, feet; `outdoor`: the outdoor
+    /// room it is the slab of its own of.
+    fn slab(s: &mut Session, lo: [f64; 2], hi: [f64; 2], outdoor: Option<&str>) {
+        use cadaddy_geom::Vec2;
+        let poly = [Vec2::new(lo[0], lo[1]), Vec2::new(hi[0], lo[1]), Vec2::new(hi[0], hi[1]), Vec2::new(lo[0], hi[1])].map(|p| p * 12.0);
+        let m = super::super::bspec::prism(&poly, -4.0, 0.0).unwrap();
+        let mut tags = super::super::wallgen::tag(cadaddy_walk3d::Part::Floor, "1", cadaddy_doc::Handle(0));
+        tags.extend(outdoor.map(|r| cadaddy_doc::RawTag { code: 1000, value: format!("outdoor:{r}") }));
+        s.doc_mut()
+            .unwrap()
+            .add(
+                &cadaddy_doc::Space::Model,
+                cadaddy_doc::Common { layer: "3D-Floors".into(), xdata: tags.into(), ..Default::default() },
+                cadaddy_doc::EntityKind::Mesh(m),
+            )
+            .unwrap();
+    }
+
+    /// Q6943: a building's floor slab is its shell's; an outdoor room's slab of its own beside it
+    /// (a patio) is exterior flatwork on a line of its own, never added to the floor slab (it was:
+    /// the slab grew by the patio).
+    #[test]
+    fn a_patio_slab_is_its_own_line_not_the_buildings_floor_slab() {
+        let mut s = Session::new();
+        job(&mut s);
+        slab(&mut s, [0.0, 0.0], [50.0, 40.0], None);
+        slab(&mut s, [50.0, 0.0], [80.0, 30.0], Some("OUTDOOR SEATING 7"));
+        let r = s.execute("bim.bom", &json!({})).unwrap();
+        let floor = line(&r, "Floor slab");
+        assert!(floor["net"].as_f64().is_some_and(|a| (a - 2000.0).abs() < 1.0), "the building's 50' x 40' slab only: {floor}");
+        let patio = line(&r, "Exterior slab");
+        assert!(patio["net"].as_f64().is_some_and(|a| (a - 900.0).abs() < 1.0), "the patio's 30' x 30' on its own line: {patio}");
+        assert_eq!(patio["made"], json!("derived"), "{patio}");
+        assert!(patio["rule"].as_str().is_some_and(|t| t.contains("exterior flatwork")), "{patio}");
+        // A storey with only an outdoor slab has no floor of its own built.
+        let mut s = Session::new();
+        job(&mut s);
+        slab(&mut s, [50.0, 0.0], [80.0, 30.0], Some("TERRACE"));
+        let r = s.execute("bim.bom", &json!({})).unwrap();
+        assert!(line(&r, "Floor slab").is_null(), "{r}");
+        assert!(line(&r, "Exterior slab")["net"].as_f64().is_some_and(|a| (a - 900.0).abs() < 1.0), "{r}");
     }
 
     /// Low-voltage occupancy sensors take a power pack per zone (Q6352): the BOM had the sensors and
