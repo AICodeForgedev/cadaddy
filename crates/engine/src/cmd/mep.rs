@@ -2574,7 +2574,7 @@ fn read_pipes_checked(
         .filter(|[lo, hi]| lo.is_finite() && hi.is_finite())
         .take(MAX_OUTLINE_POINTS)
         .collect();
-    if !size_tags.is_empty() && !(unmarked.rings.is_empty() && symbols.is_empty()) {
+    if !size_tags.is_empty() && (!unmarked.rings.is_empty() || !symbols.is_empty()) {
         let mid = |k: usize| ringed.get(k).map(|([a, b], ..)| (*a + *b) * 0.5);
         let inside = |p: Vec2, [lo, hi]: &[Vec2; 2], r: f64| p.x >= lo.x - r && p.x <= hi.x + r && p.y >= lo.y - r && p.y <= hi.y + r;
         let tag_size = |k: usize| {
