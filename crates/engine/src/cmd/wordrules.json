@@ -3943,23 +3943,6 @@
     "CORR"
    ]
   },
-  "rooms.exterior_words": {
-   "source": "trade practice: a word of a space's name that makes it an exterior space outside the building's walls (a patio, a terrace, a porch, a balcony), so it counts for no storey's shell (Q6853)",
-   "words": [
-    "PATIO",
-    "TERRACE",
-    "DECK",
-    "PORCH",
-    "VERANDA",
-    "VERANDAH",
-    "LANAI",
-    "BALCONY",
-    "COURTYARD",
-    "PLAZA",
-    "OUTDOOR",
-    "EXTERIOR"
-   ]
-  },
   "rooms.equipment_label_words": {
    "source": "trade practice: electrical gear abbreviations; a room label with one looks like equipment, not a room name (asked) (moved from guided.rs `run_rooms`)",
    "words": [
@@ -4295,7 +4278,7 @@
    ]
   },
   "rooms.exterior_words": {
-   "source": "trade practice: a word of a room's label that makes it a room outside the building (a patio, a deck, a porch): its floor is outside the walls, bounded by its drawn slab edge, railing or fence and the building face it touches, never by the plan's border (Q6855, bspec.rs). Compared word for word, punctuation ignored",
+   "source": "trade practice: a word of a room's label that makes it a room outside the building (a patio, a deck, a porch): its floor is outside the walls, bounded by its drawn slab edge, railing or fence and the building face it touches, never by the plan's border (Q6855, bspec.rs); and it counts for no storey's shell (Q6853, walls_rooms.rs). Compared word for word, punctuation ignored",
    "words": [
     "PATIO",
     "PATIOS",
@@ -4309,7 +4292,8 @@
     "PLAZA",
     "YARD",
     "LANAI",
-    "OUTDOOR"
+    "OUTDOOR",
+    "EXTERIOR"
    ]
   },
   "rooms.space_kind_words": {

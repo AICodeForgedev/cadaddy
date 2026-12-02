@@ -1743,7 +1743,9 @@ fn exterior_rooms_and_labels_past_the_walls_count_for_no_shell() {
             && exterior_room_name("Roof deck")
             && exterior_room_name("OUTDOOR SEATING")
     );
-    assert!(!exterior_room_name("DINING") && !exterior_room_name("PATIOS") && !exterior_room_name("") && !exterior_room_name("DECKING STORAGE"));
+    // (The list is shared with Q6855's outdoor rooms, which name the plural too.)
+    assert!(exterior_room_name("PATIOS"));
+    assert!(!exterior_room_name("DINING") && !exterior_room_name("") && !exterior_room_name("DECKING STORAGE"));
 }
 
 #[test]
