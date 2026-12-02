@@ -18,8 +18,15 @@
 //!   to (the face it had when it stands across the middle).
 //! - **No link to a wall that is gone.** A device standing in no wall any more (moved out into a
 //!   room, its wall erased) loses its host and face and says so for review.
+//! - **A wall device is never left in a room's air (Q6957).** One a command moved or copied off
+//!   every wall, a wall face within [`SNAP_IN`] that it sees, is set back with its back on that
+//!   face (at its height, where along the wall it was put), marked unsure with how far it went
+//!   (trade practice `E-WALL-DEVICE-ON-FACE`). Further out it is left where it was put, unhosted,
+//!   for review. A copy takes the wall it stands in like a moved one; it never keeps its
+//!   original's host.
 //!
-//! A device the command moved itself is left where the command put it: only its links follow.
+//! A device the command moved itself is otherwise left where the command put it: only its links
+//! follow.
 
 use cadaddy_mepfix::key;
 use std::collections::{HashMap, HashSet};
@@ -55,12 +62,16 @@ const MIDDLE_IN: f64 = 0.05;
 const END_REACH_IN: f64 = 12.0;
 /// A face this close (the cosine) to the one stored is the same face.
 const SAME_FACE_COS: f64 = 0.999;
+/// A wall device a command left this close to a wall's face (inches) is set back on it (the
+/// build's reach, `HOST_SNAP_FT`); further out it stays, unhosted (Q6957).
+const SNAP_IN: f64 = 36.0;
 
 /// The rule every change here cites.
 pub(crate) const RULE: &str = "a hosted element's host, face and place follow the geometry: it moves with its wall's face (keeping its offset to the face), a moved one takes the wall it stands in and that wall's face toward it, and none keeps a link to a wall that is gone (Q6794)";
 const FOLLOWED: &str = "its front on its wall's face: it moved with its wall's face (the wall was moved or reshaped), keeping its offset to the face";
 const REHOSTED: &str = "in the wall it stands in now: its host and face taken from where it was moved";
 const UNHOSTED: &str = "review: it stands in no wall at its height (moved off its wall, or its wall is gone): no host or face";
+const SET_BACK: &str = "review: a wall device moved off its wall: set back with its back on the nearest wall face it sees";
 const FACE_NOTE: &str = "the face's outward direction (plan): toward its room";
 
 /// What a pass did.
@@ -72,6 +83,8 @@ pub(crate) struct Kept {
     pub rehosted: usize,
     /// Devices left with no host.
     pub unhosted: usize,
+    /// Devices moved or copied off every wall set back on the nearest face (Q6957).
+    pub set_back: usize,
 }
 
 /// After a command: the devices hosted in the walls it changed follow their faces, the devices it
@@ -98,10 +111,10 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
     let Ok(d) = s.doc_mut() else { return };
     apply(d, changes.0);
     let k = changes.1;
-    if k.followed > 0 || k.rehosted > 0 || k.unhosted > 0 {
+    if k.followed > 0 || k.rehosted > 0 || k.unhosted > 0 || k.set_back > 0 {
         s.echo(format!(
-            "{} device(s) moved with their wall's face, {} took the wall they stand in, {} stand in no wall (review)",
-            k.followed, k.rehosted, k.unhosted
+            "{} device(s) moved with their wall's face, {} took the wall they stand in, {} set back on the nearest wall face, {} stand in no wall (review)",
+            k.followed, k.rehosted, k.set_back, k.unhosted
         ));
     }
 }
@@ -163,6 +176,15 @@ fn same_body(a: &Entity, b: &Entity) -> bool {
 /// The wall a device's `host_wall` names.
 fn host_of(ps: &Props) -> Option<Handle> {
     ps.get(key::HOST_WALL).and_then(|p| Handle::parse_hex(p.text().trim()))
+}
+
+/// Whether a device is a wall device: it has (or had) a host or face, its mounting says wall, or
+/// an earlier edit left it in no wall for review.
+fn on_a_wall(ps: &Props) -> bool {
+    host_of(ps).is_some()
+        || normal_of(ps).is_some()
+        || ps.get("mounting").is_some_and(|p| p.text().trim().to_ascii_lowercase().starts_with("wall"))
+        || ps.get("placement").is_some_and(|p| p.text() == UNHOSTED)
 }
 
 /// A device's stored face direction (`face_normal`, older models' `host_face`), unit length.
@@ -316,6 +338,79 @@ impl<'d> Walls<'d> {
         }
         best.map(|(_, _, w, out)| (w, out))
     }
+
+    /// The face of `level`'s walls nearest body `b`, within `reach` of it at its height, square in
+    /// front of it (its middle across from the piece's run) and seen from it (no other wall's body
+    /// between): the piece, and how far across (plan) to move `b` so its front is flush with that
+    /// face, its back in the wall (Q6957).
+    fn face_to_set_on(&mut self, b: &Body, level: Option<&str>, reach: f64, inch: f64) -> Option<(Piece, Vec2)> {
+        let near = reach + NEAR_IN * inch;
+        let walls: Vec<Handle> = self
+            .list
+            .iter()
+            .filter(|(_, l, _)| l.as_deref().zip(level).is_none_or(|(x, y)| x.eq_ignore_ascii_case(y)))
+            .filter(|(_, _, bb)| b.c.x >= bb.min.x - near && b.c.x <= bb.max.x + near && b.c.y >= bb.min.y - near && b.c.y <= bb.max.y + near)
+            .map(|(h, _, _)| *h)
+            .collect();
+        let slack = SLACK_IN * inch;
+        let mut here: Vec<Piece> = Vec::new();
+        for w in walls {
+            let (d, upf) = (self.d, self.upf);
+            let ps = self.cache.entry(w).or_insert_with(|| d.model.get(w).map(|e| pieces(e, upf)).unwrap_or_default());
+            here.extend(ps.iter().filter(|p| b.z >= p.z0 - slack && b.z <= p.z1 + slack).cloned());
+        }
+        let mut found: Vec<(f64, &Piece, f64)> = Vec::new();
+        for p in &here {
+            let t = (b.c - p.a).dot(p.u);
+            if !(0.0..=p.len).contains(&t) {
+                continue;
+            }
+            let (lo, hi) = b.pts.iter().map(|q| (*q - p.a).dot(p.n)).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, z), s| (a.min(s), z.max(s)));
+            if !(lo.is_finite() && hi.is_finite()) {
+                continue;
+            }
+            // Its side of the piece, how far its back is off that face, and the move that puts its
+            // front on the face.
+            let (gap, shift) = if lo > p.half {
+                (lo - p.half, p.half - hi)
+            } else if hi < -p.half {
+                (-p.half - hi, -p.half - lo)
+            } else {
+                continue;
+            };
+            if gap.is_finite() && gap <= reach {
+                found.push((gap, p, shift));
+            }
+        }
+        found.sort_by(|x, y| x.0.total_cmp(&y.0));
+        found.into_iter().find_map(|(_, p, shift)| {
+            let to = b.c + p.n * ((b.c - p.a).dot(p.n).signum() * p.half);
+            let seen = !here.iter().any(|o| o.wall != p.wall && crosses(o, b.c, to + (b.c - to) * (inch / (b.c - to).len().max(inch))));
+            seen.then(|| (p.clone(), p.n * shift))
+        })
+    }
+}
+
+/// Whether the segment from `a` to `b` runs through piece `p`'s body.
+fn crosses(p: &Piece, a: Vec2, b: Vec2) -> bool {
+    let local = |v: Vec2| ((v - p.a).dot(p.u), (v - p.a).dot(p.n));
+    let (a0, b0) = (local(a), local(b));
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for (from, step, lo, hi) in [(a0.0, b0.0 - a0.0, 0.0, p.len), (a0.1, b0.1 - a0.1, -p.half, p.half)] {
+        if step.abs() < 1e-12 {
+            if from < lo || from > hi {
+                return false;
+            }
+            continue;
+        }
+        let (x, y) = ((lo - from) / step, (hi - from) / step);
+        t0 = t0.max(x.min(y));
+        t1 = t1.min(x.max(y));
+        if t0 > t1 {
+            return false;
+        }
+    }
+    t1 - t0 > 1e-9
 }
 
 /// A rigid move in plan (a turn about the vertical through `pivot`, then a shift).
@@ -527,7 +622,7 @@ fn location_text(m: &Mesh, stacked: Vec2, upf: f64) -> Option<String> {
 fn plan(before: &Drawing, now: &Drawing) -> (Vec<Change>, Kept) {
     let mut out = Vec::new();
     let mut k = Kept::default();
-    let (_, modified, erased) = before.model.changes(&now.model);
+    let (added, modified, erased) = before.model.changes(&now.model);
     if modified.len().saturating_add(erased.len()) > MAX_CHANGED {
         return (out, k);
     }
@@ -549,6 +644,17 @@ fn plan(before: &Drawing, now: &Drawing) -> (Vec<Change>, Kept) {
     for h in &erased {
         if let Some(a) = before.model.get(*h).filter(|a| is(a, "wall")) {
             walls.insert(*h, (a, None));
+        }
+    }
+    // A wall device the command copied (its original's host and face in its props): it takes
+    // the wall it stands in, as a moved one does (Q6957).
+    if added.len() <= MAX_CHANGED {
+        for h in &added {
+            let Some(e) = now.model.get(*h).filter(|e| is(e, "device")) else { continue };
+            let ps = props::read(&e.common.xdata);
+            if moved.len() < MAX_DEVICES && on_a_wall(&ps) {
+                moved.insert(*h);
+            }
         }
     }
     if walls.is_empty() && moved.is_empty() {
@@ -611,6 +717,12 @@ fn plan(before: &Drawing, now: &Drawing) -> (Vec<Change>, Kept) {
         let Some(bd) = body(now_mesh) else { continue };
         let level = super::bspec::made_level(e);
         let at = index.host(&bd, level.as_deref(), old_host, hint, inch);
+        let set_back = if at.is_none() && moved.contains(&h) && on_a_wall(&store) {
+            index.face_to_set_on(&bd, level.as_deref(), SNAP_IN * inch, inch)
+        } else {
+            None
+        };
+        let mut reset: Option<Mesh> = None;
         let mut ps = store.clone();
         let mut changed = followed;
         match at {
@@ -631,6 +743,37 @@ fn plan(before: &Drawing, now: &Drawing) -> (Vec<Change>, Kept) {
                     changed = true;
                 }
             }
+            // Moved (or copied) off every wall by this command, a face in reach: set back on it.
+            None if set_back.is_some() => {
+                let Some((p, shift)) = set_back else { continue };
+                let mut m = now_mesh.clone();
+                for v in &mut m.vertices {
+                    v.x += shift.x;
+                    v.y += shift.y;
+                }
+                let out = p.n * -shift.dot(p.n).signum();
+                let note = store.get(key::HOST_WALL).and_then(|q| q.note.clone()).unwrap_or_else(|| super::propfill::HOST_NOTE.to_string());
+                ps.set(key::HOST_WALL, Prop::new(p.wall.hex(), Source::computed()).with_note(&note));
+                ps.set("face_normal", Prop::new(format!("{:.3},{:.3}", out.x, out.y), Source::computed()).with_note(FACE_NOTE));
+                ps.remove("host_face");
+                let moved_in = shift.len() / inch;
+                let rule = super::mepatoms::rule_source(super::propfill::ON_FACE_RULE);
+                ps.set("placement", Prop::new(format!("{SET_BACK}, {} from where it was put", super::walltypes::frac(moved_in)), rule.clone()));
+                ps.set(
+                    "position_unsure",
+                    Prop::new(
+                        format!(
+                            "a wall device, put {} off the nearest wall face: set back with its back on that face, at its height; where along the wall is unsure",
+                            super::walltypes::frac(moved_in)
+                        ),
+                        rule,
+                    ),
+                );
+                ps.set("moved_from_placed_in", Prop::new((moved_in * 100.0).round() / 100.0, Source::computed()).with_unit("in"));
+                k.set_back += 1;
+                reset = Some(m);
+                changed = true;
+            }
             None => {
                 // Set in a wall by the build (or by this pass), or naming a wall that is gone: no
                 // host now. A host a fill chose as the nearest wall stays while that wall does.
@@ -648,7 +791,7 @@ fn plan(before: &Drawing, now: &Drawing) -> (Vec<Change>, Kept) {
         }
         // Where it stands now (its built place kept beside it when this pass moved it).
         let stacked = super::bspec::stacked_by(e);
-        if let Some(loc) = location_text(now_mesh, stacked, upf)
+        if let Some(loc) = location_text(reset.as_ref().unwrap_or(now_mesh), stacked, upf)
             && store.get("location").is_some_and(|p| p.text().trim() != loc)
         {
             if followed
@@ -665,7 +808,7 @@ fn plan(before: &Drawing, now: &Drawing) -> (Vec<Change>, Kept) {
             k.followed += 1;
         }
         if changed {
-            out.push((h, mesh, ps));
+            out.push((h, reset.or(mesh), ps));
         }
     }
     (out, k)
