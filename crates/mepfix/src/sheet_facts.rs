@@ -402,6 +402,132 @@ fn scale_text(t: &str) -> String {
     after.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Most pieces one scale line is read from ([`pieced_scale_lines`]): `SCALE:`, `1/4"`, `=`, `1'-0"`.
+const MAX_SCALE_PIECES: usize = 4;
+/// Most texts weighed as pieces of scale lines on one sheet (a guard against hostile files).
+const MAX_SCALE_PIECE_TEXTS: usize = 20_000;
+
+/// A text that may be one piece of a scale line: a `SCALE` label, or a short run of a scale's
+/// characters with a digit (or what lettering read from strokes takes for one: O, I, l).
+fn scale_piece(v: &str) -> bool {
+    let u = v.trim().to_ascii_uppercase();
+    let body = u.strip_prefix("SCALE").map_or(u.as_str(), |b| b.trim_start_matches([':', ' ']));
+    let label = u.starts_with("SCALE");
+    u.len() <= 24
+        && (body.is_empty() && label
+            || body == "="
+            || body.chars().any(|c| c.is_ascii_digit() || c == 'O')
+                && body.chars().all(|c| c.is_ascii_digit() || " /\"'-=.OIL\u{2019}\u{2032}\u{201D}\u{2033}".contains(c)))
+}
+
+/// The scale a run of pieces prints, in reading order (Q6951): the paper length (the first
+/// piece after a `SCALE` label: a fraction, or inches with their mark) and the real length (the
+/// rest, after its `=`). Lettering read from strokes confuses O with 0 and I or l with 1, and
+/// can lose a length's marks (`1 O` for `1'-0"`): taken only where the whole run then reads as
+/// one of the standard scales ([`cadaddy_io::pdf_read::standard_pair_scale`]), so a word, a
+/// lone length or two dimension strings never do. Gives the scale as printed (`1/4" = 1'-0"`).
+fn pieced_scale_text(pieces: &[&str]) -> Option<String> {
+    let fix = |s: &str| -> String {
+        s.to_ascii_uppercase()
+            .replace(['\u{2019}', '\u{2032}'], "'")
+            .replace(['\u{201D}', '\u{2033}'], "\"")
+            .chars()
+            .map(|c| match c {
+                'O' => '0',
+                'I' | 'L' => '1',
+                c => c,
+            })
+            .collect()
+    };
+    let (first, rest) = pieces.split_first()?;
+    let first = first.trim();
+    let label = first.to_ascii_uppercase().starts_with("SCALE");
+    let first = if label { first.get(5..).unwrap_or("").trim_start_matches([':', ' ']) } else { first };
+    let (paper, rest) = if first.is_empty() { (*rest.first()?, rest.get(1..)?) } else { (first, rest) };
+    if rest.is_empty() {
+        return None;
+    }
+    let paper = fix(paper);
+    let paper = paper.trim().trim_end_matches(['=', ' ']);
+    let inches = paper.ends_with('"');
+    let paper = paper.trim_end_matches(['"', ' ']);
+    if paper.is_empty() || !(inches || paper.contains('/')) || !paper.chars().all(|c| c.is_ascii_digit() || " /-.".contains(c)) {
+        return None;
+    }
+    let real = fix(&rest.join(" "));
+    let real = real.trim().trim_start_matches(['=', '-', ' ']).trim();
+    let real = if real.contains('\'') {
+        real.to_string()
+    } else {
+        // a length in whole feet whose marks didn't read: feet, a gap or a dash, a zero
+        let (feet, zero) = real.split_once([' ', '-'])?;
+        let zero = zero.trim().trim_start_matches(['-', ' ']).trim_end_matches('"');
+        if !(1..=2).contains(&feet.len()) || !feet.chars().all(|c| c.is_ascii_digit()) || zero.is_empty() || !zero.chars().all(|c| c == '0') {
+            return None;
+        }
+        format!("{feet}'-0\"")
+    };
+    cadaddy_io::pdf_read::standard_pair_scale(&format!("{paper}\" {real}"))?;
+    let text = format!("{paper}\" = {real}");
+    note_scale(&text).is_some().then_some(text)
+}
+
+/// The scale lines printed in pieces (Q6951: `1/4` and `1 O` read apart, the "=" and the marks
+/// between them not read): pieces ([`scale_piece`]) of one size on one baseline, each starting
+/// within its neighbour's letters and the gap of an "=" and its spaces, joined in reading order
+/// where they read as a scale ([`pieced_scale_text`]) and no piece past the first is a scale
+/// line of its own. Each is a line at its first piece, reading as the scale it prints; the
+/// fewest pieces that read win, and a piece is in one line only.
+fn pieced_scale_lines(texts: &[TextItem]) -> Vec<TextItem> {
+    let mut pieces: Vec<&TextItem> = texts
+        .iter()
+        .filter(|t| horizontal(t) && t.height.is_finite() && t.height > 0.0 && scale_piece(&t.value))
+        .take(MAX_SCALE_PIECE_TEXTS)
+        .collect();
+    pieces.sort_by(|a, b| a.at.x.total_cmp(&b.at.x).then(a.at.y.total_cmp(&b.at.y)));
+    let mut used = vec![false; pieces.len()];
+    let mut out = Vec::new();
+    for i in 0..pieces.len() {
+        let Some(&a) = pieces.get(i) else { continue };
+        if used.get(i).copied().unwrap_or(true) || is_scale_line(a) && note_scale(&a.value).is_some() {
+            continue;
+        }
+        let h = a.height;
+        let mut run = vec![i];
+        let mut found = None;
+        while run.len() < MAX_SCALE_PIECES {
+            let Some(&last) = run.last().and_then(|&k| pieces.get(k)) else { break };
+            let reach = (last.value.chars().count() as f64 + 6.0) * last.height;
+            let next = (0..pieces.len())
+                .filter(|&k| !run.contains(&k) && !used.get(k).copied().unwrap_or(true))
+                .filter_map(|k| pieces.get(k).map(|t| (k, *t)))
+                .filter(|(_, t)| {
+                    let along = t.at.x - last.at.x;
+                    t.height >= 0.7 * h && t.height <= 1.4 * h && (t.at.y - a.at.y).abs() <= 0.35 * h && along > 0.0 && along <= reach
+                })
+                .min_by(|x, y| x.1.at.x.total_cmp(&y.1.at.x));
+            let Some((k, t)) = next else { break };
+            if is_scale_line(t) {
+                break;
+            }
+            run.push(k);
+            let values: Vec<&str> = run.iter().filter_map(|&k| pieces.get(k).map(|t| t.value.as_str())).collect();
+            if let Some(text) = pieced_scale_text(&values) {
+                found = Some(text);
+                break;
+            }
+        }
+        let Some(value) = found else { continue };
+        for &k in &run {
+            if let Some(u) = used.get_mut(k) {
+                *u = true;
+            }
+        }
+        out.push(TextItem { value, ..a.clone() });
+    }
+    out
+}
+
 /// How far beside its designator a boxed view title's name starts, in the designator's heights.
 const MAX_BOXED_TITLE_REACH: f64 = 8.0;
 
@@ -471,7 +597,8 @@ fn bar_title<'a>(texts: &'a [TextItem], s: &TextItem, rules: &[[f64; 3]]) -> Opt
 
 /// The views on the sheet: a title is the larger line right above a "SCALE:" line, or the name
 /// beside the designator that stands above it, or the title standing on the rule the "SCALE:"
-/// line hangs under (a title bar).
+/// line hangs under (a title bar). A scale line printed in pieces reads joined
+/// ([`pieced_scale_lines`]).
 pub fn view_titles(d: &Drawing, texts: &[TextItem]) -> Vec<ViewTitle> {
     views_and_notes(d, texts).0
 }
@@ -614,7 +741,10 @@ fn views_and_notes(d: &Drawing, texts: &[TextItem]) -> (Vec<ViewTitle>, Vec<Scal
     let mut notes: Vec<ScaleNote> = Vec::new();
     // The sheet's horizontal rules, gathered the first time a title bar is looked for.
     let mut rules: Option<Vec<[f64; 3]>> = None;
-    for s in texts.iter().filter(|t| horizontal(t) && is_scale_line(t)) {
+    // a scale line printed in pieces is a view's only under its title (never a note of its own)
+    let pieced = pieced_scale_lines(texts);
+    let lines = texts.iter().filter(|t| horizontal(t) && is_scale_line(t)).map(|t| (t, false));
+    for (s, in_pieces) in lines.chain(pieced.iter().map(|t| (t, true))) {
         let h = s.height;
         let Some(title) = texts
             .iter()
@@ -629,7 +759,9 @@ fn views_and_notes(d: &Drawing, texts: &[TextItem]) -> (Vec<ViewTitle>, Vec<Scal
             .min_by(|a, b| (a.at.y - s.at.y).total_cmp(&(b.at.y - s.at.y)))
             .or_else(|| bar_title(texts, s, rules.get_or_insert_with(|| title_rules(d))))
         else {
-            notes.push(ScaleNote { scale: note_scale(&s.value), view: None, at: [s.at.x, s.at.y], height: h });
+            if !in_pieces {
+                notes.push(ScaleNote { scale: note_scale(&s.value), view: None, at: [s.at.x, s.at.y], height: h });
+            }
             continue;
         };
         // A boxed title: the view's designator (`A1`) stands over the scale, its name beside it.
@@ -2149,6 +2281,54 @@ mod tests {
         assert_eq!(identify_sheet(&texts(&d)).map(|s| s.number), Some("E-12".to_string()));
         for n in ["E-12", "FP-1.1", "M2.01", "LV-3", "Q-7"] {
             assert!(designator_prefix(n), "{n}");
+        }
+    }
+
+    /// Q6951: a view whose scale line lettering read off strokes gives in pieces (`1/4` and
+    /// `1 O`: the "=", the inch and foot marks lost, the 0 read as O), or whose page prints it in
+    /// pieces (`SCALE:`, `3/8"`, `=`, `1'-0"`), is found with its scale; pieces that read as no
+    /// standard scale (two dimension strings, a ten, a word), or stand apart, are no scale line.
+    #[test]
+    fn a_scale_line_in_pieces_marks_its_view_title() {
+        let mut d = bordered();
+        bar_view(&mut d, 100.0, 60.0, "1", "ELECTRICAL LIGHTING PLAN", "1/4");
+        text(&mut d, "1 O", 348.2, 49.9, 4.9);
+        plan(&mut d, 700.0, 100.0, 400.0, 260.0);
+        text(&mut d, "ENLARGED PLAN", 700.0, 75.0, 7.4);
+        text(&mut d, "SCALE:", 700.0, 66.0, 4.6);
+        text(&mut d, "3/8\"", 730.0, 66.0, 4.6);
+        text(&mut d, "=", 750.0, 66.0, 4.6);
+        text(&mut d, "1'-0\"", 760.0, 66.0, 4.6);
+        // not scales: two dimension strings, a ten, a lone fraction with its piece far off, a word
+        for (i, (a, b)) in [("8\"", "16'-8\""), ("1/4", "10"), ("1/4", "IOLA"), ("1/8", "")].iter().enumerate() {
+            let y = 700.0 + 200.0 * i as f64;
+            plan(&mut d, 1300.0, y + 30.0, 300.0, 150.0);
+            text(&mut d, &format!("DETAIL PLAN {i}"), 1300.0, y + 9.0, 7.4);
+            text(&mut d, a, 1300.0, y, 4.6);
+            if !b.is_empty() {
+                text(&mut d, b, 1320.0, y, 4.6);
+            }
+        }
+        text(&mut d, "1 O", 1500.0, 1300.0, 4.6);
+        let v = view_titles(&d, &texts(&d));
+        let lighting = v.iter().find(|x| x.title == "ELECTRICAL LIGHTING PLAN").unwrap_or_else(|| panic!("the lighting plan: {v:?}"));
+        assert_eq!((lighting.number.as_deref(), lighting.scale_text.as_deref()), (Some("1"), Some("1/4\" = 1'-0\"")));
+        assert!(lighting.region.is_some_and(|r| r[0] <= 100.0 && r[2] >= 460.0), "{lighting:?}");
+        let enlarged = v.iter().find(|x| x.title == "ENLARGED PLAN").unwrap_or_else(|| panic!("the enlarged plan: {v:?}"));
+        assert_eq!(enlarged.scale_text.as_deref(), Some("3/8\" = 1'-0\""));
+        assert_eq!(v.len(), 2, "{v:?}");
+        for (pieces, reads) in [
+            (vec!["1/4", "1 O"], Some("1/4\" = 1'-0\"")),
+            (vec!["l/8\"", "=", "l'-O\""], Some("1/8\" = 1'-0\"")),
+            (vec!["SCALE", "3/16\"", "1-0"], Some("3/16\" = 1'-0\"")),
+            (vec!["1\"", "= 20'"], Some("1\" = 20'")),
+            (vec!["1/4", "10"], None),
+            (vec!["8\"", "16'-8\""], None),
+            (vec!["1/4"], None),
+            (vec!["SCALE:", "1/4"], None),
+            (vec!["4", "1 O"], None),
+        ] {
+            assert_eq!(pieced_scale_text(&pieces).as_deref(), reads, "{pieces:?}");
         }
     }
 

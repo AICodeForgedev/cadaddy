@@ -2653,7 +2653,7 @@ const PAIR_STANDARD_TOLERANCE: f64 = 0.005;
 /// The scale of a paper/real pair with no "=" ([`parse_scale_pair`], or after a SCALE label)
 /// when it is one of the standard scales ([`standard_scales`]): `1/8" 1'-0"` is 96, `1" 20'` is
 /// 240; `8" 16'-8"` (25) is two dimension strings, no scale.
-fn standard_pair_scale(text: &str) -> Option<f64> {
+pub fn standard_pair_scale(text: &str) -> Option<f64> {
     let k = implicit_pair(&scale_note_body(text))?;
     standard_scales(true).into_iter().map(|(s, _)| s).find(|s| (k / s - 1.0).abs() <= PAIR_STANDARD_TOLERANCE)
 }
