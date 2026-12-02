@@ -173,7 +173,7 @@ pub(super) fn floor_check(s: &Session, job: &mut GuidedJob, result: &mut Value) 
         let cadaddy_doc::EntityKind::Mesh(m) = &x.kind else { continue };
         let entry = floors.entry(e.level.clone()).or_default();
         // An outdoor room's slab of its own is under its room, not the storey's floor.
-        if !x.common.xdata.iter().any(|t| t.code == 1000 && t.value.starts_with("outdoor:")) {
+        if super::wallgen::outdoor_slab(x).is_none() {
             entry.0 += super::bimlook::plan_area(m) / (upf * upf);
         }
         for t in m.triangles().into_iter().take(400_000) {

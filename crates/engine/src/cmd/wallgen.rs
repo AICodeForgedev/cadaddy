@@ -629,6 +629,16 @@ pub(crate) fn outdoor_room(name: &str) -> bool {
     cadaddy_mepfix::wordrules::words("levels.outdoor_room_words").iter().any(|w| words.iter().any(|x| x.eq_ignore_ascii_case(w)))
 }
 
+/// The tag key of an outdoor room's slab of its own (Q6879): `outdoor:<room>`.
+const OUTDOOR_SLAB: &str = "outdoor";
+
+/// The outdoor room a floor element is the slab of its own of (a patio's, a terrace's, Q6879):
+/// exterior flatwork beside the building, never part of the storey's floor slab (Q6943). None:
+/// not a floor, or the storey's own floor.
+pub(crate) fn outdoor_slab(e: &Entity) -> Option<&str> {
+    (made_as(e).as_deref() == Some("floor")).then(|| super::bimlook::made_tag(e, OUTDOOR_SLAB)).flatten()
+}
+
 /// A traced room a level's floor is under (Q6879): its level, outline (sheet units) and name,
 /// and whether it is outdoors ([`outdoor_room`]: a slab of its own).
 pub(crate) struct RoomFloor {
@@ -986,7 +996,7 @@ pub(crate) fn build_with_progress(
                     "floor:slab".to_string(),
                     format!("thick_in:{}", (t / upf * 12.0 * 1000.0).round() / 1000.0),
                     "thick_from:default".to_string(),
-                    format!("outdoor:{name}"),
+                    format!("{OUTDOOR_SLAB}:{name}"),
                 ]
                 .into_iter()
                 .map(|value| RawTag { code: 1000, value }),
