@@ -158,6 +158,35 @@ pub fn named_in(title: &str) -> Vec<String> {
     out
 }
 
+/// The side of the site a title names on its own, with no building word (`S.RESTROOM ELECT PLAN`,
+/// `NORTH RESTROOM PLAN`): a side written out, or abbreviated with its full stop (`S.`, `NE.`). A
+/// lone letter with no stop is a mark (`UNIT E PLAN`), never a side, and neither is a letter of a
+/// dotted run (`N.T.S.`, `E.W.C.`). A view titled so is the plan of that part of the site, one
+/// building's own (Q6952).
+pub fn side_named_in(title: &str) -> Option<&'static str> {
+    let cs: Vec<char> = title.chars().take(MAX_TITLE).collect();
+    let mut i = 0;
+    while i < cs.len() {
+        if !cs.get(i).is_some_and(|c| c.is_alphanumeric()) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while cs.get(i).is_some_and(|c| c.is_alphanumeric()) {
+            i += 1;
+        }
+        let word: String = cs.get(start..i).unwrap_or_default().iter().flat_map(|c| c.to_uppercase()).collect();
+        let stop = cs.get(i) == Some(&'.');
+        // A dotted run: a stop just before the word, or a short word and its stop just after.
+        let after = cs.get(i + 1..).unwrap_or_default().iter().take_while(|c| c.is_alphanumeric()).count();
+        let dotted = (start > 0 && cs.get(start - 1) == Some(&'.')) || (stop && (1..=2).contains(&after) && cs.get(i + 1 + after) == Some(&'.'));
+        if let Some(n) = compass(&word).filter(|n| *n == word || (stop && !dotted)) {
+            return Some(n);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +207,19 @@ mod tests {
         assert_eq!(names("POWER PLAN E. BLDG"), ["EAST"]);
         assert_eq!(names("LTG PLAN SW.BLDG"), ["SOUTHWEST"]);
         assert_eq!(names("NORTH BUILDING LIGHTING PLAN"), ["NORTH"]);
+    }
+
+    /// Q6952: a view titled by its side of the site alone, abbreviated with its stop or written
+    /// out, names that side; a lone letter, a dotted run and a side in a longer word don't.
+    #[test]
+    fn a_side_named_with_no_building_word() {
+        assert_eq!(side_named_in("S.RESTROOM ELECT PLAN"), Some("SOUTH"));
+        assert_eq!(side_named_in("N. RESTROOM LIGHTING PLAN"), Some("NORTH"));
+        assert_eq!(side_named_in("ENLARGED PLAN - WEST RESTROOMS"), Some("WEST"));
+        assert_eq!(side_named_in("SE.KIOSK POWER PLAN"), Some("SOUTHEAST"));
+        for none in ["UNIT E PLAN", "TYPICAL KING UNIT N.T.S.", "ENLARGED E.W.C. ALCOVE", "NORTHERN SUITE PLAN", "EASTERN KING", "STUDIO S"] {
+            assert_eq!(side_named_in(none), None, "{none}");
+        }
     }
 
     #[test]

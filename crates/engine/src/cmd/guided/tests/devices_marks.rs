@@ -2120,3 +2120,50 @@ fn an_ocr_reading_kept_for_review_is_no_devices_mark() {
     let lights: Vec<(String, String)> = job.devices.iter().filter(|d| d.tag == "H").map(|d| (d.tag.clone(), d.circuit.clone())).collect();
     assert_eq!(lights, [("H".to_string(), "G-1,a".to_string())], "{r:#}");
 }
+
+/// Q6952: a plan drawn once for each of two buildings built alike (`POWER PLAN S. BLDG`, `POWER
+/// PLAN N. BLDG`) shows two places, however alike: the junction box each draws at the same spot
+/// is two boxes. Untitled, the two plans are one place shown twice, and the box is one.
+#[test]
+fn alike_plans_of_two_named_buildings_keep_each_ones_devices() {
+    let count = |titles: [&str; 2]| {
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        job.sheets = Some(json!({"sheets": [
+            {"number": "A-1", "discipline": "A", "sheet_type": "plan", "level": "1", "title": "FLOOR PLAN"},
+            {"number": "E-1", "discipline": "E", "sheet_type": "plan", "level": "1", "title": titles[0]},
+            {"number": "E-2", "discipline": "E", "sheet_type": "plan", "level": "1", "title": titles[1]},
+        ]}));
+        job.sheets_loaded = true;
+        let rooms = [("101", 100.0, 100.0), ("102", 300.0, 100.0), ("103", 300.0, 300.0), ("104", 100.0, 300.0), ("105", 200.0, 420.0)];
+        for (i, sheet) in ["A-1", "E-1", "E-2"].into_iter().enumerate() {
+            let dx = 2000.0 * i as f64;
+            let lo = s.doc().map_or(0, |d| d.handseed);
+            let texts: Vec<(&str, f64, f64, f64)> = rooms.iter().map(|(n, x, y)| (*n, x + dx, *y, 6.0)).collect();
+            let symbols: Vec<(&str, f64, f64)> = if i == 0 { Vec::new() } else { vec![("J", 180.0 + dx, 220.0)] };
+            add_sheet(&mut s, &texts, &symbols);
+            let hi = s.doc().map_or(0, |d| d.handseed);
+            job.sheet_spans.push(SheetSpan { sheet: sheet.into(), lo, hi });
+            job.sheet_regions.push(SheetRegion {
+                number: sheet.into(),
+                level: "1".into(),
+                discipline: if i == 0 { "A" } else { "E" }.into(),
+                kind: "plan".into(),
+                rect: [dx, 0.0, dx + 1000.0, 600.0],
+                area: None,
+                title_block: None,
+                not_built: String::new(),
+                levels: Vec::new(),
+                view: None,
+            });
+        }
+        let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
+        let mut sheets: Vec<String> = job.devices.iter().filter(|d| d.tag == "J").map(|d| d.sheet.clone()).collect();
+        sheets.sort();
+        (sheets, r)
+    };
+    let (one, r) = count(["POWER PLAN", "POWER PLAN"]);
+    assert_eq!(one.len(), 1, "one place shown twice: {one:?} {r:#}");
+    let (two, r) = count(["POWER PLAN S. BLDG", "POWER PLAN N. BLDG"]);
+    assert_eq!(two, ["E-1", "E-2"], "{r:#}");
+}

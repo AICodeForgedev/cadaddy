@@ -179,27 +179,27 @@ pub(super) fn census_questions(
     // drawing doesn't hold (the set's electrical schedules sheet): read those, and count again
     // when they list any. The marks are a symbol's tag, or lettering the electrical plans print
     // again and again by plain linework (`LA-1` over `P1-6` by a rectangle drawn loose, Q6639).
+    // A mark counted already (`by_type`, a symbol read by its shape) that no loaded legend lists
+    // asks too: the set's legends are read whether or not an unlisted mark asks for them, so a
+    // plumbing legend's `FW` types the plans' `FW`s with no junk mark to send for it (Q6952).
     let unread: Vec<&String> = census.unread_marks.iter().filter(|(_, n)| **n >= MIN_UNREAD_MARK_REPEATS).map(|(t, _)| t).collect();
-    if !census.unlisted.is_empty() || !unread.is_empty() || !census.stray.is_empty() {
-        let plan_tags: BTreeSet<String> = census
-            .by_type
-            .keys()
-            .chain(census.unlisted.keys())
-            .chain(census.stray.iter())
-            .chain(unread.iter().copied())
-            .map(|t| t.trim().to_ascii_uppercase())
-            .collect();
+    let loaded: BTreeSet<String> = census.legend_types.iter().chain(census.listed_marks.iter()).map(|t| t.trim().to_ascii_uppercase()).collect();
+    let plan_tags: BTreeSet<String> = census
+        .by_type
+        .keys()
+        .chain(census.unlisted.keys())
+        .chain(census.stray.iter())
+        .chain(unread.iter().copied())
+        .map(|t| t.trim().to_ascii_uppercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let asking: BTreeSet<&String> = plan_tags.iter().filter(|t| !loaded.contains(t.as_str())).collect();
+    if !asking.is_empty() {
         let unloaded = schedule_legends_on(&unloaded_schedule_pages(job), &plan_tags);
-        let listed: Vec<&String> = census
-            .unlisted
-            .keys()
-            .chain(census.stray.iter())
-            .chain(unread.iter().copied())
-            .filter(|t| unloaded.iter().any(|(_, l)| l.types.contains(t.trim().to_ascii_uppercase().as_str())))
-            .collect();
+        let listed: Vec<&&String> = asking.iter().filter(|t| unloaded.iter().any(|(_, l)| l.types.contains(t.as_str()))).collect();
         if !unloaded.is_empty() {
             progress_line(&format!(
-                "  luminaire schedules and legends on sheets not loaded: {} on {:?}; the plans' unlisted marks they list: {:?}",
+                "  luminaire schedules and legends on sheets not loaded: {} on {:?}; the plans' marks no loaded legend lists that they list: {:?}",
                 unloaded.len(),
                 unloaded.iter().map(|(n, _)| n.as_str()).collect::<BTreeSet<_>>(),
                 listed

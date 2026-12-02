@@ -72,7 +72,13 @@ fn a_view_titled_for_its_rooms_is_theirs_not_its_types() {
     let vocabulary = storage.clone();
     assert_eq!(view_room_type("ENLARGED STORAGE ROOM #201", &types, &vocabulary), None);
     assert_eq!(view_room_type("TYPICAL STORAGE ROOM", &types, &vocabulary), Some(storage.clone()));
-    assert_eq!(view_room_type("ENLARGED STORAGE", &types, &vocabulary), Some(storage));
+    assert_eq!(view_room_type("ENLARGED STORAGE", &types, &vocabulary), Some(storage.clone()));
+    // Q6952: a view titled by its side of the site is that building's own plan, not one standing
+    // for every room of the type, unless it says it is typical.
+    assert_eq!(view_room_type("S.STORAGE ELECT PLAN", &types, &vocabulary), None);
+    assert_eq!(view_room_type("NORTH STORAGE PLAN", &types, &vocabulary), None);
+    assert_eq!(view_room_type("TYPICAL STORAGE - NORTH WING", &types, &vocabulary), Some(storage.clone()));
+    assert_eq!(view_room_type("ENLARGED STORAGE N.T.S.", &types, &vocabulary), Some(storage));
     let sq = vec![cadaddy_geom::Vec2::new(0.0, 0.0), cadaddy_geom::Vec2::new(10.0, 0.0), cadaddy_geom::Vec2::new(10.0, 10.0)];
     let rooms: Vec<JobRoom> = [("201", "2"), ("301", "3"), ("401", "4")]
         .iter()

@@ -313,6 +313,21 @@ pub(super) fn lighting_controls_on_luminaire_circuits(placed: &mut [super::reade
     }
 }
 
+/// The buildings each sheet's title names (by [`sheet_key`]; [`cadaddy_mepfix::buildings::named_in`]):
+/// only the sheets naming some.
+pub(super) fn sheet_buildings(job: &GuidedJob) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let classified = job.sheets.as_ref().and_then(|v| v.get("sheets")).and_then(Value::as_array);
+    for c in classified.into_iter().flatten() {
+        let (Some(n), Some(t)) = (c.get("number").and_then(Value::as_str), c.get("title").and_then(Value::as_str)) else { continue };
+        let names = cadaddy_mepfix::buildings::named_in(t);
+        if !names.is_empty() {
+            out.entry(sheet_key(n)).or_default().extend(names);
+        }
+    }
+    out
+}
+
 /// Leave out the census's devices another sheet already shows (`identity::duplicate_devices`);
 /// how many.
 pub(super) fn device_identity(s: &Session, job: &GuidedJob, census: &mut DeviceCensus) -> usize {
@@ -324,7 +339,19 @@ pub(super) fn device_identity(s: &Session, job: &GuidedJob, census: &mut DeviceC
         .map(|r| super::identity::SheetBox::new(&r.number, &r.discipline, &r.level, r.rect))
         .collect();
     let upf = 12.0 * super::perceive::units_per_inch(d);
-    let (drop, _) = super::identity::duplicate_devices(d, &sheets, upf, &census.placed);
+    let (mut drop, _) = super::identity::duplicate_devices(d, &sheets, upf, &census.placed);
+    // Two sheets naming different buildings (`ELECTRICAL PLAN S. BLDG`, `... N. BLDG`: one plan
+    // drawn for each of two buildings built alike) show two places, however alike their drawings:
+    // a device on each is two devices (Q6952).
+    let named = sheet_buildings(job);
+    let apart = |a: &str, b: &str| match (named.get(&sheet_key(a)), named.get(&sheet_key(b))) {
+        (Some(x), Some(y)) => x.is_disjoint(y),
+        _ => false,
+    };
+    drop.retain(|i, k| match (census.placed.get(*i), census.placed.get(*k)) {
+        (Some(dv), Some(kept)) => !apart(&dv.sheet, &kept.sheet),
+        _ => true,
+    });
     if drop.is_empty() {
         return 0;
     }
