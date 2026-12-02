@@ -557,6 +557,8 @@ fn join_dashes(
         }
     }
     let mut links: Vec<(f64, usize, usize)> = Vec::new();
+    // (In line across a gap no dash's: joined only across one no wider than its pen's dash.)
+    let mut solid_links: Vec<(f64, usize, usize)> = Vec::new();
     for i in 0..n {
         let Some(pi) = pens.get(i).cloned().flatten() else { continue };
         let li = lens.get(i).copied().unwrap_or(0.0);
@@ -593,6 +595,8 @@ fn join_dashes(
                         };
                         if dash_gap || label_gap {
                             links.push((d, 2 * i + e, node));
+                        } else if d <= gap_max {
+                            solid_links.push((d, 2 * i + e, node));
                         }
                     }
                 }
@@ -619,13 +623,13 @@ fn join_dashes(
         }
         i
     }
-    for (_, a, b) in links {
+    let link = |a: usize, b: usize, partner: &mut [Option<usize>], parent: &mut [usize]| {
         if partner.get(a).is_none_or(Option::is_some) || partner.get(b).is_none_or(Option::is_some) {
-            continue;
+            return false;
         }
-        let (ra, rb) = (root(&mut parent, a / 2), root(&mut parent, b / 2));
+        let (ra, rb) = (root(parent, a / 2), root(parent, b / 2));
         if ra == rb {
-            continue;
+            return false;
         }
         if let Some(x) = parent.get_mut(ra) {
             *x = rb;
@@ -635,6 +639,69 @@ fn join_dashes(
         }
         if let Some(x) = partner.get_mut(b) {
             *x = Some(a);
+        }
+        true
+    };
+    let mut gaps: Vec<(usize, f64)> = Vec::new();
+    // (The lines joined so are solid lines, however short some of their pieces.)
+    let mut solid_joined = vec![false; n];
+    for (d, a, b) in links {
+        if link(a, b, &mut partner, &mut parent) {
+            gaps.push((a / 2, d));
+        }
+    }
+    // A solid line's pieces in line across a gap no wider than its pen's dash (a dash and its
+    // gap, as the plan draws that pen's dashed lines) are one line: a main broken where a ring
+    // or a fitting is drawn on it (Q6948). Not a dashed line's, not a pen the plan draws nothing
+    // dashed in, and only pieces of [`VOTE_MIN_FT`] or more (as joined so far).
+    if !solid_links.is_empty() {
+        let mut groups: std::collections::HashMap<usize, (usize, f64, f64)> = std::collections::HashMap::new();
+        for i in 0..n {
+            let g = groups.entry(root(&mut parent, i)).or_default();
+            g.0 += 1;
+            g.1 += lens.get(i).copied().unwrap_or(0.0);
+        }
+        for (i, d) in gaps {
+            groups.entry(root(&mut parent, i)).or_default().2 += d;
+        }
+        let is_dashed = |g: &(usize, f64, f64)| g.0 >= DASHED_MIN_PIECES && g.1 <= dash_max * g.0 as f64;
+        let mut periods: std::collections::HashMap<&str, Vec<f64>> = std::collections::HashMap::new();
+        for i in 0..n {
+            let r = root(&mut parent, i);
+            if r != i {
+                continue;
+            }
+            if let (Some(g), Some(Some(pen))) = (groups.get(&r).filter(|g| is_dashed(g)), pens.get(i)) {
+                periods.entry(pen.as_str()).or_default().push((g.1 + g.2) / g.0 as f64);
+            }
+        }
+        let period: std::collections::HashMap<&str, f64> = periods
+            .into_iter()
+            .filter_map(|(pen, mut v)| {
+                v.sort_by(f64::total_cmp);
+                Some((pen, *v.get(v.len() / 2)?))
+            })
+            .collect();
+        let dashed_group: std::collections::HashSet<usize> = groups.iter().filter(|(_, g)| is_dashed(g)).map(|(r, _)| *r).collect();
+        // (Each side a run in its own right: a dot or a fitting's mark in line joins nothing.)
+        let solid = |i: usize, parent: &mut [usize]| {
+            let r = root(parent, i);
+            !dashed_group.contains(&r) && groups.get(&r).is_some_and(|g| g.1 >= VOTE_MIN_FT * upf)
+        };
+        solid_links.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (d, a, b) in solid_links {
+            let pen = pens.get(a / 2).cloned().flatten();
+            if pen.as_deref().and_then(|p| period.get(p)).is_some_and(|w| d <= *w)
+                && solid(a / 2, &mut parent)
+                && solid(b / 2, &mut parent)
+                && link(a, b, &mut partner, &mut parent)
+            {
+                for i in [a / 2, b / 2] {
+                    if let Some(x) = solid_joined.get_mut(i) {
+                        *x = true;
+                    }
+                }
+            }
         }
     }
     // Walk each joined line from an end that joins nothing.
@@ -646,9 +713,10 @@ fn join_dashes(
         let Some(e0) = free_end.filter(|_| slots.get(start).is_some_and(Option::is_some)) else { continue };
         let (mut i, mut from) = (start, e0);
         let mut line: (Vec<Vec2>, Vec<Handle>) = (Vec::new(), Vec::new());
-        let (mut pieces, mut drawn) = (0usize, 0.0);
+        let (mut pieces, mut drawn, mut solid) = (0usize, 0.0, false);
         while let Some((mut pts, hs)) = slots.get_mut(i).and_then(Option::take) {
             pieces += 1;
+            solid |= solid_joined.get(i).copied().unwrap_or(false);
             drawn += lens.get(i).copied().unwrap_or(0.0);
             if from == 1 {
                 pts.reverse();
@@ -665,7 +733,7 @@ fn join_dashes(
         }
         out.push(line);
         // Dashed: dashes, not a solid line broken at a fitting or two.
-        dashed.push(pieces >= DASHED_MIN_PIECES && drawn <= dash_max * pieces as f64);
+        dashed.push(!solid && pieces >= DASHED_MIN_PIECES && drawn <= dash_max * pieces as f64);
     }
     // (A loop can't form; anything left is kept as it was.)
     for c in slots.into_iter().flatten() {
@@ -1787,6 +1855,12 @@ const WALL_FACES_IN: [f64; 2] = [2.0, 14.0];
 const MAX_FACE_SEGS: usize = 4_000;
 /// A tag's leader ends on a line this near it (feet, on the plan).
 const LEADER_ON_FT: f64 = 0.25;
+/// A tag names by nearness (its pen's system: [`read_pipes_checked`]'s step 2b) only a run at
+/// least this long (feet, on the plan): a piece shorter, on its own, is a leader's shoulder, a
+/// break mark or a symbol's stroke.
+const VOTE_MIN_FT: f64 = 1.5;
+/// A pen is a system's by at least this many of its tags (one tag by a line is no pen's say).
+const PEN_MIN_VOTES: usize = 2;
 /// A chain ending this near (inches) where it started is closed.
 const LOOP_CLOSE_IN: f64 = 1.0;
 /// A size printed alone is at most this many words (`2" BELOW GRADE`): more is a note.
@@ -2016,7 +2090,18 @@ fn leaders_and_arrows(ents: &[&Arc<Entity>]) -> LeaderMarks {
                     m.head_handles.push(e.handle);
                 }
             }
-            EntityKind::LwPolyline(p) if !p.closed && (2..=4).contains(&p.vertices.len()) => stroke(p.vertices.iter().map(|v| v.p).collect()),
+            EntityKind::LwPolyline(p) if !p.closed && (2..=4).contains(&p.vertices.len()) => {
+                // (An open arrowhead drawn round to where it started: a triangle too.)
+                if p.vertices.len() == 4
+                    && p.vertices.iter().all(|v| v.bulge.abs() < 1e-9)
+                    && let Some(t) = triangle(&mut p.vertices.iter().map(|v| v.p))
+                {
+                    m.arrows.extend(bbox(&mut t.iter().copied()));
+                    m.heads.push(t);
+                    m.head_handles.push(e.handle);
+                }
+                stroke(p.vertices.iter().map(|v| v.p).collect())
+            }
             EntityKind::Hatch(h) => {
                 m.arrows.extend(bbox(&mut h.loops.iter().flat_map(|l| l.vertices.iter().map(|v| v.p))));
                 if let [l] = h.loops.as_slice()
@@ -2324,7 +2409,7 @@ fn read_pipes_checked(
         }
     }
     // A tag with a leader of its own is where its arrow points.
-    let marks = leaders_and_arrows(ents);
+    let mut marks = leaders_and_arrows(ents);
     if !pipe_tags.is_empty() {
         let (strokes, arrows) = (&marks.strokes, &marks.arrows);
         let tips: Vec<Vec<Vec2>> =
@@ -2357,6 +2442,7 @@ fn read_pipes_checked(
     // is no pipe, though its tag names one (the slant from `1/2" CW TO LAVATORY` to the fixture
     // it points at).
     // (Lettering at the plan's usual height: a mis-sized copy the import made is no note's.)
+    let mut back_leaders: std::collections::HashSet<Handle> = std::collections::HashSet::new();
     let leaders: std::collections::HashSet<Handle> = {
         let usual = usual_h.or_else(|| {
             let mut hs: Vec<f64> = notes.iter().map(|n| n.3).filter(|h| h.is_finite() && *h > 0.0).collect();
@@ -2365,13 +2451,20 @@ fn read_pipes_checked(
         });
         let lettering: Vec<(Vec2, f64, usize)> =
             notes.iter().filter(|n| usual.is_some_and(|u| n.3 <= LABEL_OUTSIZED * u)).map(|(_, t, at, h)| (*at, *h, t.chars().count())).collect();
-        let (strokes, heads) = homerun::leader_strokes(&lettering, &marks.strokes, &marks.heads);
+        let (strokes, heads) = homerun::leader_strokes(&lettering, &marks.strokes, &marks.heads, false);
+        // (Those drawn to the back of an open arrowhead, Q6948: left to the marks' pass, which
+        // finds where they point by their shape, and taken out after it.)
+        let backs: std::collections::HashSet<usize> =
+            homerun::leader_strokes(&lettering, &marks.strokes, &marks.heads, true).0.difference(&strokes).copied().collect();
+        back_leaders.extend(backs.into_iter().filter_map(|i| marks.handles.get(i).copied()));
         strokes
             .into_iter()
             .filter_map(|i| marks.handles.get(i).copied())
             .chain(heads.into_iter().filter_map(|i| marks.head_handles.get(i).copied()))
             .collect()
     };
+    let heads = std::mem::take(&mut marks.heads);
+    let head_handles: std::collections::HashSet<Handle> = marks.head_handles.iter().copied().collect();
     drop(marks);
 
     // The short labels lettered in line with the plan's lines: a line broken round its own
@@ -2466,7 +2559,17 @@ fn read_pipes_checked(
             t.line = [tip, tip];
         }
     }
-    let linework: Vec<&Arc<Entity>> = unmarked.linework.iter().collect();
+    // A leader drawn to the back of its arrowhead points where the arrowhead does (Q6948).
+    for t in pipe_tags.iter_mut().chain(size_tags.iter_mut()) {
+        if let Some((_, _, at, h)) = notes.get(t.note)
+            && at.dist(t.at) > 1e-9
+            && let Some(p) = homerun::arrow_point(t.at, *h, &heads)
+        {
+            t.at = p;
+            t.line = [p, p];
+        }
+    }
+    let linework: Vec<&Arc<Entity>> = unmarked.linework.iter().filter(|e| !back_leaders.contains(&e.handle)).collect();
     let pen_of =
         |h: &Handle| by_handle.get(h).map(|e| format!("{}|{:?}|{}|{:?}", e.common.layer, e.common.lineweight, e.common.linetype, e.common.color));
     // The pen a dash is joined by: none for the strokes the import took for lettering (a word's
@@ -2567,8 +2670,15 @@ fn read_pipes_checked(
             pts.windows(2).filter_map(|w| Some(label_dist(line, *w.first()?, *w.get(1)?))).fold(f64::INFINITY, f64::min)
         })
     };
+    // The line a tag names by nearness: a run of at least [`VOTE_MIN_FT`] (a leader's shoulder,
+    // a break mark or a symbol's stroke left alone is no run, nor is a wall's face, Q6948).
+    let vote_min = VOTE_MIN_FT * upf;
     let nearest = |line: [Vec2; 2]| {
         (0..all_chains.len())
+            .filter(|ci| {
+                !walls.get(*ci).copied().unwrap_or(false)
+                    && all_chains.get(*ci).is_some_and(|(pts, _)| pts.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>() >= vote_min)
+            })
             .map(|ci| (ci, chain_dist(line, ci)))
             .filter(|(_, d)| *d <= label_reach)
             .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -2603,7 +2713,7 @@ fn read_pipes_checked(
         }
         for (k, v) in votes {
             let n: usize = v.values().sum();
-            if let Some((sys, _)) = v.into_iter().max_by_key(|(_, c)| *c).filter(|(_, c)| 2 * *c > n) {
+            if let Some((sys, _)) = v.into_iter().max_by_key(|(_, c)| *c).filter(|(_, c)| 2 * *c > n && *c >= PEN_MIN_VOTES) {
                 pen_system.insert(k, sys);
             }
         }
@@ -2662,18 +2772,49 @@ fn read_pipes_checked(
 
     // A tag lettered along a line (on it, or in a break of it) names that line: no other run takes
     // it for its own, however near (a stacked pair of mains, each labelled on itself).
+    // (Not an arrowhead's outline, which its leader's point lies on: the line it points at.)
     let hosts: Vec<Option<usize>> = {
-        let paths: Vec<&[Vec2]> = all_chains.iter().map(|(pts, _)| pts.as_slice()).collect();
+        let paths: Vec<&[Vec2]> = all_chains
+            .iter()
+            .map(|(pts, hs)| if !hs.is_empty() && hs.iter().all(|h| head_handles.contains(h)) { &[] } else { pts.as_slice() })
+            .collect();
         pipe_tags.iter().zip(&lettering).map(|(t, (h, _))| if outsized(*h) { None } else { label_host(t.line, *h, &paths) }).collect()
     };
     // The nearest tag within reach of a run, of the tags it may take.
     // `any`: also the tags lettered on other lines, by where each starts (a run with no tag
     // nearer, nor one it comes off: as it was read before the lines labels lie on were known).
+    // (By where it starts, not a tag whose leader ends on a line of its own for a line running
+    // along beside that one: the tag names the line it points at, not the main beside it, Q6948.)
+    // Each such tag's way along its line where it points.
+    let pointed: Vec<Option<Vec2>> = pipe_tags
+        .iter()
+        .zip(&hosts)
+        .map(|(t, h)| {
+            if t.line[0].dist(t.line[1]) > 1e-9 || notes.get(t.note).is_none_or(|n| n.2.dist(t.at) <= 1e-9) {
+                return None;
+            }
+            let pts = &all_chains.get((*h)?)?.0;
+            pts.windows(2).min_by(|a, b| seg_dist(t.at, a[0], a[1]).total_cmp(&seg_dist(t.at, b[0], b[1]))).and_then(|w| {
+                let d = w[1] - w[0];
+                let l = d.dot(d).sqrt();
+                (l > 1e-12).then(|| d * (1.0 / l))
+            })
+        })
+        .collect();
+    let beside = |k: usize, ci: usize, pts: &[Vec2]| {
+        let (Some(Some(u)), Some(t)) = (pointed.get(k), pipe_tags.get(k)) else { return false };
+        hosts.get(k).copied().flatten() != Some(ci)
+            && pts.windows(2).min_by(|a, b| seg_dist(t.at, a[0], a[1]).total_cmp(&seg_dist(t.at, b[0], b[1]))).is_some_and(|w| {
+                let d = w[1] - w[0];
+                let l = d.dot(d).sqrt();
+                l > 1e-12 && (u.x * d.y - u.y * d.x).abs() / l <= LABEL_PARALLEL_SIN
+            })
+    };
     let near = |ci: usize, pts: &[Vec2], any: bool| {
         pipe_tags
             .iter()
             .enumerate()
-            .filter(|(k, _)| any || hosts.get(*k).copied().flatten().is_none_or(|h| h == ci))
+            .filter(|(k, _)| if any { !beside(*k, ci, pts) } else { hosts.get(*k).copied().flatten().is_none_or(|h| h == ci) })
             .map(|(k, t)| {
                 let line = if any { [t.at, t.at] } else { t.line };
                 (k, pts.windows(2).filter_map(|w| Some(label_dist(line, *w.first()?, *w.get(1)?))).fold(f64::INFINITY, f64::min))
@@ -6093,6 +6234,33 @@ mod tests {
         assert_eq!(straight_on(vec![Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(14.0, 0.0), Vec2::new(14.0, 9.0)]).len(), 3);
     }
 
+    /// Q6948: a solid main broken where rings are drawn on it (3' pieces, 5" gaps) is one solid
+    /// line when its pen draws dashed lines whose dash and gap are wider than its gaps (a vent's
+    /// 4.5" dashes, 2.25" apart); not in a pen with no dashed line, not across a wider gap, and
+    /// never by a dot in line.
+    #[test]
+    fn a_mains_pieces_join_across_gaps_no_wider_than_its_pens_dash() {
+        let line = |a: (f64, f64), b: (f64, f64), h: u64| (vec![Vec2::new(a.0, a.1), Vec2::new(b.0, b.1)], vec![Handle(h)]);
+        let pen = |h: &Handle| Some(if h.0 >= 100 { "other" } else { "pen" }.to_string());
+        let main = |gap: f64, h0: u64| -> Vec<(Vec<Vec2>, Vec<Handle>)> {
+            (0..4).map(|k| line((k as f64 * (36.0 + gap), 0.0), (k as f64 * (36.0 + gap) + 36.0, 0.0), h0 + k)).collect()
+        };
+        let vent: Vec<(Vec<Vec2>, Vec<Handle>)> = (0..30).map(|k| line((k as f64 * 6.75, 12.0), (k as f64 * 6.75 + 4.5, 12.0), 50)).collect();
+        let solid = |out: &(Vec<(Vec<Vec2>, Vec<Handle>)>, Vec<bool>)| {
+            out.0.iter().zip(&out.1).filter(|((pts, _), dashed)| !**dashed && pts.first().is_some_and(|p| p.y.abs() < 1e-9)).count()
+        };
+        let joined = join_dashes([main(5.0, 1), vent.clone()].concat(), &pen, 12.0, &[], false);
+        assert_eq!(solid(&joined), 1, "one solid main");
+        assert_eq!(joined.1.iter().filter(|d| **d).count(), 1, "the vent is still its one dashed line");
+        // The main in a pen that draws nothing dashed: its pieces as drawn.
+        assert_eq!(solid(&join_dashes([main(5.0, 101), vent.clone()].concat(), &pen, 12.0, &[], false)), 4);
+        // A gap wider than the pen's dash and gap: a break of the main as drawn.
+        assert_eq!(solid(&join_dashes([main(9.0, 1), vent.clone()].concat(), &pen, 12.0, &[], false)), 4);
+        // Dots in line (a valve's or a fitting's marks) join no line of each other: no run either.
+        let dots = vec![line((0.0, 0.0), (1.0, 0.0), 1), line((4.0, 0.0), (5.0, 0.0), 2), line((8.0, 0.0), (9.0, 0.0), 3)];
+        assert_eq!(solid(&join_dashes([dots, vent].concat(), &pen, 12.0, &[], false)), 3);
+    }
+
     #[test]
     fn a_one_letter_sanitary_code_reads_after_a_size_only() {
         // A legend's soil/sanitary letter, the way a sanitary plan tags its lines.
@@ -6530,6 +6698,43 @@ mod printed_plan_tests {
         assert!(san > 38.0, "both pieces of the main: {runs:?}");
         let (vent, _) = feet(&runs, "V");
         assert!(vent > 38.0 && vent < 42.0, "the vent only: {runs:?}");
+    }
+
+    /// Q6948: a waste main (solid, broken where rings are drawn on it) with its vent 8" above it
+    /// (dashed, its tags lettered on it), and the main's tags lettered above both with leaders
+    /// drawn to the back of open arrowheads whose points touch the main. Each tag names the line
+    /// its arrowhead points at (the leader stops nearer the vent), and the main is one run of
+    /// its tags' system, not pieces taking the vent's tags beside them.
+    #[test]
+    fn a_tag_names_the_line_its_arrowhead_points_at_and_a_broken_main_is_one_run() {
+        let mut p = Plan::new();
+        p.screened_background();
+        for k in 0..8 {
+            let x = 41.0 * f64::from(k);
+            p.line((x, 0.0), (x + 36.0, 0.0), "PDF-GEOMETRY", BLACK);
+        }
+        p.dashed(8.0, 0.0, 330.0, 4.5, 2.25, "PDF-GEOMETRY").text((60.0, 9.0), "2\" V").text((200.0, 9.0), "2\" V");
+        for x in [100.0, 240.0] {
+            // Shoulder and leader from beside the label down to the arrowhead's back; the head
+            // drawn open (a closed outline), 6" long, its point on the main.
+            let (back, from): ((f64, f64), (f64, f64)) = ((x + 20.0, 6.0), (x + 28.0, 42.0));
+            let (dx, dy) = (back.0 - from.0, back.1 - from.1);
+            let l = (dx * dx + dy * dy).sqrt();
+            let (ux, uy) = (dx / l, dy / l);
+            let point = (back.0 + 5.9 * ux, back.1 + 5.9 * uy);
+            p.text((x, 40.0), "4\" SAN")
+                .open(&[(x + 40.0, 42.0), from, back], "PDF-GEOMETRY")
+                .closed(&[point, (back.0 - uy, back.1 + ux), (back.0 + uy, back.1 - ux)], "PDF-GEOMETRY");
+        }
+        let runs = p.read(PlanTitle::default());
+        let on_main = |r: &MepRun| r.points.iter().all(|q| q[1].abs() < 1.0);
+        let main: Vec<&MepRun> = runs.iter().filter(|r| on_main(r)).collect();
+        assert!(main.iter().all(|r| r.system == "SAN"), "the main is the waste's: {runs:?}");
+        assert_eq!(main.len(), 1, "one run across its rings: {runs:?}");
+        let (san, sizes) = feet(&runs, "SAN");
+        assert!(san > 26.0 && san < 28.0 && sizes == [4.0], "{san} {sizes:?} {runs:?}");
+        let (vent, _) = feet(&runs, "V");
+        assert!(vent > 26.0 && vent < 29.0, "the vent only: {runs:?}");
     }
 
     /// A schedule printed on a sanitary plan's sheet: its ruled rows and columns are no pipe,
