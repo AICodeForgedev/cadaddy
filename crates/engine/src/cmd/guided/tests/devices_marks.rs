@@ -2167,3 +2167,25 @@ fn alike_plans_of_two_named_buildings_keep_each_ones_devices() {
     let (two, r) = count(["POWER PLAN S. BLDG", "POWER PLAN N. BLDG"]);
     assert_eq!(two, ["E-1", "E-2"], "{r:#}");
 }
+
+/// Q6952: the legends on the sheets not loaded are read for every mark the plans print that no
+/// loaded legend or schedule lists, a mark counted already (a plumbing plan's `FW` read by its
+/// symbol) as much as an unlisted one; a mark a loaded legend lists asks for nothing. Before,
+/// only an unlisted, stray or unread mark asked, so `FW` waited on a junk mark to send for it.
+#[test]
+fn a_counted_mark_no_loaded_legend_lists_sends_for_the_unloaded_legends() {
+    let mut c = DeviceCensus::default();
+    c.by_type.insert("FW".into(), 12);
+    c.by_type.insert("j".into(), 7);
+    c.legend_types.insert("J".into());
+    let (plan_tags, asking) = marks_asking_unloaded(&c);
+    assert_eq!(plan_tags.into_iter().collect::<Vec<_>>(), ["FW", "J"]);
+    assert_eq!(asking.into_iter().collect::<Vec<_>>(), ["FW"]);
+    // A mark the loaded sheets list as no device (a casework schedule's row) asks for nothing.
+    c.listed_marks.insert("FW".into());
+    assert!(marks_asking_unloaded(&c).1.is_empty());
+    // Unread lettering asks once printed often enough.
+    c.unread_marks.insert("LA-1".into(), MIN_UNREAD_MARK_REPEATS);
+    c.unread_marks.insert("X9".into(), 1);
+    assert_eq!(marks_asking_unloaded(&c).1.into_iter().collect::<Vec<_>>(), ["LA-1"]);
+}

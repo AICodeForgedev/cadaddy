@@ -78,7 +78,10 @@ fn a_view_titled_for_its_rooms_is_theirs_not_its_types() {
     assert_eq!(view_room_type("S.STORAGE ELECT PLAN", &types, &vocabulary), None);
     assert_eq!(view_room_type("NORTH STORAGE PLAN", &types, &vocabulary), None);
     assert_eq!(view_room_type("TYPICAL STORAGE - NORTH WING", &types, &vocabulary), Some(storage.clone()));
-    assert_eq!(view_room_type("ENLARGED STORAGE N.T.S.", &types, &vocabulary), Some(storage));
+    assert_eq!(view_room_type("ENLARGED STORAGE N.T.S.", &types, &vocabulary), Some(storage.clone()));
+    // An elevation's side is its wall's.
+    assert_eq!(view_room_type("STORAGE - EAST WALL", &types, &vocabulary), Some(storage.clone()));
+    assert_eq!(view_room_type("STORAGE NORTH ELEVATION", &types, &vocabulary), Some(storage));
     let sq = vec![cadaddy_geom::Vec2::new(0.0, 0.0), cadaddy_geom::Vec2::new(10.0, 0.0), cadaddy_geom::Vec2::new(10.0, 10.0)];
     let rooms: Vec<JobRoom> = [("201", "2"), ("301", "3"), ("401", "4")]
         .iter()
