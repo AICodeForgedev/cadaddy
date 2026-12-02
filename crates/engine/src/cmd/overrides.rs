@@ -24,6 +24,7 @@
 //! rebuild ([`keep_copies`]): more elements of one device id than the build makes. `override.show` hides them (the model as the rules generate it) and shows them again;
 //! `override.revert` takes one back; `override.list` lists them by author, status or kind.
 
+use cadaddy_mepfix::key;
 use std::collections::HashMap;
 
 use cadaddy_doc::overrides::{self, Author, Change, ElementKey, Override, Overrides, Status};
@@ -341,7 +342,8 @@ fn set_mark(xdata: &[cadaddy_doc::RawTag], mark: Option<&str>) -> Vec<cadaddy_do
 /// Whether a properties override sets what an element's circuit links are derived from (its
 /// circuit or panel): applied or taken off, the links follow (Q6501).
 fn moves_circuit(o: &Override) -> bool {
-    matches!(&o.change, Change::Props { props, .. } if props.iter().any(|en| super::circuitlinks::is_input(&en.key)))
+    matches!(&o.change, Change::Props { props, unset, .. }
+        if props.iter().any(|en| super::circuitlinks::is_input(&en.key)) || unset.iter().any(|k| super::circuitlinks::is_input(k)))
 }
 
 fn apply(d: &mut Drawing, o: &mut Override, h: Option<Handle>, touched: &mut Vec<Handle>) -> Option<Handle> {
@@ -398,7 +400,7 @@ fn apply(d: &mut Drawing, o: &mut Override, h: Option<Handle>, touched: &mut Vec
             touched.push(h);
             Some(h)
         }
-        Change::Props { props, before } => {
+        Change::Props { props, before, unset } => {
             let h = h?;
             let e = d.entity(h)?;
             let mut store = cadaddy_doc::props::read(&e.common.xdata);
@@ -412,6 +414,13 @@ fn apply(d: &mut Drawing, o: &mut Override, h: Option<Handle>, touched: &mut Vec
                     before.push((en.key.clone(), store.get(&en.key).cloned()));
                 }
                 store.set(&en.key, en.prop.clone());
+            }
+            // The keys a person took off (Q6936): what each held goes with `before`, to put back.
+            for k in unset.iter() {
+                if !before.iter().any(|(b, _)| b.eq_ignore_ascii_case(k)) {
+                    before.push((k.clone(), store.get(k).cloned()));
+                }
+                store.remove(k);
             }
             // A piece of a run re-typed takes its new type's item (Q6848); taking the override
             // off puts the old item back.
@@ -683,6 +692,16 @@ pub(crate) fn set_props(
     edits: &[(Handle, Vec<cadaddy_doc::props::Entry>)],
     author: Author,
 ) -> Result<Vec<(Handle, String)>> {
+    let edits: Vec<PropEdit> = edits.iter().map(|(h, props)| (*h, props.clone(), Vec::new())).collect();
+    edit_props(s, cmd, &edits, author)
+}
+
+/// One generated element's property edit: its handle, the values set and the keys taken off.
+pub(crate) type PropEdit = (Handle, Vec<cadaddy_doc::props::Entry>, Vec<String>);
+
+/// [`set_props`] that also takes keys off (Q6936): each element's `unset` keys leave its store,
+/// and its override takes them off again after every rebuild (a key set later is set again).
+pub(crate) fn edit_props(s: &mut Session, cmd: &str, edits: &[PropEdit], author: Author) -> Result<Vec<(Handle, String)>> {
     let mut ov = load_for(cmd, s)?;
     if ov.hidden {
         return Err(bad(cmd, "overrides are hidden: show them (override.show) before editing a generated element's properties"));
@@ -691,13 +710,13 @@ pub(crate) fn set_props(
     let mut src: Option<Sources> = None;
     // Per element: its new properties, and the override they go in (an earlier one's id, or a
     // new one).
-    let mut plan: Vec<(Handle, &[cadaddy_doc::props::Entry], std::result::Result<u32, Override>)> = Vec::new();
-    for (h, props) in edits {
+    let mut plan: Vec<(Handle, &[cadaddy_doc::props::Entry], &[String], std::result::Result<u32, Override>)> = Vec::new();
+    for (h, props, unset) in edits {
         let Some(e) = d.model.get(*h) else { continue };
         let Some((part, level, source)) = super::revise3d::twin_key(e) else { continue };
         let ids = overrides::applied_ids(&e.common.xdata);
         if let Some(id) = ids.iter().copied().find(|id| matches!(ov.get(*id).map(|o| &o.change), Some(Change::Props { .. }))) {
-            plan.push((*h, props, Ok(id)));
+            plan.push((*h, props, unset, Ok(id)));
             continue;
         }
         // Where it was generated: undo the moves already applied to it.
@@ -723,11 +742,12 @@ pub(crate) fn set_props(
         plan.push((
             *h,
             props,
+            unset,
             Err(Override {
                 id,
                 author,
                 note: None,
-                change: Change::Props { props: Vec::new(), before: Vec::new() },
+                change: Change::Props { props: Vec::new(), before: Vec::new(), unset: Vec::new() },
                 target: Some(ElementKey { part, level, source, at: [at.x, at.y] }),
                 area: rect(&area),
                 area_sig: sig,
@@ -738,10 +758,15 @@ pub(crate) fn set_props(
     }
     let mut touched = Vec::new();
     let mut out = Vec::new();
-    let relink: Vec<Handle> =
-        plan.iter().filter(|(_, props, _)| props.iter().any(|en| super::circuitlinks::is_input(&en.key))).map(|(h, ..)| *h).collect();
+    let relink: Vec<Handle> = plan
+        .iter()
+        .filter(|(_, props, unset, _)| {
+            props.iter().any(|en| super::circuitlinks::is_input(&en.key)) || unset.iter().any(|k| super::circuitlinks::is_input(k))
+        })
+        .map(|(h, ..)| *h)
+        .collect();
     let d = s.doc_mut()?;
-    for (h, props, slot) in plan {
+    for (h, props, unset, slot) in plan {
         let o = match slot {
             Ok(id) => match ov.get_mut(id) {
                 Some(o) => o,
@@ -761,14 +786,22 @@ pub(crate) fn set_props(
             Change::Props { before, .. } => before.clone(),
             _ => Vec::new(),
         };
-        let mut once = Override { change: Change::Props { props: props.to_vec(), before }, ..o.clone() };
+        let mut once = Override { change: Change::Props { props: props.to_vec(), before, unset: unset.to_vec() }, ..o.clone() };
         let applied = apply(d, &mut once, Some(h), &mut touched);
-        if let (Change::Props { props: kept, before }, Change::Props { before: now, .. }) = (&mut o.change, once.change) {
+        if let (Change::Props { props: kept, before, unset: off }, Change::Props { before: now, .. }) = (&mut o.change, once.change) {
             *before = now;
             for en in props {
+                off.retain(|k| !k.eq_ignore_ascii_case(&en.key));
                 match kept.iter_mut().find(|k| k.key.eq_ignore_ascii_case(&en.key)) {
                     Some(k) => k.prop = en.prop.clone(),
                     None => kept.push(en.clone()),
+                }
+            }
+            // A key taken off is no longer one the override sets.
+            for k in unset {
+                kept.retain(|en| !en.key.eq_ignore_ascii_case(k));
+                if !off.iter().any(|x| x.eq_ignore_ascii_case(k)) {
+                    off.push(k.clone());
                 }
             }
         }
@@ -1188,7 +1221,7 @@ fn record_moves(d: &mut Drawing, moves: &[(Handle, [f64; 3])], cmd: &str, touche
 /// hand-made. Returns how many.
 pub(crate) fn keep_copies(d: &mut Drawing, old: &[std::sync::Arc<Entity>], apart: f64) -> usize {
     let id_of = |e: &Entity| -> Option<super::revise3d::TagKey> {
-        super::bimlook::made_tag(e, "devid").filter(|i| !i.is_empty())?;
+        super::bimlook::made_tag(e, key::DEVID).filter(|i| !i.is_empty())?;
         super::revise3d::twin_key(e)
     };
     let mut was: HashMap<super::revise3d::TagKey, Vec<&std::sync::Arc<Entity>>> = HashMap::new();
@@ -1279,7 +1312,7 @@ fn id_param(cmd: &str, p: &Value) -> Result<u32> {
 fn override_json(o: &Override) -> Value {
     let mut v = json!({
         "id": o.label(),
-        "kind": o.change.kind(),
+        key::KIND: o.change.kind(),
         "author": o.author.as_str(),
         "status": o.status.as_str(),
         "area": o.area,
@@ -1288,7 +1321,7 @@ fn override_json(o: &Override) -> Value {
         v["note"] = json!(n);
     }
     if let Some(t) = &o.target {
-        v["target"] = json!({ "part": t.part, "level": t.level, "source": t.source, "at": t.at });
+        v["target"] = json!({ "part": t.part, key::LEVEL: t.level, "source": t.source, "at": t.at });
     }
     if let Some(h) = o.applied {
         v["element"] = json!(h.hex());
@@ -1299,8 +1332,11 @@ fn override_json(o: &Override) -> Value {
             v["mark"] = json!(mark);
             v["before"] = json!(before);
         }
-        Change::Props { props, .. } => {
+        Change::Props { props, unset, .. } => {
             v["props"] = Value::Object(props.iter().map(|e| (e.key.clone(), e.prop.value.clone())).collect());
+            if !unset.is_empty() {
+                v["unset"] = json!(unset);
+            }
         }
         _ => {}
     }
@@ -1321,7 +1357,7 @@ fn delta_param(p: &Value) -> Option<[f64; 3]> {
 
 fn run_add(s: &mut Session, p: &Value) -> Result<Value> {
     let h = str_param(p, "handle").and_then(Handle::parse_hex).ok_or_else(|| bad(ADD, "`handle` (hex) is required"))?;
-    let kind = str_param(p, "kind").unwrap_or("").trim().to_ascii_lowercase();
+    let kind = str_param(p, key::KIND).unwrap_or("").trim().to_ascii_lowercase();
     let author = match str_param(p, "author") {
         None => Author::User,
         Some(a) => Author::parse(a).ok_or_else(|| bad(ADD, "`author` must be user, agent or import"))?,
@@ -1403,7 +1439,7 @@ fn run_add(s: &mut Session, p: &Value) -> Result<Value> {
     ov.items.push(o);
     save(d, &ov)?;
     super::revise3d::resync(s, &touched);
-    s.echo(format!("{} recorded ({}).", overrides::label(id), out["kind"].as_str().unwrap_or("")));
+    s.echo(format!("{} recorded ({}).", overrides::label(id), out[key::KIND].as_str().unwrap_or("")));
     Ok(json!({ "override": out }))
 }
 
@@ -1417,7 +1453,7 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
         Some(a) => Some(Status::parse(a).ok_or_else(|| bad(LIST, "`status` must be active, review or orphaned"))?),
     };
-    let kind = str_param(p, "kind").map(|k| k.trim().to_ascii_lowercase());
+    let kind = str_param(p, key::KIND).map(|k| k.trim().to_ascii_lowercase());
     let shown: Vec<&Override> = ov
         .items
         .iter()
@@ -1587,19 +1623,19 @@ impl Interactive for AddM {
                     _ => return Err(EngineError::Other("Choose Move, Type, Verify, Delete or Add.".into())),
                 };
                 if matches!(kind, "verify" | "delete" | "add") {
-                    return Self::finish(s, json!({ "handle": h.hex(), "kind": kind }));
+                    return Self::finish(s, json!({ "handle": h.hex(), key::KIND: kind }));
                 }
                 self.kind = Some(kind);
                 Ok(Step::Continue)
             }
             (None, Input::Enter) => Ok(Step::Done),
-            (Some("type"), Input::Text(m) | Input::Keyword(m)) => Self::finish(s, json!({ "handle": h.hex(), "kind": "type", "mark": m.trim() })),
+            (Some("type"), Input::Text(m) | Input::Keyword(m)) => Self::finish(s, json!({ "handle": h.hex(), key::KIND: "type", "mark": m.trim() })),
             (Some("move"), Input::Point(p)) => match self.base {
                 None => {
                     self.base = Some(p);
                     Ok(Step::Continue)
                 }
-                Some(b) => Self::finish(s, json!({ "handle": h.hex(), "kind": "move", "delta": [p.x - b.x, p.y - b.y, 0.0] })),
+                Some(b) => Self::finish(s, json!({ "handle": h.hex(), key::KIND: "move", "delta": [p.x - b.x, p.y - b.y, 0.0] })),
             },
             (Some(_), Input::Enter) => Ok(Step::Done),
             _ => Err(EngineError::Other("Invalid input.".into())),

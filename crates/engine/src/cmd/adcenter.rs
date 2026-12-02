@@ -5,6 +5,7 @@
 //! need (a layer's linetype, a block's nested blocks and layers), through the clipboard's
 //! `defs_for`, `merge` and `adopt`; a block can be inserted at a point as it comes in.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Handle, Insert};
@@ -157,7 +158,7 @@ fn chosen<T: Clone>(all: &[T], names: &[String], name: fn(&T) -> &str) -> Vec<T>
 
 fn import(s: &mut Session, path: &str, p: &Value) -> Result<Value> {
     let src = read(path)?;
-    let kind = str_param(p, "kind").ok_or_else(|| bad(CMD, "`kind` is required to import"))?.to_ascii_lowercase();
+    let kind = str_param(p, key::KIND).ok_or_else(|| bad(CMD, "`kind` is required to import"))?.to_ascii_lowercase();
     let names: Vec<String> = match p.get("names") {
         Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
         Some(Value::String(n)) => vec![n.clone()],

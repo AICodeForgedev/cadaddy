@@ -18,6 +18,7 @@
 //! - `validate.rules.set {id, tolerance?, severity?, enabled?, reset?, reason}` — change a rule
 //!   for this project.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
@@ -174,7 +175,7 @@ impl Subject {
         let category = s("category");
         // A packet written before raceway pieces had kinds of their own lists every piece as
         // `conduit`: its IFC class says which piece it is.
-        let kind = s("kind").unwrap_or_default();
+        let kind = s(key::KIND).unwrap_or_default();
         let kind = match category.as_deref().filter(|_| kind.eq_ignore_ascii_case("conduit")).and_then(|c| validate_kinds::piece_kind(c, "")) {
             Some(k) => k.to_string(),
             None => kind,
@@ -701,7 +702,7 @@ fn run_rules(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, format!("`trade` must be one of {}", TRADES.join(", "))));
     }
-    let kind = text_param(cmd, p, "kind")?.filter(|k| !k.is_empty());
+    let kind = text_param(cmd, p, key::KIND)?.filter(|k| !k.is_empty());
     let id = text_param(cmd, p, "id")?.map(str::to_ascii_uppercase);
     let detail = bool_param(cmd, p, "detail")?.unwrap_or(true);
     let cursor = count_param(cmd, p, "cursor")?.unwrap_or(0);
@@ -732,7 +733,7 @@ fn run_rules(s: &mut Session, p: &Value) -> Result<Value> {
                 o.insert("next".into(), json!(next));
             }
             if let Some(k) = kind {
-                o.insert("kind".into(), json!(k));
+                o.insert(key::KIND.into(), json!(k));
                 o.insert("kind_known".into(), json!(validate_kinds::is_model_kind(k)));
             }
         }

@@ -34,6 +34,7 @@
 //! Read-only: the drawing is not changed. Files go through the output guard; a folder holding
 //! an earlier set's `building.json` is the set's own to replace.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -428,8 +429,8 @@ fn equipment_class(cx: &Cx, it: &Item, toks: &[String]) -> Kit {
 
 /// The feeder (an index into the spec's feeders) a run's piece belongs to.
 fn feeder_of(cx: &Cx, it: &Item) -> Option<usize> {
-    let system = made_tag(it.e, "system").map(up).unwrap_or_default();
-    let mepid = made_tag(it.e, "mepid").unwrap_or_default();
+    let system = made_tag(it.e, key::SYSTEM).map(up).unwrap_or_default();
+    let mepid = made_tag(it.e, key::MEPID).unwrap_or_default();
     let from_id = mepid.strip_prefix("feeder:").map(|r| up(r.split(['@', '/']).next().unwrap_or_default()));
     cx.sp.mep.feeders.iter().take(100_000).position(|f| {
         let t = up(&f.tag);
@@ -452,7 +453,7 @@ fn is_equipment(it: &Item) -> bool {
     it.part == "equipment"
         || (it.part == "mep"
             && (made_tag(it.e, "part").is_some_and(|p| p.to_ascii_lowercase().starts_with("equipment:"))
-                || made_tag(it.e, "kind").is_some_and(|k| k.eq_ignore_ascii_case("equipment"))))
+                || made_tag(it.e, key::KIND).is_some_and(|k| k.eq_ignore_ascii_case("equipment"))))
 }
 
 fn is_vertical(it: &Item) -> bool {
@@ -478,7 +479,7 @@ fn role_of(d: &Drawing, cx: &Cx, it: &Item) -> Role {
     r.as_box = Rules::is(&rules.box_parts, part);
     r.mep_context = Rules::is(&rules.mep_context_parts, part);
     r.overhead = Rules::is(&rules.overhead_parts, part);
-    let kind = made_tag(it.e, "kind").unwrap_or_default().to_ascii_lowercase();
+    let kind = made_tag(it.e, key::KIND).unwrap_or_default().to_ascii_lowercase();
     let mpart = made_tag(it.e, "part").unwrap_or("segment").to_ascii_lowercase();
     let size = made_tag(it.e, "size").and_then(size_in);
     let crossing_kind = rules.crossing.kinds.iter().any(|k| k.eq_ignore_ascii_case(&kind));
@@ -665,8 +666,8 @@ fn run_role(d: &Drawing, cx: &Cx, it: &Item, store: &cadaddy_doc::props::Props, 
         return;
     }
     let circuit = circuit_of(d, it.e, store);
-    let system = tokens(made_tag(it.e, "system").unwrap_or_default());
-    let panel = store.get("panel").filter(|p| p.has_value()).map(|p| up(&p.text())).unwrap_or_default();
+    let system = tokens(made_tag(it.e, key::SYSTEM).unwrap_or_default());
+    let panel = store.get(key::PANEL).filter(|p| p.has_value()).map(|p| up(&p.text())).unwrap_or_default();
     if says(&system, &cx.rules.runs.branch_words) {
         r.role = Some("branch".into());
         if crosses {
@@ -882,7 +883,7 @@ pub(super) fn everything() -> crate::EngineError {
 
 pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let started = web_time::Instant::now();
-    for k in ["room", "rooms", "level", "box", "anchor", "path", "trades", "kinds"] {
+    for k in ["room", "rooms", key::LEVEL, "box", "anchor", "path", "trades", "kinds"] {
         if p.get(k).is_some_and(|v| !v.is_null()) {
             return Err(bad(CMD, format!("`{k}` is for one export: `set` writes the whole building's packages into `dir`")));
         }
@@ -940,7 +941,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
             .flatten()
             .take(MAX_SET_LEVELS)
             .flat_map(|l| {
-                let lvl = l["level"].as_str().unwrap_or_default().to_string();
+                let lvl = l[key::LEVEL].as_str().unwrap_or_default().to_string();
                 l["intersections"]
                     .as_array()
                     .into_iter()
@@ -1122,17 +1123,17 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
             let floor = floor_of(&sp, &r.level);
             let mut meta = Map::new();
             meta.insert("id".into(), json!(r.handle.hex()));
-            meta.insert("kind".into(), json!("room"));
+            meta.insert(key::KIND.into(), json!("room"));
             meta.insert("tag".into(), json!(r.label()));
             meta.insert("number".into(), json!(r.number));
             meta.insert("name".into(), json!(r.name));
-            meta.insert("level".into(), json!(r.level));
+            meta.insert(key::LEVEL.into(), json!(r.level));
             meta.insert("area_sf".into(), json!(r4(r.area)));
             meta.insert("group".into(), json!("base"));
             meta.insert("role".into(), json!("room_tile"));
             meta.insert("trade".into(), json!("architecture"));
             Generated {
-                name: node_name("room", &r.label()),
+                name: node_name(key::ROOM, &r.label()),
                 tris: tile(&place, &r.outline, floor + 0.03),
                 material: material("room_tile", rules.rgb("room_tile", "architecture"), 1.0),
                 meta,
@@ -1159,8 +1160,8 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
             tris.iter().map(|(t, n)| (t.map(|p| if p[1] >= top_y - 1e-4 { [p[0], to_y.max(p[1]), p[2]] } else { p }), *n)).collect();
         let mut meta = Map::new();
         meta.insert("id".into(), json!(format!("exterior:{lv}")));
-        meta.insert("kind".into(), json!("exterior"));
-        meta.insert("level".into(), json!(lv));
+        meta.insert(key::KIND.into(), json!("exterior"));
+        meta.insert(key::LEVEL.into(), json!(lv));
         meta.insert("group".into(), json!("base"));
         meta.insert("role".into(), json!("exterior"));
         meta.insert("reveal".into(), json!(true));
@@ -1185,7 +1186,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let tris: Vec<Tri> = edges.iter().flat_map(|(a, b)| bar(*a, *b, 0.0, w, w)).collect();
         let mut meta = Map::new();
         meta.insert("id".into(), json!("outline"));
-        meta.insert("kind".into(), json!("outline"));
+        meta.insert(key::KIND.into(), json!("outline"));
         meta.insert("group".into(), json!("base"));
         meta.insert("role".into(), json!("outline"));
         meta.insert("basis".into(), json!(format!("the outside edge of the largest floor plate ({lv}), at the lowest floor (generated)")));
@@ -1223,8 +1224,9 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
             }
             pk.items.push(x);
         }
-        pk.gens
-            .extend(tiles.iter().filter(|t| t.meta.get("level").and_then(Value::as_str).is_some_and(|v| v.eq_ignore_ascii_case(&l.name))).cloned());
+        pk.gens.extend(
+            tiles.iter().filter(|t| t.meta.get(key::LEVEL).and_then(Value::as_str).is_some_and(|v| v.eq_ignore_ascii_case(&l.name))).cloned(),
+        );
         levels.push(pk);
     }
     // A level over the triangle cap: split into parts of its plan, never an element left out
@@ -1240,7 +1242,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let list = level_points.entry(lv.to_ascii_lowercase()).or_default();
         if list.len() < MAX_LEVEL_POINTS {
             list.push(
-                json!({"name": label, "kind": "grid_intersection", "level": lv, "plan": [r4(at[0]), r4(at[1])], "position": at_floor(lv, *at)}),
+                json!({"name": label, key::KIND: "grid_intersection", key::LEVEL: lv, "plan": [r4(at[0]), r4(at[1])], "position": at_floor(lv, *at)}),
             );
         }
     }
@@ -1250,7 +1252,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
             if list.len() >= MAX_LEVEL_POINTS {
                 break;
             }
-            list.push(json!({"name": format!("{} corner {}", r.label(), i + 1), "kind": "room_corner", "level": r.level, "plan": [r4(c[0]), r4(c[1])], "position": at_floor(&r.level, *c)}));
+            list.push(json!({"name": format!("{} corner {}", r.label(), i + 1), key::KIND: "room_corner", key::LEVEL: r.level, "plan": [r4(c[0]), r4(c[1])], "position": at_floor(&r.level, *c)}));
         }
     }
     let mut room_pkgs: Vec<Pkg> = Vec::new();
@@ -1325,7 +1327,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                     .filter(|m| matches!(m.as_str(), "translucent" | "solid" | "off"))
                     .unwrap_or_else(|| "translucent".into());
                 let mut summ = summary(anchor, &sc, &rules, own_rules, &mode, small);
-                summ["package"] = json!({"name": pk.name, "view": pk.view, "level": pk.level, "room": room.label()});
+                summ["package"] = json!({"name": pk.name, "view": pk.view, key::LEVEL: pk.level, key::ROOM: room.label()});
                 summ["generic"] = json!(false);
                 summ["field_alignment"] = json!(true);
                 let points = reference_points(&sc, &rplace);
@@ -1359,7 +1361,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 };
                 let sc = Scope { level: pk.level.clone(), ..Scope::default() };
                 let mut summ = summary(&an, &sc, &rules, own_rules, pk.mode, small);
-                summ["package"] = json!({"name": pk.name, "view": pk.view, "level": pk.level});
+                summ["package"] = json!({"name": pk.name, "view": pk.view, key::LEVEL: pk.level});
                 if let Some(pt) = &pk.part {
                     summ["package"]["part"] = json!({
                         "index": pt.index,
@@ -1441,7 +1443,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let entry = json!({
             "name": pk.name,
             "view": pk.view,
-            "level": pk.level,
+            key::LEVEL: pk.level,
             "generic": pk.generic,
             "field_alignment": aligns,
             "nodes": nodes,
@@ -1490,7 +1492,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let id = it.e.handle.hex();
         let store = cadaddy_doc::props::read(&it.e.common.xdata);
         let tag = tag_of(d, it.e, &store);
-        let system = made_tag(it.e, "system").map(str::to_string).filter(|v| !v.is_empty());
+        let system = made_tag(it.e, key::SYSTEM).map(str::to_string).filter(|v| !v.is_empty());
         let mut fed: Vec<Value> = Vec::new();
         let mut serves: Vec<Value> = Vec::new();
         let is_mep = it.trade != "architecture" && it.trade != "structure" && it.trade != "site" && !r.furniture && !r.cabinets;
@@ -1514,16 +1516,16 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(eq) = sp.mep.equipment.iter().find(|e| up(&e.tag) == t) {
                 for sys in eq.systems.iter().take(MAX_LINKS) {
-                    serves.push(json!({"system": sys, "link": "known"}));
+                    serves.push(json!({key::SYSTEM: sys, "link": "known"}));
                 }
             }
             for (k, desc) in cx.circuits.iter() {
                 if k.0 == t && serves.len() < MAX_LINKS {
-                    serves.push(json!({"circuit": k.1, "description": desc, "link": "known"}));
+                    serves.push(json!({key::CIRCUIT: k.1, "description": desc, "link": "known"}));
                 }
             }
         } else if is_mep {
-            let panel = store.get("panel").filter(|p| p.has_value());
+            let panel = store.get(key::PANEL).filter(|p| p.has_value());
             let circuit = circuit_of(d, it.e, &store);
             if let Some(pp) = panel {
                 let how = if pp.source.kind.is_assumed() { "inferred" } else { "known" };
@@ -1537,7 +1539,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             if fed.is_empty() && !circuit.is_empty() {
-                fed.push(json!({"circuit": circuit, "link": "unknown", "why": "its panel is not given"}));
+                fed.push(json!({key::CIRCUIT: circuit, "link": "unknown", "why": "its panel is not given"}));
             }
         }
         let summary = if fed.iter().any(|f| f["link"] == "known") {
@@ -1554,16 +1556,16 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let mut m = Map::new();
         m.insert("id".into(), json!(id));
-        m.insert("kind".into(), json!(it.kind));
+        m.insert(key::KIND.into(), json!(it.kind));
         if !tag.is_empty() {
             m.insert("tag".into(), json!(tag));
         }
         m.insert("group".into(), json!(r.group));
-        m.insert("level".into(), json!(level_of(it)));
+        m.insert(key::LEVEL.into(), json!(level_of(it)));
         if let Some(sys) = &system {
-            m.insert("system".into(), json!(sys));
+            m.insert(key::SYSTEM.into(), json!(sys));
         } else if let Some(f) = r.feeder.and_then(|i| feeders.get(i)) {
-            m.insert("system".into(), json!(f.tag));
+            m.insert(key::SYSTEM.into(), json!(f.tag));
         }
         if let Some(role) = &r.role {
             m.insert("role".into(), json!(role));
@@ -1574,14 +1576,14 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         m.insert("packages".into(), json!(packages_of.get(&id).cloned().unwrap_or_default()));
         if is_mep {
             m.insert("fed_by".into(), json!(fed));
-            m.insert("serves".into(), json!(serves));
+            m.insert(key::SERVES.into(), json!(serves));
             m.insert("link".into(), json!(summary));
         }
         graph.push(Value::Object(m));
     }
     for r in &all_rooms {
         let id = r.handle.hex();
-        graph.push(json!({"id": id, "kind": "room", "tag": r.label(), "group": "base", "level": r.level, "packages": packages_of.get(&id).cloned().unwrap_or_default()}));
+        graph.push(json!({"id": id, key::KIND: "room", "tag": r.label(), "group": "base", key::LEVEL: r.level, "packages": packages_of.get(&id).cloned().unwrap_or_default()}));
     }
 
     // The index: each level's packages (its parts, when split), in order.
@@ -1622,10 +1624,10 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 "number": r.number,
                 "name": r.name,
                 "label": r.label(),
-                "level": r.level,
+                key::LEVEL: r.level,
                 "bounds": {"min": [r4(lo[0]), r4(lo[1])], "max": [r4(hi[0]), r4(hi[1])]},
                 "area_sf": r4(r.area),
-                "anchor": {"name": a.name, "kind": a.kind, "plan_x": r4(a.at[0]), "plan_y": r4(a.at[1]), "floor_elevation_ft": r4(a.floor_ft), "how": a.how},
+                "anchor": {"name": a.name, key::KIND: a.kind, "plan_x": r4(a.at[0]), "plan_y": r4(a.at[1]), "floor_elevation_ft": r4(a.floor_ft), "how": a.how},
                 "package": if pk.items.is_empty() { Value::Null } else { json!(pk.name) },
                 "elements": pk.items.len(),
             })
@@ -1644,9 +1646,9 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
             let kind = made_tag(it.e, "part").and_then(|p| p.strip_prefix("equipment:")).map(str::to_string).unwrap_or_else(|| it.kind.clone());
             json!({
                 "id": it.e.handle.hex(),
-                "kind": kind,
+                key::KIND: kind,
                 "tag": tag,
-                "level": level_of(it),
+                key::LEVEL: level_of(it),
                 "group": r.group,
                 "position_ft": ft3([(it.lo[0] + it.hi[0]) / 2.0, (it.lo[1] + it.hi[1]) / 2.0, it.lo[2]]),
                 "view": if r.mains.is_some() { "mains" } else if r.full.is_some() { "full" } else { "floor" },
@@ -1661,12 +1663,12 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         if !(in_m || in_f) {
             continue;
         }
-        let name = made_tag(it.e, "system")
+        let name = made_tag(it.e, key::SYSTEM)
             .map(str::to_string)
             .filter(|v| !v.is_empty())
             .or_else(|| r.feeder.and_then(|i| feeders.get(i)).map(|f| f.tag.clone()));
         let Some(name) = name else { continue };
-        let kind = made_tag(it.e, "kind").unwrap_or("equipment").to_string();
+        let kind = made_tag(it.e, key::KIND).unwrap_or("equipment").to_string();
         let e = systems.entry(r.group.clone()).or_default().entry(name).or_insert((kind, 0, 0));
         if in_m {
             e.1 += 1;
@@ -1676,7 +1678,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let systems_json: Map<String, Value> = systems
         .into_iter()
-        .map(|(g, m)| (g, json!(m.into_iter().map(|(n, (k, a, b))| json!({"name": n, "kind": k, "mains": a, "full": b})).collect::<Vec<_>>())))
+        .map(|(g, m)| (g, json!(m.into_iter().map(|(n, (k, a, b))| json!({"name": n, key::KIND: k, "mains": a, "full": b})).collect::<Vec<_>>())))
         .collect();
     let level_pkgs: Map<String, Value> = level_names.iter().map(|(lv, names)| (lv.clone(), json!(names))).collect();
     let room_pkg_map: Map<String, Value> =
@@ -1706,7 +1708,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
             "architectural": {"packages": ["building-architectural"]},
             "mep": {"densities": {"mains": ["building-mep-mains"], "full": ["building-mep-mains", "building-mep-full"]}, "default_density": "mains"},
             "floor": {"by_level": level_pkgs},
-            "room": {"by_room": room_pkg_map, "furniture": "its own group, off by default"},
+            key::ROOM: {"by_room": room_pkg_map, "furniture": "its own group, off by default"},
         },
         "groups": group_rules,
         "levels": level_entries,

@@ -18,6 +18,7 @@
 //!
 //! Every value comes from the documents or from `ugplan.json` (rules data, each with its source).
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_mepfix::sheet_facts::TextItem;
@@ -210,7 +211,7 @@ impl Callout {
         json!({
             "trade": self.trade, "sheet": self.sheet, "from": self.from, "mark": self.mark, "text": self.text, "what": self.what,
             "said_buried": self.said_buried, "count": self.count, "size_in": self.size_in, "material": self.material,
-            "cover_in": self.cover_in, "steel_ells": self.steel_ells, "room": self.room,
+            "cover_in": self.cover_in, "steel_ells": self.steel_ells, key::ROOM: self.room,
         })
     }
     /// How it is cited: `E-101 keynote 4`, `P-001 legend CWUS`, `E-501 note`.
@@ -484,7 +485,7 @@ pub(crate) fn callouts(sheet: &str, texts: &[TextItem]) -> Vec<Callout> {
         let c = Callout {
             trade,
             sheet: sheet.to_string(),
-            from: if mark.is_some() { "keynote" } else { "note" },
+            from: if mark.is_some() { key::KEYNOTE } else { "note" },
             mark,
             what: kind.map_or("other", |k| k.0).to_string(),
             said_buried,
@@ -1175,13 +1176,7 @@ fn cut_pieces(run: &mut MepRun, piece: f64) {
 fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
     (b[0] - a[0]).hypot(b[1] - a[1])
 }
-
-fn seg_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    let l2 = dx * dx + dy * dy;
-    let t = if l2 > 1e-18 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    (p[0] - a[0] - dx * t).hypot(p[1] - a[1] - dy * t)
-}
+use crate::cmd::helpers::seg_dist_pts as seg_dist;
 
 /// A run's end on another run's middle (a branch into a main, within `join`): the main gets a
 /// point there, so the branch joins it where it meets it (the main's pieces at most `piece`

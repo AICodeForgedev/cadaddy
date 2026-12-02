@@ -10,6 +10,7 @@
 //!   or by filter), as the user's; the issues that field settles are resolved.
 //! - `tags.accept {ids? | kind?/issue?/level?}`: mark them reviewed, as they are.
 
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::tags::{ElementTag, issues_settled_by, merge_keeping_overrides};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -42,8 +43,8 @@ pub fn specs() -> Vec<CommandSpec> {
 /// Whether a tag passes the filter.
 fn matches(t: &ElementTag, p: &Value) -> bool {
     let eq = |key: &str, v: &str| str_param(p, key).is_none_or(|w| w.eq_ignore_ascii_case(v));
-    eq("kind", &t.kind)
-        && eq("level", &t.level)
+    eq(key::KIND, &t.kind)
+        && eq(key::LEVEL, &t.level)
         && str_param(p, "issue").is_none_or(|i| t.issues.iter().any(|x| x.eq_ignore_ascii_case(i)))
         && (!bool_or(p, "unresolved", false) || !t.issues.is_empty())
 }
@@ -56,7 +57,7 @@ fn picked(cmd: &str, tags: &[ElementTag], p: &Value) -> Result<Vec<usize>> {
             ids.as_array().ok_or_else(|| bad(cmd, "`ids` must be a list of tag ids"))?.iter().take(MAX_IDS).filter_map(Value::as_str).collect();
         return Ok(tags.iter().enumerate().filter(|(_, t)| ids.contains(&t.id.as_str())).map(|(i, _)| i).collect());
     }
-    if ["kind", "issue", "level"].iter().all(|k| str_param(p, k).is_none()) {
+    if [key::KIND, "issue", key::LEVEL].iter().all(|k| str_param(p, k).is_none()) {
         return Err(bad(cmd, "name the tags: `ids`, or a `kind`, `issue` or `level` filter"));
     }
     Ok(tags.iter().enumerate().filter(|(_, t)| matches(t, p)).map(|(i, _)| i).collect())
@@ -69,7 +70,7 @@ fn run_read(s: &mut Session, p: &Value) -> Result<Value> {
     let new_tags = reader(rules).map_err(|e| bad("tags.read", e))?;
     // Optionally filter by level.
     let new_tags: Vec<ElementTag> =
-        if let Some(lv) = str_param(p, "level") { new_tags.into_iter().filter(|t| t.level.eq_ignore_ascii_case(lv)).collect() } else { new_tags };
+        if let Some(lv) = str_param(p, key::LEVEL) { new_tags.into_iter().filter(|t| t.level.eq_ignore_ascii_case(lv)).collect() } else { new_tags };
     // Merge with existing tags, keeping user overrides and reviewed flags.
     let merged = merge_keeping_overrides(&sp.tags, &new_tags);
     let added = merged.len().saturating_sub(sp.tags.len());

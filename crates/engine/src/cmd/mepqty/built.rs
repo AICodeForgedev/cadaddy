@@ -17,6 +17,7 @@
 
 use cadaddy_doc::{Drawing, Entity, EntityKind, Mesh};
 use cadaddy_geom::Vec3;
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::MepKind;
 
 /// Faces of one body looked at, at most (hostile drawings).
@@ -26,23 +27,23 @@ const MAX_LEGS: usize = 10_000;
 
 /// One straight piece of a built run's body: its centreline ends (sheet units).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Leg {
+pub(crate) struct Leg {
     pub a: Vec3,
     pub b: Vec3,
 }
 
 impl Leg {
-    pub(super) fn len(&self) -> f64 {
+    pub(crate) fn len(&self) -> f64 {
         let l = (self.b - self.a).len();
         if l.is_finite() { l } else { 0.0 }
     }
     /// Its length in plan.
-    pub(super) fn plan(&self) -> f64 {
+    pub(crate) fn plan(&self) -> f64 {
         let l = (self.b.x - self.a.x).hypot(self.b.y - self.a.y);
         if l.is_finite() { l } else { 0.0 }
     }
     /// Lying more along the floor than up it (hangers hold it; a riser stands).
-    pub(super) fn level_run(&self) -> bool {
+    pub(crate) fn level_run(&self) -> bool {
         self.plan() >= (self.b.z - self.a.z).abs()
     }
 }
@@ -50,7 +51,7 @@ impl Leg {
 /// One built piece of a run: where it is filed, its system, kind and size, what it is by the
 /// documents, the run it was built from and how long it is.
 #[derive(Clone, Debug)]
-pub(super) struct Piece {
+pub(crate) struct Piece {
     pub level: String,
     pub system: String,
     pub kind: MepKind,
@@ -96,7 +97,7 @@ fn inches(t: &str) -> Option<f64> {
 
 /// A size tag (`24x12` rectangular, `10` round, `3/4"` a trade size) as `[w, h]` inches, h 0
 /// when round.
-pub(super) fn size_of(t: &str) -> Option<[f64; 2]> {
+pub(crate) fn size_of(t: &str) -> Option<[f64; 2]> {
     match t.split_once(['x', 'X']) {
         Some((w, h)) => Some([inches(w)?, inches(h)?]),
         None => Some([inches(t)?, 0.0]),
@@ -140,7 +141,7 @@ fn bodies(m: &Mesh) -> Vec<(usize, usize)> {
 /// ends the faces at its start and at its end) by its end faces' centres; a tube or an
 /// upright cylinder (two rings) by its rings' centres; anything else by its two points farthest
 /// apart.
-pub(super) fn legs(m: &Mesh) -> Vec<Leg> {
+pub(crate) fn legs(m: &Mesh) -> Vec<Leg> {
     let mut out = Vec::new();
     for (lo, hi) in bodies(m).into_iter().take(MAX_LEGS) {
         let Some(v) = m.vertices.get(lo..=hi) else { continue };
@@ -174,7 +175,7 @@ fn rise(m: &Mesh, depth: f64) -> f64 {
 
 /// The built runs' pieces of a drawing (`upf` sheet units a foot); `None` when the model has no
 /// built run (not built yet: the takeoff is of the spec).
-pub(super) fn pieces(d: &Drawing, upf: f64) -> Option<Vec<Piece>> {
+pub(crate) fn pieces(d: &Drawing, upf: f64) -> Option<Vec<Piece>> {
     let mut out: Vec<Piece> = Vec::new();
     for e in d.model.iter().take(super::super::mepatoms::MAX_ELEMENTS) {
         if let Some(p) = piece(e, upf) {
@@ -190,7 +191,7 @@ fn piece(e: &Entity, upf: f64) -> Option<Piece> {
         return None;
     }
     let part = made_tag(e, "part").unwrap_or_default().to_ascii_lowercase();
-    let kind = kind_of(made_tag(e, "kind").unwrap_or_default())?;
+    let kind = kind_of(made_tag(e, key::KIND).unwrap_or_default())?;
     let size_in = made_tag(e, "size").and_then(size_of).unwrap_or([0.0, 0.0]);
     let (length_ft, hung) = match (part.as_str(), &e.kind) {
         ("segment", EntityKind::Mesh(m)) => {
@@ -224,10 +225,10 @@ fn piece(e: &Entity, upf: f64) -> Option<Piece> {
         _ => return None,
     };
     let made = super::super::provenance::of_element(e).map(|(m, _)| m).filter(|m| !m.is_drawn()).map(|m| m.as_str().to_string());
-    let id = made_tag(e, "mepid").unwrap_or_default();
+    let id = made_tag(e, key::MEPID).unwrap_or_default();
     Some(Piece {
         level: super::super::bspec::made_level(e).unwrap_or_default(),
-        system: made_tag(e, "system").unwrap_or_default().to_string(),
+        system: made_tag(e, key::SYSTEM).unwrap_or_default().to_string(),
         kind,
         size_in,
         made,

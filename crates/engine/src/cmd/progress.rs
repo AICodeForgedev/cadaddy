@@ -25,6 +25,7 @@
 //! the book rate (hours per unit: invented defaults, an assumption) × the planned quantity, and
 //! status says which (`budget_source`).
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_doc::projrules::RuleDomain;
@@ -246,11 +247,11 @@ fn book_rate(st: &State, d: &str) -> f64 {
 
 /// Planned quantities from the bill of materials, per floor.
 fn plan_from_bom(s: &mut Session) -> Result<Vec<Planned>> {
-    let b = s.execute("bim.bom", &json!({"group_by": "level"})).map_err(|e| bad("progress.plan", format!("the bill of materials: {e}")))?;
+    let b = s.execute("bim.bom", &json!({"group_by": key::LEVEL})).map_err(|e| bad("progress.plan", format!("the bill of materials: {e}")))?;
     let per_box = per_box(s)?;
     let mut q: BTreeMap<(String, &'static str), f64> = BTreeMap::new();
     for l in b["lines"].as_array().into_iter().flatten().take(MAX_ITEMS) {
-        let level = l["level"].as_str().unwrap_or("").to_string();
+        let level = l[key::LEVEL].as_str().unwrap_or("").to_string();
         let net = l["net"].as_f64().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
         for d in line_drivers(l["category"].as_str().unwrap_or(""), l["item"].as_str().unwrap_or(""), l["unit"].as_str().unwrap_or("")) {
             *q.entry((level.clone(), d)).or_default() += net * per_unit(d, per_box);
@@ -281,7 +282,7 @@ fn element_index(s: &mut Session, sp: &BuildingSpec) -> Result<BTreeMap<String, 
                 Some(r) if unit == "ft" => super::bom::run_length_ft(&r.points, upf),
                 _ => net / n,
             };
-            let e = out.entry(id.to_string()).or_insert_with(|| (l["level"].as_str().unwrap_or("").to_string(), BTreeMap::new()));
+            let e = out.entry(id.to_string()).or_insert_with(|| (l[key::LEVEL].as_str().unwrap_or("").to_string(), BTreeMap::new()));
             for d in drivers {
                 *e.1.entry(d).or_default() += units * per_unit(d, per_box);
             }
@@ -304,7 +305,7 @@ fn run_plan(s: &mut Session, p: &Value) -> Result<Value> {
                 .ok_or_else(|| bad("progress.plan", format!("driver is one of {}", DRIVERS.iter().map(|d| d.0).collect::<Vec<_>>().join(", "))))?;
             let qty =
                 x["qty"].as_f64().filter(|v| v.is_finite() && (0.0..1e9).contains(v)).ok_or_else(|| bad("progress.plan", "qty must be 0 or more"))?;
-            let level = x["level"].as_str().unwrap_or("").trim().to_string();
+            let level = x[key::LEVEL].as_str().unwrap_or("").trim().to_string();
             st.plan.retain(|q| !(q.level == level && q.driver == d.0));
             st.plan.push(Planned { level, driver: d.0.into(), qty });
         }
@@ -319,7 +320,7 @@ fn run_plan(s: &mut Session, p: &Value) -> Result<Value> {
             st.rates.insert(d.0.into(), v);
         }
     }
-    let out = json!({"plan": st.plan.iter().map(|q| json!({"level": q.level, "driver": q.driver, "qty": q.qty})).collect::<Vec<_>>()});
+    let out = json!({"plan": st.plan.iter().map(|q| json!({key::LEVEL: q.level, "driver": q.driver, "qty": q.qty})).collect::<Vec<_>>()});
     save(s, sp, &st)?;
     Ok(out)
 }
@@ -346,7 +347,7 @@ fn run_mark(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad("progress.mark", "count is 0 or more"));
     }
-    let level = str_param(p, "level").unwrap_or("").trim().to_string();
+    let level = str_param(p, key::LEVEL).unwrap_or("").trim().to_string();
     let phase_drivers = || DRIVERS.iter().filter(|d| d.1 == phase).map(|d| d.0).collect::<Vec<_>>().join(", ");
     if count.is_some() && driver(drv).is_none_or(|d| d.1 != phase) {
         return Err(bad("progress.mark", format!("a count needs the driver it is of, one of the {phase} phase's: {}", phase_drivers())));
@@ -483,7 +484,7 @@ fn run_hours(s: &mut Session, p: &Value) -> Result<Value> {
                     hours: h,
                     phase: ph.into(),
                     driver: d.into(),
-                    level: get(r, &["level", "floor"]),
+                    level: get(r, &[key::LEVEL, "floor"]),
                 });
                 added += 1;
             }
@@ -557,7 +558,7 @@ fn estimate_hours(s: &mut Session, sp: &BuildingSpec) -> Result<Option<EstimateH
         let Some(h) = per_unit.get(&format!("{}|{}|{}|{}", t("trade"), t("category"), t("item"), t("size"))) else { continue };
         let hours = h * l["net"].as_f64().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
         match line_drivers(&t("category"), &t("item"), &t("unit")).first() {
-            Some(d) => *out.by_driver.entry((t("level"), (*d).to_string())).or_default() += hours,
+            Some(d) => *out.by_driver.entry((t(key::LEVEL), (*d).to_string())).or_default() += hours,
             None => out.outside += hours,
         }
     }
@@ -679,7 +680,7 @@ fn run_status(s: &mut Session, p: &Value) -> Result<Value> {
         phases.push(json!({
             "phase": ph, "budget_source": source_of(&sources), "budget_hours": r2(budget), "earned_hours": r2(earned), "actual_hours": r2(actual), "percent_complete": r2(pct * 100.0),
             "cpi": cpi.map(r2), "projected_hours": projected.map(r2), "budget_cost": money(budget), "earned_value": money(earned), "actual_cost": money(actual),
-            "floors": these.iter().map(|r| json!({"level": r.level, "budget_source": source_of(&r.sources), "budget_hours": r2(r.budget), "earned_hours": r2(r.earned), "actual_hours": r2(r.actual), "percent_complete": if r.budget > 0.0 { r2(r.earned / r.budget * 100.0) } else { 0.0 }, "drivers": r.drivers})).collect::<Vec<_>>(),
+            "floors": these.iter().map(|r| json!({key::LEVEL: r.level, "budget_source": source_of(&r.sources), "budget_hours": r2(r.budget), "earned_hours": r2(r.earned), "actual_hours": r2(r.actual), "percent_complete": if r.budget > 0.0 { r2(r.earned / r.budget * 100.0) } else { 0.0 }, "drivers": r.drivers})).collect::<Vec<_>>(),
         }));
     }
     let (b, e, a) = rs.iter().fold((0.0, 0.0, 0.0), |acc, r| (acc.0 + r.budget, acc.1 + r.earned, acc.2 + r.actual));

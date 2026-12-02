@@ -29,6 +29,7 @@
 //! shows it, `conduit.takeoff` takes the routed model off (conduit, fittings, boxes, rings, straps,
 //! wire, cable and firestop by level, area and circuit) and prices it.
 
+use cadaddy_mepfix::key;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
@@ -169,6 +170,10 @@ pub(crate) struct RouteGeom {
     pub box_side_reach_ft: f64,
     pub drop_reach_ft: f64,
     pub drop_step_in: f64,
+    /// A wall device's drop runs in the middle of the wall behind it (Q6867): a wall up to this
+    /// far (inches) behind its body is its wall; where that comes from.
+    pub wall_drop_reach_in: f64,
+    pub wall_drop_source: String,
     pub bend_penalty_ft: f64,
     pub max_detour_ft: f64,
     /// Raceways that cross (Q6552): the later one over the other a tier up (or round it), the
@@ -2066,6 +2071,9 @@ struct Dev {
     top: f64,
     /// Its face's outward direction (a wall device).
     face: Option<Vec2>,
+    /// Where its raceway may rise in the wall behind it, best first ([`across_wall`], Q6867):
+    /// none for a device in no wall (or in a room marked exposed).
+    across: Vec<Vec2>,
     yoke: bool,
     /// What it controls (a switch's or sensor's luminaires), by handle.
     controls: Vec<Handle>,
@@ -2161,6 +2169,12 @@ pub(crate) fn stud_path(
 /// Q6622: runs along the wall at the box's line bored the studs at their face). None: no built
 /// wall of `level` there, or one thicker than a few feet.
 pub(crate) fn wall_middle(walls: &[super::propfill::WallPiece], level: &str, p: Vec2, f: Vec2, z: f64, upf: f64) -> Option<Vec2> {
+    wall_span_at(walls, level, p, f, z, upf).map(|(a, b)| (a + b) * 0.5)
+}
+
+/// The built wall `p` is in (see [`wall_middle`]): where the line through `p` square to the wall
+/// (`f`) meets its two faces, the `f` side first.
+fn wall_span_at(walls: &[super::propfill::WallPiece], level: &str, p: Vec2, f: Vec2, z: f64, upf: f64) -> Option<(Vec2, Vec2)> {
     let fl = f.len();
     if !(p.is_finite() && fl.is_finite() && fl > 1e-9 && z.is_finite()) {
         return None;
@@ -2198,10 +2212,162 @@ pub(crate) fn wall_middle(walls: &[super::propfill::WallPiece], level: &str, p: 
             }
         }
         if ahead.is_finite() && behind.is_finite() && ahead - behind <= reach {
-            return Some(p + f * ((ahead + behind) / 2.0));
+            return Some((p + f * ahead, p + f * behind));
         }
     }
     None
+}
+
+/// The wall behind a wall device at `p` (its face's outward direction `f`) at height `z`
+/// (Q6867): where the line square to the face meets the wall's two faces, the device's face
+/// first — [`wall_middle`]'s wall where `p` is in a wall's body already, else the first wall that
+/// line meets going back from `p` within `reach` (a device whose body stands on the face: a
+/// sconce, an exit sign). Its middle is where the device's drop runs. None: no wall of `level`
+/// there at that height, or one thicker than a few feet.
+pub(crate) fn wall_span_behind(
+    walls: &[super::propfill::WallPiece],
+    level: &str,
+    p: Vec2,
+    f: Vec2,
+    z: f64,
+    reach: f64,
+    upf: f64,
+) -> Option<(Vec2, Vec2)> {
+    if let Some(span) = wall_span_at(walls, level, p, f, z, upf) {
+        return Some(span);
+    }
+    let fl = f.len();
+    if !(p.is_finite() && fl.is_finite() && fl > 1e-9 && z.is_finite() && reach.is_finite() && reach > 0.0) {
+        return None;
+    }
+    let back = f * (-1.0 / fl);
+    let thick = 3.0 * upf;
+    let mut best: Option<(f64, f64)> = None;
+    for (lv, _, hull, zr) in walls {
+        if !lv.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(level)) || z < zr[0] - 1e-6 || z > zr[1] + 1e-6 || hull.len() < 3 {
+            continue;
+        }
+        // Where the line back from the device crosses the hull's edges, nearest first.
+        let mut hits: Vec<f64> = Vec::new();
+        for (k, q0) in hull.iter().enumerate().take(4096) {
+            let Some(q1) = hull.get((k + 1) % hull.len()) else { continue };
+            let e = *q1 - *q0;
+            let den = back.x * e.y - back.y * e.x;
+            if den.abs() < 1e-12 {
+                continue;
+            }
+            let w = *q0 - p;
+            let s = (w.x * e.y - w.y * e.x) / den;
+            let t = (w.x * back.y - w.y * back.x) / den;
+            if (-1e-9..=1.0 + 1e-9).contains(&t) && s.is_finite() && s >= -1e-9 {
+                hits.push(s);
+            }
+        }
+        hits.sort_by(f64::total_cmp);
+        hits.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        let (Some(&s_in), Some(&s_out)) = (hits.first(), hits.get(1)) else { continue };
+        if s_in > reach || s_out - s_in > thick || s_out - s_in < 1e-6 {
+            continue;
+        }
+        if best.is_none_or(|(b, _)| s_in < b) {
+            best = Some((s_in, s_out));
+        }
+    }
+    best.map(|(a, b)| (p + back * a, p + back * b))
+}
+
+/// Where a wall device's raceway may rise in the wall behind it (Q6867), best first: the wall's
+/// middle (`span`: its two faces on the line square to the device), then every inch across it
+/// toward either face, an inch of the wall kept each side (the stud's edge, the top plate's).
+pub(crate) fn across_wall(span: (Vec2, Vec2), upf: f64) -> Vec<Vec2> {
+    let (a, b) = span;
+    let len = a.dist(b);
+    let inch = upf / 12.0;
+    let mid = (a + b) * 0.5;
+    if !(len.is_finite() && len > 1e-9) {
+        return vec![mid];
+    }
+    let u = (a - mid) * (1.0 / (len / 2.0));
+    let room = (len / 2.0 - inch).max(0.0);
+    let mut out = vec![mid];
+    let mut k = 1.0;
+    while k * inch <= room + 1e-9 && out.len() < 16 {
+        out.push(mid + u * (k * inch));
+        out.push(mid - u * (k * inch));
+        k += 1.0;
+    }
+    out
+}
+
+/// [`rise_point_under`] for a wall device rising in the wall behind it (Q6867): from the first
+/// of `across` (its places across the wall, [`across_wall`]) whose column is clear straight up;
+/// none: from `at`, along the wall as before.
+#[allow(clippy::too_many_arguments)]
+fn rise_across(
+    across: &[Vec2],
+    at: Vec2,
+    top: f64,
+    face: Option<Vec2>,
+    z0: f64,
+    r: f64,
+    field: &Field,
+    upf: f64,
+    skip: &[Handle],
+    under: &[Handle],
+    own: &str,
+    rl: &RouteRules,
+) -> (Vec2, f64, Option<usize>) {
+    let tiny = upf / 96.0;
+    for c in across.iter().take(16) {
+        let found = rise_point_under(*c, top, face, z0, r, field, upf, skip, under, own, rl);
+        if found.2.is_none() && found.0.dist(*c) <= tiny {
+            return found;
+        }
+    }
+    rise_point_under(at, top, face, z0, r, field, upf, skip, under, own, rl)
+}
+
+/// Whether an in-wall leg on `level` (plan points `pts`, each segment's height `bot` over `floor`,
+/// feet) runs inside the built walls' bodies all the way (Q6867): every stretch along it, looked
+/// at every 3 in, in a wall standing at its height. A level with no built walls holds any leg
+/// (nothing to judge it by).
+pub(crate) fn in_wall_bodies(walls: &[super::propfill::WallPiece], level: &str, pts: &[[f64; 2]], bot: &[f64], floor: f64, upf: f64) -> bool {
+    let tol = upf / 96.0;
+    let mine: Vec<&super::propfill::WallPiece> =
+        walls.iter().filter(|(lv, _, hull, _)| hull.len() >= 3 && lv.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(level))).collect();
+    if mine.is_empty() {
+        return true;
+    }
+    let held = |p: Vec2, z: f64| {
+        mine.iter().any(|(_, _, hull, zr)| {
+            z >= zr[0] - tol
+                && z <= zr[1] + tol
+                && (cadaddy_geom::point_in_polygon(hull, p)
+                    || hull.iter().enumerate().any(|(k, a)| hull.get((k + 1) % hull.len()).is_some_and(|b| seg_dist(p, *a, *b) <= tol)))
+        })
+    };
+    let step = (upf / 4.0).max(1e-6);
+    let mut looked = 0usize;
+    for (k, w) in pts.windows(2).enumerate().take(256) {
+        let [a, b] = w else { continue };
+        let (a, b) = (Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]));
+        let len = a.dist(b);
+        if !len.is_finite() || len <= tol {
+            continue;
+        }
+        let z = floor + bot.get(k).copied().unwrap_or(0.0) * upf;
+        let n = (len / step).ceil().clamp(1.0, 400.0) as usize;
+        for i in 0..=n {
+            looked += 1;
+            if looked > 4096 {
+                return true;
+            }
+            if !held(a + (b - a) * (i as f64 / n as f64), z) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// An in-wall leg (`pts` from box `a` to box `b`: its first and last points the boxes', each
@@ -2529,8 +2695,8 @@ fn feeder_floor_penetrations(sp: &BuildingSpec, carry: &dyn Fn(Vec2, &str, &str)
         let rating = floor_rating(sp, carry(at, &l.name, &below.name), &below.name);
         let size_in = r.size_in[0];
         out.push(json!({
-            "floor": l.name, "rating": rating.clone().unwrap_or_else(|| "not given".into()), "level": l.name,
-            "circuit": r.source_sheet, "raceway_in": size_in, "feeder": true,
+            "floor": l.name, "rating": rating.clone().unwrap_or_else(|| "not given".into()), key::LEVEL: l.name,
+            key::CIRCUIT: r.source_sheet, "raceway_in": size_in, "feeder": true,
             "at": [r2(at.x), r2(at.y), 0.0],
             "firestop": match &rating {
                 Some(v) => format!("{} for {} raceway through the {} floor ({v})", rl.firestop.item, super::mepatoms::trade_size(size_in), l.name),
@@ -2692,7 +2858,7 @@ pub(crate) fn lengths_report(sp: &BuildingSpec, rows: &[(String, String, Lens, B
         .take(MAX_ITEMS)
         .map(|u| {
             let ty = text(u, "unit_type");
-            (text(u, "number").to_ascii_uppercase(), text(u, "level").to_ascii_lowercase(), if ty.is_empty() { text(u, "type") } else { ty })
+            (text(u, "number").to_ascii_uppercase(), text(u, key::LEVEL).to_ascii_lowercase(), if ty.is_empty() { text(u, "type") } else { ty })
         })
         .filter(|(n, _, t)| !n.is_empty() && !t.is_empty())
         .collect();
@@ -2724,7 +2890,7 @@ pub(crate) fn lengths_report(sp: &BuildingSpec, rows: &[(String, String, Lens, B
     let mut common: Vec<Value> = Vec::new();
     for ((level, room), sm) in &rooms {
         let mut v = row(sm, 1.0);
-        v["level"] = json!(level);
+        v[key::LEVEL] = json!(level);
         v["room"] = json!(if room.is_empty() { "(no room)" } else { room.as_str() });
         match (!room.is_empty()).then(|| unit_of(level, room)).flatten() {
             Some(ty) => {
@@ -2755,7 +2921,7 @@ pub(crate) fn lengths_report(sp: &BuildingSpec, rows: &[(String, String, Lens, B
         .iter()
         .map(|(l, sm)| {
             let mut v = row(sm, 1.0);
-            v["level"] = json!(l);
+            v[key::LEVEL] = json!(l);
             v
         })
         .collect();
@@ -2916,10 +3082,10 @@ fn in_floor(ps: &props::Props, kind: &str, rl: &RouteRules) -> bool {
     }
     let text = |key: &str| ps.get(key).map(Prop::text).unwrap_or_default();
     // The element's `mounting` (the tag's `mount`, as the build sets it).
-    if ["mounting", "mount"].iter().any(|key| text(key).trim().eq_ignore_ascii_case("floor")) {
+    if [key::MOUNTING, "mount"].iter().any(|key| text(key).trim().eq_ignore_ascii_case("floor")) {
         return true;
     }
-    let words = format!("{k} {} {}", text("type"), text("device_type")).to_ascii_lowercase();
+    let words = format!("{k} {} {}", text("type"), text(key::DEVICE_TYPE)).to_ascii_lowercase();
     rl.route.floor_box_words.iter().map(|w| w.trim().to_ascii_lowercase()).any(|w| !w.is_empty() && words.contains(&w))
 }
 
@@ -3284,31 +3450,51 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
     let rated = rated_walls(d, sp, MAX_DEVICES);
     // The built walls on their plans: an in-wall leg runs in its wall's middle (Q6622).
     let wall_pieces = super::propfill::wall_footprints_on_plans(d);
+    // Wall devices whose routes start in the wall behind them rather than at their body (Q6867).
+    let mut drops_into_wall = 0usize;
     for e in d.model.iter() {
         if super::wallgen::made_as(e).as_deref() == Some("device") && devs.len() < MAX_DEVICES {
             let ps = props::read(&e.common.xdata);
             // Site work's luminaires are fed by its buried runs, never through the building.
-            if ps.get("misplaced").is_some() || ps.get(super::sitework::MARK).is_some() {
+            if ps.get(key::MISPLACED).is_some() || ps.get(super::sitework::MARK).is_some() {
                 continue;
             }
             let Some((lo, hi)) = mesh_box(e) else { continue };
             let off = super::bspec::stacked_by(e);
             let (lo, hi) = (lo - Vec3::new(off.x, off.y, 0.0), hi - Vec3::new(off.x, off.y, 0.0));
-            let kind = ps.get("kind").map(Prop::text).unwrap_or_default();
+            let kind = ps.get(key::KIND).map(Prop::text).unwrap_or_default();
             let yoke = matches!(kind.replace('_', " ").as_str(), "receptacle" | "switch" | "dimmer" | "occupancy sensor");
             let switch = gap::is_switch(&kind) || ps.get("controls").is_some();
             let mates = ps.get("three_way_with").map(Prop::text).unwrap_or_default().split(',').filter(|h| !h.trim().is_empty()).count();
             let ways = gap::switch_ways(&kind, mates);
             let floor_box = in_floor(&ps, &kind, rl);
+            let level = super::bspec::made_level(e).unwrap_or_default();
+            let room = ps.get(key::ROOM).map(Prop::text).unwrap_or_default();
+            let face = face_of(&ps);
+            let body = Vec2::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0);
+            // A wall device's drop is in the stud cavity of the wall behind it (Q6867), never
+            // down the face in its room: its routes start and end in that wall's middle, square
+            // behind its body; in a room marked exposed, at its body on the face.
+            let exposed_room = {
+                let up = room.to_ascii_uppercase();
+                rl.methods.exposed_rooms.iter().any(|w| !w.trim().is_empty() && up.contains(w.as_str()))
+            };
+            let span = face.filter(|_| !floor_box && !exposed_room).and_then(|f| {
+                let reach = rl.route.wall_drop_reach_in.max(0.0) / 12.0 * upf;
+                wall_span_behind(&wall_pieces, &level, body, f, (lo.z + hi.z) / 2.0, reach, upf)
+            });
+            let in_wall = span.map(|(a, b)| (a + b) * 0.5);
+            drops_into_wall += usize::from(in_wall.is_some_and(|m| m.dist(body) > upf / 96.0));
             devs.push(Dev {
                 handle: e.handle,
-                level: super::bspec::made_level(e).unwrap_or_default(),
-                circuit: ps.get("circuit").map(Prop::text).unwrap_or_default().trim().to_string(),
+                level,
+                circuit: ps.get(key::CIRCUIT).map(Prop::text).unwrap_or_default().trim().to_string(),
                 kind,
-                room: ps.get("room").map(Prop::text).unwrap_or_default(),
-                at: Vec2::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0),
+                room,
+                at: in_wall.unwrap_or(body),
                 top: hi.z,
-                face: face_of(&ps),
+                face,
+                across: span.map(|sp| across_wall(sp, upf)).unwrap_or_default(),
                 yoke,
                 switch,
                 ways,
@@ -3359,7 +3545,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
         n_obs += 1;
         let off = d.model.get(el.handle).map_or(Vec2::new(0.0, 0.0), |e| super::bspec::stacked_by(e));
         let off3 = Vec3::new(off.x, off.y, 0.0);
-        let run = d.model.get(el.handle).and_then(|e| super::bimlook::made_tag(e, "mepid")).and_then(|id| turned.get(id));
+        let run = d.model.get(el.handle).and_then(|e| super::bimlook::made_tag(e, key::MEPID)).and_then(|id| turned.get(id));
         if let Some(r) = run
             && let Some(l) = sp.level(&r.level)
         {
@@ -3505,8 +3691,8 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
         .iter()
         .map(|(i, t)| Circ {
             tag: *i,
-            label: field_of(t, "circuit").unwrap_or_default().to_string(),
-            panel: field_of(t, "panel").unwrap_or_default().to_string(),
+            label: field_of(t, key::CIRCUIT).unwrap_or_default().to_string(),
+            panel: field_of(t, key::PANEL).unwrap_or_default().to_string(),
             level: t.level.clone(),
             devs: Vec::new(),
             gear: None,
@@ -3523,8 +3709,8 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
         }
         if fed_as_feeders.len() < MAX_ITEMS {
             fed_as_feeders.push(json!({
-                "circuit": c.label,
-                "level": c.level,
+                key::CIRCUIT: c.label,
+                key::LEVEL: c.level,
                 "feeder": f.tag,
                 "from": f.from,
                 "to": f.to,
@@ -3583,7 +3769,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
                 && circs
                     .get(*ci)
                     .and_then(|c| sp.tags.get(c.tag))
-                    .and_then(|t| field_of(t, "room"))
+                    .and_then(|t| field_of(t, key::ROOM))
                     .is_some_and(|r| r.eq_ignore_ascii_case(dv.room.trim()))
         };
         let mine = cands.iter().copied().filter(|ci| own_room(ci)).min_by(|a, b| dist_to(*a).total_cmp(&dist_to(*b)));
@@ -3618,7 +3804,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
     {
         let mut any_level: HashMap<String, Vec<&ElementTag>> = HashMap::new();
         for (_, t) in &circuit_tags {
-            if let Some(l) = field_of(t, "circuit") {
+            if let Some(l) = field_of(t, key::CIRCUIT) {
                 any_level.entry(l.to_ascii_uppercase()).or_default().push(t);
             }
         }
@@ -3648,13 +3834,13 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
                 Ok(r) => {
                     let panel = super::printcond::parse_circuit(&label).map(|(p, _)| p).unwrap_or_default();
                     if feeder_of(sp, &panel, &label).is_some() {
-                        unresolved_rows.push(json!({"level": level, "circuit": label, "devices": ds.len(), "kinds": kinds, "reason": "the schedule's circuit is a feeder to gear: not a branch circuit"}));
+                        unresolved_rows.push(json!({key::LEVEL: level, key::CIRCUIT: label, "devices": ds.len(), "kinds": kinds, "reason": "the schedule's circuit is a feeder to gear: not a branch circuit"}));
                         continue;
                     }
                     let at = ds.first().and_then(|i| devs.get(*i)).map_or(Vec2::new(0.0, 0.0), |d| d.at);
                     let t = gap::resolved_tag(&label, &level, room.as_deref(), [at.x / upf, at.y / upf], &r, ds.len());
                     if resolved_rows.len() < MAX_ITEMS {
-                        resolved_rows.push(json!({"level": level, "circuit": label, "room": room, "devices": ds.len(), "kinds": kinds, "by": r.by, "source": r.source, "tag": t.id}));
+                        resolved_rows.push(json!({key::LEVEL: level, key::CIRCUIT: label, key::ROOM: room, "devices": ds.len(), "kinds": kinds, "by": r.by, "source": r.source, "tag": t.id}));
                     }
                     resolved_devices += ds.len();
                     circs.push(Circ { tag: base_n + extra_tags.len(), label, panel, level, devs: ds, gear: None, part: String::new() });
@@ -3662,8 +3848,9 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
                 }
                 Err(why) => {
                     if unresolved_rows.len() < MAX_ITEMS {
-                        unresolved_rows
-                            .push(json!({"level": level, "circuit": label, "room": room, "devices": ds.len(), "kinds": kinds, "reason": why}));
+                        unresolved_rows.push(
+                            json!({key::LEVEL: level, key::CIRCUIT: label, key::ROOM: room, "devices": ds.len(), "kinds": kinds, "reason": why}),
+                        );
                     }
                 }
             }
@@ -3720,7 +3907,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
                 if joined_rows.len() < MAX_ITEMS {
                     let label = circs.get(ci).map_or_else(String::new, |c| c.label.clone());
                     joined_rows.push(json!({
-                        "device": dv.handle.hex(), "kind": dv.kind, "level": dv.level, "room": room, "circuit": label,
+                        "device": dv.handle.hex(), key::KIND: dv.kind, key::LEVEL: dv.level, key::ROOM: room, key::CIRCUIT: label,
                         "basis": rule.basis_for(&format!("{room} on {}: its room's {} {} is on circuit {label}", dv.level, dv.kind, o.handle.hex())),
                         "made": "inferred",
                     }));
@@ -3790,10 +3977,10 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
             let basis = rule.basis_for(&format!("{} on {level}: panel {panel}, {breaker}", if room.is_empty() { "no room" } else { room.as_str() }));
             let r = gap::Resolved { by: "rule", source: basis.clone(), conductors: None, other_tag: None };
             let mut t = gap::resolved_tag(&label, &level, None, [at.x / upf, at.y / upf], &r, ds.len());
-            t.set("panel", panel.clone(), "rule");
+            t.set(key::PANEL, panel.clone(), "rule");
             t.set(INFERRED_CIRCUIT, basis.clone(), "rule");
             if inferred_rows.len() < MAX_ITEMS {
-                inferred_rows.push(json!({"level": level, "room": room, "panel": panel, "breaker": breaker, "circuit": label, "devices": ds.len(), "kinds": kinds, "basis": basis, "made": "inferred"}));
+                inferred_rows.push(json!({key::LEVEL: level, key::ROOM: room, key::PANEL: panel, "breaker": breaker, key::CIRCUIT: label, "devices": ds.len(), "kinds": kinds, "basis": basis, "made": "inferred"}));
             }
             inferred_devs.extend(ds.iter().copied());
             circs.push(Circ { tag: base_n + extra_tags.len(), label, panel, level, devs: ds, gear: None, part: String::new() });
@@ -3851,7 +4038,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
         let up = c.panel.to_ascii_uppercase();
         let room = tag_at(c.tag)
             .filter(|t| t.id.contains(":room-"))
-            .and_then(|t| field_of(t, "room"))
+            .and_then(|t| field_of(t, key::ROOM))
             .map(|r| r.trim().to_ascii_uppercase())
             .filter(|r| !r.is_empty() && !up.is_empty());
         if let Some(room) = room {
@@ -4054,7 +4241,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
     // default; then never under what its breaker allows. The reason, why and source when the
     // sizing set them (the reason empty: the schedule's, no larger than the default).
     let base_conductors = |tag: &ElementTag, panel: &str, label: &str| -> (String, Option<(&'static str, String, &'static str)>) {
-        let given = tag.fields.get("conductors").filter(|f| f.source != "default").map(|f| f.value.clone());
+        let given = tag.fields.get(key::CONDUCTORS).filter(|f| f.source != "default").map(|f| f.value.clone());
         // A label read as a note before the reader knew better (`PUMP #2`): no size (Q6243).
         let label_note = given.clone().filter(|g| g.contains('#') && super::printcond::conductor_note(g).is_none());
         let given = given.filter(|_| label_note.is_none());
@@ -4153,11 +4340,15 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
     let mut no_device: Vec<(String, String, String, String)> = Vec::new();
     let mut methods_used: BTreeMap<String, (usize, String)> = BTreeMap::new();
     let mut runs: Vec<MepRun> = Vec::new();
+    // The branch legs of circuits in rooms marked exposed: laid on the faces, not concealed.
+    let mut exposed_runs: BTreeSet<usize> = BTreeSet::new();
     let mut tags: Vec<ElementTag> = Vec::new();
     // What enters each device's box: count and size, and the circuit (part) whose final size it
     // takes (a circuit upsized for its voltage drop later in the routing), none: as given.
     let mut box_in: HashMap<usize, Vec<(u32, String, Option<String>)>> = HashMap::new();
     let mut in_wall_legs = 0usize;
+    // In-wall legs refused because the walls don't hold them all the way (Q6867).
+    let mut open_wall_legs = 0usize;
     let mut ceiling_legs = 0usize;
     // Each routed leg's path as a cable runs it where that differs (through the studs).
     let mut cable_paths: Vec<MepRun> = Vec::new();
@@ -4210,11 +4401,11 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
         let need = rl.clearance_in("conduit");
         let floor = sp.level(level).map_or(0.0, |l| l.elevation_ft * upf);
         clashes.push(json!({
-            "kind": "clash",
-            "a": {"what": what, "circuit": circuit, "trade": "electrical", "system": BRANCH_SYSTEM},
-            "b": {"category": "conduit", "system": BRANCH_SYSTEM, "circuit": x.other, "trade": "electrical"},
+            key::KIND: "clash",
+            "a": {"what": what, key::CIRCUIT: circuit, "trade": "electrical", key::SYSTEM: BRANCH_SYSTEM},
+            "b": {"category": "conduit", key::SYSTEM: BRANCH_SYSTEM, key::CIRCUIT: x.other, "trade": "electrical"},
             "pair": "electrical × electrical",
-            "level": level,
+            key::LEVEL: level,
             "at": [r2(x.at.x), r2(x.at.y), r2((x.at.z - floor) / upf)],
             "clearance_in": need,
             "fix": format!(
@@ -4240,11 +4431,11 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
         let over = (o.hi.z + (need + size_in / 2.0) / 12.0 * upf - floor) / upf;
         let under = (o.lo.z - (need + size_in / 2.0) / 12.0 * upf - floor) / upf;
         clashes.push(json!({
-            "kind": "clash",
-            "a": {"what": what, "circuit": circuit, "trade": "electrical", "system": BRANCH_SYSTEM},
-            "b": {"handle": o.handle.hex(), "category": o.category, "system": o.system, "trade": o.trade},
+            key::KIND: "clash",
+            "a": {"what": what, key::CIRCUIT: circuit, "trade": "electrical", key::SYSTEM: BRANCH_SYSTEM},
+            "b": {"handle": o.handle.hex(), "category": o.category, key::SYSTEM: o.system, "trade": o.trade},
             "pair": format!("electrical × {}", o.trade),
-            "level": level,
+            key::LEVEL: level,
             "at": [r2(b.at.x), r2(b.at.y), r2((b.z - floor) / upf)],
             "clearance_in": if o.category == FRAMING { 0.0 } else { need },
             // Where the obstacle stands (plan, sheet units, the clearance and the raceway's half
@@ -4474,7 +4665,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
             let hex = |i: &usize| members.get(*i).map(|m| m.handle.hex());
             let joints: Vec<Value> = tree.iter().filter_map(|(u, v)| Some(json!([hex(u)?, hex(v)?]))).collect();
             wiring_rows.push(json!({
-                "circuit": cid, "label": c.label, "level": c.level, "panel": c.panel,
+                key::CIRCUIT: cid, "label": c.label, key::LEVEL: c.level, key::PANEL: c.panel,
                 // No panel to run its homerun to: where the power comes in isn't known.
                 "home": gi.and_then(|_| hex(&root)),
                 "devices": members.iter().map(|m| m.handle.hex()).collect::<Vec<_>>(),
@@ -4510,20 +4701,13 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
                 let z = bot.get(1).map_or(floor, |z| floor + z * upf);
                 through_wall_middle(&pts, &bot, (middle(a, z), a.face), (middle(b, z), b.face), upf).unwrap_or((pts, bot))
             };
+            // Only a leg the walls hold all the way (Q6867): one whose jog or corner falls in the
+            // room (faces far apart, walls that never meet) goes over the ceiling instead.
+            let held = |pts: &[[f64; 2]], bot: &[f64]| in_wall_bodies(&wall_pieces, &c.level, pts, bot, floor, upf);
             let in_studs = in_studs.map(|(p, b)| to_middle(p, b));
-            let by_floor = in_studs.is_none() && fed_below;
-            floor_legs += usize::from(by_floor);
-            let stud = in_studs.or_else(|| by_floor.then(|| floor_path((a.at, a.top), (b.at, b.top), floor, upf, rl)));
-            if let Some((pts, bot)) = stud.as_ref().filter(|_| cable) {
-                in_wall_legs += 1;
-                stud_legs += 1;
-                r.points = pts.clone();
-                r.bottoms_ft = bot.clone();
-                r.source_sheet = IN_WALL.into();
-                tree_len += run_ft(&r, upf);
-            } else if same_wall {
-                // Along the wall between the boxes: through the bored studs above them.
-                in_wall_legs += 1;
+            let open_studs = in_studs.as_ref().is_some_and(|(p, b)| !held(p, b));
+            let in_studs = in_studs.filter(|_| !open_studs);
+            let along_wall = same_wall.then(|| {
                 let zw = a.top.max(b.top) + rl.route.in_wall_above_box_in / 12.0 * upf;
                 // Along its wall, whichever way the wall runs, then square across to the other
                 // box where the two faces are a little apart (a jog in the wall), never a
@@ -4537,7 +4721,24 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
                 }
                 plan.extend([[b.at.x, b.at.y], [b.at.x, b.at.y]]);
                 bot.push((b.top - floor) / upf);
-                let (plan, bot) = to_middle(plan, bot);
+                to_middle(plan, bot)
+            });
+            let open_along = along_wall.as_ref().is_some_and(|(p, b)| !held(p, b));
+            let along_wall = along_wall.filter(|_| !open_along);
+            open_wall_legs += usize::from(open_studs && cable) + usize::from(open_along && !(cable && in_studs.is_some()));
+            let by_floor = in_studs.is_none() && fed_below;
+            floor_legs += usize::from(by_floor);
+            let stud = in_studs.or_else(|| by_floor.then(|| floor_path((a.at, a.top), (b.at, b.top), floor, upf, rl)));
+            if let Some((pts, bot)) = stud.as_ref().filter(|_| cable) {
+                in_wall_legs += 1;
+                stud_legs += 1;
+                r.points = pts.clone();
+                r.bottoms_ft = bot.clone();
+                r.source_sheet = IN_WALL.into();
+                tree_len += run_ft(&r, upf);
+            } else if let Some((plan, bot)) = along_wall {
+                // Along the wall between the boxes: through the bored studs above them.
+                in_wall_legs += 1;
                 r.points = plan;
                 r.source_sheet = IN_WALL.into();
                 r.bottoms_ft = bot;
@@ -4553,9 +4754,9 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
                 let z0 = tiers.first().copied().unwrap_or(a.top.max(b.top));
                 let own: Vec<Handle> = gi.and_then(|i| gear.get(i)).map(|g| g.handle).into_iter().collect();
                 let (qa, ja, ba) =
-                    rise_point_under(a.at, a.top, a.face, z0, r_of(size), field, upf, &own, &units_over(a, field, upf, rl), &c.label, rl);
+                    rise_across(&a.across, a.at, a.top, a.face, z0, r_of(size), field, upf, &own, &units_over(a, field, upf, rl), &c.label, rl);
                 let (qb, jb, bb) =
-                    rise_point_under(b.at, b.top, b.face, z0, r_of(size), field, upf, &own, &units_over(b, field, upf, rl), &c.label, rl);
+                    rise_across(&b.across, b.at, b.top, b.face, z0, r_of(size), field, upf, &own, &units_over(b, field, upf, rl), &c.label, rl);
                 drops_moved += usize::from(qa.dist(a.at) > upf / 96.0) + usize::from(qb.dist(b.at) > upf / 96.0);
                 let leg = route_leg_of(qa, qb, tiers, r_of(size), field, upf, &[], &c.label, rl);
                 for bl in &leg.blocked {
@@ -4636,6 +4837,9 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
             // By its insulated count (0: the circuit's own conductors), sized once the circuit is.
             let loop_n = if ways.is_some() { leg_parts.iter().filter(|p| !p.2).map(|p| p.0).sum::<u32>() } else { 0 };
             *cable_legs.entry(ci).or_default().entry(loop_n).or_default() += cable_leg_ft + 2.0 * box_makeup;
+            if area == "exposed" {
+                exposed_runs.insert(runs.len());
+            }
             runs.push(r);
             let leg_hots: Vec<(u32, String)> = leg_parts.iter().filter(|p| !p.2).map(|p| (p.0, p.1.clone())).collect();
             for end in [*u, *v] {
@@ -4677,7 +4881,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
             }
             if under_slab_rows.len() < MAX_ITEMS {
                 under_slab_rows.push(json!({
-                    "circuit": c.label, "level": c.level, "box": devs.get(*di).map(|d| d.handle.hex()).unwrap_or_default(),
+                    key::CIRCUIT: c.label, key::LEVEL: c.level, "box": devs.get(*di).map(|d| d.handle.hex()).unwrap_or_default(),
                     "at": [r2(f.box_at.x), r2(f.box_at.y)], "stub_at": [r2(f.wall.x), r2(f.wall.y)], "length_ft": r1(ft),
                     "size_in": r.size_in[0], "keynote_run": f.keynote, "basis": f.called,
                 }));
@@ -4745,7 +4949,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
             *cable_legs.entry(ci).or_default().entry(0).or_default() += ft + box_makeup;
             if whip_rows.len() < MAX_ITEMS {
                 whip_rows.push(json!({
-                    "circuit": c.label, "level": c.level, "equipment": g.tag, "connection": m.handle.hex(),
+                    key::CIRCUIT: c.label, key::LEVEL: c.level, "equipment": g.tag, "connection": m.handle.hex(),
                     "length_ft": r1(ft), "end": [r2(end.x), r2(end.y), r2((z_end - floor) / upf)],
                 }));
             }
@@ -4765,27 +4969,27 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
             );
             t.set("device_tree", why.clone(), "rule");
             if branched_rows.len() < MAX_ITEMS {
-                branched_rows.push(json!({"circuit": c.label, "level": c.level, "conductor": format!("#{given_hot}"), "reach_ft": r1(*reach_ft), "by": by, "chained_ft": r1(*chain_ft), "branched_ft": r1(*br_ft)}));
+                branched_rows.push(json!({key::CIRCUIT: c.label, key::LEVEL: c.level, "conductor": format!("#{given_hot}"), "reach_ft": r1(*reach_ft), "by": by, "chained_ft": r1(*chain_ft), "branched_ft": r1(*br_ft)}));
             }
         }
         if !c.part.is_empty() {
             t.id = cid.clone();
-            t.set("split_of", tag.id.clone(), "computed");
+            t.set(key::SPLIT_OF, tag.id.clone(), "computed");
             t.set("panel_copy", c.part.clone(), "computed");
         }
         if let Some((reason, why, src)) = &base_why {
-            t.set("conductors", makeup.clone(), src);
+            t.set(key::CONDUCTORS, makeup.clone(), src);
             t.set("conductor_size", why.clone(), src);
             if !reason.is_empty() {
                 *sizing.entry(*reason).or_default() += 1;
             }
             if upsized.len() < MAX_ITEMS && (*reason == size::BREAKER || *reason == size::SCHEDULE_OVER_PLAN) {
-                let given = field_of(tag, "conductors").unwrap_or(super::printcond::DEFAULT_CONDUCTORS);
-                upsized.push(json!({"circuit": c.label, "level": c.level, "from": given, "to": makeup, "reason": reason, "why": why}));
+                let given = field_of(tag, key::CONDUCTORS).unwrap_or(super::printcond::DEFAULT_CONDUCTORS);
+                upsized.push(json!({key::CIRCUIT: c.label, key::LEVEL: c.level, "from": given, "to": makeup, "reason": reason, "why": why}));
             }
             // The plan's size against the schedule's (Q6340): corrected, the plan's kept.
             if *reason == size::SCHEDULE_OVER_PLAN && !t.fields.contains_key(DESIGN_CONDUCTORS) {
-                let given = tag.fields.get("conductors").map(|f| (f.value.clone(), f.source.clone()));
+                let given = tag.fields.get(key::CONDUCTORS).map(|f| (f.value.clone(), f.source.clone()));
                 if let Some((v, src)) = given {
                     t.set(DESIGN_CONDUCTORS, v, &src);
                 }
@@ -4816,12 +5020,10 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
             .flatten();
         match (gi, gi_other) {
             (Some(_), _) => {}
-            (None, Some(other)) => {
-                unrouted.push(json!({"circuit": c.label, "level": c.level, "reason": format!("its panel {} is on {other}: no riser to it", c.panel)}))
-            }
-            (None, None) => {
-                unrouted.push(json!({"circuit": c.label, "level": c.level, "reason": format!("panel {} is not in the model: no homerun", c.panel)}))
-            }
+            (None, Some(other)) => unrouted
+                .push(json!({key::CIRCUIT: c.label, key::LEVEL: c.level, "reason": format!("its panel {} is on {other}: no riser to it", c.panel)})),
+            (None, None) => unrouted
+                .push(json!({key::CIRCUIT: c.label, key::LEVEL: c.level, "reason": format!("panel {} is not in the model: no homerun", c.panel)})),
         }
         // The farthest device along the joints from the root: the voltage drop's length.
         let mut far = vec![f64::NAN; members.len()];
@@ -4860,8 +5062,8 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
             let mut st = t.clone();
             st.id = id;
             let hot = hots.first().map_or_else(|| "12".to_string(), |h| h.1.clone());
-            st.set("conductors", gap::switch_leg_makeup(&hot, w), "rule");
-            st.set("split_of", tag.id.clone(), "computed");
+            st.set(key::CONDUCTORS, gap::switch_leg_makeup(&hot, w), "rule");
+            st.set(key::SPLIT_OF, tag.id.clone(), "computed");
             st.set("switch_loop_of", cid.clone(), "computed");
             st.set("switch_loop", gap::rules().switch_loop.source.clone(), "rule");
             loop_tags.push(st);
@@ -4978,7 +5180,8 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
         let under = units_over(lead_dev, field, upf, rl);
         // What the homerun is laid as: its own raceway (Q6552).
         let home_of = format!("{} homerun {gn}", gear_el.tag);
-        let (qa, ja, ba) = rise_point_under(
+        let (qa, ja, ba) = rise_across(
+            &lead_dev.across,
             lead_dev.at,
             lead_dev.top,
             lead_dev.face,
@@ -5042,7 +5245,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
             if !labels.iter().any(|l| breaker_key(l) == breaker_key(&c.label)) {
                 labels.push(c.label.clone());
             }
-            let mk = field_of(tag, "conductors").unwrap_or(super::printcond::DEFAULT_CONDUCTORS).to_string();
+            let mk = field_of(tag, key::CONDUCTORS).unwrap_or(super::printcond::DEFAULT_CONDUCTORS).to_string();
             let trip = trip_of(&c.panel, &c.label);
             trips.push(trip.unwrap_or(rl.vdrop.breaker_a));
             // The member's own tap from its root's box to the lead's box.
@@ -5122,17 +5325,17 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
                     *sizing.entry(size::LEGEND).or_default() += 1;
                     if upsized.len() < MAX_ITEMS {
                         upsized.push(
-                            json!({"circuit": c.label, "level": c.level, "feet": r1(ft), "from": mk, "to": now, "reason": size::LEGEND, "why": why}),
+                            json!({key::CIRCUIT: c.label, key::LEVEL: c.level, "feet": r1(ft), "from": mk, "to": now, "reason": size::LEGEND, "why": why}),
                         );
                     }
                     if let Some(t) = tags.get_mut(*i) {
                         // Corrected for the field (Q6216): the design conductors kept beside them.
                         if !t.fields.contains_key(DESIGN_CONDUCTORS) {
-                            let src = t.fields.get("conductors").map_or_else(|| "plan".to_string(), |f| f.source.clone());
+                            let src = t.fields.get(key::CONDUCTORS).map_or_else(|| "plan".to_string(), |f| f.source.clone());
                             t.set(DESIGN_CONDUCTORS, mk.clone(), &src);
                         }
                         t.set(CORRECTION_CONDUCTORS, format!("E-VOLTAGE-DROP: {why}"), "rule");
-                        t.set("conductors", now, "computed");
+                        t.set(key::CONDUCTORS, now, "computed");
                         t.set("conductor_size", why.clone(), "legend");
                     }
                 }
@@ -5150,20 +5353,20 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
                     *sizing.entry(ds.reason).or_default() += 1;
                     if upsized.len() < MAX_ITEMS {
                         upsized.push(json!({
-                            "circuit": c.label, "level": c.level, "feet": r1(ft), "from": mk, "to": legs_mk, "homerun": home_mk,
+                            key::CIRCUIT: c.label, key::LEVEL: c.level, "feet": r1(ft), "from": mk, "to": legs_mk, "homerun": home_mk,
                             "reason": ds.reason, "drop_pct_before": r2(ds.before_pct), "drop_pct": r2(ds.after_pct), "why": why,
                         }));
                     }
                     if let Some(t) = tags.get_mut(*i) {
                         // Corrected for the field (Q6340): the design conductors kept beside
                         // what is pulled, the homerun's and the legs' where they went up.
-                        let src = t.fields.get("conductors").map_or_else(|| "plan".to_string(), |f| f.source.clone());
+                        let src = t.fields.get(key::CONDUCTORS).map_or_else(|| "plan".to_string(), |f| f.source.clone());
                         if ds.legs != base_hot {
                             if !t.fields.contains_key(DESIGN_CONDUCTORS) {
                                 t.set(DESIGN_CONDUCTORS, mk.clone(), &src);
                             }
                             t.set(CORRECTION_CONDUCTORS, format!("E-VOLTAGE-DROP: {why}"), "rule");
-                            t.set("conductors", legs_mk, "computed");
+                            t.set(key::CONDUCTORS, legs_mk, "computed");
                         }
                         if !t.fields.contains_key(DESIGN_HOMERUN) {
                             t.set(DESIGN_HOMERUN, mk.clone(), &src);
@@ -5226,7 +5429,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
         if ccc > 3 && derated.len() < MAX_ITEMS {
             let f = adjustment(ccc, rl);
             derated.push(json!({
-                "panel": gear_el.tag, "circuits": labels, "ccc": ccc, "factor": f,
+                key::PANEL: gear_el.tag, "circuits": labels, "ccc": ccc, "factor": f,
                 "allowed_a": group_parts.iter().map(|p| r1(allowed_a(&p.1, ccc, rl))).fold(f64::INFINITY, f64::min),
                 "breaker_a": trip, "upsized": steps > 0, "source": rl.derate.source,
             }));
@@ -5259,7 +5462,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
             }
         };
         if fill_rows.len() < MAX_ITEMS {
-            fill_rows.push(json!({"panel": gear_el.tag, "level": lead_h.level, "circuits": labels, "conductors": gmakeup, "method": lead_h.method, "size_in": size_in, "source": ssrc}));
+            fill_rows.push(json!({key::PANEL: gear_el.tag, key::LEVEL: lead_h.level, "circuits": labels, key::CONDUCTORS: gmakeup, "method": lead_h.method, "size_in": size_in, "source": ssrc}));
         }
         // The panel's top entry window: each raceway at its own slot along it.
         let eq = sp.mep.equipment.iter().find(|e| e.tag.eq_ignore_ascii_case(&gear_el.tag) && same_level(&e.level, &gear_el.level));
@@ -5318,7 +5521,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
                     None => {
                         if conflicts.len() < MAX_ITEMS {
                             conflicts.push(json!({
-                                "kind": "conflict", "gear": gear_el.tag, "level": gear_el.level, "side": side,
+                                key::KIND: "conflict", "gear": gear_el.tag, key::LEVEL: gear_el.level, "side": side,
                                 "window_in": [w, dpt], "window": area_text.clone().unwrap_or_default(),
                                 "raceways": taken.len() + 1, "holds": cap, "pitch_in": r2(pitch / upf * 12.0),
                                 "fix": format!("the {side} entry window can't hold another raceway: add an extension gutter or wireway, a pull box {} the panel, a larger can, or split the entry", if from_below { "below" } else { "above" }),
@@ -5336,7 +5539,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
             }
         };
         if bottom_fed && window.is_none() && conflicts.len() < MAX_ITEMS {
-            conflicts.push(json!({"kind": "conflict", "gear": gear_el.tag, "level": gear_el.level, "side": "top", "fix": "the panel is bottom fed and its submittal gives no top conduit area: confirm where the branch raceways may enter"}));
+            conflicts.push(json!({key::KIND: "conflict", "gear": gear_el.tag, key::LEVEL: gear_el.level, "side": "top", "fix": "the panel is bottom fed and its submittal gives no top conduit area: confirm where the branch raceways may enter"}));
         }
         // Last piece: square over to the slot, then down onto the panel's top.
         if let Some(last) = home_pts.last().copied()
@@ -5426,8 +5629,8 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
                 let below = li.checked_sub(1).and_then(|j| levels.get(j));
                 let rating = below.and_then(|b| floor_rating(sp, carry(land, &lead_h.level, &b.name), &b.name));
                 let fl = json!({
-                    "floor": l.name, "rating": rating.clone().unwrap_or_else(|| "not given".into()), "level": lead_h.level,
-                    "circuit": labels.join(","), "raceway_in": size_in,
+                    "floor": l.name, "rating": rating.clone().unwrap_or_else(|| "not given".into()), key::LEVEL: lead_h.level,
+                    key::CIRCUIT: labels.join(","), "raceway_in": size_in,
                     "at": [r2(land.x), r2(land.y), r2((l.elevation_ft * upf - floor) / upf)],
                     "firestop": match &rating {
                         Some(r) => format!("{} for {} raceway through the {} floor ({r})", rl.firestop.item, super::mepatoms::trade_size(size_in), l.name),
@@ -5440,7 +5643,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
             }
             if risers.len() < MAX_ITEMS {
                 risers.push(json!({
-                    "panel": gear_el.tag, "panel_level": gear_el.level, "level": lead_h.level, "circuits": labels, "side": side,
+                    key::PANEL: gear_el.tag, "panel_level": gear_el.level, key::LEVEL: lead_h.level, "circuits": labels, "side": side,
                     "floors": floors, "at": [r2(land.x), r2(land.y)],
                 }));
             }
@@ -5512,10 +5715,10 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
         let panel_name = circs.get(lead_h.circ).map(|c| c.panel.clone()).unwrap_or_default();
         let mut t = ElementTag { id: gid, kind: "circuit".into(), level: lead_h.level.clone(), ..ElementTag::default() };
         t.at_ft = [lead_dev.at.x / upf, lead_dev.at.y / upf];
-        t.set("circuit", format!("{panel_name}-{}", numbers.join(",")), "computed");
+        t.set(key::CIRCUIT, format!("{panel_name}-{}", numbers.join(",")), "computed");
         t.set("circuits", labels.join(", "), "computed");
-        t.set("panel", panel_name, "plan");
-        t.set("conductors", gmakeup, "computed");
+        t.set(key::PANEL, panel_name, "plan");
+        t.set(key::CONDUCTORS, gmakeup, "computed");
         t.set("conduit", lead_h.method.clone(), "computed");
         t.set("route", ROUTED, "computed");
         t.set(
@@ -5555,12 +5758,12 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
         let hot = tags
             .iter()
             .find(|t| t.id == of)
-            .and_then(|t| field_of(t, "conductors"))
+            .and_then(|t| field_of(t, key::CONDUCTORS))
             .and_then(|m| super::mepatoms::conductor_parts(m).into_iter().find(|p| !p.2))
             .map(|p| p.1);
         let ways = st.id.rsplit("~sw").next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(3);
         if let Some(h) = hot {
-            st.set("conductors", format!("{ways}#{h} + 1#{h}G"), "rule");
+            st.set(key::CONDUCTORS, format!("{ways}#{h} + 1#{h}G"), "rule");
         }
     }
     tags.extend(loop_tags);
@@ -5570,7 +5773,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
     let mut legs_fill_sized = 0usize;
     {
         let of: HashMap<&str, (&str, &str)> =
-            tags.iter().filter_map(|t| Some((t.id.as_str(), (field_of(t, "conductors")?, field_of(t, "conduit").unwrap_or_default())))).collect();
+            tags.iter().filter_map(|t| Some((t.id.as_str(), (field_of(t, key::CONDUCTORS)?, field_of(t, "conduit").unwrap_or_default())))).collect();
         for r in runs.iter_mut().filter(|r| !r.id.contains(HOME_PART)).take(MAX_RUNS) {
             let Some((mk, method)) = super::printcond::circuit_of_run(r).and_then(|c| of.get(c)).copied() else { continue };
             if super::mepatoms::rules().raceway_named(method).is_none() {
@@ -5668,11 +5871,11 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
         let mut t = ElementTag { id: gid, kind: "circuit".into(), level: level.clone(), ..ElementTag::default() };
         t.at_ft = [st.a[0] / upf, st.a[1] / upf];
         let numbers: Vec<String> = homerun_numbers(&labels);
-        let panel_name = lead_tag.and_then(|x| field_of(x, "panel")).unwrap_or_default().to_string();
-        t.set("circuit", format!("{panel_name}-{}", numbers.join(",")), "computed");
+        let panel_name = lead_tag.and_then(|x| field_of(x, key::PANEL)).unwrap_or_default().to_string();
+        t.set(key::CIRCUIT, format!("{panel_name}-{}", numbers.join(",")), "computed");
         t.set("circuits", labels.join(", "), "computed");
-        t.set("panel", panel_name, "plan");
-        t.set("conductors", makeup_text(&combined), "computed");
+        t.set(key::PANEL, panel_name, "plan");
+        t.set(key::CONDUCTORS, makeup_text(&combined), "computed");
         t.set("conduit", lead_tag.and_then(|x| field_of(x, "conduit")).unwrap_or(rl.methods.raceway.as_str()).to_string(), "computed");
         t.set("route", ROUTED, "computed");
         t.set("homerun", format!("shared by {} homeruns to the panel", st.members.len()), "computed");
@@ -5688,7 +5891,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
             shared_rows.push(json!({
                 "panel_level": st.key.split('|').next().unwrap_or_default(), "homeruns": st.members.len(), "circuits": labels,
                 "ft": r1(ft), "at": [[r2(st.a[0]), r2(st.a[1])], [r2(st.b[0]), r2(st.b[1])]], "height_ft": r2(st.z_ft),
-                "conductors": makeup_text(&combined), "ccc": ccc, "factor": adjustment(ccc, rl), "upsized": steps > 0,
+                key::CONDUCTORS: makeup_text(&combined), "ccc": ccc, "factor": adjustment(ccc, rl), "upsized": steps > 0,
                 "size_in": size, "size": super::mepatoms::trade_size(size),
             }));
         }
@@ -5806,11 +6009,11 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
                 gear_space += 1;
                 let floor = sp.level(&g.level).map_or(0.0, |l| l.elevation_ft * upf);
                 clashes.push(json!({
-                    "kind": "clash",
-                    "a": {"what": "gear dedicated space", "circuit": "", "trade": "electrical", "gear": g.tag, "handle": g.handle.hex()},
-                    "b": {"handle": o.handle.hex(), "category": o.category, "system": o.system, "trade": o.trade},
+                    key::KIND: "clash",
+                    "a": {"what": "gear dedicated space", key::CIRCUIT: "", "trade": "electrical", "gear": g.tag, "handle": g.handle.hex()},
+                    "b": {"handle": o.handle.hex(), "category": o.category, key::SYSTEM: o.system, "trade": o.trade},
                     "pair": format!("electrical × {}", o.trade),
-                    "level": g.level,
+                    key::LEVEL: g.level,
                     "at": [r2((g.lo.x + g.hi.x) / 2.0), r2((g.lo.y + g.hi.y) / 2.0), r2((o.lo.z.max(g.hi.z) - floor) / upf)],
                     "clearance_in": 0.0,
                     "fix": format!("the {} {} is in panel {}'s dedicated electrical space (its footprint to 6 ft above it, NEC 110.26(E)(1)): move it out of that column, or add the protection 110.26(E)(1)(b) asks for", o.category, o.system, g.tag),
@@ -5823,7 +6026,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
     // give it ([`check_box_fill`], once they are cut). --
     let final_hot: HashMap<&str, String> = tags
         .iter()
-        .filter_map(|t| Some((t.id.as_str(), super::mepatoms::conductor_parts(field_of(t, "conductors")?).into_iter().find(|p| !p.2)?.1)))
+        .filter_map(|t| Some((t.id.as_str(), super::mepatoms::conductor_parts(field_of(t, key::CONDUCTORS)?).into_iter().find(|p| !p.2)?.1)))
         .collect();
     let order_sz = |s: &str| rl.vdrop.sizes.iter().position(|x| x == s).unwrap_or(0);
     let box_conductors: Vec<Value> = box_in
@@ -5837,7 +6040,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
                     json!([n, up.unwrap_or_else(|| sz.clone())])
                 })
                 .collect();
-            let mut b = json!({"device": dv.handle.hex(), "kind": dv.kind, "level": dv.level, "circuit": dv.circuit, "yoke": dv.yoke, "conductors": sized});
+            let mut b = json!({"device": dv.handle.hex(), key::KIND: dv.kind, key::LEVEL: dv.level, key::CIRCUIT: dv.circuit, "yoke": dv.yoke, key::CONDUCTORS: sized});
             // A conductor larger than the device's terminals take is spliced in its box to a
             // pigtail of the size its breaker needs (Q6243): the design's size beside the one built.
             let entering: Vec<(u64, String)> =
@@ -5891,11 +6094,11 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
         }
         let floor = sp.level(&p.level).map_or(0.0, |l| l.elevation_ft * upf);
         let mut item = json!({
-            "kind": "clash",
-            "a": {"what": "bored hole", "circuit": p.circuit, "trade": "electrical", "system": BRANCH_SYSTEM},
-            "b": {"handle": p.host.hex(), "category": FRAMING, "system": p.member, "trade": "framing", "circuit": q.circuit},
+            key::KIND: "clash",
+            "a": {"what": "bored hole", key::CIRCUIT: p.circuit, "trade": "electrical", key::SYSTEM: BRANCH_SYSTEM},
+            "b": {"handle": p.host.hex(), "category": FRAMING, key::SYSTEM: p.member, "trade": "framing", key::CIRCUIT: q.circuit},
             "pair": "electrical × framing",
-            "level": p.level,
+            key::LEVEL: p.level,
             "at": [r2(q.at.x), r2(q.at.y), r2((q.z - floor) / upf)],
             "clearance_in": r2(c.need_in),
             "fix": format!(
@@ -5937,7 +6140,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
         .map(|h| {
             let floor = sp.level(&h.level).map_or(0.0, |l| l.elevation_ft * upf);
             json!({
-                "level": h.level, "circuit": h.circuit, "member": h.member, "floor": h.host.hex(),
+                key::LEVEL: h.level, key::CIRCUIT: h.circuit, "member": h.member, "floor": h.host.hex(),
                 "hole_in": r3(h.dia_in), "raceway_in": h.raceway_in, "end_ft": r2(h.end_ft),
                 "at": [r2(h.at.x), r2(h.at.y), r2((h.z - floor) / upf)],
                 "item": rl.framing.item(h.kind, h.dia_in),
@@ -5975,7 +6178,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
     let routed_labels: BTreeSet<(String, String)> = tags
         .iter()
         .filter(|t| !t.id.contains(HOME_PART))
-        .filter_map(|t| Some((t.level.to_ascii_lowercase(), field_of(t, "circuit")?.trim().to_ascii_uppercase())))
+        .filter_map(|t| Some((t.level.to_ascii_lowercase(), field_of(t, key::CIRCUIT)?.trim().to_ascii_uppercase())))
         .collect();
     for (id, label, level, sheet) in no_device {
         if routed_labels.contains(&(level.to_ascii_lowercase(), label.trim().to_ascii_uppercase())) || !out.no_device.insert(id.clone()) {
@@ -5983,7 +6186,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
         }
         if unrouted.len() < MAX_ITEMS {
             unrouted.push(json!({
-                "circuit": label, "level": level, "tag": id, "sheet": sheet, "no_device": true,
+                key::CIRCUIT: label, key::LEVEL: level, "tag": id, "sheet": sheet, "no_device": true,
                 "reason": NO_DEVICE_REASON,
             }));
         }
@@ -5991,7 +6194,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
     let mut by_pair: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     for c in &clashes {
         let pair = c["pair"].as_str().unwrap_or("electrical × ?").to_string();
-        let level = c["level"].as_str().unwrap_or_default().to_string();
+        let level = c[key::LEVEL].as_str().unwrap_or_default().to_string();
         *by_pair.entry(pair).or_default().entry(level).or_default() += 1;
     }
     let routed_ft: f64 = runs.iter().map(|r| run_ft(r, upf)).sum();
@@ -6019,7 +6222,8 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
             let base = tag_at(c.tag).map(|t| t.id.clone()).unwrap_or_default();
             if c.part.is_empty() { base } else { format!("{base}@{}", c.part) }
         };
-        let mk = tags.iter().find(|t| t.id == id).and_then(|t| field_of(t, "conductors")).unwrap_or(super::printcond::DEFAULT_CONDUCTORS).to_string();
+        let mk =
+            tags.iter().find(|t| t.id == id).and_then(|t| field_of(t, key::CONDUCTORS)).unwrap_or(super::printcond::DEFAULT_CONDUCTORS).to_string();
         let hot = super::mepatoms::conductor_parts(&mk).into_iter().find(|p| !p.2).map_or_else(|| "12".to_string(), |p| p.1);
         for (n, ft) in legs {
             let size = if *n == 0 { cable_size(&mk) } else { cable_size(&format!("{n}#{hot} + 1#{hot}G")) };
@@ -6043,11 +6247,11 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
         let room = n.iter().max_by_key(|(_, k)| **k).map(|(r, _)| (*r).to_string()).unwrap_or_default();
         if circuit_rows.len() < MAX_CIRCUITS {
             let t = tags.iter().find(|t| t.id == c_id(c)).or_else(|| tag_at(c.tag));
-            let mk = t.and_then(|t| field_of(t, "conductors")).unwrap_or_default().to_string();
+            let mk = t.and_then(|t| field_of(t, key::CONDUCTORS)).unwrap_or_default().to_string();
             circuit_rows.push(json!({
-                "circuit": c.label, "id": c_id(c), "level": c.level, "room": room,
+                key::CIRCUIT: c.label, "id": c_id(c), key::LEVEL: c.level, key::ROOM: room,
                 "method": t.and_then(|t| field_of(t, "conduit")).unwrap_or_default(),
-                "raceway_ft": r1(l.in_area + l.own_home), "conductor_ft": r1(l.own_wire), "conductors": mk,
+                "raceway_ft": r1(l.in_area + l.own_home), "conductor_ft": r1(l.own_wire), key::CONDUCTORS: mk,
                 "cable_ft": r1(l.cable), "cable_ft_by_size": cable_sizes.get(&ci).map(|m| m.iter().map(|(k, v)| (k.clone(), json!(r1(*v)))).collect::<serde_json::Map<_, _>>()).unwrap_or_default(),
             }));
         }
@@ -6065,7 +6269,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
         if matches!(what.as_str(), "drop" | "vertical conduit" | "riser" | "gear dedicated space") || c["b"]["category"] == json!(FRAMING) {
             continue;
         }
-        let level = c["level"].as_str().unwrap_or_default().to_string();
+        let level = c[key::LEVEL].as_str().unwrap_or_default().to_string();
         let num = |v: &Value| v.as_f64().filter(|x| x.is_finite());
         let (Some(bx), Some(at), Some(z_ft)) =
             ((0..4).map(|i| num(&c["obstacle_box"][i])).collect::<Option<Vec<f64>>>(), num(&c["at"][0]).zip(num(&c["at"][1])), num(&c["at"][2]))
@@ -6090,7 +6294,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
         let own = runs.iter().position(|r| fits(r) && !label.is_empty() && r.id.contains(&label) && offset_at(r, at, z_ft, upf).is_some());
         let Some(ri) = own.or_else(|| runs.iter().position(|r| fits(r) && offset_at(r, at, z_ft, upf).is_some())) else { continue };
         let Some(r) = runs.get_mut(ri) else { continue };
-        let obstacle = format!("{} {}", c["b"]["category"].as_str().unwrap_or_default(), c["b"]["system"].as_str().unwrap_or_default());
+        let obstacle = format!("{} {}", c["b"]["category"].as_str().unwrap_or_default(), c["b"][key::SYSTEM].as_str().unwrap_or_default());
         let (path, key, design, installed, reason) = match vertical {
             Some((side, bottom)) => {
                 let Some(st) = offset_run(r, at, z_ft, [bx[0], bx[1], bx[2], bx[3]], bottom, upf) else { continue };
@@ -6112,7 +6316,7 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
         c["corrected"] = json!({"key": key, "design": design, "installed": installed, "rule": offset_rule.id, "reason": reason});
         if clash_offsets.len() < MAX_ITEMS {
             clash_offsets.push(json!({
-                "level": level, "circuit": label, "run": r.id, "path": path.iter().map(|p| [r2(p.x), r2(p.y)]).collect::<Vec<_>>(),
+                key::LEVEL: level, key::CIRCUIT: label, "run": r.id, "path": path.iter().map(|p| [r2(p.x), r2(p.y)]).collect::<Vec<_>>(),
                 "key": key, "design": design, "installed": installed, "reason": reason, "rule": offset_rule.id,
             }));
         }
@@ -6181,6 +6385,8 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
     }); // What the build filled in and corrected for the field (Q6216).
     out.report["inferred_circuits"] = json!({"total": inferred_rows.len(), "devices": inferred_devs.len(), "items": inferred_rows, "joined": joined_rows.len(), "joined_items": joined_rows});
     out.report["branched_trees"] = branched_trees;
+    out.report["wall_drops"] =
+        json!({"into_wall_behind_body": drops_into_wall, "in_wall_legs_over_the_ceiling": open_wall_legs, "source": rl.route.wall_drop_source});
     out.report[WIRING_KEY] = json!({"circuits": wiring_rows, "basis": WIRING_BASIS});
     out.report["floor_boxes_under_slab"] = json!({
         "boxes": feeds.len(),
@@ -6251,6 +6457,9 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
     out.report["site_loads"] = site_fed.report;
     // The check: no routed branch run reaches out across the site (Q6677).
     out.report["branch_outside_building"] = site::outside_branch(d, sp, &runs, BRANCH_SYSTEM, rl, upf);
+    // The check (Q6867): every routed branch run concealed, in a wall's body or above its room's
+    // ceiling, unless its room is marked exposed.
+    out.report["concealment"] = concealment(&runs, sp, &wall_pieces, &gear, &ceiling_at, &exposed_runs, upf);
     out.cable = cable_paths;
     out.runs = runs;
     // The documents route the slab level's homeruns below the slab (Q6348): every routing does.
@@ -6269,10 +6478,85 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
     out
 }
 
+/// Where routed branch runs are laid in the open (Q6867): each stretch of a branch run (`runs`,
+/// on [`BRANCH_SYSTEM`]) below its room's ceiling (`ceiling_at`, else its level's) that is in no
+/// wall's body (`walls`) and not at its panel (`gear`): a drop down a wall's face, a run across
+/// a room. The runs of `exposed` (their rooms marked exposed) are left out. Counts and the first
+/// ones.
+fn concealment(
+    runs: &[MepRun],
+    sp: &BuildingSpec,
+    walls: &[super::propfill::WallPiece],
+    gear: &[GearEl],
+    ceiling_at: &dyn Fn(&str, Vec2) -> Option<f64>,
+    exposed: &BTreeSet<usize>,
+    upf: f64,
+) -> Value {
+    let tiny = upf / 96.0;
+    let in_wall = |level: &str, p: Vec2, z: f64| {
+        walls.iter().any(|(lv, _, hull, zr)| {
+            lv.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(level))
+                && z >= zr[0] - tiny
+                && z <= zr[1] + tiny
+                && hull.len() >= 3
+                && (cadaddy_geom::point_in_polygon(hull, p)
+                    || hull.iter().enumerate().any(|(k, a)| hull.get((k + 1) % hull.len()).is_some_and(|b| seg_dist(p, *a, *b) <= tiny)))
+        })
+    };
+    let at_gear = |level: &str, p: Vec2| {
+        gear.iter()
+            .any(|g| same_level(&g.level, level) && p.x >= g.lo.x - tiny && p.x <= g.hi.x + tiny && p.y >= g.lo.y - tiny && p.y <= g.hi.y + tiny)
+    };
+    let (mut drops, mut across, mut checked) = (0usize, 0usize, 0usize);
+    let mut items: Vec<Value> = Vec::new();
+    for (i, r) in runs.iter().enumerate().take(MAX_RUNS) {
+        if r.system != BRANCH_SYSTEM || exposed.contains(&i) {
+            continue;
+        }
+        let Some(level) = sp.level(&r.level) else { continue };
+        let floor = level.elevation_ft * upf;
+        if super::wallgen::roof_level(&sp.levels, &level.name) {
+            continue;
+        }
+        checked += 1;
+        let path = super::mepatoms::build::run_path(r, floor, upf);
+        for w in path.windows(2).take(4096) {
+            let [a, b] = w else { continue };
+            let (pa, pb) = (a.xy(), b.xy());
+            let vertical = pa.dist(pb) <= tiny;
+            // Sampled along its length, its ends' own points left to the box or gear they meet.
+            let open = [0.25, 0.5, 0.75].iter().map(|t| *a + (*b - *a) * *t).find(|q| {
+                let p = q.xy();
+                let ceiling = ceiling_at(&r.level, p).unwrap_or(floor + level.ceiling_ft * upf);
+                q.z < ceiling - tiny && !in_wall(&r.level, p, q.z) && !at_gear(&r.level, p)
+            });
+            let Some(q) = open else { continue };
+            if vertical {
+                drops += 1;
+            } else {
+                across += 1;
+            }
+            if items.len() < 50 {
+                items.push(json!({
+                    "run": i, key::LEVEL: r.level, "what": if vertical { "drop" } else { key::LEVEL },
+                    "at": [r2(q.x / upf), r2(q.y / upf)], "z_ft": r2((q.z - floor) / upf),
+                }));
+            }
+        }
+    }
+    json!({
+        "runs_checked": checked,
+        "exposed_drops": drops,
+        "exposed_level_pieces": across,
+        "items": items,
+        "rule": rules().route.wall_drop_source,
+    })
+}
+
 /// An MEP run's piece (a stick, fitting, box, cable, wire): not a building trade's (studs,
 /// sheets, joists are atoms too, and a reroute keeps them).
 pub(crate) fn mep_piece(e: &Entity) -> bool {
-    super::mepatoms::is_atom(e) && !super::tradeatoms::is_trade_piece(e) && !super::breakers::is_breaker(e)
+    super::mepatoms::is_atom(e) && !super::tradeatoms::is_trade_piece(e) && !super::breakers::is_breaker(e) && !super::pipeaccess::is_accessory(e)
 }
 
 /// The sheet a circuit was read on (its tag's), for the run's source.
@@ -6310,7 +6594,7 @@ pub(crate) fn check_runs(runs: &mut Vec<MepRun>, upf: f64) -> Value {
             } else {
                 "dropped: its points and heights don't make a run (2 points or more with one bottom height per segment, or a riser's 1 point under its top)".to_string()
             };
-            items.push(json!({"id": r.id, "system": r.system, "level": r.level, "what": what}));
+            items.push(json!({"id": r.id, key::SYSTEM: r.system, key::LEVEL: r.level, "what": what}));
         }
         keep
     });
@@ -6471,8 +6755,8 @@ fn penetrate(out: &mut Vec<Value>, rated: &[Rated], level: &str, leg: &Leg, circ
             if crosses(*a, *b, &wall.hull) {
                 let at = wall.hull.iter().fold(Vec2::new(0.0, 0.0), |s, p| s + *p) * (1.0 / wall.hull.len().max(1) as f64);
                 out.push(json!({
-                    "wall": wall.handle.hex(), "wall_type": wall.wall_type, "rating": wall.rating, "level": level,
-                    "circuit": circuit, "raceway_in": size_in, "at": [r2(at.x), r2(at.y), r2((z - floor) / upf)],
+                    "wall": wall.handle.hex(), "wall_type": wall.wall_type, "rating": wall.rating, key::LEVEL: level,
+                    key::CIRCUIT: circuit, "raceway_in": size_in, "at": [r2(at.x), r2(at.y), r2((z - floor) / upf)],
                     "firestop": format!("{} for {} raceway in a {} wall", rl.firestop.item, super::mepatoms::trade_size(size_in), wall.rating),
                     "source": rl.firestop.source,
                 }));
@@ -6596,7 +6880,7 @@ pub(crate) fn check_box_fill(d: &mut Drawing, report: &mut Value) {
             continue;
         }
         let Some(cu) = ps.get("cubic_in").and_then(|p| p.text().parse::<f64>().ok()) else { continue };
-        let of = ps.get("box_of").map(Prop::text).filter(|t| !t.is_empty());
+        let of = ps.get(key::BOX_OF).map(Prop::text).filter(|t| !t.is_empty());
         let (size, cu) = match (ps.get("design:size"), ps.get("design:cubic_in").and_then(|p| p.text().parse::<f64>().ok())) {
             (Some(s), Some(c)) => (s.text(), c),
             _ => (ps.get("size").map(Prop::text).unwrap_or_default(), cu),
@@ -6627,7 +6911,7 @@ pub(crate) fn check_box_fill(d: &mut Drawing, report: &mut Value) {
             (None, Some(p)) => {
                 // Each conductor the routing brought in, the grounds as one of the largest.
                 let mut conds: Vec<(String, bool)> = Vec::new();
-                for c in p["conductors"].as_array().into_iter().flatten().take(200) {
+                for c in p[key::CONDUCTORS].as_array().into_iter().flatten().take(200) {
                     let (Some(n), Some(sz)) = (c.get(0).and_then(Value::as_u64), c.get(1).and_then(Value::as_str)) else { continue };
                     conds.extend(std::iter::repeat_n((sz.to_string(), false), n.min(200) as usize));
                 }
@@ -6650,16 +6934,16 @@ pub(crate) fn check_box_fill(d: &mut Drawing, report: &mut Value) {
             continue;
         }
         let kind = p
-            .and_then(|p| p["kind"].as_str())
+            .and_then(|p| p[key::KIND].as_str())
             .map(str::to_string)
             .or_else(|| b.of.as_deref().and_then(Handle::parse_hex).and_then(|h| dev_kind.get(&h)).map(|k| (*k).to_string()));
         let fix = box_fix(b.h, &b.size, b.cu, box_len, kind.as_deref().filter(|_| b.of.is_some()), &fill, rl);
-        let level = p.map(|p| p["level"].clone()).or_else(|| piece.map(|(be, _)| json!(be.level))).unwrap_or(Value::Null);
+        let level = p.map(|p| p[key::LEVEL].clone()).or_else(|| piece.map(|(be, _)| json!(be.level))).unwrap_or(Value::Null);
         over.push(json!({
-            "kind": "box_fill", "box": b.h.hex(), "device": b.of, "device_kind": kind,
-            "level": level, "circuit": p.map_or(Value::Null, |p| p["circuit"].clone()),
+            key::KIND: "box_fill", "box": b.h.hex(), "device": b.of, key::DEVICE_KIND: kind,
+            key::LEVEL: level, key::CIRCUIT: p.map_or(Value::Null, |p| p["circuit"].clone()),
             "size": b.size, "cubic_in": b.cu, "needed_cu_in": r2(fill.need_cu_in),
-            "conductors": fill.list, "runs": runs, "counted_from": if piece.is_some() { "pieces" } else { "routing" },
+            key::CONDUCTORS: fill.list, "runs": runs, "counted_from": if piece.is_some() { "pieces" } else { "routing" },
             "pull_length_in": fill.pull_len_in.map(r2), "box_length_in": box_len.map(r2),
             "fix": fix.as_ref().map_or_else(|| "a bigger box, or fewer raceways into it (a junction box beside it)".to_string(), |f| f.to.clone()),
             "corrected": fix.is_some(),
@@ -6731,7 +7015,7 @@ fn mark_offsets(d: &mut Drawing, report: &Value) -> usize {
         for o in list {
             let path: Vec<Vec2> = o["path"].as_array().into_iter().flatten().filter_map(pt).collect();
             let on = |q: Vec2| path.windows(2).any(|w| near(q, w[0], w[1]));
-            if !same_level(o["level"].as_str().unwrap_or_default(), &level) || path.len() < 2 || !(on(*p) && on(*q)) {
+            if !same_level(o[key::LEVEL].as_str().unwrap_or_default(), &level) || path.len() < 2 || !(on(*p) && on(*q)) {
                 continue;
             }
             let txt = |k: &str| o[k].as_str().unwrap_or_default().to_string();
@@ -6853,7 +7137,7 @@ pub(crate) fn apply(sp: &mut BuildingSpec, routed: &Routed) -> Replaced {
     }
     let mut routed_tags: BTreeSet<&str> = routed.tags.iter().map(|t| t.id.as_str()).collect();
     // A split circuit's own tag gives way to its parts'.
-    routed_tags.extend(routed.tags.iter().filter_map(|t| t.fields.get("split_of").map(|f| f.value.as_str())));
+    routed_tags.extend(routed.tags.iter().filter_map(|t| t.fields.get(key::SPLIT_OF).map(|f| f.value.as_str())));
     // A feeder's circuit tag keeps no estimated branch route: the feeder's routing carries it; nor
     // does another tag of a circuit routed (Q6235).
     let elsewhere = estimates_routed_elsewhere(sp, routed);
@@ -6897,7 +7181,7 @@ pub(crate) fn apply(sp: &mut BuildingSpec, routed: &Routed) -> Replaced {
             .iter()
             .map(|t| {
                 let f = |k: &str| t.fields.get(k).map(|f| f.value.as_str());
-                (t.id.as_str(), (f("conductors").unwrap_or(super::printcond::DEFAULT_CONDUCTORS), f("conduit").unwrap_or_default()))
+                (t.id.as_str(), (f(key::CONDUCTORS).unwrap_or(super::printcond::DEFAULT_CONDUCTORS), f("conduit").unwrap_or_default()))
             })
             .collect();
         for r in sp
@@ -6935,14 +7219,14 @@ pub(crate) fn apply(sp: &mut BuildingSpec, routed: &Routed) -> Replaced {
         }
         r
     }));
-    let routing_made = |t: &ElementTag| t.id.contains(HOME_PART) || t.fields.contains_key("split_of") || t.fields.contains_key(gap::RESOLVED);
+    let routing_made = |t: &ElementTag| t.id.contains(HOME_PART) || t.fields.contains_key(key::SPLIT_OF) || t.fields.contains_key(gap::RESOLVED);
     let room = MAX_CIRCUITS.saturating_sub(replaced.tags.len());
     replaced.tags.extend(sp.tags.iter().filter(|t| routed_tags.contains(t.id.as_str()) && !routing_made(t)).take(room).cloned());
     // Each circuit's routed tag (or its parts) where its tag was read, so the spec keeps its order
     // (the order a later routing reads the circuits in); the homerun tags after them.
     let mut by_read: HashMap<&str, Vec<&ElementTag>> = HashMap::new();
     for t in routed.tags.iter().filter(|t| !t.id.contains(HOME_PART)) {
-        let of = t.fields.get("split_of").map_or(t.id.as_str(), |f| f.value.as_str());
+        let of = t.fields.get(key::SPLIT_OF).map_or(t.id.as_str(), |f| f.value.as_str());
         by_read.entry(of).or_default().push(t);
     }
     let mut placed: BTreeSet<String> = BTreeSet::new();
@@ -6965,7 +7249,7 @@ pub(crate) fn apply(sp: &mut BuildingSpec, routed: &Routed) -> Replaced {
         routed
             .tags
             .iter()
-            .filter(|t| t.id.contains(HOME_PART) || !placed.contains(t.fields.get("split_of").map_or(t.id.as_str(), |f| f.value.as_str())))
+            .filter(|t| t.id.contains(HOME_PART) || !placed.contains(t.fields.get(key::SPLIT_OF).map_or(t.id.as_str(), |f| f.value.as_str())))
             .cloned(),
     );
     sp.tags = tags;
@@ -7032,7 +7316,7 @@ pub(crate) fn unrouted(d: &Drawing, sp: &BuildingSpec) -> BuildingSpec {
             continue;
         }
         // A part stands for the circuit it was split from; a routed circuit for itself as read.
-        let of = t.fields.get("split_of").map_or(t.id.as_str(), |f| f.value.as_str());
+        let of = t.fields.get(key::SPLIT_OF).map_or(t.id.as_str(), |f| f.value.as_str());
         match by_id.get(of) {
             Some(orig) => {
                 if placed.insert(orig.id.as_str()) {
@@ -7040,7 +7324,7 @@ pub(crate) fn unrouted(d: &Drawing, sp: &BuildingSpec) -> BuildingSpec {
                 }
             }
             // A label's circuit the routing resolved is made again from the plans' labels.
-            None if t.fields.contains_key("split_of") || t.fields.contains_key(gap::RESOLVED) => {}
+            None if t.fields.contains_key(key::SPLIT_OF) || t.fields.contains_key(gap::RESOLVED) => {}
             None => tags.push(t),
         }
     }
@@ -7264,12 +7548,12 @@ pub(crate) fn reroute_feeders(s: &mut Session, all_feeders: bool, ask: Ask) -> R
     let routed = route(s.doc()?, &sp);
     let replaced = apply(&mut sp, &routed);
     let d = s.doc_mut()?;
-    let cut = cut_pieces(d, &sp, &routed.report);
+    let cut = cut_pieces(d, &sp, &routed.report, &[]);
     store_cable(d, &routed);
     store_base(d, &replaced);
     d.building_spec = Some(sp.to_json()).into();
     s.touch();
-    Ok(json!({
+    let mut out = json!({
         "routed": true, "removed": cut.removed, "atoms": cut.atoms["atoms"], "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         "boxes": {"made": cut.atoms["boxesMade"], "by_reason": cut.atoms["boxesByReason"], "no_box": cut.atoms["noBox"], "gang_boxes": cut.atoms["gangBoxes"],
             "ganged_devices": cut.atoms["gangedDevices"], "ends_at_equipment": cut.atoms["endsAtEquipment"], "open_ends": cut.atoms["openEnds"]},
@@ -7285,21 +7569,34 @@ pub(crate) fn reroute_feeders(s: &mut Session, all_feeders: bool, ask: Ask) -> R
         "clashes": routed.report["clashes"].as_array().map_or(0, Vec::len), "unrouted": routed.report["unrouted"].as_array().map_or(0, Vec::len),
         "fire_alarm": {"equipment": fa_equipment, "circuits": routed.report["fire_alarm"]["circuits"], "routed_devices": routed.report["fire_alarm"]["routed_devices"],
             "unrouted": routed.report["fire_alarm"]["unrouted"], "ft_by_system": routed.report["fire_alarm"]["ft_by_system"]},
-    }))
+    });
+    // The legs erased by hand the cut left out (Q6926).
+    if !cut.left_out.is_null() {
+        out["erased_legs_left_out"] = cut.left_out;
+    }
+    Ok(out)
 }
 
 /// What cutting the pieces again did: the pieces removed, the atom build's report.
 pub(crate) struct Cut {
     pub removed: usize,
     pub atoms: Value,
+    /// The legs erased by hand the cut left out (Q6926): `{sticks, pieces, rule}`, none: null.
+    pub left_out: Value,
 }
 
 /// The electrical pieces cut again from the spec's runs as they stand (each level's stacking move
 /// kept on them): the pieces there are now go, their systems' runs (and the feeders' routed runs,
 /// and the buried work once the model has pieces) are cut again, the breakers built again, the
 /// box fill checked; `report` (the routing's) is stored with the box fill's findings. A run's
-/// pieces come out where its spec points are: a run whose points didn't change is cut as it was.
-pub(crate) fn cut_pieces(d: &mut Drawing, sp: &BuildingSpec, report: &Value) -> Cut {
+/// pieces come out where its spec points are: a run whose points didn't change is cut as it was,
+/// less the legs whose sticks were erased by hand (Q6926: only its current sticks are laid
+/// again); a piece made by hand stays as it stands. The runs `laid` (laid again by name) are cut
+/// whole.
+pub(crate) fn cut_pieces(d: &mut Drawing, sp: &BuildingSpec, report: &Value, laid: &[String]) -> Cut {
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    // The legs erased by hand, as the model's sticks stand before they go.
+    let erased = super::mepatoms::erasedlegs::current(d, laid, upf);
     // Each level's stacking move (a level's built objects all moved by the same).
     let mut offsets: BTreeMap<String, Vec2> = BTreeMap::new();
     for e in d.model.iter().filter(|e| super::wallgen::made_as(e).is_some()) {
@@ -7317,18 +7614,21 @@ pub(crate) fn cut_pieces(d: &mut Drawing, sp: &BuildingSpec, report: &Value) -> 
     // model has pieces: a takeoff counts it like any raceway.
     let feeder_bases: BTreeSet<String> = sp.mep.runs.iter().filter(|r| super::ugplan::is_feeder_run(r)).map(super::mep::run_base).collect();
     let of_feeder =
-        |e: &Entity| super::bimlook::made_tag(e, "mepid").and_then(|id| id.split_once('#')).is_some_and(|(base, _)| feeder_bases.contains(base));
+        |e: &Entity| super::bimlook::made_tag(e, key::MEPID).and_then(|id| id.split_once('#')).is_some_and(|(base, _)| feeder_bases.contains(base));
     let old: Vec<Handle> = d
         .model
         .iter()
         .filter(|e| mep_piece(e))
         .inspect(|e| {
-            if let Some(sy) = super::bimlook::made_tag(e, "system")
+            if let Some(sy) = super::bimlook::made_tag(e, key::SYSTEM)
                 && !of_feeder(e)
             {
                 systems.insert(sy.to_string());
             }
         })
+        // A piece made by hand (a copy, `element.add`) is the person's: it stays as it stands
+        // (Q6722, Q6926), and the cut lays nothing again where it is.
+        .filter(|e| !super::overrides::hand_made(e))
         .map(|e| e.handle)
         .collect();
     if !old.is_empty() {
@@ -7372,7 +7672,7 @@ pub(crate) fn cut_pieces(d: &mut Drawing, sp: &BuildingSpec, report: &Value) -> 
     store_report(d, report);
     let before: BTreeSet<Handle> = d.model.handles().into_iter().collect();
     let atoms = super::mepatoms::build::build_named(d, &shifted, &names);
-    let made: Vec<Handle> = d.model.handles().into_iter().filter(|h| !before.contains(h)).collect();
+    let mut made: Vec<Handle> = d.model.handles().into_iter().filter(|h| !before.contains(h)).collect();
     for &h in &made {
         let level = d.model.get(h).and_then(|e| super::bspec::made_level(e)).unwrap_or_default();
         let o = off_of(&level);
@@ -7380,6 +7680,14 @@ pub(crate) fn cut_pieces(d: &mut Drawing, sp: &BuildingSpec, report: &Value) -> 
             let _ = d.modify_entity(h, |e| e.common.xdata = super::bspec::with_stacked(&e.common.xdata, o).into());
         }
     }
+    // A leg erased by hand is not laid again from the stored path (Q6926).
+    let left = super::mepatoms::erasedlegs::leave_out(d, &erased, &made, upf);
+    let left_out = if left.sticks > 0 {
+        made.retain(|h| !left.handles.contains(h));
+        json!({"sticks": left.sticks, "pieces": left.pieces, "rule": super::mepatoms::erasedlegs::RULE})
+    } else {
+        Value::Null
+    };
     // The firestops at the crossings of the pieces cut again, none left on the pieces that went
     // (Q6781).
     let gone: Vec<Handle> = old.iter().chain(&feeder_whole).copied().collect();
@@ -7389,7 +7697,7 @@ pub(crate) fn cut_pieces(d: &mut Drawing, sp: &BuildingSpec, report: &Value) -> 
     let mut report = report.clone();
     check_box_fill(d, &mut report);
     store_report(d, &report);
-    Cut { removed: old.len(), atoms }
+    Cut { removed: old.len(), atoms, left_out }
 }
 
 /// Whether a model element is in the way of a branch route.
@@ -7420,10 +7728,10 @@ fn feeder_whole_runs(d: &Drawing, sp: &BuildingSpec, buried: bool) -> Vec<Handle
         .iter()
         .filter(|e| !super::mepatoms::is_atom(e))
         .filter(|e| {
-            let Some(sy) = super::bimlook::made_tag(e, "system") else { return false };
+            let Some(sy) = super::bimlook::made_tag(e, key::SYSTEM) else { return false };
             sy == super::gearbuild::FEEDER_SYSTEM
-                || (buried && sy == super::ugplan::E_UG && super::bimlook::made_tag(e, "kind") == Some("conduit"))
-                || super::bimlook::made_tag(e, "mepid").and_then(|id| id.rsplit_once('/')).is_some_and(|(base, _)| bases.contains(base))
+                || (buried && sy == super::ugplan::E_UG && super::bimlook::made_tag(e, key::KIND) == Some("conduit"))
+                || super::bimlook::made_tag(e, key::MEPID).and_then(|id| id.rsplit_once('/')).is_some_and(|(base, _)| bases.contains(base))
         })
         .map(|e| e.handle)
         .collect()
@@ -7458,8 +7766,8 @@ pub(crate) fn follow_reseated(s: &mut Session, moved: usize) -> Option<Result<Va
     let whole_buried = || {
         d.model.iter().any(|e| {
             !super::mepatoms::is_atom(e)
-                && super::bimlook::made_tag(e, "system") == Some(super::ugplan::E_UG)
-                && super::bimlook::made_tag(e, "kind") == Some("conduit")
+                && super::bimlook::made_tag(e, key::SYSTEM) == Some(super::ugplan::E_UG)
+                && super::bimlook::made_tag(e, key::KIND) == Some("conduit")
         })
     };
     let has_atoms = d.model.iter().any(|e| mep_piece(e));
@@ -7547,12 +7855,12 @@ fn csv_cell(v: &str) -> String {
 fn run_takeoff(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "conduit.takeoff";
     let groups: Vec<String> = match p.get("group_by") {
-        None | Some(Value::Null) => vec!["level".into()],
+        None | Some(Value::Null) => vec![key::LEVEL.into()],
         Some(Value::String(g)) => vec![g.clone()],
         Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
         Some(_) => return Err(bad(C, "`group_by` is a list of level, area, circuit")),
     };
-    if groups.iter().any(|g| !matches!(g.as_str(), "level" | "area" | "circuit")) {
+    if groups.iter().any(|g| !matches!(g.as_str(), key::LEVEL | "area" | "circuit")) {
         return Err(bad(C, "`group_by` takes level, area and circuit"));
     }
     let price = bool_or(p, "price", true);
@@ -7588,13 +7896,13 @@ fn run_takeoff(s: &mut Session, p: &Value) -> Result<Value> {
             let length = g("length_ft").parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
             let by_ft = matches!(kind.as_str(), "conduit" | "cable" | "wire");
             let qty = if by_ft { length.unwrap_or(0.0) } else { 1.0 };
-            let level = match (groups.iter().any(|x| x == "level"), ve) {
+            let level = match (groups.iter().any(|x| x == key::LEVEL), ve) {
                 (false, _) => String::new(),
-                (true, true) => g("level"),
+                (true, true) => g(key::LEVEL),
                 (true, false) => super::bspec::made_level(e).unwrap_or_default(),
             };
-            let area = if groups.iter().any(|x| x == "area") { g("room") } else { String::new() };
-            let circuit = if groups.iter().any(|x| x == "circuit") { g("circuit") } else { String::new() };
+            let area = if groups.iter().any(|x| x == "area") { g(key::ROOM) } else { String::new() };
+            let circuit = if groups.iter().any(|x| x == "circuit") { g(key::CIRCUIT) } else { String::new() };
             let ty = if kind == "wire" { format!("{} {}", g("type"), g("color")).trim().to_string() } else { g("type") };
             let key = (level, area, circuit, kind, g("item"), g("size"), ty);
             let r = rows.entry(key).or_insert((0.0, Vec::new()));
@@ -7610,7 +7918,7 @@ fn run_takeoff(s: &mut Session, p: &Value) -> Result<Value> {
     let mut fs: BTreeMap<(String, String, String), (f64, Vec<String>)> = BTreeMap::new();
     for f in &firestop {
         let k = (
-            if groups.iter().any(|x| x == "level") { f["level"].as_str().unwrap_or_default().to_string() } else { String::new() },
+            if groups.iter().any(|x| x == key::LEVEL) { f[key::LEVEL].as_str().unwrap_or_default().to_string() } else { String::new() },
             f["rating"].as_str().unwrap_or_default().to_string(),
             super::mepatoms::trade_size(f["raceway_in"].as_f64().unwrap_or(0.75)),
         );
@@ -7627,7 +7935,7 @@ fn run_takeoff(s: &mut Session, p: &Value) -> Result<Value> {
     let mut bh: BTreeMap<(String, String, String, String), (f64, BTreeSet<String>)> = BTreeMap::new();
     for h in &holes {
         let k = (
-            if groups.iter().any(|x| x == "level") { h["level"].as_str().unwrap_or_default().to_string() } else { String::new() },
+            if groups.iter().any(|x| x == key::LEVEL) { h[key::LEVEL].as_str().unwrap_or_default().to_string() } else { String::new() },
             h["item"].as_str().unwrap_or_default().to_string(),
             super::mepatoms::trade_size(h["hole_in"].as_f64().unwrap_or(0.0)),
             h["member"].as_str().unwrap_or_default().to_string(),
@@ -7647,7 +7955,7 @@ fn run_takeoff(s: &mut Session, p: &Value) -> Result<Value> {
     let add = |lines: &mut Vec<Value>, k: [&str; 7], qty: f64, unit: &str, handles: Vec<String>| {
         let n = handles.len();
         lines.push(json!({
-            "level": k[0], "area": k[1], "circuit": k[2], "kind": k[3], "item": k[4], "size": k[5], "type": k[6],
+            key::LEVEL: k[0], "area": k[1], key::CIRCUIT: k[2], key::KIND: k[3], "item": k[4], "size": k[5], "type": k[6],
             "qty": r2(qty), "unit": unit, "elements": n, "handles": handles.into_iter().take(400).collect::<Vec<_>>(),
         }));
     };
@@ -7664,7 +7972,8 @@ fn run_takeoff(s: &mut Session, p: &Value) -> Result<Value> {
     // The low-voltage pathways' (Q6203): firestop at the rated walls and floors they cross, the
     // sleeves, the J-hooks of open cable and the pull string, each where it is ours.
     let lv = report.as_ref().map(|r| r["lv_pathways"].clone()).unwrap_or(Value::Null);
-    let lv_level = |v: &Value| if groups.iter().any(|x| x == "level") { v["level"].as_str().unwrap_or_default().to_string() } else { String::new() };
+    let lv_level =
+        |v: &Value| if groups.iter().any(|x| x == key::LEVEL) { v[key::LEVEL].as_str().unwrap_or_default().to_string() } else { String::new() };
     let mut lv_others: Vec<String> = Vec::new();
     if lv["firestop"]["ours"].as_bool().unwrap_or(false) {
         let mut fs: BTreeMap<(String, String, String), (f64, Vec<String>)> = BTreeMap::new();
@@ -7810,10 +8119,10 @@ fn run_takeoff(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let hs: Vec<String> = l["handles"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
             let row: Vec<String> = [
-                "level",
+                key::LEVEL,
                 "area",
                 "circuit",
-                "kind",
+                key::KIND,
                 "item",
                 "size",
                 "type",

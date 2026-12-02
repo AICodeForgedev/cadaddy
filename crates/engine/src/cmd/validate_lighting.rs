@@ -23,6 +23,7 @@
 //! `unsure` with why, never a pass. The job's own review items of kind `conflict` about lighting
 //! are carried in as `conflict` findings (source `build`).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::props::{Props, SourceKind};
@@ -162,7 +163,7 @@ pub fn protocol(text: &str) -> Option<Proto> {
     if has("phase") {
         return Some(Proto::Phase);
     }
-    if has("dimmable") || has("dimming") || has("dimmer") || has("dim") {
+    if has("dimmable") || has(key::DIMMING) || has("dimmer") || has("dim") {
         return Some(Proto::Dimmable);
     }
     None
@@ -194,7 +195,7 @@ const FIELDS: [(&str, &[&str]); 8] = [
     ("wattage", &["wattage", "watts", "inputwatts"]),
     ("lumens", &["lumens", "lumen", "deliveredlumens", "lumenoutput"]),
     ("cct", &["cct", "colortemperature", "colourtemperature", "kelvin", "colortemp"]),
-    ("dimming", &["dimming", "dimmingtype", "dimmingprotocol", "driver", "dimmable"]),
+    (key::DIMMING, &[key::DIMMING, "dimmingtype", "dimmingprotocol", "driver", "dimmable"]),
     ("finish", &["finish"]),
 ];
 
@@ -288,7 +289,7 @@ pub fn agree(field: &str, a: &str, b: &str) -> Option<bool> {
             Some(close(x, y))
         }
         "cct" => Some((kelvin(a)? - kelvin(b)?).abs() <= 50.0),
-        "dimming" => {
+        key::DIMMING => {
             let (x, y) = (protocol(a)?, protocol(b)?);
             match (x, y) {
                 (Proto::Dimmable, _) | (_, Proto::Dimmable) => (x != Proto::NonDim && y != Proto::NonDim).then_some(true).or(Some(false)),
@@ -296,7 +297,7 @@ pub fn agree(field: &str, a: &str, b: &str) -> Option<bool> {
                 _ => Some(x == y),
             }
         }
-        "mounting" => match (mounting_class(a), mounting_class(b)) {
+        key::MOUNTING => match (mounting_class(a), mounting_class(b)) {
             (Some(x), Some(y)) => Some(x == y),
             _ => None,
         },
@@ -625,7 +626,7 @@ impl Own {
     /// Its own type words: kind, type, device type, legend, description, name.
     fn words(&self, it: &Lit) -> Vec<String> {
         let mut out: Vec<String> = vec![it.kind.replace('_', " ")];
-        for k in ["type", "device_type", "legend", "description", "type_name", "legend_kind", "device_kind"] {
+        for k in ["type", key::DEVICE_TYPE, "legend", "description", "type_name", "legend_kind", key::DEVICE_KIND] {
             if let Some(v) = self.text(it, &[k]) {
                 out.push(v);
             }
@@ -637,7 +638,7 @@ impl Own {
     }
 
     fn leg(&self, it: &Lit) -> Option<String> {
-        self.text(it, &["switch_leg", "switchleg", "leg"]).map(|l| l.to_ascii_lowercase()).filter(|l| l.len() <= MAX_LEG)
+        self.text(it, &[key::SWITCH_LEG, "switchleg", "leg"]).map(|l| l.to_ascii_lowercase()).filter(|l| l.len() <= MAX_LEG)
     }
 
     /// The handles a link property names.
@@ -667,7 +668,7 @@ fn says_dimmer(texts: &[String]) -> bool {
     texts.iter().any(|t| {
         let w = tokens(t);
         w.iter().any(|x| x == "dimmer" || x == "dimmers")
-            || (w.iter().any(|x| x == "dimming" || x == "dim") && w.iter().any(|x| x == "switch" || x == "control"))
+            || (w.iter().any(|x| x == key::DIMMING || x == "dim") && w.iter().any(|x| x == "switch" || x == "control"))
     })
 }
 
@@ -745,7 +746,7 @@ fn finding(r: &Effective, it: &Lit, verdict: &str, issue: String, expected: Stri
         "id": id,
         "rule": r.rule.id,
         "handle": it.handle,
-        "kind": it.kind,
+        key::KIND: it.kind,
         "kind_from": it.kind_from,
         "mark": it.mark,
         "built": it.built,
@@ -755,10 +756,10 @@ fn finding(r: &Effective, it: &Lit, verdict: &str, issue: String, expected: Stri
         "found": found,
         "measured": measured,
         "evidence": [],
-        "confidence": 1.0,
+        key::CONFIDENCE: 1.0,
         "severity": r.rule.severity,
         "area": it.room.map(|a| a.id.clone()),
-        "level": it.level,
+        key::LEVEL: it.level,
         "at": pt([r2(it.at[0]), r2(it.at[1])]),
         "source": "prescreen",
     });
@@ -986,7 +987,7 @@ pub(crate) fn screen(inp: &Input, items: &[Lit]) -> Found {
                 out.skip(CONTROL, &issue);
             }
             out.tally(CONTROL, verdict);
-            let measured = json!({"switch_leg": leg, "controlled_by": list(&by), "no_control_needed": free, "emergency": emergency, "room": room.map(|a| a.id.clone())});
+            let measured = json!({key::SWITCH_LEG: leg, "controlled_by": list(&by), "no_control_needed": free, "emergency": emergency, key::ROOM: room.map(|a| a.id.clone())});
             let found = if by.is_empty() { "no control".to_string() } else { format!("{} control(s)", by.len()) };
             out.findings.push(finding(
                 r,
@@ -1028,7 +1029,7 @@ pub(crate) fn screen(inp: &Input, items: &[Lit]) -> Found {
                 out.skip(LEG, &issue);
             }
             out.tally(LEG, verdict);
-            let measured = json!({"switch_leg": leg, "controls": list(&reach), "room": f.it.room.map(|a| a.id.clone())});
+            let measured = json!({key::SWITCH_LEG: leg, "controls": list(&reach), key::ROOM: f.it.room.map(|a| a.id.clone())});
             out.findings.push(finding(
                 r,
                 f.it,
@@ -1045,7 +1046,7 @@ pub(crate) fn screen(inp: &Input, items: &[Lit]) -> Found {
         for (c, f) in facts.iter().enumerate().filter(|(_, f)| !f.lum) {
             let mut words = f.own.words(f.it);
             words.extend(inp.kinds.said_of(f.it.mark, f.it.entity).into_iter().map(|s| s.text.clone()));
-            let own_proto = f.own.text(f.it, &["dimming", "protocol", "dimmer_type", "dimming_protocol"]);
+            let own_proto = f.own.text(f.it, &[key::DIMMING, "protocol", "dimmer_type", "dimming_protocol"]);
             if !(says_dimmer(&words) || own_proto.is_some()) {
                 continue;
             }
@@ -1067,7 +1068,7 @@ pub(crate) fn screen(inp: &Input, items: &[Lit]) -> Found {
             for l in &reach {
                 let Some(lf) = facts.get(*l) else { continue };
                 let (dp, from) = driver_proto(&docs, lf);
-                drivers.push(json!({"fixture": label(*l), "dimming": dp.map(Proto::name), "from": from}));
+                drivers.push(json!({"fixture": label(*l), key::DIMMING: dp.map(Proto::name), "from": from}));
                 match dims(proto, dp) {
                     Ok(()) => {}
                     Err((true, why)) => fails.push(format!("{}: {why}", label(*l))),
@@ -1150,7 +1151,7 @@ pub(crate) fn screen(inp: &Input, items: &[Lit]) -> Found {
                 ("missing", format!("a 4-way switch on leg {leg} in {place} without two 3-way switches"))
             };
             out.tally(THREE_WAY, verdict);
-            let measured = json!({"ways": n, "switch_leg": f.leg, "set": set.iter().map(|i| label(*i)).collect::<Vec<_>>()});
+            let measured = json!({"ways": n, key::SWITCH_LEG: f.leg, "set": set.iter().map(|i| label(*i)).collect::<Vec<_>>()});
             out.findings.push(finding(
                 r,
                 f.it,
@@ -1173,7 +1174,7 @@ pub(crate) fn screen(inp: &Input, items: &[Lit]) -> Found {
 
 /// A luminaire's driver dimming and where it comes from.
 fn driver_proto(docs: &Docs, f: &Fact) -> (Option<Proto>, String) {
-    if let Some((v, kind, doc)) = f.own.get(f.it, &["dimming", "driver", "dimming_protocol", "dimmable"])
+    if let Some((v, kind, doc)) = f.own.get(f.it, &[key::DIMMING, "driver", "dimming_protocol", "dimmable"])
         && let Some(p) = protocol(&v)
     {
         let src = doc.map(|d| format!(" ({})", cite(&d))).or(kind.map(|k| format!(" ({})", k.as_str()))).unwrap_or_default();
@@ -1181,20 +1182,20 @@ fn driver_proto(docs: &Docs, f: &Fact) -> (Option<Proto>, String) {
     }
     if let Some(p) = super::validate_tr::product_of(f.it.entity, f.it.fields)
         .and_then(|v| {
-            v.get("resolved").and_then(|r| ["dimming", "driver"].iter().find_map(|k| r.get(*k).and_then(Value::as_str).map(str::to_string)))
+            v.get("resolved").and_then(|r| [key::DIMMING, "driver"].iter().find_map(|k| r.get(*k).and_then(Value::as_str).map(str::to_string)))
         })
         .and_then(|t| protocol(&t))
     {
         return (Some(p), "its product record".into());
     }
     let Some(m) = f.it.mark.and_then(mark_key) else { return (None, "not stated (no type tag)".into()) };
-    if let Some((v, doc)) = docs.submittal.get(&m).and_then(|p| p.fields.get("dimming"))
+    if let Some((v, doc)) = docs.submittal.get(&m).and_then(|p| p.fields.get(key::DIMMING))
         && let Some(p) = protocol(v)
     {
         return (Some(p), doc.clone());
     }
     for row in docs.schedule.get(&m).into_iter().flatten() {
-        if let Some(p) = row.field("dimming").and_then(protocol).or_else(|| protocol(&row.words())) {
+        if let Some(p) = row.field(key::DIMMING).and_then(protocol).or_else(|| protocol(&row.words())) {
             return (Some(p), row.source.clone());
         }
     }
@@ -1382,7 +1383,7 @@ fn counts(inp: &Input, r: &Effective, facts: &[Fact], out: &mut Found) {
             continue;
         }
         from.insert(lv, "the job's symbol table (its device tags read off the plans)");
-        let mark = ["type", "type_mark", "mark"].iter().find_map(|k| t.fields.get(*k).map(|f| f.value.as_str()));
+        let mark = ["type", key::TYPE_MARK, "mark"].iter().find_map(|k| t.fields.get(*k).map(|f| f.value.as_str()));
         // A tag's point is its drawing point over units per foot; on the level's plan, feet from
         // the level's base.
         let upf = inp.frame.upf();
@@ -1475,10 +1476,10 @@ fn counts(inp: &Input, r: &Effective, facts: &[Fact], out: &mut Found) {
                 "found": format!("{n_model}"),
                 "measured": {"type": key, "plan": n_plan, "model": n_model, "handles": handles, "plan_from": plan_from},
                 "evidence": [],
-                "confidence": 1.0,
+                key::CONFIDENCE: 1.0,
                 "severity": if verdict == "extra" { "low".to_string() } else { r.rule.severity.clone() },
                 "area": a.id.split('#').next().unwrap_or(&a.id),
-                "level": a.level,
+                key::LEVEL: a.level,
                 "at": pt([r2(centre[0]), r2(centre[1])]),
                 "source": "prescreen",
             });
@@ -1527,12 +1528,12 @@ const LIGHT_WORDS: [&str; 14] = [
     "lamp",
     "driver",
     "dimmer",
-    "dimming",
+    key::DIMMING,
     "switch",
     "sensor",
     "occupancy",
 ];
-const CONTROL_WORDS: [&str; 9] = ["switch", "switches", "dimmer", "dimming", "sensor", "occupancy", "vacancy", "control", "leg"];
+const CONTROL_WORDS: [&str; 9] = ["switch", "switches", "dimmer", key::DIMMING, "sensor", "occupancy", "vacancy", "control", "leg"];
 
 /// The job's own `conflict` review items about lighting, as `conflict` findings: the building
 /// spec's open review items of a conflict kind in the areas, and any a luminaire or control
@@ -1579,13 +1580,13 @@ fn carried(inp: &Input, facts: &[Fact], out: &mut Found) {
             "issue": cite(&item.issue),
             "expected": "the documents agree",
             "found": cite(&item.about),
-            "measured": {"review_item": item.id, "kind": item.kind_name(), "assumed": cite(&item.assumed)},
+            "measured": {"review_item": item.id, key::KIND: item.kind_name(), "assumed": cite(&item.assumed)},
             "documents": item.sheets.iter().take(8).map(|s| json!({"document": s})).collect::<Vec<_>>(),
             "evidence": [],
-            "confidence": 1.0,
+            key::CONFIDENCE: 1.0,
             "severity": r.rule.severity,
             "area": area.map(|a| a.id.clone()),
-            "level": item.level,
+            key::LEVEL: item.level,
             "at": at.map(|p| pt([r2(p[0]), r2(p[1])])),
             "source": "build",
         });
@@ -1635,7 +1636,7 @@ pub(crate) fn annotate(
     let mut els: Vec<El> = Vec::new();
     for (i, e) in elements.iter().enumerate() {
         let s = |k: &str| e.get(k).and_then(Value::as_str);
-        let kind = s("kind").unwrap_or_default();
+        let kind = s(key::KIND).unwrap_or_default();
         let lit = Lit {
             handle: "",
             kind,
@@ -1703,7 +1704,7 @@ pub(crate) fn annotate(
         let rows: Vec<Value> = kinds.said_of(Some(m), None).into_iter().take(4).map(|s: &Said| json!({"source": s.source, "text": s.text})).collect();
         // What the job read its type as (off the legend), on the element itself.
         let entity = e.and_then(ent);
-        let kind = e.and_then(|e| e.get("kind")).and_then(Value::as_str).unwrap_or_default();
+        let kind = e.and_then(|e| e.get(key::KIND)).and_then(Value::as_str).unwrap_or_default();
         let lit = Lit {
             handle: "",
             kind,
@@ -1718,8 +1719,8 @@ pub(crate) fn annotate(
             entity,
             room: None,
         };
-        let ty = Own::of(d, entity).text(&lit, &["type", "device_type", "legend"]);
-        legend.push(json!({"mark": m, "kind": kind, "type": ty, "rows": rows}));
+        let ty = Own::of(d, entity).text(&lit, &["type", key::DEVICE_TYPE, "legend"]);
+        legend.push(json!({"mark": m, key::KIND: kind, "type": ty, "rows": rows}));
     }
     // Each element's lighting facts.
     for x in &els {
@@ -1727,7 +1728,7 @@ pub(crate) fn annotate(
         let entity = ent(e);
         let handle = e.get("handle").and_then(Value::as_str).unwrap_or_default().to_string();
         let el = model.elements.iter().find(|m| m.id.eq_ignore_ascii_case(&handle));
-        let kind = e.get("kind").and_then(Value::as_str).unwrap_or_default().to_string();
+        let kind = e.get(key::KIND).and_then(Value::as_str).unwrap_or_default().to_string();
         let mark = e.get("mark").and_then(Value::as_str).map(str::to_string);
         let lit = Lit {
             handle: &handle,
@@ -1747,17 +1748,17 @@ pub(crate) fn annotate(
         let f = Fact { it: &lit, leg: own.leg(&lit), own, lum: x.lum, room: None };
         let v = if x.lum {
             let (p, from) = driver_proto(&docs, &f);
-            json!({"type": x.mark, "switch_leg": f.leg, "dimming": p.map(Proto::name), "dimming_from": from})
+            json!({"type": x.mark, key::SWITCH_LEG: f.leg, key::DIMMING: p.map(Proto::name), "dimming_from": from})
         } else {
             let mut words = f.own.words(&lit);
             words.extend(kinds.said_of(lit.mark, entity).into_iter().map(|s| s.text.clone()));
             let proto = f
                 .own
-                .text(&lit, &["dimming", "protocol", "dimmer_type"])
+                .text(&lit, &[key::DIMMING, "protocol", "dimmer_type"])
                 .as_deref()
                 .and_then(protocol)
                 .or_else(|| words.iter().find_map(|w| protocol(w).filter(|p| *p != Proto::Dimmable)));
-            json!({"switch_leg": f.leg, "dimmer": says_dimmer(&words), "protocol": proto.map(Proto::name), "ways": ways(&words)})
+            json!({key::SWITCH_LEG: f.leg, "dimmer": says_dimmer(&words), "protocol": proto.map(Proto::name), "ways": ways(&words)})
         };
         e["lighting"] = v;
     }

@@ -32,6 +32,7 @@
 //! dimming…) is listed `unsure` with its sides. A luminaire's own mismatch with the schedule is the
 //! model's error, not the documents', so no RFI is expected for it.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -1086,7 +1087,7 @@ const ROW_FIELDS: [(&str, &[&str]); 5] = [
     ("lamp", &["lamp", "lamp_source", "source"]),
     ("va", &["fixture_va", "va", "input_va", "load_va", "wattage"]),
     ("voltage", &["voltage", "volts"]),
-    ("installation", &["installation", "mounting_type", "mounting"]),
+    ("installation", &["installation", "mounting_type", key::MOUNTING]),
 ];
 
 fn row_says(field: &str, row: &SchedRow) -> String {
@@ -1231,11 +1232,11 @@ pub(crate) fn check(cx: &Ctx, r: &Effective, items: &[Lit]) -> Checked {
         };
         let id = format!("PS-{}", super::validate_run::hash8(&format!("{RULE}|{}|row|{verdict}", it.handle)));
         let f = json!({
-            "id": id, "rule": RULE, "handle": it.handle, "kind": it.kind, "kind_from": it.kind_from, "mark": it.mark, "tag": ty,
+            "id": id, "rule": RULE, "handle": it.handle, key::KIND: it.kind, "kind_from": it.kind_from, "mark": it.mark, "tag": ty,
             "built": it.built, "verdict": verdict, "issue": issue, "expected": expected, "found": found,
             "measured": {"check": "row", "type": ty, "row": row.map(SchedRow::to_json), "fields": compared},
-            "evidence": [], "confidence": if verdict == "unsure" { 0.5 } else { 1.0 }, "severity": sev,
-            "area": it.room.map(|a| a.id.clone()), "level": it.level,
+            "evidence": [], key::CONFIDENCE: if verdict == "unsure" { 0.5 } else { 1.0 }, "severity": sev,
+            "area": it.room.map(|a| a.id.clone()), key::LEVEL: it.level,
             "at": super::validate_packet::pt([super::validate_packet::r2(it.at[0]), super::validate_packet::r2(it.at[1])]), "source": "prescreen",
         });
         out.findings.push((rank(verdict, &sev), verdict, f));
@@ -1254,7 +1255,7 @@ pub(crate) fn check(cx: &Ctx, r: &Effective, items: &[Lit]) -> Checked {
     }
     if plan.is_empty() {
         for t in cx.sp.tags.iter().take(2_000_000).filter(|t| t.id.starts_with("device:")) {
-            if let Some(ty) = ["type", "type_mark", "mark"].iter().find_map(|k| t.fields.get(*k)).and_then(|f| type_of(&f.value)) {
+            if let Some(ty) = ["type", key::TYPE_MARK, "mark"].iter().find_map(|k| t.fields.get(*k)).and_then(|f| type_of(&f.value)) {
                 *plan.entry(ty).or_default() += 1;
                 plan_from = "the job's symbol table (device tags read off the plans)";
             }
@@ -1437,11 +1438,11 @@ pub(crate) fn check(cx: &Ctx, r: &Effective, items: &[Lit]) -> Checked {
             let id = format!("PS-{}", super::validate_run::hash8(&format!("{RULE}|type|{ty}|{}|{}", o.check, o.verdict)));
             let severity = if matches!(o.check, "on_plan" | "submitted") { "low".to_string() } else { sev.clone() };
             let f = json!({
-                "id": id, "rule": RULE, "handle": Value::Null, "kind": "luminaire_type", "mark": ty, "tag": ty, "verdict": o.verdict,
+                "id": id, "rule": RULE, "handle": Value::Null, key::KIND: "luminaire_type", "mark": ty, "tag": ty, "verdict": o.verdict,
                 "issue": o.issue, "expected": o.expected, "found": o.found,
                 "measured": {"check": o.check, "type": ty, "row": row.map(SchedRow::to_json), "submittal": product.map(SubProduct::to_json), "working": o.working},
-                "evidence": [], "confidence": if o.verdict == "unsure" { 0.5 } else { 1.0 }, "severity": severity,
-                "area": Value::Null, "level": "", "at": Value::Null, "source": "prescreen",
+                "evidence": [], key::CONFIDENCE: if o.verdict == "unsure" { 0.5 } else { 1.0 }, "severity": severity,
+                "area": Value::Null, key::LEVEL: "", "at": Value::Null, "source": "prescreen",
             });
             out.findings.push((rank(o.verdict, &severity), o.verdict, f));
         }
@@ -1479,10 +1480,10 @@ pub(crate) fn check(cx: &Ctx, r: &Effective, items: &[Lit]) -> Checked {
                     "unsure",
                     json!({
                         "id": format!("PS-{}", super::validate_run::hash8(&format!("{RULE}|rfi|{}", item.id))), "rule": RULE, "handle": Value::Null,
-                        "kind": "luminaire_type", "mark": ty, "tag": ty, "verdict": "unsure", "issue": issue,
+                        key::KIND: "luminaire_type", "mark": ty, "tag": ty, "verdict": "unsure", "issue": issue,
                         "expected": "a check Validate recomputes", "found": quote(&item.issue),
                         "measured": {"check": "rfi", "topic": topic, "rfi": item.id, "types": tys, "sides": sides},
-                        "evidence": [], "confidence": 0.5, "severity": sev, "area": Value::Null, "level": item.level, "at": Value::Null, "source": "prescreen",
+                        "evidence": [], key::CONFIDENCE: 0.5, "severity": sev, "area": Value::Null, key::LEVEL: item.level, "at": Value::Null, "source": "prescreen",
                     }),
                 ));
                 *out.unmeasured.entry(format!("a lighting RFI about {topic}, a field Validate doesn't recompute")).or_default() += 1;
@@ -1534,11 +1535,11 @@ pub(crate) fn check(cx: &Ctx, r: &Effective, items: &[Lit]) -> Checked {
             "extra",
             json!({
                 "id": format!("PS-{}", super::validate_run::hash8(&format!("{RULE}|rfi|{}", item.id))), "rule": RULE, "handle": Value::Null,
-                "kind": "luminaire_type", "mark": ty, "tag": ty, "verdict": "extra",
+                key::KIND: "luminaire_type", "mark": ty, "tag": ty, "verdict": "extra",
                 "issue": format!("the build's RFI {} ({}: type {}) has no matching failure: Validate's {check} check says {verdict_words}", item.id, item.topic, tys.join(", ")),
                 "expected": "an RFI only where Validate's own reading fails", "found": quote(&item.issue),
                 "measured": {"check": check, "rfi": item.id, "topic": item.topic, "types": tys, "working": working, "sides": sides},
-                "evidence": [], "confidence": 1.0, "severity": sev, "area": Value::Null, "level": item.level, "at": Value::Null, "source": "prescreen",
+                "evidence": [], key::CONFIDENCE: 1.0, "severity": sev, "area": Value::Null, key::LEVEL: item.level, "at": Value::Null, "source": "prescreen",
             }),
         ));
     }
@@ -1551,11 +1552,11 @@ pub(crate) fn check(cx: &Ctx, r: &Effective, items: &[Lit]) -> Checked {
             "missing",
             json!({
                 "id": format!("PS-{}", super::validate_run::hash8(&format!("{RULE}|norfi|{ty}|{check}"))), "rule": RULE, "handle": Value::Null,
-                "kind": "luminaire_type", "mark": ty, "tag": ty, "verdict": "missing",
+                key::KIND: "luminaire_type", "mark": ty, "tag": ty, "verdict": "missing",
                 "issue": format!("Validate fails type {ty}'s {check} check and the build raised no lighting RFI for it: {issue}"),
                 "expected": format!("a lighting RFI about type {ty} ({check})"), "found": "none",
                 "measured": {"check": check, "type": ty, "rfi": Value::Null},
-                "evidence": [], "confidence": 1.0, "severity": sev, "area": Value::Null, "level": "", "at": Value::Null, "source": "prescreen",
+                "evidence": [], key::CONFIDENCE: 1.0, "severity": sev, "area": Value::Null, key::LEVEL: "", "at": Value::Null, "source": "prescreen",
             }),
         ));
     }

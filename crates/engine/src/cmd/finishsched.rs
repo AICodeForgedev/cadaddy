@@ -256,7 +256,7 @@ impl Finishes {
 
 /// A base's height in a legend row's words (`6" HIGH BASE`, `4" COVE BASE`, `5x6 COVE BASE`
 /// is no height): the first inch dimension, between 2" and 12".
-fn base_height_in(text: &str) -> Option<f64> {
+pub(crate) fn base_height_in(text: &str) -> Option<f64> {
     super::walltypes::inches_in(text).into_iter().find(|h| (2.0..=12.0).contains(h))
 }
 

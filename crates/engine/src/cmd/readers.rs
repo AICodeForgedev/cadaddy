@@ -5,8 +5,10 @@
 //! Q5128: connects every print/MEP reader to import, commands and agent tools.
 
 use cadaddy_mepfix::duct_reader::{self, DuctNetwork};
+use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use cadaddy_mepfix::printset::{self as mep_printset, PrintSetProject};
-use cadaddy_walk3d::{DuctType, MepEquipment, MepKind, MepRun, MepSystem, MepTerminal};
+use cadaddy_walk3d::{DuctType, Made, MepEquipment, MepKind, MepRun, MepSystem, MepTerminal};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -55,7 +57,10 @@ fn read_print_set(s: &mut Session, trade: MepKind, level: Option<&str>, apply: b
             super::guided::job_sheet_refs(&job).into_iter().filter(|r| r.trade() != Some(trade) || keep(r)).collect();
         let upf = super::bspec::current(s, "print-set read")
             .map_or(12.0, |(sp, stored)| if stored && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 });
-        (super::printmep::read_sheets(s.doc()?, &refs, upf, Some(trade)), "job drawing", true)
+        // (The pipe plans with the line types the set's plumbing legend letters, Q6872.)
+        let legend = if trade == MepKind::Pipe { super::guided::plumbing_line_legend(s.doc()?, &job) } else { Default::default() };
+        let sp = super::bspec::current(s, "print-set read").ok().map(|(sp, _)| sp);
+        (super::printmep::read_sheets_with(s.doc()?, &refs, upf, Some(trade), &legend, sp.as_ref()), "job drawing", true)
     } else if let Ok(pr) = project(s) {
         let empty = s.doc().map_or(true, |d| d.model.is_empty());
         if !empty && other_trade_sheet(s, want, "").is_none() {
@@ -193,10 +198,10 @@ fn current_plan(s: &Session, level: Option<&str>) -> Result<Option<(super::print
                 at: [t.at_ft[0] * upf, t.at_ft[1] * upf],
                 sheet: String::new(),
                 level: name.clone(),
-                circuit: f("circuit"),
+                circuit: f(key::CIRCUIT),
                 handle: f("symbol"),
-                kind: t.kind.clone(),
-                leg: f("switch_leg"),
+                kind: Kind::parse(&t.kind),
+                leg: f(key::SWITCH_LEG),
                 room: String::new(),
                 aff_in: None,
                 aff_note: String::new(),
@@ -207,10 +212,10 @@ fn current_plan(s: &Session, level: Option<&str>) -> Result<Option<(super::print
                 derived: String::new(),
                 made: String::new(),
                 notes: Vec::new(),
-                keynote: f("keynote"),
+                keynote: f(key::KEYNOTE),
                 located: String::new(),
                 keynotes: Vec::new(),
-                gang: f("gang_with"),
+                gang: f(key::GANG_WITH),
                 drawn_at: None,
                 moved: String::new(),
                 connection: f("connection"),
@@ -224,6 +229,7 @@ fn current_plan(s: &Session, level: Option<&str>) -> Result<Option<(super::print
                 circuit_review: String::new(),
                 hoistway: String::new(),
                 hoistway_view: String::new(),
+                read_in: String::new(),
             }
         })
         .collect();
@@ -244,7 +250,7 @@ fn current_plan(s: &Session, level: Option<&str>) -> Result<Option<(super::print
 
 fn run_conduit_read(s: &mut Session, p: &Value) -> Result<Value> {
     use super::printmep::{SheetRef, level_name};
-    let level = str_param(p, "level").map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
+    let level = str_param(p, key::LEVEL).map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
     let apply = bool_or(p, "apply", false);
     let keep = |r: &SheetRef| level.as_deref().is_none_or(|l| level_name(&r.level).eq_ignore_ascii_case(l) || r.level.eq_ignore_ascii_case(l));
     let job = super::guided::load_job(s).ok().flatten().filter(|j| !j.sheet_regions.is_empty());
@@ -340,7 +346,7 @@ fn run_gear_read(s: &mut Session, p: &Value) -> Result<Value> {
     let panels: Vec<Value> = schedules
         .iter()
         .map(|x| {
-            json!({"panel": x.panel, "sheet": x.source, "circuits": x.circuits.len(),
+            json!({key::PANEL: x.panel, "sheet": x.source, "circuits": x.circuits.len(),
                    "breakers": x.circuits.iter().filter(|c| !c.breaker.is_empty()).count(), "header": x.header})
         })
         .collect();
@@ -422,7 +428,7 @@ fn run_site_read(_s: &mut Session, _p: &Value) -> Result<Value> {
 // ─── mep.heights ─────────────────────────────────────────────────────────────
 
 fn run_mep_heights(_s: &mut Session, p: &Value) -> Result<Value> {
-    let _level = str_param(p, "level");
+    let _level = str_param(p, key::LEVEL);
     let _rules = str_param(p, "rules");
 
     Ok(json!({
@@ -435,7 +441,7 @@ fn run_mep_heights(_s: &mut Session, p: &Value) -> Result<Value> {
 // ─── ducts.read ──────────────────────────────────────────────────────────────
 
 fn run_duct_read(s: &mut Session, p: &Value) -> Result<Value> {
-    let level_filter = str_param(p, "level").map(str::to_string);
+    let level_filter = str_param(p, key::LEVEL).map(str::to_string);
     let apply = bool_or(p, "apply", false);
     if let Some(v) = read_print_set(s, MepKind::Duct, level_filter.as_deref(), apply)? {
         return Ok(v);
@@ -557,7 +563,7 @@ fn duct_layer_runs(s: &mut Session, net: &DuctNetwork, level: Option<&str>, appl
         apply_duct_network(s, net, level)?;
         let mut q = json!({"apply": true});
         if let Some(l) = level {
-            q["level"] = json!(l);
+            q[key::LEVEL] = json!(l);
         }
         s.execute("mep.read", &q)?;
     }
@@ -671,6 +677,28 @@ fn apply_duct_network(s: &mut Session, net: &DuctNetwork, level_filter: Option<&
 
 /// A duct network as the spec's MEP parts on `level`: its systems, runs (from `sheet` when
 /// known), air terminals and equipment, at the spec's elevation bands (else the defaults).
+/// A duct system named `name` (`SA`, `RA`, `EA`, `OA`: its duct type and colour; any other
+/// untyped), its ducts `size_in`, 10 ft up.
+pub(crate) fn duct_system(name: &str, size_in: [f64; 2]) -> MepSystem {
+    let duct_type = match name {
+        "SA" => Some(DuctType::Supply),
+        "RA" => Some(DuctType::Return),
+        "EA" => Some(DuctType::Exhaust),
+        "OA" => Some(DuctType::OutsideAir),
+        _ => None,
+    };
+    MepSystem {
+        name: name.to_string(),
+        layer: format!("M-{name}"),
+        kind: MepKind::Duct,
+        size_in,
+        bottom_ft: 10.0,
+        show: true,
+        duct_type,
+        color_index: duct_type.map_or(4, |dt| dt.default_color()),
+    }
+}
+
 pub(crate) fn duct_mep(net: &DuctNetwork, level: &str, sheet: &str, sp: &cadaddy_walk3d::BuildingSpec) -> cadaddy_walk3d::Mep {
     let duct_bottom_ft = sp.mep.band_bottom_ft("duct").unwrap_or(10.0);
     let terminal_bottom_ft = sp.mep.band_bottom_ft("terminal").unwrap_or(8.5);
@@ -682,25 +710,9 @@ pub(crate) fn duct_mep(net: &DuctNetwork, level: &str, sheet: &str, sp: &cadaddy
     let mut sys_map: BTreeMap<String, MepSystem> = BTreeMap::new();
     for run in &net.runs {
         let sys_name = run.system.clone().unwrap_or_else(|| "M-DUCT".to_string());
-        sys_map.entry(sys_name.clone()).or_insert_with(|| {
-            let duct_type = match sys_name.as_str() {
-                "SA" => Some(DuctType::Supply),
-                "RA" => Some(DuctType::Return),
-                "EA" => Some(DuctType::Exhaust),
-                "OA" => Some(DuctType::OutsideAir),
-                _ => None,
-            };
-            MepSystem {
-                name: sys_name.clone(),
-                layer: format!("M-{sys_name}"),
-                kind: MepKind::Duct,
-                size_in: [run.width_in, run.depth_in],
-                bottom_ft: run.bottom_ft.unwrap_or(10.0),
-                show: true,
-                duct_type,
-                color_index: duct_type.map_or(4, |dt| dt.default_color()),
-            }
-        });
+        sys_map
+            .entry(sys_name.clone())
+            .or_insert_with(|| MepSystem { bottom_ft: run.bottom_ft.unwrap_or(10.0), ..duct_system(&sys_name, [run.width_in, run.depth_in]) });
         mep.runs.push(MepRun {
             system: sys_name,
             level: level.to_string(),
@@ -710,15 +722,22 @@ pub(crate) fn duct_mep(net: &DuctNetwork, level: &str, sheet: &str, sp: &cadaddy
             objects: Vec::new(),
             id: String::new(),
             encased: false,
-            size_source: if run.confidence >= 0.85 { "tag" } else { "default" }.to_string(),
+            // A branch drawn with no size label: drawn work, its size derived (Q6882).
+            size_source: if run.confidence >= 0.85 {
+                "tag".to_string()
+            } else if !run.size_basis.is_empty() {
+                format!("derived: {}", run.size_basis)
+            } else {
+                "default".to_string()
+            },
             height_source: run.height_source.clone(),
             reviewed: false,
             edited_by: String::new(),
             top_ft: None,
             source_sheet: run.source_sheet.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| sheet.to_string()),
             slope_in_per_ft: 0.0,
-            made: Default::default(),
-            basis: String::new(),
+            made: run.made,
+            basis: run.basis.clone(),
             corrections: Vec::new(),
             storey_points: Default::default(),
         });
@@ -726,6 +745,38 @@ pub(crate) fn duct_mep(net: &DuctNetwork, level: &str, sheet: &str, sp: &cadaddy
     mep.systems = sys_map.into_values().collect();
     // Geometry noise in the traced centrelines (jogs, hooks, a bend in pieces) is no fitting.
     mep.runs = super::runtidy::tidy_runs(std::mem::take(&mut mep.runs), sp.units_per_foot);
+    // Each runout's drop from the duct's height to its air device at the ceiling (Q6875).
+    for run in net.runs.iter().filter(|r| r.runout) {
+        let Some(at) = run.points.last() else { continue };
+        let sys = run.system.clone().unwrap_or_else(|| "M-DUCT".to_string());
+        let top = run.bottom_ft.unwrap_or(duct_bottom_ft);
+        if !(top.is_finite() && top > terminal_bottom_ft) {
+            continue;
+        }
+        mep.runs.push(MepRun {
+            system: sys,
+            level: level.to_string(),
+            points: vec![[at.x, at.y]],
+            size_in: [run.width_in, run.depth_in],
+            bottoms_ft: vec![terminal_bottom_ft],
+            objects: Vec::new(),
+            id: String::new(),
+            encased: false,
+            size_source: "tag".into(),
+            height_source: "rule".into(),
+            reviewed: false,
+            edited_by: String::new(),
+            top_ft: Some(top),
+            source_sheet: run.source_sheet.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| sheet.to_string()),
+            slope_in_per_ft: 0.0,
+            made: Made::Inferred,
+            basis: format!(
+                "the runout's drop from the duct's height ({top:.2} ft) to its air device at {terminal_bottom_ft:.2} ft (trade practice: a runout runs at its trunk's height and drops to the device's neck at the ceiling)"
+            ),
+            corrections: Vec::new(),
+            storey_points: Default::default(),
+        });
+    }
     for dt in &net.terminals {
         // The type mark's letters say which air it moves (`SD`: supply, `RG`: return), over
         // what its symbol looks like.
@@ -739,11 +790,14 @@ pub(crate) fn duct_mep(net: &DuctNetwork, level: &str, sheet: &str, sp: &cadaddy
             terminal_kind: kind,
             objects: Vec::new(),
             source_sheet: sheet.to_string(),
-            made: Default::default(),
-            basis: String::new(),
+            // One no outline of which is drawn (its tag at a duct's open end, Q6871) is derived,
+            // with why it is there.
+            made: if dt.basis.trim().is_empty() { Default::default() } else { cadaddy_walk3d::Made::Derived },
+            basis: dt.basis.clone(),
             corrections: Vec::new(),
             tag: dt.mark.clone(),
             cfm: dt.cfm.filter(|c| c.is_finite() && *c > 0.0),
+            concealed: dt.concealed,
         });
     }
     for de in &net.equipment {
@@ -791,13 +845,68 @@ pub(crate) fn duct_mep(net: &DuctNetwork, level: &str, sheet: &str, sp: &cadaddy
             ..MepEquipment::default()
         });
     }
+    // The controls the units' tags label (a space sensor with `RTU-1` printed by it): each built
+    // where its mark is, serving its unit, never the unit itself (Q6897).
+    for c in net.controls.iter().filter(|c| c.at.x.is_finite() && c.at.y.is_finite()) {
+        mep.equipment.push(control_equipment(c, level, sheet, ceiling_ft, sp.units_per_foot));
+    }
     mep
+}
+
+/// A control a unit's tag labels on a plan, as the piece of equipment the model holds: of its
+/// mark's kind, at its mark (the kind's usual size), at its kind's mounting height
+/// (`M-EQUIP-MOUNT`), `SERVES` its unit; drawn (Q6897).
+pub(crate) fn control_equipment(c: &duct_reader::DetectedControl, level: &str, sheet: &str, ceiling_ft: f64, upf: f64) -> MepEquipment {
+    let upf = if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
+    let size = cadaddy_mepfix::equip_reader::rule_size(&c.kind);
+    let (hx, hy) = (size[0] * upf / 2.0, size[1] * upf / 2.0);
+    let mut sources = BTreeMap::new();
+    if !sheet.is_empty() {
+        sources.insert("sheet".to_string(), sheet.to_string());
+    }
+    let place = if sheet.is_empty() { String::new() } else { format!(" on {sheet}") };
+    sources.insert("position".to_string(), format!("drawn: its mark {}{place}, by the tag {} of the unit it serves", c.mark, c.serves));
+    let words = format!("{} {}", c.kind.replace('_', " "), c.mark);
+    let (bottom_ft, height_ft) = match super::schedequip::mounting(&c.kind, &words, ceiling_ft, None) {
+        Some(m) => {
+            sources.insert("elevation".to_string(), m.basis.clone());
+            (m.bottom_ft, m.height_ft.unwrap_or(size[2]))
+        }
+        None => {
+            sources.insert("elevation".to_string(), "on the floor".to_string());
+            (0.0, size[2])
+        }
+    };
+    sources.insert("height".to_string(), "rule: the usual size of its kind".to_string());
+    let mut properties = BTreeMap::new();
+    properties.insert("SERVES".to_string(), c.serves.clone());
+    properties.insert("STATUS".to_string(), "drawn".to_string());
+    properties.insert(
+        "BASIS".to_string(),
+        format!(
+            "drafting practice: a unit's tag printed by a control's mark ({} by {}) names the unit that control serves; the control is built there, not the unit",
+            c.serves, c.mark
+        ),
+    );
+    MepEquipment {
+        tag: c.mark.clone(),
+        kind: c.kind.clone(),
+        level: level.to_string(),
+        min: [c.at.x - hx, c.at.y - hy],
+        max: [c.at.x + hx, c.at.y + hy],
+        bottom_ft,
+        height_ft,
+        confidence: 0.6,
+        sources,
+        properties,
+        ..MepEquipment::default()
+    }
 }
 
 // ─── pipes.read ──────────────────────────────────────────────────────────────
 
 fn run_pipe_read(s: &mut Session, p: &Value) -> Result<Value> {
-    let level = str_param(p, "level").map(str::to_string);
+    let level = str_param(p, key::LEVEL).map(str::to_string);
     let apply = bool_or(p, "apply", false);
     if let Some(v) = read_print_set(s, MepKind::Pipe, level.as_deref(), apply)? {
         return Ok(v);
@@ -862,7 +971,7 @@ fn run_pipe_read(s: &mut Session, p: &Value) -> Result<Value> {
 // ─── structure.read ──────────────────────────────────────────────────────────
 
 fn run_struct_read(_s: &mut Session, p: &Value) -> Result<Value> {
-    let _level = str_param(p, "level");
+    let _level = str_param(p, key::LEVEL);
 
     let project = match project(_s) {
         Ok(p) => p,
@@ -887,7 +996,7 @@ fn run_struct_read(_s: &mut Session, p: &Value) -> Result<Value> {
 // ─── ceilings.read ───────────────────────────────────────────────────────────
 
 fn run_ceiling_read(_s: &mut Session, p: &Value) -> Result<Value> {
-    let _level = str_param(p, "level");
+    let _level = str_param(p, key::LEVEL);
 
     let project = match project(_s) {
         Ok(p) => p,
@@ -912,7 +1021,7 @@ fn run_ceiling_read(_s: &mut Session, p: &Value) -> Result<Value> {
 // ─── sprinklers.read ─────────────────────────────────────────────────────────
 
 fn run_sprinkler_read(_s: &mut Session, p: &Value) -> Result<Value> {
-    let _level = str_param(p, "level");
+    let _level = str_param(p, key::LEVEL);
     let apply = bool_or(p, "apply", false);
 
     let project = match project(_s) {
@@ -942,7 +1051,7 @@ fn run_sprinkler_read(_s: &mut Session, p: &Value) -> Result<Value> {
 // ─── trays.read ──────────────────────────────────────────────────────────────
 
 fn run_tray_read(_s: &mut Session, p: &Value) -> Result<Value> {
-    let _level = str_param(p, "level");
+    let _level = str_param(p, key::LEVEL);
     let apply = bool_or(p, "apply", false);
 
     let project = match project(_s) {
@@ -972,7 +1081,7 @@ fn run_tray_read(_s: &mut Session, p: &Value) -> Result<Value> {
 // ─── walls.read ──────────────────────────────────────────────────────────────
 
 fn run_wall_read(_s: &mut Session, p: &Value) -> Result<Value> {
-    let _level = str_param(p, "level");
+    let _level = str_param(p, key::LEVEL);
     let apply = bool_or(p, "apply", false);
 
     let project = match project(_s) {
@@ -1100,7 +1209,7 @@ fn run_rfi_read(s: &mut Session, p: &Value) -> Result<Value> {
 // ─── mep.equipment.read ──────────────────────────────────────────────────────
 
 fn run_equip_read(_s: &mut Session, p: &Value) -> Result<Value> {
-    let _level = str_param(p, "level");
+    let _level = str_param(p, key::LEVEL);
     let apply = bool_or(p, "apply", false);
 
     let project = match project(_s) {
@@ -1161,7 +1270,7 @@ pub(crate) fn legend_item(tag: &str, kind: &str, designations: &BTreeMap<String,
     if let Some(m) = designations.get(&tag) {
         return Some((core(m), m.clone(), catalog(m)));
     }
-    let mut rest = tag.strip_prefix('S').filter(|r| kind == "switch" && !r.is_empty())?;
+    let mut rest = tag.strip_prefix('S').filter(|r| Kind::Switch.is(kind) && !r.is_empty())?;
     let mut parts: Vec<&String> = Vec::new();
     while !rest.is_empty() && parts.len() < 4 {
         let (k, m) = (1..=rest.len().min(3)).rev().find_map(|n| {
@@ -1184,14 +1293,18 @@ pub(crate) fn legend_item(tag: &str, kind: &str, designations: &BTreeMap<String,
 /// devices described.
 pub(crate) fn legend_onto_devices(sp: &mut cadaddy_walk3d::BuildingSpec, designations: &BTreeMap<String, String>) -> usize {
     let mut n = 0usize;
-    for t in sp.tags.iter_mut().filter(|t| t.id.starts_with("device:") && matches!(t.kind.as_str(), "switch" | "occupancy_sensor")).take(MAX_DEVICES)
+    for t in sp
+        .tags
+        .iter_mut()
+        .filter(|t| t.id.starts_with("device:") && Kind::text_is_any(t.kind.as_str(), &[Kind::Switch, Kind::OccupancySensor]))
+        .take(MAX_DEVICES)
     {
-        if t.fields.get("device_type").is_some_and(|f| f.source == "submittal") {
+        if t.fields.get(key::DEVICE_TYPE).is_some_and(|f| f.source == "submittal") {
             continue;
         }
         let mark = t.fields.get("type").map_or_else(String::new, |f| f.value.clone());
         let Some((item, said, catalog)) = legend_item(&mark, &t.kind, designations) else { continue };
-        t.set("device_type", item, "legend");
+        t.set(key::DEVICE_TYPE, item, "legend");
         t.set("legend", said, "legend");
         if let Some(c) = catalog {
             t.set("catalog", c, "legend");
@@ -1204,13 +1317,26 @@ pub(crate) fn legend_onto_devices(sp: &mut cadaddy_walk3d::BuildingSpec, designa
 /// The plumbing fixture schedule onto the model's plumbing fixtures: each one's item (its
 /// fixture and tag, `lavatory P-2`), fixture, maker and model, from the schedule. The fixtures
 /// named.
-pub(crate) fn plumbing_onto_fixtures(sp: &mut cadaddy_walk3d::BuildingSpec, rows: &[cadaddy_mepfix::fixture_schedule::ScheduledFixture]) -> usize {
+pub(crate) fn plumbing_onto_fixtures(
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    rows: &[cadaddy_mepfix::fixture_schedule::ScheduledFixture],
+    inferred: &std::collections::BTreeMap<String, String>,
+) -> usize {
     let mut n = 0usize;
-    for t in sp.tags.iter_mut().filter(|t| t.id.starts_with("device:") && t.kind == "plumbing_fixture").take(MAX_DEVICES) {
+    for t in sp.tags.iter_mut().filter(|t| t.id.starts_with("device:") && Kind::PlumbingFixture.is(&t.kind)).take(MAX_DEVICES) {
         let mark = t.fields.get("type").map_or_else(String::new, |f| f.value.trim().to_string());
         let Some(row) = rows.iter().find(|r| r.tag == mark) else { continue };
-        t.set("device_type", format!("{} {mark}", row.fixture.to_ascii_lowercase()), "schedule");
-        t.set("fixture", row.fixture.clone(), "schedule");
+        // A row no schedule gave (its tag's letters named it, Q6878): the rule's, said so.
+        let source = match inferred.get(&mark) {
+            Some(why) => {
+                t.set("made", cadaddy_walk3d::Made::Inferred.as_str(), "rule");
+                t.set("basis", why.clone(), "rule");
+                "rule"
+            }
+            None => "schedule",
+        };
+        t.set(key::DEVICE_TYPE, format!("{} {mark}", row.fixture.to_ascii_lowercase()), source);
+        t.set("fixture", row.fixture.clone(), source);
         for (k, v) in [("manufacturer", &row.manufacturer), ("model", &row.model)] {
             if !v.is_empty() {
                 t.set(k, v.clone(), "schedule");
@@ -1233,7 +1359,7 @@ pub(crate) fn gfci_by_sinks(sp: &mut cadaddy_walk3d::BuildingSpec) -> (usize, us
     let sinks: Vec<(String, [f64; 2])> = sp
         .tags
         .iter()
-        .filter(|t| t.kind == "plumbing_fixture")
+        .filter(|t| Kind::PlumbingFixture.is(&t.kind))
         .filter(|t| {
             t.fields
                 .get("fixture")
@@ -1243,7 +1369,7 @@ pub(crate) fn gfci_by_sinks(sp: &mut cadaddy_walk3d::BuildingSpec) -> (usize, us
         .take(MAX_DEVICES)
         .collect();
     let (mut n, mut by) = (0usize, std::collections::BTreeSet::new());
-    for t in sp.tags.iter_mut().filter(|t| t.id.starts_with("device:") && t.kind == "receptacle").take(MAX_DEVICES) {
+    for t in sp.tags.iter_mut().filter(|t| t.id.starts_with("device:") && Kind::Receptacle.is(&t.kind)).take(MAX_DEVICES) {
         let mark = t.fields.get("type").map_or_else(String::new, |f| f.value.trim().to_ascii_uppercase());
         let marks: Vec<&str> = mark.split('/').map(str::trim).filter(|m| !m.is_empty() && *m != "REC").collect();
         if marks.contains(&"GFCI") {
@@ -1256,8 +1382,8 @@ pub(crate) fn gfci_by_sinks(sp: &mut cadaddy_walk3d::BuildingSpec) -> (usize, us
         if t.fields.contains_key("tamper_resistant") && !with.contains(&"TR") {
             with.push("TR");
         }
-        t.set("device_type", receptacle_item(&with.join("/")), "rule");
-        t.set("gfci", "NEC 210.8: within 6' of a sink; the GFCI receptacles are non-feed-through", "rule");
+        t.set(key::DEVICE_TYPE, receptacle_item(&with.join("/")), "rule");
+        t.set(key::GFCI, "NEC 210.8: within 6' of a sink; the GFCI receptacles are non-feed-through", "rule");
         n += 1;
         by.insert(i);
     }
@@ -1277,7 +1403,7 @@ pub(crate) fn tamper_resistant_in_rooms(sp: &mut cadaddy_walk3d::BuildingSpec, r
         a == b || a.ends_with(&format!(" {b}")) || b.ends_with(&format!(" {a}"))
     };
     let (mut n, mut hit) = (0usize, std::collections::BTreeSet::new());
-    for t in sp.tags.iter_mut().filter(|t| t.id.starts_with("device:") && t.kind == "receptacle").take(MAX_DEVICES) {
+    for t in sp.tags.iter_mut().filter(|t| t.id.starts_with("device:") && Kind::Receptacle.is(&t.kind)).take(MAX_DEVICES) {
         let mark = t.fields.get("type").map_or_else(String::new, |f| f.value.trim().to_string());
         if mark.split('/').any(|m| m.trim().eq_ignore_ascii_case("TR")) {
             continue;
@@ -1291,7 +1417,7 @@ pub(crate) fn tamper_resistant_in_rooms(sp: &mut cadaddy_walk3d::BuildingSpec, r
             continue;
         };
         let with = if mark.is_empty() || mark.eq_ignore_ascii_case("REC") { "TR".to_string() } else { format!("{mark}/TR") };
-        t.set("device_type", receptacle_item(&with), "rule");
+        t.set(key::DEVICE_TYPE, receptacle_item(&with), "rule");
         t.set("tamper_resistant", "NEC 406.12: a guest room's receptacles", "rule");
         n += 1;
         hit.insert(i);
@@ -1326,7 +1452,7 @@ pub(crate) fn device_kind(tag: &str) -> &'static str {
 const MAX_DEVICE_NOTES: usize = 16;
 /// The properties a check gives a device it made (Q6612) that its built element carries too: how
 /// sure it is, why no engineer's sheet has it, what is proposed for it, the RFI asking about it.
-pub(crate) const CHECK_FIELDS: [&str; 6] = ["confidence", "not_on_electrical", "proposed_type", "proposed_circuit", "proposed_control", "rfi"];
+pub(crate) const CHECK_FIELDS: [&str; 6] = [key::CONFIDENCE, "not_on_electrical", "proposed_type", "proposed_circuit", "proposed_control", "rfi"];
 
 /// Devices listed at most per call, and read at most.
 const DEVICES_LISTED: usize = 500;
@@ -1414,7 +1540,7 @@ fn run_elec_devices(s: &mut Session, p: &Value) -> Result<Value> {
         .take(limit)
         .map(|(tag, at, h, src)| {
             json!({
-                "tag": tag, "kind": device_kind(tag), "level": level_of(*at), "height_source": "default", "source": src,
+                "tag": tag, key::KIND: device_kind(tag), key::LEVEL: level_of(*at), "height_source": "default", "source": src,
                 "placement": {"at": [at.x, at.y]}, "handle": h.hex(),
             })
         })
@@ -1614,8 +1740,8 @@ pub struct ReadDevice {
     pub handle: String,
     /// What kind of device the model says it is (`receptacle`), when it says; empty: what its
     /// tag says ([`device_kind`]).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub kind: String,
+    #[serde(default, skip_serializing_if = "Kind::is_empty")]
+    pub kind: Kind,
     /// A switch's or sensor's leg: the lower-case letter of the fixtures it controls.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub leg: String,
@@ -1718,6 +1844,11 @@ pub struct ReadDevice {
     pub hoistway: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hoistway_view: String,
+    /// The titled plan view of its sheet it was read in (its sheet, title and rectangle), where the
+    /// build asks (Q6927: two tags of one view are two fixtures). Empty: not asked, or no titled
+    /// view holds it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub read_in: String,
 }
 
 impl ReadDevice {
@@ -1725,7 +1856,7 @@ impl ReadDevice {
     /// alone, whose `tag` is only its kind's name (`RECEPTACLE`, `DATA_OUTLET`), printed nowhere.
     pub fn printed_mark(&self) -> Option<&str> {
         let tag = self.tag.trim();
-        let kind_name = self.symbol.is_some() && tag.eq_ignore_ascii_case(self.kind.trim());
+        let kind_name = self.symbol.is_some() && tag.eq_ignore_ascii_case(self.kind.as_str().trim());
         (!tag.is_empty() && !kind_name).then_some(tag)
     }
 }
@@ -1786,8 +1917,8 @@ pub struct FireAlarmFacts {
     pub design: String,
     /// The device its legend row names (`fire_alarm.shop_kinds`: `monitor_module`,
     /// `door_holder`; Q6691); empty for a notification appliance.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub kind: String,
+    #[serde(default, skip_serializing_if = "Kind::is_empty")]
+    pub kind: Kind,
 }
 
 /// A switch designation printed by a switch symbol, as (tag, leg): `D,b` a dimmer (`SD`) on leg
@@ -1923,7 +2054,7 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
         }
         // What its sheet or its submittal says it is (a fire alarm plan's `S`, a luminaire), else
         // what its mark says. A luminaire and a fire alarm detector are on the ceiling.
-        let read = dv.kind.trim();
+        let read = dv.kind.as_str().trim();
         let luminaire = matches!(read, "luminaire" | "wall luminaire");
         // A luminaire is a `device` element whatever another device its mark usually is (an `S`
         // the set's fixture schedule lists is no switch): its `device_kind` says luminaire.
@@ -1946,14 +2077,14 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
             "receptacle" => receptacle_item(tag),
             _ => format!("{read} {tag}"),
         };
-        e.set("device_type", item, "plan");
+        e.set(key::DEVICE_TYPE, item, "plan");
         // A smoke, heat or duct detector: `S`, `SD`, or its mark with a subscript (`SR`).
         let up = tag.to_ascii_uppercase();
         // (A shop drawing's device is what its legend row says: a `DH` is a door holder.)
         let detector = read == "fire alarm device"
             && up.chars().count() <= 2
             && up.starts_with(['S', 'H', 'D'])
-            && dv.fire_alarm.as_ref().is_none_or(|f| f.kind.is_empty() || f.kind.ends_with("detector"));
+            && dv.fire_alarm.as_ref().is_none_or(|f| f.kind.is_empty() || f.kind.as_str().ends_with("detector"));
         // A luminaire its plan draws only as the junction box it connects at is built into
         // casework or millwork: there, not at the ceiling, its connection said (Q6354).
         let casework = luminaire && !dv.connection.trim().is_empty();
@@ -1966,7 +2097,7 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
             e.set("mount", "ceiling", if luminaire { "submittal" } else { "plan" });
         }
         if !dv.circuit.is_empty() {
-            e.set("circuit", dv.circuit.clone(), "plan");
+            e.set(key::CIRCUIT, dv.circuit.clone(), "plan");
         }
         // A typical view's copy: the view it came from; its circuit from its room's own floor plan
         // (the view's labels in the note), or its view's label asked about.
@@ -1980,26 +2111,26 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
             e.set("circuit_basis", dv.circuit_basis.clone(), "plan");
         }
         if !dv.leg.is_empty() {
-            e.set("switch_leg", dv.leg.clone(), "plan");
+            e.set(key::SWITCH_LEG, dv.leg.clone(), "plan");
         }
         if !dv.kind_source.is_empty() {
-            e.set("kind_source", dv.kind_source.clone(), "legend");
+            e.set(key::KIND_SOURCE, dv.kind_source.clone(), "legend");
         }
         if !dv.equipment.is_empty() {
             e.set("equipment", dv.equipment.clone(), "plan");
         }
         // A mark nothing resolved: what a person is asked about (its sheet, symbol and the text
         // printed round it).
-        if kind == "device" && matches!(read, "" | "device") {
+        if Kind::Device.is(kind) && (read.is_empty() || Kind::Device.is(read)) {
             e.set("unresolved", if dv.near.is_empty() { "no text near it" } else { dv.near.as_str() }, "plan");
         }
         // A luminaire stays a `device` element by its mark; what it is, said for its readers.
         if luminaire {
-            e.set("device_kind", if read == "wall luminaire" { "wall_luminaire" } else { "luminaire" }, "submittal");
-            e.set("ifc_class", "IfcLightFixture", "submittal");
+            e.set(key::DEVICE_KIND, if read == "wall luminaire" { "wall_luminaire" } else { "luminaire" }, "submittal");
+            e.set(key::IFC_CLASS, "IfcLightFixture", "submittal");
         }
         if !dv.ifc_class.is_empty() {
-            e.set("ifc_class", dv.ifc_class.clone(), "legend");
+            e.set(key::IFC_CLASS, dv.ifc_class.clone(), "legend");
         }
         if matches!(read, "smoke_detector" | "heat_detector" | "ceiling_receptacle") {
             e.set("mount", "ceiling", "legend");
@@ -2031,7 +2162,7 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
         // A typical room's device knows the room it was stamped into (its bath, its closet are
         // that room's, traced as a room or not).
         if !dv.room.is_empty() {
-            e.set("room", dv.room.clone(), "rule");
+            e.set(key::ROOM, dv.room.clone(), "rule");
         }
         // Copied from the room it stacks with on another floor: said so, with the basis, so it
         // never passes for one its own floor's plans show.
@@ -2047,11 +2178,11 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
         // The keynote its sheet tags it with; a piece of equipment's receptacle takes what the
         // note asks of it (its rating, poles, orientation and place), the note its source.
         if !dv.keynote.is_empty() {
-            e.set("keynote", dv.keynote.clone(), "note");
+            e.set(key::KEYNOTE, dv.keynote.clone(), "note");
         }
         if let Some(r) = super::keynotes::equipment_receptacle(&dv.keynote).filter(|_| kind.contains("receptacle")) {
             let unit = if dv.equipment.is_empty() { r.named.clone() } else { dv.equipment.clone() };
-            e.set("device_type", r.describe(&unit), "note");
+            e.set(key::DEVICE_TYPE, r.describe(&unit), "note");
             e.set("description", r.describe(&unit), "note");
             e.set("receptacle_for", unit, "note");
             if let Some(v) = r.rating() {
@@ -2106,8 +2237,8 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
         }
         // Ganged by its plan with no keynote saying so (the architecture's plan letters one gang
         // under one note, Q6675): the key its gang shares.
-        if !dv.gang.is_empty() && !e.fields.contains_key("gang_with") {
-            e.set("gang_with", dv.gang.clone(), "plan");
+        if !dv.gang.is_empty() && !e.fields.contains_key(key::GANG_WITH) {
+            e.set(key::GANG_WITH, dv.gang.clone(), "plan");
         }
         // Set beside its gang: where its plan drew it kept beside, with why.
         if let Some(p) = dv.drawn_at.filter(|_| !dv.moved.is_empty()) {
@@ -2157,7 +2288,7 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
             }
             if !fa.row.is_empty() {
                 e.set("legend", fa.row.clone(), "submittal");
-                e.set("device_type", fa.row.to_ascii_lowercase(), "submittal");
+                e.set(key::DEVICE_TYPE, fa.row.to_ascii_lowercase(), "submittal");
             }
             e.set("shop_drawing", fa.source.clone(), "submittal");
             e.set("position_provenance", "drawn", "submittal");
@@ -2176,9 +2307,9 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
         }
         // Its height as printed by it on its typical room's plan.
         if let Some(h) = dv.aff_in.filter(|h| h.is_finite() && *h > 0.0 && *h < 240.0) {
-            e.set("mount_height_in", format!("{h}"), "note");
+            e.set(key::MOUNT_HEIGHT_IN, format!("{h}"), "note");
             if !dv.aff_note.is_empty() {
-                e.set("mount_height_note", dv.aff_note.clone(), "note");
+                e.set(key::MOUNT_HEIGHT_NOTE, dv.aff_note.clone(), "note");
             }
         }
         sp.tags.push(e);
@@ -2361,7 +2492,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert_eq!(super::plumbing_onto_fixtures(&mut sp, &rows), 2);
+        assert_eq!(super::plumbing_onto_fixtures(&mut sp, &rows, &Default::default()), 2);
         let field = |id: &str, k: &str| sp.tags.iter().find(|t| t.id == id).and_then(|t| t.fields.get(k)).map(|f| f.value.clone());
         assert_eq!(field("device:Level 2:10.0,10.0", "device_type").as_deref(), Some("lavatory P-2"));
         assert_eq!(field("device:Level 2:10.0,10.0", "model").as_deref(), Some("447961"));

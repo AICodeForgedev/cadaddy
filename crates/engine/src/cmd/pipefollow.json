@@ -23,5 +23,7 @@
   "grid_linetypes": ["CENTER", "DASHDOT", "PHANTOM"],
   "trade_pen_layers": ["A-WALL", "ANNO"],
   "trade_pen_source": "a print's import puts linework on a layer by its look (a heavy line on the walls', a short one on annotation's): on a trade's plan over its screened architecture, the trade's dark pen on these layers is the trade's (Q6706); lettering strokes and the rest of never_layers stay out",
+  "equipment_outline_max_ft": 20.0,
+  "equipment_outline_source": "trade practice: a unit a plan draws round its mark in a pipe's pen (an air handler's cassette, a water heater, a grease interceptor) is at most this across; a line going round its mark is its outline, not a pipe (Q6872)",
   "max_followed": 20000
 }

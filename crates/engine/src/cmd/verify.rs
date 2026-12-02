@@ -17,6 +17,7 @@
 //! Wall overlap is the area common to two convex footprints, clipped after I. E. Sutherland and
 //! G. W. Hodgman, "Reentrant Polygon Clipping", Communications of the ACM 17(1), 1974.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -456,7 +457,7 @@ pub(crate) fn shell_boxes(d: &Drawing) -> (Vec<(String, Bounds2)>, Bounds2) {
 fn built_from(d: &Drawing, e: &Entity) -> String {
     let tag = super::bimlook::made_tag;
     let sheet = tag(e, "prop").and_then(|v| v.split_whitespace().find_map(|w| w.strip_prefix("sheet="))).map(str::to_string);
-    let what = tag(e, "tag").map(str::to_string).filter(|t| !t.is_empty()).or_else(|| tag(e, "system").map(|v| format!("system {v}")));
+    let what = tag(e, "tag").map(str::to_string).filter(|t| !t.is_empty()).or_else(|| tag(e, key::SYSTEM).map(|v| format!("system {v}")));
     let source = super::bimlook::made_source(e).filter(|h| h.0 != 0).and_then(|h| d.model.get(h));
     let text = source.and_then(|x| match &x.kind {
         EntityKind::Text(t) => Some(t.value.clone()),
@@ -845,12 +846,12 @@ pub(crate) struct Finding {
 impl Finding {
     fn json(&self) -> Value {
         let mut v = json!({
-            "kind": self.kind,
+            key::KIND: self.kind,
             "message": self.message,
             "handles": self.handles.iter().take(MAX_HANDLES).map(|h| h.hex()).collect::<Vec<_>>(),
         });
         if let Some(l) = &self.level {
-            v["level"] = json!(l);
+            v[key::LEVEL] = json!(l);
         }
         if let Some(p) = self.at {
             v["at"] = super::perceive::pt(p);
@@ -912,7 +913,7 @@ fn issues(s: &Session) -> Result<(Vec<Finding>, BTreeMap<&'static str, usize>)> 
             continue;
         }
         // MEP by what it is (duct, pipe, equipment).
-        let part = super::bimlook::made_tag(e, "kind").filter(|k| !k.is_empty()).map_or(part, str::to_string);
+        let part = super::bimlook::made_tag(e, key::KIND).filter(|k| !k.is_empty()).map_or(part, str::to_string);
         let key = (level, part, built_from(d, e));
         match off.iter_mut().find(|o| o.0 == key) {
             Some(o) => {
@@ -1205,7 +1206,7 @@ fn fmt_pt(p: Vec2) -> String {
 }
 
 fn run_issues(s: &mut Session, p: &Value) -> Result<Value> {
-    let kind = str_param(p, "kind");
+    let kind = str_param(p, key::KIND);
     // Counted over every finding (kept or past the cap), filtered by kind before any cap.
     let (all, by) = issues_now(s)?;
     // A page at a time: a big model's issues would flood an agent's context.
@@ -1348,12 +1349,12 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
     if made.is_empty() {
         return Err(bad("model.render", "nothing has been built yet (run model.build)"));
     }
-    let level = str_param(p, "level")
+    let level = str_param(p, key::LEVEL)
         .map(|n| sp.level(n).map(|l| l.name.clone()).ok_or_else(|| bad("model.render", format!("there is no level named {n}"))))
         .transpose()?;
     // A room: its outline on the plan, and its level.
     let mut room: Option<(Vec<Vec2>, String)> = None;
-    let wanted_room = number_or_name_param(p, "room");
+    let wanted_room = number_or_name_param(p, key::ROOM);
     if let Some(name) = wanted_room.as_deref()
         && let Some(r) = super::bspec::room_elements(d).into_iter().find(|r| {
             r.outline.len() >= 3
@@ -1721,7 +1722,7 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The storey drawn (Q6660): its floor and the floor above it is cut at (none: the top).
     if let Some(st) = &storey {
-        out["storey"] = json!({"level": st.level, "floor_ft": st.lo / upf, "top_ft": st.hi.map(|h| h / upf)});
+        out["storey"] = json!({key::LEVEL: st.level, "floor_ft": st.lo / upf, "top_ft": st.hi.map(|h| h / upf)});
     }
     // What view it drew: the elements, the switches, the palette (the Systems view's legend).
     if let Some((look, v, t)) = &drew {
@@ -1773,7 +1774,7 @@ fn run_overlay(s: &mut Session, p: &Value) -> Result<Value> {
     let (w, h) = size("model.overlay", p, 1200, 900)?;
     let (sp, _) = current(s, "model.overlay")?;
     let upf = units(&sp);
-    let only = str_param(p, "level")
+    let only = str_param(p, key::LEVEL)
         .map(|n| sp.level(n).map(|l| l.name.clone()).ok_or_else(|| bad("model.overlay", format!("there is no level named {n}"))))
         .transpose()?;
     let d = s.doc()?;
@@ -1795,7 +1796,7 @@ fn run_overlay(s: &mut Session, p: &Value) -> Result<Value> {
             for sg in super::perceive::geometry::segments(&[*e]) {
                 let mid = (sg.a + sg.b) * 0.5;
                 if !walls.iter().any(|(_, f)| f.covers(mid, tol)) && diffs.len() < MAX_FINDINGS {
-                    diffs.push(json!({"kind": "wall_not_built", "handle": e.handle.hex(), "at": super::perceive::pt(mid)}));
+                    diffs.push(json!({key::KIND: "wall_not_built", "handle": e.handle.hex(), "at": super::perceive::pt(mid)}));
                     red.push(EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(sg.a.x, sg.a.y, 0.0), b: Vec3::new(sg.b.x, sg.b.y, 0.0) }));
                 }
             }
@@ -1803,7 +1804,7 @@ fn run_overlay(s: &mut Session, p: &Value) -> Result<Value> {
         // Openings that weren't built.
         for o in plan_openings(d, &sp, &ents) {
             if !made.iter().any(|b| b.source == o.handle && matches!(b.part.as_str(), "door" | "window")) && diffs.len() < MAX_FINDINGS {
-                diffs.push(json!({"kind": "opening_not_built", "handle": o.handle.hex(), "at": super::perceive::pt(o.at)}));
+                diffs.push(json!({key::KIND: "opening_not_built", "handle": o.handle.hex(), "at": super::perceive::pt(o.at)}));
                 red.push(EntityKind::Circle(cadaddy_doc::Circle { center: Vec3::new(o.at.x, o.at.y, 0.0), radius: (o.width / 2.0).max(upf / 2.0) }));
             }
         }
@@ -1813,7 +1814,7 @@ fn run_overlay(s: &mut Session, p: &Value) -> Result<Value> {
             let c = f.bounds().center();
             let reach = f.thickness().min(2.0 * upf).max(tol);
             if c.is_finite() && !segs.iter().any(|sg| seg_dist(c, sg.a, sg.b) <= reach * 1.5) && diffs.len() < MAX_FINDINGS {
-                diffs.push(json!({"kind": "wall_not_in_plan", "handle": b.handle.hex(), "at": super::perceive::pt(c)}));
+                diffs.push(json!({key::KIND: "wall_not_in_plan", "handle": b.handle.hex(), "at": super::perceive::pt(c)}));
                 red.push(EntityKind::Circle(cadaddy_doc::Circle { center: Vec3::new(c.x, c.y, 0.0), radius: upf }));
             }
         }
@@ -1917,7 +1918,7 @@ fn run_counts(s: &mut Session, _p: &Value) -> Result<Value> {
         let ok = plan_doors == on("door") && plan_windows == on("window") && plan_fixtures == model_fixtures;
         all_match &= ok;
         rows.push(json!({
-            "level": l.name,
+            key::LEVEL: l.name,
             "plan": {"doors": plan_doors, "windows": plan_windows, "fixtures": plan_fixtures, "door_swings_read": read_here},
             "model": {"doors": on("door"), "windows": on("window"), "fixtures": model_fixtures},
             "match": ok,

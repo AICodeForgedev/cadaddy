@@ -8,6 +8,7 @@
 //! objects (and the styles and layers using it) move to the replacement, which is copied in from
 //! the standards when the drawing lacks it, and the old definition goes.
 
+use cadaddy_mepfix::key;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -395,7 +396,7 @@ fn report(path: &str, files: &[String], list: &[Value], fixed: usize) -> String 
     let issue = |p: &Value| {
         format!(
             "{} \"{}\": {}",
-            p["kind"].as_str().unwrap_or_default(),
+            p[key::KIND].as_str().unwrap_or_default(),
             p["name"].as_str().unwrap_or_default(),
             p["issue"].as_str().unwrap_or_default()
         )
@@ -466,7 +467,7 @@ fn run_check(s: &mut Session, p: &Value) -> Result<Value> {
             let replacements: Vec<String> = if pr.differs { Vec::new() } else { combined(&standards, pr.kind).into_iter().map(|(n, _)| n).collect() };
             json!({
                 "id": pr.id(),
-                "kind": pr.kind.id(),
+                key::KIND: pr.kind.id(),
                 "name": pr.name,
                 "issue": if pr.differs { "properties differ from the standards" } else { "not in the standards" },
                 "standard": pr.standard,

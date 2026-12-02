@@ -1383,9 +1383,9 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
             // Read once per spec text, not parsed out of the whole building spec every frame.
             let upf = cadaddy_engine::cmd::fidelity::units_per_foot(d);
             let eff = cadaddy_engine::cmd::elemprops::effective(&e, &kind, upf);
-            prop_row(ui, "Kind", |ui| read_only(ui, &kind));
+            prop_row(ui, "Kind", |ui| read_only(ui, kind.as_str()));
             let mut keys: Vec<String> = eff.iter().map(|(k, _, _)| k.clone()).collect();
-            for k in cadaddy_doc::props::standard_keys(&kind) {
+            for k in cadaddy_doc::props::standard_keys(kind.as_str()) {
                 if !keys.iter().any(|x| x.eq_ignore_ascii_case(k)) {
                     keys.push((*k).to_string());
                 }

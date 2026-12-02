@@ -19,6 +19,7 @@
 //! Everything is in building feet (sheet alignment from Q255).
 
 use crate::ceiling_reader::{CeilingResult, FoundRoom};
+use crate::key;
 use crate::sheet_reader::{self, SheetMap};
 use crate::truth::{CeilingType, HeadDetail, SoffitType, Truth, WallTypeLayer};
 use crate::wall_reader::{WallResult, dist, feet_inches, inch_values, side_item, symbol_centres};
@@ -916,7 +917,7 @@ pub fn spec_patch(r: &AsmResult, to_plan: &dyn Fn(&str, [f64; 2]) -> Option<[f64
                 "OPEN" => "open",
                 _ => "gypsum",
             };
-            let mut v = json!({"name": c.tag, "description": c.name, "kind": kind, "layers": layers_json(&c.layers)});
+            let mut v = json!({"name": c.tag, "description": c.name, key::KIND: kind, "layers": layers_json(&c.layers)});
             if let Some([a, b]) = c.grid_ft {
                 v["grid_in"] = json!([a * 12.0, b * 12.0]);
             }
@@ -948,7 +949,7 @@ pub fn spec_patch(r: &AsmResult, to_plan: &dyn Fn(&str, [f64; 2]) -> Option<[f64
             }
             let h = rm.height_ft?;
             let mut v =
-                json!({"level": rm.level, "room": rm.room, "outline": rect(&rm.level, rm.min_ft, rm.max_ft)?, "height_ft": h, "ceiling_type": t});
+                json!({key::LEVEL: rm.level, key::ROOM: rm.room, "outline": rect(&rm.level, rm.min_ft, rm.max_ft)?, "height_ft": h, "ceiling_type": t});
             if let Some(g) = &rm.guess {
                 v["guess"] = json!(g);
             }
@@ -960,7 +961,7 @@ pub fn spec_patch(r: &AsmResult, to_plan: &dyn Fn(&str, [f64; 2]) -> Option<[f64
         .iter()
         .filter_map(|s| {
             let h = s.height_ft?;
-            let mut v = json!({"level": s.level, "outline": rect(&s.level, s.min_ft, s.max_ft)?, "height_ft": h, "sides_ft": s.sides_ft});
+            let mut v = json!({key::LEVEL: s.level, "outline": rect(&s.level, s.min_ft, s.max_ft)?, "height_ft": h, "sides_ft": s.sides_ft});
             if let Some(t) = &s.soffit_type {
                 v["soffit_type"] = json!(t);
             }

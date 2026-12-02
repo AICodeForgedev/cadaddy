@@ -10,6 +10,7 @@
 //! system's rule and marked inferred with that rule as its basis.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// The categories the other layouts take; a face layer of any other is a finish layer here.
 pub(super) const LAID_ELSEWHERE: &[&str] = &["framing", "masonry", "insulation", "sheathing", "furring", "board"];
@@ -59,7 +60,7 @@ impl System {
         let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
         let n = |k: &str, d: f64| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(d);
         let b = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
-        let name = s("system");
+        let name = s(key::SYSTEM);
         if name.is_empty() {
             return None;
         }
@@ -78,7 +79,7 @@ impl System {
                 "finishes" => "finishes",
                 _ => "cladding",
             },
-            kind: match s("kind").as_str() {
+            kind: match s(key::KIND).as_str() {
                 "plaster" => "plaster",
                 "panel" => "panel",
                 "siding" => "siding",
@@ -167,6 +168,27 @@ pub(super) fn layers_named(text: &str) -> Option<f64> {
     })
 }
 
+/// What the cut-outs `cut` that overlap a rectangle of the wall (along `s0`–`s1`, up `z0`–`z1`)
+/// are for, each once.
+fn cut_for(cut: &[(Hole, String)], s0: f64, s1: f64, z0: f64, z1: f64) -> String {
+    let mut names: Vec<&str> = cut.iter().filter(|(h, _)| h.overlap(s0, s1, z0, z1) > 0.0).map(|(_, w)| w.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    names.join(", ")
+}
+
+/// The rectangle of the wall (along it, up it) a piece's body spans: its blocks' extents.
+fn span_of(w: &Wall, p: &Piece) -> Option<(f64, f64, f64, f64)> {
+    let mut r = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    for b in &p.blocks {
+        for q in [b.a, b.b] {
+            let s = (q - w.o).dot(w.u);
+            r = (r.0.min(s), r.1.max(s), r.2.min(b.z0), r.3.max(b.z1));
+        }
+    }
+    (r.0.is_finite() && r.1 > r.0 && r.2.is_finite() && r.3 > r.2).then_some(r)
+}
+
 /// What lays a face's pieces out: the wall, its rules, its scale, and where the pieces go.
 pub(super) struct Face<'a> {
     pub w: &'a Wall,
@@ -184,7 +206,27 @@ pub(super) struct Face<'a> {
     pub run: Run,
     /// The room each face faces (side 1, side 2; empty: none).
     pub rooms: [String; 2],
+    /// The things other trades set at the wall ([`FaceThing`]): those standing in a face's
+    /// covering are cut out of it (Q6865).
+    pub things: &'a [FaceThing],
 }
+
+/// A thing another trade sets at a wall (a grille, a recessed light, a box), in the wall's frame:
+/// along it `s0`–`s1`, up it `z0`–`z1`, across it `n0`–`n1` (towards side 1 from the
+/// centreline; sheet units), and what it is.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct FaceThing {
+    pub s0: f64,
+    pub s1: f64,
+    pub z0: f64,
+    pub z1: f64,
+    pub n0: f64,
+    pub n1: f64,
+    pub what: String,
+}
+
+/// Most cut-outs one face takes (hostile models).
+const MAX_CUTOUTS: usize = 512;
 
 /// Where a wall is in the straight run of walls it is part of (a facade drawn as several walls):
 /// the run's position of its `s0` end and the run's length (sheet units), and whether it runs
@@ -288,14 +330,8 @@ struct Rect {
 }
 
 impl Face<'_> {
-    /// Lay out every finish layer of both faces.
-    pub(super) fn lay(&self, placed: &[Placed], batch: &mut Batch) {
-        for side in [LayerSide::Side1, LayerSide::Side2] {
-            self.lay_face(placed, side, batch);
-        }
-    }
-
-    fn lay_face(&self, placed: &[Placed], side: LayerSide, batch: &mut Batch) {
+    /// Lay out every finish layer of one face.
+    pub(super) fn lay_face(&self, placed: &[Placed], side: LayerSide, batch: &mut Batch) {
         let mut layers: Vec<&Placed> = placed
             .iter()
             .filter(|p| p.layer.side == side && !LAID_ELSEWHERE.contains(&p.layer.category.trim().to_ascii_lowercase().as_str()))
@@ -307,6 +343,19 @@ impl Face<'_> {
             layers.reverse();
         }
         let whats: Vec<What> = layers.iter().map(|p| what(self.r, p.layer)).collect();
+        // The things set in this face's covering (Q6865): cut out of the covering and its lath
+        // (cased round), never out of the barrier or what is behind it, which run through.
+        let cut = self.cut_outs(&layers, &whats, side);
+        let cut_wall = (!cut.is_empty()).then(|| {
+            let mut holes = self.w.holes.clone();
+            holes.extend(cut.iter().map(|c| c.0));
+            Wall { holes: one_per_place(holes), ..self.w.clone() }
+        });
+        let covering = cut_wall.as_ref().map(|cw| self.on(cw));
+        let cv: &Face = covering.as_ref().unwrap_or(self);
+        for (_, what) in &cut {
+            *batch.tally.entry(format!("cutout:{what}")).or_default() += 1;
+        }
         let mut lath_done = whats.iter().any(|x| matches!(x, What::Lath));
         let mut barrier_done = whats.iter().any(|x| matches!(x, What::Barrier));
         let wood_words = self.r.words("cladding.wood_sheathing_words");
@@ -320,7 +369,7 @@ impl Face<'_> {
             match wh {
                 What::System(sy) => {
                     if (self.want)(sy.trade) {
-                        self.finish(pl, &sy, face, batch);
+                        cv.finish(pl, &sy, face, batch);
                     }
                     if !clad {
                         continue;
@@ -330,7 +379,7 @@ impl Face<'_> {
                     if sy.lath && !lath_done {
                         let t = (0.25 * self.k).min(pl.depth * 0.5).max(1e-6);
                         let why = format!("{} ({} on its lath)", self.r.source_text("cladding.lath_item"), sy.name);
-                        self.lath(inner + sign * t / 2.0, t, &pl.layer.material, face, Some(why), batch);
+                        cv.lath(inner + sign * t / 2.0, t, &pl.layer.material, face, Some(why), batch);
                         lath_done = true;
                     }
                     let named = has_any(&spaced(&pl.layer.material), &self.r.words("cladding.barrier_words"))
@@ -346,25 +395,25 @@ impl Face<'_> {
                             sy.name,
                             if over_wood { "wood-based sheathing" } else { "its backing" }
                         );
-                        self.barrier(inner, sign, plies as usize, face, Some(why), batch);
+                        self.barrier(inner, sign, plies as usize, face, Some(why), &cut, batch);
                         barrier_done = true;
                     }
                     if sy.screed {
-                        self.screed(pl, face, batch);
+                        cv.screed(pl, face, batch);
                     }
                     if sy.casing {
-                        self.casing(pl, face, batch);
+                        cv.casing(pl, face, &cut, batch);
                     }
                     if sy.corner_aid {
-                        self.corner_aids(pl, face, batch);
+                        cv.corner_aids(pl, face, batch);
                     }
                 }
                 What::Lath if clad => {
-                    self.lath(pl.off, pl.depth.max(0.05 * self.k), &pl.layer.material, face, None, batch);
+                    cv.lath(pl.off, pl.depth.max(0.05 * self.k), &pl.layer.material, face, None, batch);
                 }
                 What::Barrier if clad => {
                     let plies = layers_named(&pl.layer.material).unwrap_or(1.0) as usize;
-                    self.barrier(pl.off + sign * pl.depth / 2.0, sign, plies, face, None, batch);
+                    self.barrier(pl.off + sign * pl.depth / 2.0, sign, plies, face, None, &cut, batch);
                 }
                 What::Other if clad => {
                     let st = self.r.nums("cladding.other_stock_ft");
@@ -389,7 +438,7 @@ impl Face<'_> {
                         tie_sf: 0.0,
                         basis: self.r.source_text("cladding.other_stock_ft"),
                     };
-                    self.finish(pl, &sy, face, batch);
+                    cv.finish(pl, &sy, face, batch);
                     let note = format!(
                         "finish layer `{}`: no cladding system names it, laid out by area",
                         pl.layer.material.chars().take(60).collect::<String>()
@@ -401,11 +450,81 @@ impl Face<'_> {
                 _ => {}
             }
         }
+        // The covering's pieces a cut-out takes a part of say what for (Q6865).
+        if !cut.is_empty() {
+            let src = self.r.source("cladding.face_cutout");
+            for p in batch.pieces.iter_mut().skip(first).filter(|p| p.kind != "weather_barrier" && p.kind != "casing_bead") {
+                let Some((s0, s1, z0, z1)) = span_of(self.w, p) else { continue };
+                let fors = cut_for(&cut, s0, s1, z0, z1);
+                if !fors.is_empty() {
+                    p.extra.push(("cut_out_for", fors, src.clone()));
+                }
+            }
+        }
         // The pieces face the face's room (none outside).
         let room = self.rooms.get(usize::from(side == LayerSide::Side2)).cloned().unwrap_or_default();
         for p in batch.pieces.iter_mut().skip(first).filter(|p| p.room.is_empty()) {
             p.room = room.clone();
         }
+    }
+
+    /// This face's layout over `w` (the same wall with more openings).
+    fn on<'b>(&'b self, w: &'b Wall) -> Face<'b> {
+        Face {
+            w,
+            r: self.r,
+            k: self.k,
+            upf: self.upf,
+            base: self.base,
+            src: self.src,
+            want: self.want,
+            jn: self.jn,
+            corner_mine: self.corner_mine,
+            ground: self.ground,
+            run: self.run,
+            rooms: self.rooms.clone(),
+            things: self.things,
+        }
+    }
+
+    /// The cut-outs in a face's covering (Q6865): each thing set in it ([`FaceThing`]: reaching
+    /// into the covering's depth, no deeper than its inner face, the barrier's plane, by more than
+    /// the rule's tolerance) along and up the wall, with what it is. A thing that goes deeper
+    /// stands in the wall itself (a sleeve, a box): what the wall is built with cuts its layers.
+    fn cut_outs(&self, layers: &[&Placed], whats: &[What], side: LayerSide) -> Vec<(Hole, String)> {
+        let w = self.w;
+        let sign = if side == LayerSide::Side1 { 1.0 } else { -1.0 };
+        // The covering on this face: its finish layers (a system's or any other's), from their
+        // innermost face (where the barrier lies) out to the outermost (or the wall's face).
+        let (mut inner, mut outer) = (f64::INFINITY, w.t / 2.0);
+        for (pl, wh) in layers.iter().zip(whats) {
+            if matches!(wh, What::System(_) | What::Other) {
+                inner = inner.min(sign * pl.off - pl.depth / 2.0);
+                outer = outer.max(sign * pl.off + pl.depth / 2.0);
+            }
+        }
+        if !inner.is_finite() || outer - inner <= 1e-9 {
+            return Vec::new();
+        }
+        let tol = self.r.num("cladding.face_cutout_tolerance_in", 0.5).clamp(0.0, 6.0) * self.k;
+        let min_into = (0.125 * self.k).min((outer - inner) / 2.0);
+        let not = self.r.words("cladding.face_cutout_not");
+        let mut out = Vec::new();
+        for t in self.things.iter().filter(|t| !not.contains(&t.what.trim().to_ascii_uppercase())) {
+            if out.len() >= MAX_CUTOUTS {
+                break;
+            }
+            let (m0, m1) = ((sign * t.n0).min(sign * t.n1), (sign * t.n0).max(sign * t.n1));
+            let into = m1.min(outer) - m0.max(inner);
+            if !(m0.is_finite() && m1.is_finite()) || into < min_into || m0 < inner - tol {
+                continue;
+            }
+            let h = Hole { s0: t.s0.max(w.s0), s1: t.s1.min(w.s1), z0: t.z0.max(w.zf), z1: t.z1.min(w.zt) };
+            if h.s1 - h.s0 > 1e-6 && h.z1 - h.z0 > 1e-6 {
+                out.push((h, t.what.clone()));
+            }
+        }
+        out
     }
 
     /// Rows `[z, z + pitch_z]` up the wall and pieces `[s, s + pitch_s]` along each (sheet units);
@@ -494,7 +613,7 @@ impl Face<'_> {
                         p.volume_cf = net / sf * th_in / 12.0;
                         p = p
                             .with("coats", num_text(sy.coats), system_src.clone())
-                            .with("system", sy.name.clone(), system_src.clone())
+                            .with(key::SYSTEM, sy.name.clone(), system_src.clone())
                             .computed("face", face)
                             .computed("panel_ft", format!("{}x{}", num_text((r.b - r.a) / upf), num_text((r.e - r.c) / upf)));
                         if open > 0.0 {
@@ -560,7 +679,7 @@ impl Face<'_> {
                     p.area_sf = net / sf;
                     p = p
                         .with("sheet_ft", format!("{}x{}", num_text(sy.stock.0), num_text(sy.stock.1)), system_src.clone())
-                        .with("system", sy.name.clone(), system_src.clone())
+                        .with(key::SYSTEM, sy.name.clone(), system_src.clone())
                         .computed("cut", if !r.full || open > 0.0 { "true" } else { "false" })
                         .computed("face", face);
                     self.body(&mut p, &r, pl.off, pl.depth);
@@ -596,7 +715,7 @@ impl Face<'_> {
                     p = p
                         .with("board_ft", num_text(board_ft), system_src.clone())
                         .with("exposure_in", num_text(sy.exposure_in), system_src.clone())
-                        .with("system", sy.name.clone(), system_src.clone())
+                        .with(key::SYSTEM, sy.name.clone(), system_src.clone())
                         .computed("face", face);
                     for (a, b) in runs.iter().take(32) {
                         p.blocks.push(w.block(*a, *b, pl.off, pl.depth, r.c, r.e));
@@ -618,7 +737,7 @@ impl Face<'_> {
                     p.qty = (net_sf * sy.units_per_sf).ceil().max(1.0);
                     p = p
                         .with("units_per_sf", num_text(sy.units_per_sf), system_src.clone())
-                        .with("system", sy.name.clone(), system_src.clone())
+                        .with(key::SYSTEM, sy.name.clone(), system_src.clone())
                         .computed("face", face);
                     self.body(&mut p, &r, pl.off, pl.depth);
                     batch.push(p);
@@ -664,7 +783,9 @@ impl Face<'_> {
 
     /// The barrier's courses, `plies` layers of them, from `inner` inwards (sheet units, `sign`
     /// towards the face): each course one piece along the wall, cut to the roll and lapped.
-    fn barrier(&self, inner: f64, sign: f64, plies: usize, face: &str, inferred: Option<String>, batch: &mut Batch) {
+    /// `cut`: the face's cut-outs ([`Face::cut_outs`]): the barrier runs on behind them.
+    #[allow(clippy::too_many_arguments)]
+    fn barrier(&self, inner: f64, sign: f64, plies: usize, face: &str, inferred: Option<String>, cut: &[(Hole, String)], batch: &mut Batch) {
         let (k, upf) = (self.k, self.upf);
         let roll = self.r.nums("cladding.barrier_roll_ft");
         let lap = self.r.nums("cladding.barrier_lap_in");
@@ -688,6 +809,10 @@ impl Face<'_> {
                     .with("lap_in", format!("{} horizontal, {} vertical", num_text(hl), num_text(vl)), self.r.source("cladding.barrier_lap_in"))
                     .computed("ply", ply.to_string())
                     .computed("face", face);
+                let behind = cut_for(cut, r.a, r.b, r.c, r.e);
+                if !behind.is_empty() {
+                    p = p.with("runs_behind", behind, self.r.source("cladding.face_cutout"));
+                }
                 self.body(&mut p, &r, off, t);
                 batch.push(p);
             }
@@ -722,11 +847,14 @@ impl Face<'_> {
 
     /// Casing bead round each opening (not across a door's sill or a full-height opening's head)
     /// and at the finish's free ends.
-    fn casing(&self, pl: &Placed, face: &str, batch: &mut Batch) {
+    /// `cut`: the face's cut-outs ([`Face::cut_outs`]), each cased like an opening and saying
+    /// what it is cased round.
+    fn casing(&self, pl: &Placed, face: &str, cut: &[(Hole, String)], batch: &mut Batch) {
         let (w, k, upf) = (self.w, self.k, self.upf);
         let why = self.r.source_text("cladding.casing_bead_item");
         let bw = 1.0 * k;
         for h in w.holes.iter().take(MAX_PER_FACE) {
+            let round: Vec<&str> = cut.iter().filter(|(c, _)| c.overlap(h.s0, h.s1, h.z0, h.z1) > 0.0).map(|(_, x)| x.as_str()).collect();
             let (a, b) = (h.s0.max(w.s0), h.s1.min(w.s1));
             let (c, e) = (h.z0.max(w.zf), h.z1.min(w.zt));
             if b - a <= 1e-6 || e - c <= 1e-6 {
@@ -744,9 +872,15 @@ impl Face<'_> {
             );
             p.length_ft = len / upf;
             p = p
-                .computed("at", "opening")
+                .computed("at", if round.is_empty() { "opening" } else { "cut-out" })
                 .computed("face", face)
                 .computed("opening_ft", format!("{}x{}", num_text((b - a) / upf), num_text((e - c) / upf)));
+            if !round.is_empty() {
+                let mut names: Vec<&str> = round;
+                names.sort_unstable();
+                names.dedup();
+                p = p.with("cut_out_for", names.join(", "), self.r.source("cladding.face_cutout"));
+            }
             p.blocks.push(w.block(a - bw, a, pl.off, pl.depth, c, e));
             p.blocks.push(w.block(b, b + bw, pl.off, pl.depth, c, e));
             if head {

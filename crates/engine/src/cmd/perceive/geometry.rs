@@ -2,6 +2,7 @@
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind};
 use cadaddy_geom::{Polyline, Segment, Vec2};
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 
 use super::{objects, page, pt, round, texts, units_per_inch};
@@ -1876,7 +1877,7 @@ pub(super) fn run_walls(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let items: Vec<Value> = pairs(d, &segs, &lim)
         .into_iter()
-        .map(|w| json!({"layer": w.layer, "centerline": [pt(w.c0), pt(w.c1)], "thickness": round(w.thickness), "length": round(w.length), "confidence": round(w.confidence)}))
+        .map(|w| json!({"layer": w.layer, "centerline": [pt(w.c0), pt(w.c1)], "thickness": round(w.thickness), "length": round(w.length), key::CONFIDENCE: round(w.confidence)}))
         .collect();
     Ok(page(items, p))
 }
@@ -2492,7 +2493,7 @@ pub(super) fn run_openings(s: &mut Session, p: &Value) -> Result<Value> {
     let items = openings(d, &ents, &segs, units_per_inch(d))
         .into_iter()
         .map(|o| {
-            let mut v = json!({"kind": o.kind, "at": pt(o.at), "width": round(o.width), "layer": o.layer, "handle": o.handle.hex(), "confidence": round(o.confidence)});
+            let mut v = json!({key::KIND: o.kind, "at": pt(o.at), "width": round(o.width), "layer": o.layer, "handle": o.handle.hex(), key::CONFIDENCE: round(o.confidence)});
             if let Some(obj) = v.as_object_mut() {
                 if let Some((deg, _)) = o.swing {
                     obj.insert("swing".into(), json!(round(deg)));
@@ -2967,6 +2968,109 @@ pub(crate) struct RoomTrace {
     pub beyond_reach: Vec<(String, Vec2, f64)>,
     /// The texts read as room name candidates: kept or dropped, and why.
     pub candidates: NameCandidates,
+    /// The room tags in the plan's tag style ([`tag_number_shapes`]) no outline was traced for:
+    /// each number with the name printed with it, where the tag is, no outline (Q6899). A room
+    /// still (a room is its tag): the build traces it on its storey's floor.
+    pub untraced: Vec<FoundRoom>,
+}
+
+/// A tag's number printed under its name: from this many name heights over its baseline to this
+/// many under it.
+const TAG_UNDER: (f64, f64) = (0.25, 2.5);
+/// Most room tags a trace reports with no outline traced (a hostile plan's are capped).
+const MAX_UNTRACED_TAGS: usize = 2_000;
+/// Texts on one line: their baselines within this many text heights.
+const TAG_LINE_SAME: f64 = 0.3;
+/// A text of the same line: its height from this much of the number's to this much (an OCR
+/// guess at linework many times its size is no text of the line).
+const TAG_LINE_SIZE: (f64, f64) = (0.5, 2.0);
+/// A text runs into a number on its line when it comes within this many of its heights of it.
+const TAG_LINE_GAP: f64 = 1.0;
+/// A name's second line is over its first within this many text heights.
+const TAG_LINE_PITCH: (f64, f64) = (0.5, 2.2);
+
+/// The room tags no traced room took (Q6899): each room number in the plan's tag style
+/// (`numbers`, filtered so) inside the plan views read whose text no traced room in `out` has,
+/// printed on a line of its own as a tag prints it (no other text of `texts` of about its size
+/// runs into it on its line: `156` of a device's mark `R- 1- 156` the import cut in pieces is
+/// none), once, with its
+/// name: the name label (`names`) it is printed with, the nearest, and the line printed just over
+/// that one (`OVERFLOW` over `DINING`); no traced room's own label. Where the name is (else the
+/// number), no outline, no area.
+fn untraced_tags(out: &[FoundRoom], numbers: &[Label], names: &[Label], texts: &[Label], in_views: impl Fn(Vec2) -> bool) -> Vec<FoundRoom> {
+    let taken: std::collections::HashSet<String> = out.iter().filter_map(|r| r.number.as_deref()).map(|n| n.trim().to_ascii_uppercase()).collect();
+    let labels: std::collections::HashSet<cadaddy_doc::Handle> = out.iter().map(|r| r.label).collect();
+    let free: Vec<&Label> = names.iter().filter(|l| !labels.contains(&l.0) && l.2.is_finite() && l.3.is_finite() && l.3 > 0.0).collect();
+    let centre = |l: &Label| l.2.x + 0.5 * l.1.chars().count() as f64 * l.3 * LABEL_CHAR_WIDTH;
+    let right = |l: &Label| l.2.x + l.1.chars().count() as f64 * l.3 * LABEL_CHAR_WIDTH;
+    // The texts by height on the page, for the line each number is on.
+    let mut lines: Vec<&Label> = texts.iter().filter(|l| l.2.is_finite() && l.3.is_finite() && l.3 > 0.0).collect();
+    lines.sort_by(|a, b| a.2.y.total_cmp(&b.2.y));
+    let alone = |n: &Label| {
+        let gap = TAG_LINE_GAP * n.3;
+        let first = lines.partition_point(|l| l.2.y < n.2.y - TAG_LINE_SAME * n.3);
+        !lines.get(first..).unwrap_or_default().iter().take_while(|l| l.2.y <= n.2.y + TAG_LINE_SAME * n.3).any(|l| {
+            l.0 != n.0
+                && !(l.1 == n.1 && l.2.dist(n.2) <= 0.5 * n.3)
+                && l.3 >= TAG_LINE_SIZE.0 * n.3
+                && l.3 <= TAG_LINE_SIZE.1 * n.3
+                && right(l) >= n.2.x - gap
+                && l.2.x <= right(n) + gap
+        })
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    for (h, t, at, nh, _) in numbers {
+        if found.len() >= MAX_UNTRACED_TAGS {
+            break;
+        }
+        let key = t.trim().to_ascii_uppercase();
+        if !(at.is_finite() && in_views(*at)) || taken.contains(&key) || seen.contains(&key) || !alone(&(*h, t.clone(), *at, *nh, false)) {
+            continue;
+        }
+        seen.insert(key);
+        let printed = |l: &&&Label| {
+            let side = l.1.chars().count() as f64 * l.3 * LABEL_CHAR_WIDTH + TAG_NUMBER_SIDE * l.3;
+            (at.y - l.2.y).abs() <= TAG_NUMBER_REACH * l.3
+                && (at.x - l.2.x).abs() <= side
+                && *nh >= TAG_SIZE_BAND.0 * l.3
+                && *nh <= TAG_SIZE_BAND.1 * l.3
+        };
+        let name = free.iter().filter(printed).min_by(|a, b| a.2.dist(*at).total_cmp(&b.2.dist(*at)).then_with(|| a.1.cmp(&b.1)));
+        let (text, spot) = match name {
+            Some(l) => {
+                let over = free
+                    .iter()
+                    .filter(|o| {
+                        o.0 != l.0
+                            && o.2.y - l.2.y >= TAG_LINE_PITCH.0 * l.3
+                            && o.2.y - l.2.y <= TAG_LINE_PITCH.1 * l.3
+                            && (centre(o) - centre(l)).abs() <= 2.0 * l.3
+                            && (o.3 - l.3).abs() <= 0.3 * l.3
+                    })
+                    .min_by(|a, b| a.2.y.total_cmp(&b.2.y));
+                let text = match over {
+                    Some(o) => format!("{} {}", o.1.trim(), l.1.trim()),
+                    None => l.1.trim().to_string(),
+                };
+                (text, l.2)
+            }
+            None => (String::new(), *at),
+        };
+        found.push(FoundRoom {
+            name: text,
+            number: Some(t.trim().to_string()),
+            at: spot,
+            label: *h,
+            text_height: *nh,
+            outline: Vec::new(),
+            area: 0.0,
+            perimeter: 0.0,
+            confidence: 0.5,
+            outline_basis: Some("its room tag, with no closed outline traced round it on the plan".into()),
+        });
+    }
+    found
 }
 
 /// A room's number is printed with its name: within this of the name's ends, sideways, in the
@@ -3018,6 +3122,87 @@ impl NumbersByY {
         let reach = TAG_NUMBER_REACH * h;
         self.band(at.y - reach, at.y + reach).any(|(q, nh)| *nh >= TAG_SIZE_BAND.0 * h && *nh <= TAG_SIZE_BAND.1 * h && (q.x - at.x).abs() <= side)
     }
+}
+
+/// The fewest room tags (a name with a room word and the number printed with it) a plan's tag
+/// style is read from: with fewer, every room number shape stays a room's.
+const TAG_STYLE_MIN_PAIRS: usize = 3;
+/// The least share of a plan's room tags a number shape is printed in to be one of its room
+/// numbers' shapes (with at least two of them): a keynote by a name now and then is not.
+const TAG_STYLE_SHARE: f64 = 0.2;
+/// The most names weighed for a plan's tag style (a print set's thousands of texts).
+const TAG_STYLE_MAX_NAMES: usize = 5000;
+
+/// A room number's shape: each digit `9`, each letter `A` (`101` → `999`, `M101` → `A999`).
+pub(crate) fn number_shape(t: &str) -> String {
+    t.trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_digit() {
+                '9'
+            } else if c.is_alphabetic() {
+                'A'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// The shapes of a plan's room numbers, read off its room tags (Q6899): each name with a room word
+/// (`rooms.names`; a name, not a note's or a legend's line) and the number printed with it as a room tag prints them (its size, under,
+/// over or beside it: [`NumbersByY::printed_with`]), the nearest; the shapes ([`number_shape`])
+/// at least [`TAG_STYLE_SHARE`] of those tags (and two) are printed in. A plan numbering its rooms
+/// `101` prints its keynotes, detail and dimension pieces (`12`, `23`) in other shapes, and those
+/// number no room on it. `None`: fewer than [`TAG_STYLE_MIN_PAIRS`] such tags (no style read:
+/// every room number shape is a room's). `names` and `numbers` are (text, where, height).
+pub(crate) fn tag_number_shapes<'a>(
+    names: impl IntoIterator<Item = (&'a str, Vec2, f64)>,
+    numbers: &[(&str, Vec2, f64)],
+) -> Option<std::collections::BTreeSet<String>> {
+    let mut by_y: Vec<&(&str, Vec2, f64)> =
+        numbers.iter().filter(|(t, at, h)| at.is_finite() && h.is_finite() && *h > 0.0 && room_number(t)).collect();
+    by_y.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut pairs = 0usize;
+    for (name, at, h) in names.into_iter().take(TAG_STYLE_MAX_NAMES) {
+        // (A room's name: a note's or a legend's line with a room word in it is none.)
+        if !(at.is_finite() && h.is_finite() && h > 0.0) || room_name_score(name) < 3 || !crate::cmd::autospec::room_like_name(name) {
+            continue;
+        }
+        let first = by_y.partition_point(|n| n.1.y < at.y - TAG_NUMBER_REACH * h);
+        let band = by_y.get(first..).unwrap_or_default().iter().take_while(|n| n.1.y <= at.y + TAG_NUMBER_REACH * h).map(|n| (n.0, n.1, n.2));
+        if let Some(n) = tag_number_of(name, at, h, band).and_then(|i| by_y.get(first + i)) {
+            pairs += 1;
+            *counts.entry(number_shape(n.0)).or_default() += 1;
+        }
+    }
+    if pairs < TAG_STYLE_MIN_PAIRS {
+        return None;
+    }
+    let least = (TAG_STYLE_SHARE * pairs as f64).ceil().max(2.0) as usize;
+    let shapes: std::collections::BTreeSet<String> = counts.into_iter().filter(|(_, n)| *n >= least).map(|(s, _)| s).collect();
+    (!shapes.is_empty()).then_some(shapes)
+}
+
+/// The number a room tag prints with its name `name` at `at` (height `h`) among `numbers`
+/// ((text, where, height)): the nearest of the name's size ([`TAG_SIZE_BAND`]) under, over or
+/// beside it within [`TAG_NUMBER_REACH`] of its height and no farther sideways than its length
+/// and [`TAG_NUMBER_SIDE`] ([`NumbersByY::printed_with`]'s reach). Its place in `numbers`.
+pub(crate) fn tag_number_of<'a>(name: &str, at: Vec2, h: f64, numbers: impl IntoIterator<Item = (&'a str, Vec2, f64)>) -> Option<usize> {
+    if !(at.is_finite() && h.is_finite() && h > 0.0) {
+        return None;
+    }
+    let side = name.chars().count() as f64 * h * LABEL_CHAR_WIDTH + TAG_NUMBER_SIDE * h;
+    let reach = TAG_NUMBER_REACH * h;
+    numbers
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, q, nh))| {
+            (q.y - at.y).abs() <= reach && (q.x - at.x).abs() <= side && *nh >= TAG_SIZE_BAND.0 * h && *nh <= TAG_SIZE_BAND.1 * h
+        })
+        .min_by(|(_, a), (_, b)| a.1.dist(at).total_cmp(&b.1.dist(at)).then_with(|| a.0.cmp(b.0)))
+        .map(|(i, _)| i)
 }
 
 /// Whether a number-shaped text is an equipment or fixture mark (`EQ15`, `EF12`: its letters an
@@ -3471,8 +3656,10 @@ fn trace_rooms_in(s: &mut Session, regions: Option<&[[f64; 4]]>, rule: NameRule)
             out.candidates.add_region(&found.candidates);
             out.rooms.extend(found.rooms.into_iter().filter(|f| !earlier.iter().any(|e| inside(e, f.at))));
             out.beyond_reach.extend(found.beyond_reach.into_iter().filter(|(_, at, _)| !earlier.iter().any(|e| inside(e, *at))));
+            out.untraced.extend(found.untraced.into_iter().filter(|f| !earlier.iter().any(|e| inside(e, f.at))));
         }
         out.rooms.truncate(MAX_ROOMS_ALL_REGIONS);
+        out.untraced.truncate(MAX_UNTRACED_TAGS);
         return Ok(out);
     }
     // A slow phase (over 2 s) goes to the job's progress lines: which one held a long trace up.
@@ -3509,6 +3696,10 @@ fn trace_rooms_in(s: &mut Session, regions: Option<&[[f64; 4]]>, rule: NameRule)
     // boxes alike: a symbol, the word its TAG): still the room's name where it was printed. (Names
     // only: a number on a symbol is a door's or a device's.)
     let mut symbol_names: Vec<Label> = Vec::new();
+    // A room number the import took for a repeated symbol's mark (boxed room tags alike: a
+    // symbol, the number its TAG): a room's number where the plan's tag style prints them (Q6899),
+    // never one of the set's sheets (a detail callout's symbol).
+    let mut symbol_numbers: Vec<Label> = Vec::new();
     for e in &on_tags {
         let EntityKind::Insert(i) = &e.kind else { continue };
         if !i.block.starts_with("PDF-SYM-") {
@@ -3521,6 +3712,9 @@ fn trace_rooms_in(s: &mut Session, regions: Option<&[[f64; 4]]>, rule: NameRule)
             let printed = all.iter().any(|(_, t, q, _, _)| t.trim().eq_ignore_ascii_case(v) && q.dist(at) <= 0.5 * h.max(1e-9));
             if !v.is_empty() && v.chars().count() <= 40 && h.is_finite() && h > 0.0 && word && !room_number(v) && !printed {
                 symbol_names.push((e.handle, v.to_string(), at, h, false));
+            }
+            if h.is_finite() && h > 0.0 && room_number(v) && !equipment_mark_number(v) && !printed {
+                symbol_numbers.push((e.handle, v.to_string(), at, h, false));
             }
         }
     }
@@ -3595,6 +3789,45 @@ fn trace_rooms_in(s: &mut Session, regions: Option<&[[f64; 4]]>, rule: NameRule)
         .cloned()
         .collect();
     numbers.extend(tag_numbers);
+    // The plan's room tag style (Q6899): the number shapes its room tags print (`101`, `M101`).
+    // Its other numbers (keynotes, detail and dimension pieces: `12`, `23`) number no room, and a
+    // symbol's mark in a room number's shape (a boxed room tag the import made a symbol of) does.
+    // A number that is one of the set's sheets (a callout's) or a callout's label is a room's only
+    // where a room's name is printed over it as its tag (rooms numbered `M101` in a set whose
+    // mechanical sheets are M101...).
+    symbol_numbers.retain(|l| in_regions(l.2));
+    let sheet_like = |t: &str| {
+        let up = t.trim().to_ascii_uppercase();
+        sheet_numbers.contains(&up) || set_sheets.contains(&up) || callouts.is_callout(t)
+    };
+    let held: Vec<Label> =
+        all.iter().filter(|(h, t, at, _, tag)| !tag && room_number(t) && in_regions(*at) && !dims.contains(h) && sheet_like(t)).cloned().collect();
+    // Every number a tag may print: the plan's, its symbols' marks, those held back.
+    let pool: Vec<&Label> = numbers.iter().filter(|l| !l.4).chain(&symbol_numbers).chain(&held).collect();
+    let pool_spots: Vec<(&str, Vec2, f64)> = pool.iter().map(|(_, t, at, h, _)| (t.as_str(), *at, *h)).collect();
+    let tag_style =
+        tag_number_shapes(all.iter().filter(|(_, _, at, _, tag)| !tag && in_regions(*at)).map(|(_, t, at, h, _)| (t.as_str(), *at, *h)), &pool_spots);
+    let in_style = |t: &str| tag_style.as_ref().is_none_or(|st| st.contains(&number_shape(t)));
+    if tag_style.is_some() {
+        // The numbers printed under a room's name (the name over or beside it, as a tag prints
+        // them): their handles.
+        let named: std::collections::HashSet<cadaddy_doc::Handle> = all
+            .iter()
+            .filter(|(_, t, at, _, tag)| !tag && in_regions(*at) && room_name_score(t) >= 1 && crate::cmd::autospec::room_like_name(t))
+            .take(TAG_STYLE_MAX_NAMES)
+            .filter_map(|(_, t, at, h, _)| {
+                let i = tag_number_of(t, *at, *h, pool_spots.iter().copied())?;
+                let n = pool.get(i)?;
+                // Just under the name, within its width (a tag's second line).
+                let wide = t.chars().count() as f64 * h * LABEL_CHAR_WIDTH;
+                let under = n.2.y <= at.y + TAG_UNDER.0 * h && n.2.y >= at.y - TAG_UNDER.1 * h;
+                (under && n.2.x >= at.x - h && n.2.x <= at.x + wide + h).then_some(n.0)
+            })
+            .collect();
+        let numbered = |l: &Label| in_style(&l.1) && (!sheet_like(&l.1) || named.contains(&l.0));
+        numbers.retain(|l| l.4 || numbered(l));
+        numbers.extend(symbol_numbers.iter().chain(&held).filter(|l| numbered(l)).cloned());
+    }
     // The room numbers by height on the page: a name's own number is looked for in the band
     // round it only (a print set's sheets side by side hold tens of thousands of texts).
     let numbers_by_y = NumbersByY::new(&numbers);
@@ -3634,6 +3867,8 @@ fn trace_rooms_in(s: &mut Session, regions: Option<&[[f64; 4]]>, rule: NameRule)
         if !tag && room_number(t) {
             if dims.contains(h) {
                 candidates.drop("dimension_figure", t);
+            } else if !in_style(t) {
+                candidates.drop("number_not_in_the_plans_room_tag_style", t);
             } else {
                 candidates.numbers += 1;
             }
@@ -3667,9 +3902,16 @@ fn trace_rooms_in(s: &mut Session, regions: Option<&[[f64; 4]]>, rule: NameRule)
                     // traces holds a room number of its size (a tag's name drawn from its left end,
                     // its number in the room's middle), checked once it is traced.
                     // (A plan that names its rooms with no numbers: none to check.)
+                    // (A plan whose room tags print their name with their number (its tag style
+                    // read): a name with no room word printed with none is no room's, whatever
+                    // number its outline holds: a note's word by a keynote, Q6899.)
                     1 if rule != NameRule::Unnumbered && !numbers_by_y.printed_with(*at, *height, t.chars().count()) => {
-                        needs_number.insert(*h);
-                        None
+                        if tag_style.is_some() {
+                            Some("no_room_word_or_number")
+                        } else {
+                            needs_number.insert(*h);
+                            None
+                        }
                     }
                     _ => None,
                 },
@@ -3691,6 +3933,8 @@ fn trace_rooms_in(s: &mut Session, regions: Option<&[[f64; 4]]>, rule: NameRule)
     }
     // The drawing's best names, or each sheet's best in turn (the stable sort keeps the order above).
     let read_names = names.len();
+    // The names as read, for the room tags no outline traces round (below).
+    let name_labels: Vec<Label> = if tag_style.is_some() { names.clone() } else { Vec::new() };
     let names = labels_to_trace(names, |n| n.2, score, regions);
     candidates.kept = names.len();
     if read_names > names.len() {
@@ -3700,7 +3944,8 @@ fn trace_rooms_in(s: &mut Session, regions: Option<&[[f64; 4]]>, rule: NameRule)
     // Every room is traced round a name: with none, there are no rooms, whatever the plan (its
     // room plan, door leaves and wall runs made for nothing took up to a minute on a big model).
     if names.is_empty() {
-        return Ok(RoomTrace { candidates, ..RoomTrace::default() });
+        let untraced = if tag_style.is_some() { untraced_tags(&[], &numbers, &name_labels, &all, in_regions) } else { Vec::new() };
+        return Ok(RoomTrace { candidates, untraced, ..RoomTrace::default() });
     }
     // Read sheet by sheet: trace on the plans' own objects only (a whole print set side by side
     // is so large its trace tolerance - a fraction of the extents - opens every room).
@@ -4001,7 +4246,8 @@ fn trace_rooms_in(s: &mut Session, regions: Option<&[[f64; 4]]>, rule: NameRule)
             continue;
         }
         let perimeter: f64 = poly.iter().zip(poly.iter().cycle().skip(1)).map(|(a, b)| a.dist(*b)).sum();
-        // The room number: the one in the name's tag block, else a number inside the outline of
+        // The room number: the one printed with the name in the plan's tag style; the one in the
+        // name's tag block, else a number inside the outline of
         // the name's size, nearest the name (an OCR copy's or a note's digits inside the room are
         // another size); else the tag's own number just under or beside the name (on a bed's
         // linework that cuts into the traced outline); else the tag nearest the name
@@ -4023,7 +4269,14 @@ fn trace_rooms_in(s: &mut Session, regions: Option<&[[f64; 4]]>, rule: NameRule)
                 .min_by(|a, b| u8::from(a.0 != h).cmp(&u8::from(b.0 != h)).then(a.2.dist(at).total_cmp(&b.2.dist(at))).then_with(|| a.1.cmp(&b.1)))
                 .map(|(_, t, _, _, _)| t.clone())
         };
-        let number = inside_numbers(true).or_else(beside);
+        // (A plan whose tags print their name with their number, its tag style read: the number
+        // printed with the name first, wherever the outline traced, Q6899.)
+        let own = || {
+            tag_style.as_ref()?;
+            let i = tag_number_of(&name, at, height, numbers.iter().map(|(_, t, q, nh, _)| (t.as_str(), *q, *nh)))?;
+            numbers.get(i).map(|n| n.1.clone())
+        };
+        let number = own().or_else(|| inside_numbers(true)).or_else(beside);
         // A plan that names its rooms with no numbers: an equipment mark under a name (`COOLER`
         // over `EQ15`) numbers no room (rule data `rooms.equipment_number_prefixes`).
         let number = number.filter(|n| rule != NameRule::Unnumbered || !equipment_mark_number(n));
@@ -4082,7 +4335,8 @@ fn trace_rooms_in(s: &mut Session, regions: Option<&[[f64; 4]]>, rule: NameRule)
             if beyond_reach.len() > shown.len() { ", ..." } else { "" }
         ));
     }
-    let trace = RoomTrace { rooms: out, beyond_reach, candidates };
+    let untraced = if tag_style.is_some() { untraced_tags(&out, &numbers, &name_labels, &all, in_regions) } else { Vec::new() };
+    let trace = RoomTrace { rooms: out, beyond_reach, candidates, untraced };
     let space = s.space();
     if let Ok(st) = s.state_mut() {
         st.room_trace.put_inputs(space, regions, inputs, std::sync::Arc::new(trace.clone()));
@@ -4352,7 +4606,7 @@ pub(super) fn run_rooms(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|r| {
             let mut v = json!({
                 "name": r.name, "number": r.number, "at": pt(r.at), "area": round(r.area), "perimeter": round(r.perimeter),
-                "label": r.label.hex(), "textHeight": round(r.text_height), "confidence": round(r.confidence),
+                "label": r.label.hex(), "textHeight": round(r.text_height), key::CONFIDENCE: round(r.confidence),
             });
             if with_outline {
                 let step = (r.outline.len() / 64).max(1);
@@ -5756,5 +6010,140 @@ mod tests {
         let mut reported: Vec<&str> = trace.beyond_reach.iter().map(|(n, ..)| n.as_str()).collect();
         reported.sort_unstable();
         assert_eq!(reported, ["CORRIDOR", "LOBBY"], "{trace:?}");
+    }
+
+    /// A repeated symbol's mark as a print's import makes it: an empty `PDF-SYM-<n>` block
+    /// inserted with its mark in a `TAG` attribute at `at`, `h` high.
+    fn symbol_mark(s: &mut Session, n: usize, mark: &str, at: (f64, f64), h: f64) {
+        use cadaddy_doc::{Attrib, AttribModes, AttribProps, Block, Insert, Space, Text};
+        use cadaddy_geom::Vec3;
+        let d = s.doc_mut().unwrap();
+        let name = format!("PDF-SYM-{n}");
+        d.blocks.insert(name.clone(), std::sync::Arc::new(Block::new(&name)));
+        let attrib = Attrib {
+            tag: "TAG".into(),
+            text: Text {
+                insert: Vec3::new(at.0, at.1, 0.0),
+                align_pt: None,
+                height: h,
+                value: mark.into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: cadaddy_doc::HAlign::Left,
+                valign: cadaddy_doc::VAlign::Baseline,
+            },
+            invisible: false,
+            constant: false,
+            prompt: String::new(),
+            props: AttribProps::default(),
+            multiline: None,
+            modes: AttribModes::default(),
+        };
+        let ins = Insert {
+            block: name,
+            insert: Vec3::new(at.0, at.1, 0.0),
+            scale: Vec3::new(1.0, 1.0, 1.0),
+            rotation: 0.0,
+            attribs: vec![attrib],
+            cols: 1,
+            rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            clip: None,
+        };
+        d.add(&Space::Model, Common::default(), EntityKind::Insert(ins)).unwrap();
+    }
+
+    /// Q6899: a plan whose room tags print a name over a three-digit number (`101`), with
+    /// keynotes in two digits (`12`, `23`) by the names and by a note's word, a device's mark cut
+    /// in pieces, a tag drawn in a room the plan leaves open, and a mezzanine's tags boxed (the import made symbols of the
+    /// boxes) numbered like the set's landscape sheets (`L201`), beside a detail callout's mark.
+    fn tag_style_plan() -> Session {
+        let mut s = plan_of(&[
+            ([0.0, 0.0, 240.0, 180.0], &[("OFFICE", 80.0, 90.0), ("101", 90.0, 80.0)]),
+            ([300.0, 0.0, 540.0, 180.0], &[("KITCHEN", 380.0, 90.0), ("103", 395.0, 80.0)]),
+            ([600.0, 0.0, 840.0, 180.0], &[("STORAGE", 680.0, 90.0), ("102", 690.0, 80.0)]),
+            ([0.0, 240.0, 240.0, 420.0], &[("LOBBY", 80.0, 330.0), ("104", 85.0, 320.0)]),
+            // An area no tag names: a note's word by its keynote.
+            ([300.0, 240.0, 540.0, 420.0], &[("Varies", 330.0, 330.0)]),
+            ([0.0, 480.0, 240.0, 660.0], &[("CLOSET", 80.0, 570.0)]),
+            ([300.0, 480.0, 540.0, 660.0], &[("MECHANICAL", 380.0, 570.0)]),
+        ]);
+        // The keynotes, smaller than the tags: one just over the kitchen's name, one by the note.
+        s.execute("text", &json!({"at": [385, 100], "text": "12", "height": 4.6})).unwrap();
+        s.execute("text", &json!({"at": [318, 318], "text": "23", "height": 4.6})).unwrap();
+        // A device's mark the import cut in pieces (`R- 1-` and `106`): no room's tag.
+        s.execute("text", &json!({"at": [700, 40], "text": "R- 1-", "height": 6})).unwrap();
+        s.execute("text", &json!({"at": [720, 40], "text": "106", "height": 6})).unwrap();
+        // A room drawn open on one side (a counter's line, no wall): its tag traces no outline.
+        s.execute("pline", &json!({"vertices": [[600, 420], [600, 240], [840, 240], [840, 420]], "closed": false})).unwrap();
+        s.execute("text", &json!({"at": [680, 330], "text": "PREP", "height": 6})).unwrap();
+        s.execute("text", &json!({"at": [690, 320], "text": "105", "height": 6})).unwrap();
+        // The mezzanine's boxed tags, and a detail callout's mark alone.
+        symbol_mark(&mut s, 1, "L201", (90.0, 560.0), 6.0);
+        symbol_mark(&mut s, 2, "L202", (395.0, 560.0), 6.0);
+        symbol_mark(&mut s, 3, "L203", (470.0, 620.0), 6.0);
+        s.doc_mut().unwrap().building_spec =
+            Some(json!({"version": 1, "units_per_foot": 12, "sheets": [{"number": "L201"}, {"number": "L202"}, {"number": "L203"}]}).to_string())
+                .into();
+        s
+    }
+
+    #[test]
+    fn a_plans_room_tags_number_its_rooms_not_its_keynotes() {
+        let mut s = tag_style_plan();
+        let trace = room_trace_in(&mut s, None).unwrap();
+        let mut rooms: Vec<(String, Option<String>)> = trace.rooms.iter().map(|r| (r.name.clone(), r.number.clone())).collect();
+        rooms.sort();
+        let want = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), Some(b.to_string()))).collect::<Vec<_>>();
+        assert_eq!(
+            rooms,
+            want(&[("CLOSET", "L201"), ("KITCHEN", "103"), ("LOBBY", "104"), ("MECHANICAL", "L202"), ("OFFICE", "101"), ("STORAGE", "102")]),
+            "each room by its tag's number; no keynote numbers a room, a note's word by one is none: {trace:?}"
+        );
+        // The tag in the room the plan leaves open is still a room: reported with its name, untraced.
+        let untraced: Vec<(&str, Option<&str>)> = trace.untraced.iter().map(|r| (r.name.as_str(), r.number.as_deref())).collect();
+        assert_eq!(untraced, [("PREP", Some("105"))], "{trace:?}");
+        assert!(trace.untraced.iter().all(|r| r.outline.is_empty() && r.area == 0.0));
+        let c = &trace.candidates;
+        assert_eq!(c.dropped.get("number_not_in_the_plans_room_tag_style"), Some(&2), "{c:?}");
+        assert_eq!(c.dropped.get("no_room_word_or_number"), Some(&1), "{c:?}");
+    }
+
+    #[test]
+    fn the_tag_style_is_the_shapes_most_tags_print() {
+        let at = |x: f64, y: f64| Vec2::new(x, y);
+        // Four tags in `999`, one with a keynote nearest: the keynote's shape is not the plan's.
+        let names = [
+            ("OFFICE", at(0.0, 10.0), 6.0),
+            ("STORAGE", at(100.0, 10.0), 6.0),
+            ("LOBBY", at(200.0, 10.0), 6.0),
+            ("KITCHEN", at(300.0, 10.0), 6.0),
+            ("DINING", at(400.0, 10.0), 6.0),
+        ];
+        let numbers = [
+            ("101", at(5.0, 0.0), 6.0),
+            ("102", at(105.0, 0.0), 6.0),
+            ("103", at(205.0, 0.0), 6.0),
+            ("104", at(305.0, 0.0), 6.0),
+            ("12", at(405.0, 4.0), 4.6),
+            ("105", at(405.0, -8.0), 6.0),
+        ];
+        let shapes = tag_number_shapes(names.iter().copied(), &numbers).unwrap();
+        assert_eq!(shapes.into_iter().collect::<Vec<_>>(), ["999"]);
+        // Lettered numbers (a mezzanine's) are a shape of their own.
+        let more = [("CLOSET", at(0.0, 110.0), 6.0), ("STORAGE", at(100.0, 110.0), 6.0)];
+        let lettered = [("L201", at(5.0, 100.0), 6.0), ("L202", at(105.0, 100.0), 6.0)];
+        let all: Vec<_> = numbers.iter().chain(&lettered).copied().collect();
+        let shapes = tag_number_shapes(names.iter().chain(&more).copied(), &all).unwrap();
+        assert_eq!(shapes.into_iter().collect::<Vec<_>>(), ["999", "A999"]);
+        // Too few tags (or a note's line with a room word, a legend's): no style read.
+        assert!(tag_number_shapes(names.iter().take(2).copied(), &numbers).is_none());
+        let legend = [("Hose bibb, see plumbing, kitchen", at(0.0, 10.0), 6.0); 4];
+        assert!(tag_number_shapes(legend.iter().copied(), &numbers).is_none());
+        // Hostile input: nothing.
+        assert!(tag_number_shapes([("OFFICE", at(f64::NAN, 0.0), 6.0)], &[("101", at(0.0, f64::INFINITY), 6.0)]).is_none());
     }
 }

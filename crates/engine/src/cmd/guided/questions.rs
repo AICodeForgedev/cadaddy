@@ -1,6 +1,7 @@
 //! Questions and checkpoints: checkpoint files, answers, their effects and learned rules.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// The default checkpoint of a job: the job's drawing (with the job's state) after each stage,
 /// in the temporary folder, so a job cut off by a crash picks up where it was (`job.start` with
@@ -394,7 +395,7 @@ pub(super) fn is_plausible_default(q: &Question) -> bool {
             if area <= 0.0 {
                 return false;
             }
-            let name = vals.get("room").or_else(|| vals.get("room_name")).and_then(Value::as_str).unwrap_or("");
+            let name = vals.get(key::ROOM).or_else(|| vals.get("room_name")).and_then(Value::as_str).unwrap_or("");
             is_room_like_name(name)
         }
         // Device unknown-symbol questions default "skip": not plausible (unknown type).
@@ -451,7 +452,7 @@ pub(super) fn confirm_plan_level(job: &mut GuidedJob, q: &Question, text: &str) 
         return None;
     }
     let number = q.evidence.as_ref().and_then(|e| e.sheet.clone()).filter(|n| !n.is_empty())?;
-    set_sheet_fact(job, &number, "level", &level);
+    set_sheet_fact(job, &number, key::LEVEL, &level);
     Some(format!("sheet {number} is level {level}"))
 }
 
@@ -599,7 +600,7 @@ pub(super) fn question_value(job: &GuidedJob, q: &Question) -> Value {
         "crop": crop,
         "default": q.default,
         "answer_schema": q.answer_schema,
-        "kind": q.kind,
+        key::KIND: q.kind,
         "always_asked": job.always_ask.contains(&q.id),
         "if_changed": if_changed(job, q),
     })
@@ -1048,7 +1049,7 @@ pub(super) fn answer_effect(job: &mut GuidedJob, q: &Question) -> std::result::R
                 // A level the sheet didn't have: typed, or one of the set's levels offered.
                 let named = text != "Another level" && is_level_code(&level);
                 if named && (other || text.starts_with("Level")) && !cadaddy_walk3d::levels::is_datum_name(&level) {
-                    set_sheet_fact(job, &number, "level", &level);
+                    set_sheet_fact(job, &number, key::LEVEL, &level);
                     return Ok((Some(StageName::Rooms), format!("sheet {number} is level {level}")));
                 }
                 return unread("answer with the level (\"Level 3\") to move the sheet");
@@ -1061,9 +1062,9 @@ pub(super) fn answer_effect(job: &mut GuidedJob, q: &Question) -> std::result::R
                     return Ok((None, format!("recorded; sheet {number} keeps its type")));
                 }
                 set_sheet_fact(job, &number, "type", "plan");
-                let level = value("level");
+                let level = value(key::LEVEL);
                 if !level.is_empty() && !cadaddy_walk3d::levels::is_datum_name(&level) {
-                    set_sheet_fact(job, &number, "level", &level);
+                    set_sheet_fact(job, &number, key::LEVEL, &level);
                 }
                 return Ok((Some(StageName::Rooms), format!("sheet {number} is the floor plan")));
             }
@@ -1085,7 +1086,7 @@ pub(super) fn answer_effect(job: &mut GuidedJob, q: &Question) -> std::result::R
                 });
             }
             let (number, name) = match q.kind {
-                QuestionKind::Verify => (value("number"), value("room")),
+                QuestionKind::Verify => (value("number"), value(key::ROOM)),
                 _ => (value("room_number"), value("room_name")),
             };
             let key = room_key(&number, &name);
@@ -1110,7 +1111,7 @@ pub(super) fn answer_effect(job: &mut GuidedJob, q: &Question) -> std::result::R
             if q.question.contains("Unknown symbol") {
                 let tag = value("description");
                 // A kind given (as `device_type` or typed) must be one: a short name.
-                let kind = match answer.get("device_type") {
+                let kind = match answer.get(key::DEVICE_TYPE) {
                     Some(v) => Some(v.as_str().unwrap_or("").to_string()),
                     None => (other && text != "skip").then(|| text.to_string()),
                 };
@@ -1173,7 +1174,7 @@ pub(super) fn unread_level_fields(answer: &Value) -> Option<String> {
 
 /// The level a levels-stage question is about (its evidence's `level`).
 pub(super) fn question_level(q: &Question) -> Option<String> {
-    let v = q.evidence.as_ref()?.values.as_ref()?.get("level")?.as_str()?.trim();
+    let v = q.evidence.as_ref()?.values.as_ref()?.get(key::LEVEL)?.as_str()?.trim();
     (!v.is_empty() && v != "?").then(|| v.to_string())
 }
 
@@ -1261,7 +1262,7 @@ pub(super) fn set_sheet_fact(job: &mut GuidedJob, number: &str, key: &str, value
         if let Some(a) = list.get_mut("sheets").and_then(Value::as_array_mut) {
             for sh in a.iter_mut().filter(|sh| same(sh)) {
                 sh[key] = json!(value);
-                if key == "level" {
+                if key == key::LEVEL {
                     sh["level_source"] = json!("answer");
                 }
             }
@@ -1271,7 +1272,7 @@ pub(super) fn set_sheet_fact(job: &mut GuidedJob, number: &str, key: &str, value
         match key {
             "discipline" => r.discipline = value.to_string(),
             // A view of a several-view sheet keeps the level its own title names.
-            "level" if r.view.is_none() => {
+            key::LEVEL if r.view.is_none() => {
                 r.level = value.to_string();
                 r.levels.clear();
                 // The answer is the plan's level: it is built (unless it is a site plan; a
@@ -1280,7 +1281,7 @@ pub(super) fn set_sheet_fact(job: &mut GuidedJob, number: &str, key: &str, value
                     r.not_built.clear();
                 }
             }
-            "level" => {}
+            key::LEVEL => {}
             _ => r.kind = value.to_string(),
         }
     }
@@ -1520,6 +1521,7 @@ pub(super) fn restart_import(s: &mut Session, job: &mut GuidedJob) -> Result<()>
     job.unread_sheets.clear();
     job.links = None;
     job.devices.clear();
+    job.enlarged_left_out.clear();
     job.mep = None;
     job.circuits.clear();
     job.mark_fates.clear();
@@ -1559,7 +1561,7 @@ pub fn learn_from_answer(job: &mut GuidedJob, q: &Question) {
     // Learn symbol → device mappings from completeness answers.
     if q.kind == QuestionKind::Completeness
         && q.question.contains("Unknown symbol")
-        && let Some(device_type) = answer.get("device_type").and_then(Value::as_str)
+        && let Some(device_type) = answer.get(key::DEVICE_TYPE).and_then(Value::as_str)
         && let Some(ev) = &q.evidence
         && let Some(desc) = ev.values.as_ref().and_then(|v| v.get("description")).and_then(Value::as_str)
     {
@@ -1591,7 +1593,7 @@ pub fn learn_from_answer(job: &mut GuidedJob, q: &Question) {
     if q.stage == StageName::BimBuild
         && q.question.starts_with(GEAR_QUESTION)
         && answer.get("height_in").is_some()
-        && let Some(tag) = q.evidence.as_ref().and_then(|e| e.values.as_ref()).and_then(|v| v.get("panel")).and_then(Value::as_str)
+        && let Some(tag) = q.evidence.as_ref().and_then(|e| e.values.as_ref()).and_then(|v| v.get(key::PANEL)).and_then(Value::as_str)
     {
         job.learn_rule(&format!("gear:{}", tag.to_ascii_uppercase()), &answer.to_string(), &q.id, q.stage);
     }

@@ -14,6 +14,7 @@
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Handle, Mesh, MeshFace, RawTag, Space};
 use cadaddy_geom::{Vec2, Vec3};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::stairs::StairRun;
 use cadaddy_walk3d::{BuildingSpec, Role, Stair, level_at};
 use serde_json::{Value, json};
@@ -36,6 +37,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("stairs.list", "List Stairs", run_list)
             .params("{} → {stairs: [{name, ramp, level, to, risers, riser_in, tread_in, length_ft, width_in, confirmed, warnings}]}: the spec's stairs measured against the code limits")
             .noundo(),
+        CommandSpec::new("stairs.edit", "Edit Stair", run_edit).params(
+            "{name, landing_depth_in?: inches|null (a turning landing's clear depth; null = as deep as the stair is wide), construction?: solid|open_stringer, stringers?: n|null (per flight; null = by the trade rule's spacing), soffit?: bool (board under an open stair's flights)} → {stair, changed: [field], rebuilt: {stairs, railings, guards}|null}: changes how a stair is built and re-builds just that stair in the model (its pieces keep their handles); each value changed carries `user: stairs.edit` as its basis",
+        ),
         CommandSpec::new("stairs.confirm", "Confirm Stairs", run_confirm)
             .params("{names?: [name], all?: bool, confirmed?: bool (default true)} → {confirmed: [name]}"),
     ]
@@ -398,6 +402,15 @@ fn detect_with(s: &Session, sp: &BuildingSpec, pick: Option<&dyn Fn(Vec2) -> boo
         }
         stairs.push(chain);
     }
+    // The plan's lines a turning landing's outline is looked for on (any layer), when a stair
+    // turns at one.
+    let lines: Vec<Seg> = if stairs.iter().any(|c| c.len() > 1) {
+        let plain: Vec<&Arc<Entity>> = all.iter().copied().filter(|e| matches!(e.kind, EntityKind::Line(_) | EntityKind::LwPolyline(_))).collect();
+        segs_of(&plain)
+    } else {
+        Vec::new()
+    };
+    let reading = BuildRead::of_rule();
     let upi = 1.0 / k;
     // Drawing coordinates to a millionth (the arithmetic leaves 22.000000000000007).
     let r6 = |p: Vec2| [(p.x * 1e6).round() / 1e6, (p.y * 1e6).round() / 1e6];
@@ -408,7 +421,7 @@ fn detect_with(s: &Session, sp: &BuildingSpec, pick: Option<&dyn Fn(Vec2) -> boo
         let width = chain.iter().map(|r| r.width).fold(f64::INFINITY, f64::min);
         let known = chain.iter().any(|r| r.known);
         let stringers = chain.iter().all(|r| r.stringers);
-        let st = Stair {
+        let mut st = Stair {
             name: format!("S{}", i + 1),
             ramp: false,
             level: level.name.clone(),
@@ -418,9 +431,15 @@ fn detect_with(s: &Session, sp: &BuildingSpec, pick: Option<&dyn Fn(Vec2) -> boo
             confirmed: false,
             objects: chain.iter().flat_map(|r| r.objects.iter().map(|h| h.hex())).collect(),
             code: None,
+            landing_depth_in: None,
+            construction: None,
+            stringers: None,
+            soffit: false,
+            basis: Default::default(),
         };
+        read_build(&mut st, &notes, &lines, k, &reading);
         let confidence = 0.5 + if known { 0.25 } else { 0.0 } + if stringers { 0.15 } else { 0.0 } + if has_roles { 0.1 } else { 0.0 };
-        out.push((st, json!({ "direction": if known { "text" } else { "assumed" }, "confidence": confidence })));
+        out.push((st, json!({ "direction": if known { "text" } else { "assumed" }, key::CONFIDENCE: confidence })));
     }
     // Ramps: a closed outline holding a ramp note, its long side the run.
     let mut r = 0;
@@ -465,13 +484,259 @@ fn detect_with(s: &Session, sp: &BuildingSpec, pick: Option<&dyn Fn(Vec2) -> boo
             confirmed: false,
             objects: vec![oh.hex(), h.hex()],
             code: None,
+            landing_depth_in: None,
+            construction: None,
+            stringers: None,
+            soffit: false,
+            basis: Default::default(),
         };
-        out.push((st, json!({ "direction": if known { "text" } else { "assumed" }, "confidence": if known { 0.8 } else { 0.6 } })));
+        out.push((st, json!({ "direction": if known { "text" } else { "assumed" }, key::CONFIDENCE: if known { 0.8 } else { 0.6 } })));
         if out.len() >= MAX_STAIRS {
             break;
         }
     }
     Ok(out)
+}
+
+/// [`LANDING_RULE`]'s numbers, inches: how far past a flight's head a turning landing's
+/// dimension or outline is looked for, the shallowest landing read, and the share of the
+/// landing's width an outline line spans.
+struct BuildRead {
+    reach_in: f64,
+    min_in: f64,
+    outline_share: f64,
+}
+
+impl BuildRead {
+    fn of_rule() -> BuildRead {
+        let data = super::provenance::rule_data(LANDING_RULE);
+        let num = |k: &str, d: f64| data.get(k).and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(d);
+        BuildRead { reach_in: num("reach_in", 144.0), min_in: num("min_in", 30.0), outline_share: num("outline_share", 0.6).min(1.0) }
+    }
+}
+
+/// A note's words, upper case, split at spaces and punctuation (a word's ends' dots dropped).
+fn words_of(t: &str) -> Vec<String> {
+    t.to_ascii_uppercase()
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']'))
+        .map(|w| w.trim_matches('.').to_string())
+        .filter(|w| !w.is_empty())
+        .take(200)
+        .collect()
+}
+
+fn has_word(words: &[String], key: &[&str]) -> bool {
+    words.iter().any(|w| key.iter().any(|k| w.eq_ignore_ascii_case(k)))
+}
+
+/// The riser count a note gives (`18 EQ. RISERS`, `UP 18R`).
+fn risers_in(t: &str) -> Option<u32> {
+    let riser = cadaddy_mepfix::wordrules::words("stairs.riser_words");
+    let skip = cadaddy_mepfix::wordrules::words("stairs.riser_skip_words");
+    let words = words_of(t);
+    for (i, w) in words.iter().enumerate() {
+        let digits: String = w.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() || digits.len() > 3 {
+            continue;
+        }
+        let rest = &w[digits.len()..];
+        let n: u32 = digits.parse().ok()?;
+        let named = if rest.is_empty() {
+            words
+                .iter()
+                .skip(i + 1)
+                .find(|x| !skip.iter().any(|k| x.eq_ignore_ascii_case(k)))
+                .is_some_and(|x| riser.iter().any(|k| x.eq_ignore_ascii_case(k)))
+        } else {
+            riser.iter().any(|k| rest.eq_ignore_ascii_case(k))
+        };
+        if named && (2..=60).contains(&n) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// The stringer count a stringer note gives: `(3)` anywhere in it, else a plain number in the
+/// three words before its stringer word (`3 LSL STRINGERS`; `2X12` is a size, not a count).
+fn stringers_in(t: &str) -> Option<u32> {
+    let ok = |n: u32| (2..=cadaddy_walk3d::stairs::MAX_STRINGERS).contains(&n).then_some(n);
+    let up = t.to_ascii_uppercase();
+    let mut rest = up.as_str();
+    while let Some(i) = rest.find('(') {
+        let after = rest.get(i + 1..).unwrap_or_default();
+        if let Some(j) = after.find(')')
+            && let Ok(n) = after.get(..j).unwrap_or_default().trim().parse::<u32>()
+        {
+            return ok(n);
+        }
+        rest = after;
+    }
+    let key = cadaddy_mepfix::wordrules::words("stairs.stringer_words");
+    let words: Vec<&str> = up.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric())).collect();
+    let at = words.iter().position(|w| key.iter().any(|k| w.eq_ignore_ascii_case(k)))?;
+    words.get(at.saturating_sub(3)..at)?.iter().rev().find_map(|w| w.parse::<u32>().ok()).and_then(ok)
+}
+
+/// Inches as printed: `6'-2"`.
+fn ft_in(inches: f64) -> String {
+    let r = (inches * 8.0).round() / 8.0;
+    let ft = (r / 12.0).floor();
+    format!("{ft}'-{}\"", r - ft * 12.0)
+}
+
+/// What the plan says about how stair `st` is built (Q6923), each value with its basis:
+/// - its turning landings' depth: a CLEAR dimension on the landing, else the landing's drawn
+///   outline (the nearest line across it past the flights' heads); none read = as deep as the
+///   stair is wide (the build's default, IBC 1011.6);
+/// - its risers: a riser note at a flight (`18 EQ. RISERS`, `UP 18R`) giving the stair's or
+///   that flight's count, which outranks the tread lines counted where they differ;
+/// - its construction: a note at it naming stringers makes it an open stringer stair (its
+///   stringer count when the note gives one), boarded under when a note boards its underside.
+fn read_build(st: &mut Stair, notes: &[(String, Vec2, Handle)], lines: &[Seg], k: f64, rule: &BuildRead) {
+    let p = |a: [f64; 2]| Vec2::new(a[0], a[1]);
+    let w = st.width_in * k;
+    if !(w.is_finite() && w > 0.0 && k.is_finite() && k > 0.0) || st.ramp {
+        return;
+    }
+    let clear = cadaddy_mepfix::wordrules::words("stairs.clear_words");
+    let (reach, min) = (rule.reach_in * k, rule.min_in * k);
+    // The turning landings: the first one read gives the depth.
+    'landings: for pair in st.runs.windows(2) {
+        let [r, next] = pair else { continue };
+        let (a, b, na, nb) = (p(r.from), p(r.to), p(next.from), p(next.to));
+        let (len, nlen) = (a.dist(b), na.dist(nb));
+        if !(len > 1e-9 && nlen > 1e-9) {
+            continue;
+        }
+        let u = (b - a) * (1.0 / len);
+        let nu = (nb - na) * (1.0 / nlen);
+        if nu.dot(u) > 0.99 {
+            // Straight on: the landing is the gap between the runs, as drawn.
+            continue;
+        }
+        let side = Vec2::new(-u.y, u.x);
+        let nside = Vec2::new(-nu.y, nu.x);
+        let rel = |q: Vec2| ((q - b).dot(u), (q - b).dot(side));
+        let across: Vec<f64> =
+            [b + side * (w / 2.0), b - side * (w / 2.0), na + nside * (w / 2.0), na - nside * (w / 2.0)].iter().map(|q| rel(*q).1).collect();
+        let (lo, hi) = across.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), c| (l.min(*c), h.max(*c)));
+        if (hi - lo).is_nan() || hi - lo <= 1e-9 {
+            continue;
+        }
+        let on_landing = |q: Vec2| {
+            let (al, ac) = rel(q);
+            al >= -0.25 * w && al <= reach && ac >= lo - 0.25 * w && ac <= hi + 0.25 * w
+        };
+        // A CLEAR dimension on it: its value (the text, or a length beside a CLEAR note); not
+        // the landing's width across.
+        let width_in = (hi - lo) / k;
+        let near_clear = |at: Vec2| notes.iter().any(|(t, q, _)| q.dist(at) <= 0.25 * w && has_word(&words_of(t), clear));
+        let dim = notes
+            .iter()
+            .filter(|(_, at, _)| on_landing(*at))
+            .filter_map(|(t, at, _)| {
+                let d = super::perceive::feet_inches(t)?;
+                let named = has_word(&words_of(t), clear) || near_clear(*at);
+                (named && d >= rule.min_in && d <= rule.reach_in && (d - width_in).abs() > 3.0).then(|| (d, t.clone(), rel(*at).0))
+            })
+            .min_by(|x, y| x.2.abs().total_cmp(&y.2.abs()));
+        if let Some((d, t, _)) = dim {
+            st.landing_depth_in = Some((d * 8.0).round() / 8.0);
+            st.basis.insert("landing_depth_in".into(), format!("drawn: the landing's dimension \"{}\"", t.chars().take(60).collect::<String>()));
+            break 'landings;
+        }
+        // Its outline: the nearest line across it past the flights' heads.
+        let outline = lines
+            .iter()
+            .filter_map(|sg| {
+                let ((a0, c0), (a1, c1)) = (rel(sg.a), rel(sg.b));
+                let span = (c1 - c0).abs();
+                if span <= 1e-9 || (a1 - a0).abs() > 0.02 * span {
+                    return None;
+                }
+                let along = (a0 + a1) / 2.0;
+                let cover = (c0.max(c1).min(hi) - c0.min(c1).max(lo)) / (hi - lo);
+                (along >= min && along <= reach && cover >= rule.outline_share).then_some(along)
+            })
+            .min_by(f64::total_cmp);
+        if let Some(along) = outline {
+            let d = (along / k * 8.0).round() / 8.0;
+            st.landing_depth_in = Some(d);
+            st.basis.insert("landing_depth_in".into(), format!("drawn: the landing's outline, {} past the flights' heads", ft_in(d)));
+            break 'landings;
+        }
+    }
+    // Riser notes at the flights.
+    let total: u32 = st.runs.iter().map(|r| r.treads.saturating_add(1)).fold(0, u32::saturating_add);
+    let mut riser_note: Option<(usize, u32, String)> = None;
+    for (i, r) in st.runs.iter().enumerate() {
+        let (a, b) = (p(r.from), p(r.to));
+        let len = a.dist(b).max(1e-9);
+        let u = (b - a) * (1.0 / len);
+        let n = Vec2::new(-u.y, u.x);
+        let near = |q: Vec2| {
+            let rel = q - a;
+            let along = rel.dot(u);
+            along >= -w && along <= len + w && rel.dot(n).abs() <= w
+        };
+        if let Some((t, _, _)) = notes.iter().find(|(t, at, _)| near(*at) && risers_in(t).is_some()) {
+            riser_note = risers_in(t).map(|c| (i, c, t.clone()));
+            break;
+        }
+    }
+    if let Some((i, n, t)) = riser_note {
+        let t: String = t.chars().take(60).collect();
+        let own = st.runs.get(i).map_or(0, |r| r.treads.saturating_add(1));
+        if n == own || n == total {
+            st.basis.insert("risers".into(), format!("drawn: the note \"{t}\" (the plan's treads agree)"));
+        } else if let Some(r) = st.runs.get_mut(i) {
+            // The flight's own count when nearer it than the stair's, else the stair's: the
+            // difference taken up on the flight the note is at.
+            let treads = if n.abs_diff(own) < n.abs_diff(total) || total == own {
+                n - 1
+            } else {
+                let more = i64::from(n) - i64::from(total);
+                u32::try_from((i64::from(r.treads) + more).max(1)).unwrap_or(r.treads)
+            };
+            let drawn = total;
+            r.treads = treads;
+            let now: u32 = st.runs.iter().map(|r| r.treads.saturating_add(1)).fold(0, u32::saturating_add);
+            st.basis.insert(
+                "risers".into(),
+                format!("drawn: the note \"{t}\" gives {n} risers; the plan's tread lines counted {drawn} in all, so flight {} takes {treads} treads ({now} risers)", i + 1),
+            );
+        }
+    }
+    // A stringer note at the stair: an open stringer stair.
+    let lo =
+        st.runs.iter().flat_map(|r| [p(r.from), p(r.to)]).fold(Vec2::new(f64::INFINITY, f64::INFINITY), |m, q| Vec2::new(m.x.min(q.x), m.y.min(q.y)));
+    let hi = st
+        .runs
+        .iter()
+        .flat_map(|r| [p(r.from), p(r.to)])
+        .fold(Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY), |m, q| Vec2::new(m.x.max(q.x), m.y.max(q.y)));
+    let pad = w + st.landing_depth_in.map_or(w, |d| d * k);
+    let at_stair = |q: Vec2| q.x >= lo.x - pad && q.x <= hi.x + pad && q.y >= lo.y - pad && q.y <= hi.y + pad;
+    let stringer = cadaddy_mepfix::wordrules::words("stairs.stringer_words");
+    if let Some((t, _, _)) = notes.iter().find(|(t, at, _)| at_stair(*at) && has_word(&words_of(t), stringer)) {
+        let t: String = t.chars().take(60).collect();
+        st.construction = Some(cadaddy_walk3d::STAIR_OPEN_STRINGER.into());
+        st.basis.insert("construction".into(), format!("drawn: the note \"{t}\""));
+        if let Some(n) = stringers_in(&t) {
+            st.stringers = Some(n);
+            st.basis.insert("stringers".into(), format!("drawn: the note \"{t}\""));
+        }
+        let under = cadaddy_mepfix::wordrules::words("stairs.underside_words");
+        let board = cadaddy_mepfix::wordrules::words("stairs.board_words");
+        if let Some((b, _, _)) = notes.iter().find(|(t, at, _)| {
+            let w = words_of(t);
+            at_stair(*at) && has_word(&w, under) && has_word(&w, board)
+        }) {
+            st.soffit = true;
+            st.basis.insert("soffit".into(), format!("drawn: the note \"{}\"", b.chars().take(60).collect::<String>()));
+        }
+    }
 }
 
 /// A stair as `stairs.detect` and `stairs.list` report it.
@@ -547,6 +812,72 @@ fn run_list(s: &mut Session, _p: &Value) -> Result<Value> {
         })
         .collect();
     Ok(json!({ "stairs": list }))
+}
+
+fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "stairs.edit";
+    let (mut sp, _) = current(s, CMD)?;
+    let name = str_param(p, "name").ok_or_else(|| bad(CMD, "give the stair's `name`"))?;
+    let Some(i) = sp.stairs.iter().position(|x| x.name.eq_ignore_ascii_case(name)) else {
+        return Err(bad(CMD, format!("there is no stair named {name}")));
+    };
+    let Some(st) = sp.stairs.get_mut(i) else { return Err(bad(CMD, format!("there is no stair named {name}"))) };
+    if st.ramp {
+        return Err(bad(CMD, format!("{name} is a ramp")));
+    }
+    let user = || "user: stairs.edit".to_string();
+    let mut changed = Vec::new();
+    if let Some(v) = p.get("landing_depth_in") {
+        st.landing_depth_in = match v {
+            Value::Null => None,
+            v => match v.as_f64().filter(|d| d.is_finite() && *d >= 12.0 && *d <= 600.0) {
+                Some(d) => Some(d),
+                None => return Err(bad(CMD, "landing_depth_in is inches, 12 to 600 (or null)")),
+            },
+        };
+        st.basis.insert("landing_depth_in".into(), user());
+        changed.push("landing_depth_in");
+    }
+    if let Some(c) = str_param(p, "construction") {
+        let c = c.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+        if c != cadaddy_walk3d::STAIR_SOLID && c != cadaddy_walk3d::STAIR_OPEN_STRINGER {
+            return Err(bad(CMD, format!("construction is {} or {}", cadaddy_walk3d::STAIR_SOLID, cadaddy_walk3d::STAIR_OPEN_STRINGER)));
+        }
+        st.construction = Some(c);
+        st.basis.insert("construction".into(), user());
+        changed.push("construction");
+    }
+    if let Some(v) = p.get("stringers") {
+        st.stringers = match v {
+            Value::Null => None,
+            v => match v.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| (2..=cadaddy_walk3d::stairs::MAX_STRINGERS).contains(n)) {
+                Some(n) => Some(n),
+                None => return Err(bad(CMD, format!("stringers is 2 to {} (or null)", cadaddy_walk3d::stairs::MAX_STRINGERS))),
+            },
+        };
+        st.basis.insert("stringers".into(), user());
+        changed.push("stringers");
+    }
+    if let Some(b) = p.get("soffit").and_then(Value::as_bool) {
+        st.soffit = b;
+        st.basis.insert("soffit".into(), user());
+        changed.push("soffit");
+    }
+    if changed.is_empty() {
+        return Err(bad(CMD, "give landing_depth_in, construction, stringers or soffit"));
+    }
+    let st = st.clone();
+    let d = s.doc_mut()?;
+    d.building_spec = Some(sp.to_json()).into();
+    // Only the stair is re-built, where the model has it.
+    let rebuilt = if d.model.iter().any(|e| piece_of(e, &st.name)) {
+        let framed = framed_stringers(d).contains(&st.name.to_ascii_uppercase());
+        let b = rebuild_one(d, &sp, &st, framed).map_err(|why| bad(CMD, why))?;
+        json!({ "stairs": b.stairs, "railings": b.railings, "guards": b.guards })
+    } else {
+        Value::Null
+    };
+    Ok(json!({ "stair": stair_json(&sp, &st), "changed": changed, "rebuilt": rebuilt }))
 }
 
 fn run_confirm(s: &mut Session, p: &Value) -> Result<Value> {
@@ -628,81 +959,334 @@ pub(crate) struct Built {
     pub left_out: Vec<String>,
 }
 
-/// Build the spec's stairs into model space (sheet units): one mesh per stair or ramp, one
-/// for its handrails, one for the guards on its landings (42″, IBC 1015.3), both on 3D-Railings.
-pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Built {
-    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
-    let (mut stairs, mut ramps, mut rails, mut guards) = (0, 0, 0, 0);
-    let mut left_out = Vec::new();
+/// The trade rule an open stringer stair's pieces are sized by (`tradepractice.json`).
+pub(crate) const OPEN_RULE: &str = "A-STAIR-OPEN-STRINGER";
+/// The rule a stair's landing depth is read by from the plan, and inferred by when none is drawn.
+pub(crate) const LANDING_RULE: &str = "A-STAIR-LANDING-DEPTH";
+
+/// [`OPEN_RULE`]'s numbers, inches.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OpenRule {
+    pub tread_in: f64,
+    pub riser_in: f64,
+    pub stringer_depth_in: f64,
+    pub stringer_in: f64,
+    /// Stringers at most this far apart, centre to centre.
+    pub stringer_spacing_in: f64,
+    pub soffit_in: f64,
+}
+
+impl OpenRule {
+    pub(crate) fn of_rule() -> OpenRule {
+        let data = super::provenance::rule_data(OPEN_RULE);
+        let num = |k: &str, d: f64| data.get(k).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(d);
+        OpenRule {
+            tread_in: num("tread_in", 1.5),
+            riser_in: num("riser_in", 0.75),
+            stringer_depth_in: num("stringer_depth_in", 11.875),
+            stringer_in: num("stringer_in", 1.75),
+            stringer_spacing_in: num("stringer_spacing_in", 18.0).max(6.0),
+            soffit_in: num("soffit_in", 0.625),
+        }
+    }
+
+    /// Stringers a flight `width_in` wide takes: the two at its sides, and as many between as
+    /// keep them the spacing apart.
+    pub(crate) fn stringers_for(&self, width_in: f64) -> u32 {
+        let clear = (width_in - self.stringer_in).max(0.0);
+        let bays = (clear / self.stringer_spacing_in).ceil();
+        if bays.is_finite() { (bays as u32).saturating_add(1).clamp(2, cadaddy_walk3d::stairs::MAX_STRINGERS) } else { 2 }
+    }
+
+    /// The pieces of stair `st`, if it is an open stringer stair: its stringers as the documents
+    /// give them, else by the spacing.
+    pub(crate) fn build_of(&self, st: &Stair) -> Option<cadaddy_walk3d::stairs::OpenBuild> {
+        st.open_stringer().then(|| cadaddy_walk3d::stairs::OpenBuild {
+            tread_in: self.tread_in,
+            riser_in: self.riser_in,
+            stringers: st.stringers.filter(|n| *n >= 2).unwrap_or_else(|| self.stringers_for(st.width_in)),
+            stringer_depth_in: self.stringer_depth_in,
+            stringer_in: self.stringer_in,
+            soffit_in: if st.soffit { self.soffit_in } else { 0.0 },
+        })
+    }
+}
+
+/// A sloped member's body (a stringer, the board under them), feet to sheet units.
+fn member(m: &mut Mesh, s: &cadaddy_walk3d::stairs::Member, upf: f64) {
+    let len = s.a.dist(s.b);
+    if !(len > 1e-9 && s.width > 1e-9 && s.dv > 1e-9 && s.za.is_finite() && s.zb.is_finite()) {
+        return;
+    }
+    let ba = (s.za - s.dv).max(s.floor).min(s.za - 1e-6);
+    let bb = (s.zb - s.dv).max(s.floor).min(s.zb - 1e-6);
+    let n = (s.b - s.a).perp() * (s.width / 2.0 / len);
+    let p = |q: Vec2, z: f64| Vec3::new(q.x * upf, q.y * upf, z * upf);
+    let base = u32::try_from(m.vertices.len()).unwrap_or(u32::MAX);
+    m.vertices.extend([p(s.a - n, ba), p(s.b - n, bb), p(s.b + n, bb), p(s.a + n, ba)]);
+    m.vertices.extend([p(s.a - n, s.za), p(s.b - n, s.zb), p(s.b + n, s.zb), p(s.a + n, s.za)]);
+    let f = |v: [u32; 4]| MeshFace { v: v.iter().map(|i| base + i).collect(), hidden: 0 };
+    m.faces.extend([f([3, 2, 1, 0]), f([4, 5, 6, 7]), f([0, 1, 5, 4]), f([1, 2, 6, 5]), f([2, 3, 7, 6]), f([3, 0, 4, 7])]);
+}
+
+/// One built piece of a stair: its part (`stair`, `ramp`, `railing`, `guard`), layer, body and
+/// build tags.
+struct Piece {
+    part: &'static str,
+    layer: &'static str,
+    mesh: Mesh,
+    tags: Vec<RawTag>,
+}
+
+/// A stair's properties as built, each with its basis (`prop:KEY=value`, `prop:KEY_BASIS=…`):
+/// its construction, its landings' depth, its stringers, its risers and treads.
+fn stair_props(st: &Stair, rule: &cadaddy_walk3d::stairs::StairRule, open: Option<&cadaddy_walk3d::stairs::OpenBuild>) -> Vec<String> {
+    let mut out = Vec::new();
+    let basis = |k: &str, default: &str| st.basis.get(k).map_or_else(|| default.to_string(), |b| b.chars().take(200).collect());
+    let construction = if open.is_some() { cadaddy_walk3d::STAIR_OPEN_STRINGER } else { cadaddy_walk3d::STAIR_SOLID };
+    out.push(format!("prop:CONSTRUCTION={construction}"));
+    out.push(format!("prop:CONSTRUCTION_BASIS={}", basis("construction", "inferred: no document says how it is built; built solid")));
+    if st.runs.len() > 1 {
+        let (depth, why) = match st.landing_depth_in.filter(|d| d.is_finite() && *d > 0.0) {
+            Some(d) => (d, basis("landing_depth_in", "drawn")),
+            None => (st.width_in, basis("landing_depth_in", &format!("inferred: {LANDING_RULE}: as deep as the stair is wide (IBC 1011.6)"))),
+        };
+        out.push(format!("prop:LANDING_DEPTH_IN={}", (depth * 8.0).round() / 8.0));
+        out.push(format!("prop:LANDING_DEPTH_BASIS={why}"));
+    }
+    if let Some(o) = open {
+        if o.stringers == 0 {
+            out.push(format!(
+                "prop:STRINGERS_BASIS=drawn: the floor's framing layout lays its stringers ({})",
+                super::tradeatoms::STAIR_FRAMING_RULE
+            ));
+        } else {
+            out.push(format!("prop:STRINGERS_PER_FLIGHT={}", o.stringers));
+            out.push(format!(
+                "prop:STRINGERS_BASIS={}",
+                basis("stringers", &format!("inferred: {OPEN_RULE}: stringers at most {} in apart", OpenRule::of_rule().stringer_spacing_in))
+            ));
+        }
+        out.push(format!("prop:TREAD_THICKNESS_IN={}", o.tread_in));
+        out.push(format!("prop:RISER_THICKNESS_IN={}", o.riser_in));
+        out.push(format!("prop:UNDERSIDE={}", if o.soffit_in > 0.0 { "board" } else { "open" }));
+    }
+    out.push(format!("prop:RISERS={}", rule.risers()));
+    if let Some(b) = st.basis.get("risers") {
+        out.push(format!("prop:RISERS_BASIS={}", b.chars().take(200).collect::<String>()));
+    }
+    out
+}
+
+/// The built pieces of stair `st` (sheet units): one mesh for the stair or ramp (an open stringer
+/// stair's treads, risers, stringers and landing decks in it), one for its handrails, one for the
+/// guards on its landings. None when it is left out (the reason) or its levels aren't known.
+fn pieces(sp: &BuildingSpec, st: &Stair, upf: f64, open_rule: &OpenRule, framed: bool) -> std::result::Result<Vec<Piece>, Option<String>> {
+    // Never built silently as no stair can be: left out and said (a confirmed one is the
+    // user's to keep; its warning stands).
+    if !st.confirmed
+        && let Some(why) = sp.stair_unbuildable(st)
+    {
+        return Err(Some(format!("{}: {why}", st.name)));
+    }
+    let Some(mut rule) = sp.stair_rule(st) else { return Err(None) };
+    rule.open = open_rule.build_of(st).map(|o| if framed { cadaddy_walk3d::stairs::OpenBuild { stringers: 0, ..o } } else { o });
+    let g = rule.geometry(Vec2::new(0.0, 0.0), upf);
+    let mut m = super::wallgen::empty_mesh();
+    for b in &g.blocks {
+        super::wallgen::add_box(&mut m, b.a * upf, b.b * upf, b.width * upf, b.z0 * upf, b.z1 * upf);
+    }
+    for w in &g.wedges {
+        wedge(&mut m, w, upf);
+    }
+    for s in g.stringers.iter().chain(g.soffits.iter()) {
+        member(&mut m, s, upf);
+    }
+    let mut r = super::wallgen::empty_mesh();
+    for (a, b) in &g.rails {
+        let v = |x: [f64; 3]| Vec3::new(x[0] * upf, x[1] * upf, x[2] * upf);
+        beam(&mut r, v(*a), v(*b), 0.15 * upf);
+    }
+    // Guards: a panel from the landing up to exactly 42″ above it.
+    let mut gm = super::wallgen::empty_mesh();
+    for q in &g.guards {
+        super::wallgen::add_box(&mut gm, q.a * upf, q.b * upf, 0.15 * upf, q.z0 * upf, q.z1 * upf);
+    }
+    let source = st.objects.first().and_then(|h| u64::from_str_radix(h, 16).ok()).map_or(Handle(0), Handle);
+    let tag = |part: &str, props: &[String]| {
+        let t = |code: i32, v: String| RawTag { code, value: v };
+        let mut x = vec![
+            t(1001, super::wallgen::APP.into()),
+            t(1000, part.into()),
+            t(1000, st.level.chars().take(255).collect()),
+            t(1000, source.hex()),
+            t(1000, format!("stair:{}", st.name)),
+        ];
+        x.extend(props.iter().map(|p| t(1000, p.chars().take(255).collect())));
+        x
+    };
+    let part = if st.ramp { "ramp" } else { "stair" };
+    let props = if st.ramp { Vec::new() } else { stair_props(st, &rule, rule.open.as_ref()) };
+    let mut out = Vec::new();
+    for (part, layer, mesh, props) in
+        [(part, "3D-Stairs", m, props), ("railing", "3D-Railings", r, Vec::new()), ("guard", "3D-Railings", gm, Vec::new())]
+    {
+        if !mesh.faces.is_empty() {
+            out.push(Piece { part, layer, tags: tag(part, &props), mesh });
+        }
+    }
+    Ok(out)
+}
+
+/// Most handrail runs read back for the blocking behind them (Q6937).
+const MAX_RAILS: usize = 20_000;
+
+/// The stairs' handrails as built (Q6937): each run's level and its two ends (x, y, z), read
+/// back off the railing elements (each run a square beam: four corners round each end).
+pub(crate) fn handrails(d: &Drawing) -> Vec<(String, Vec3, Vec3)> {
+    let mut out = Vec::new();
+    for e in d.model.iter().filter(|e| super::wallgen::made_as(e).as_deref() == Some("railing")).take(MAX_STAIRS * 4) {
+        let EntityKind::Mesh(m) = &e.kind else { continue };
+        let level = super::bspec::made_level(e).unwrap_or_default();
+        let mid = |c: &[Vec3]| c.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p) * (1.0 / c.len().max(1) as f64);
+        for run in m.vertices.chunks_exact(8).take(MAX_RAILS) {
+            let (a, b) = (mid(run.get(..4).unwrap_or_default()), mid(run.get(4..).unwrap_or_default()));
+            if a.is_finite() && b.is_finite() && out.len() < MAX_RAILS {
+                out.push((level.clone(), a, b));
+            }
+        }
+    }
+    out
+}
+
+fn stair_layers(d: &mut Drawing) {
     for layer in ["3D-Stairs", "3D-Railings"] {
         if d.layer(layer).is_none() {
             let color = if layer == "3D-Stairs" { 9 } else { 8 };
             d.layers.push(cadaddy_doc::Layer { name: layer.into(), color: cadaddy_doc::color::Color::Index(color), ..cadaddy_doc::Layer::default() });
         }
     }
+}
+
+fn count(b: &mut Built, part: &str) {
+    match part {
+        "stair" => b.stairs += 1,
+        "ramp" => b.ramps += 1,
+        "railing" => b.railings += 1,
+        _ => b.guards += 1,
+    }
+}
+
+/// Build the spec's stairs into model space (sheet units): one mesh per stair or ramp, one
+/// for its handrails, one for the guards on its landings (42″, IBC 1015.3), both on 3D-Railings.
+pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Built {
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let open_rule = OpenRule::of_rule();
+    let mut built = Built::default();
+    stair_layers(d);
     for st in sp.stairs.iter().take(MAX_STAIRS) {
-        // Never built silently as no stair can be: left out and said (a confirmed one is the
-        // user's to keep; its warning stands).
-        if !st.confirmed
-            && let Some(why) = sp.stair_unbuildable(st)
-        {
-            left_out.push(format!("{}: {why}", st.name));
-            continue;
-        }
-        let Some(rule) = sp.stair_rule(st) else { continue };
-        let g = rule.geometry(Vec2::new(0.0, 0.0), upf);
-        let mut m = super::wallgen::empty_mesh();
-        for b in &g.blocks {
-            super::wallgen::add_box(&mut m, b.a * upf, b.b * upf, b.width * upf, b.z0 * upf, b.z1 * upf);
-        }
-        for w in &g.wedges {
-            wedge(&mut m, w, upf);
-        }
-        let mut r = super::wallgen::empty_mesh();
-        for (a, b) in &g.rails {
-            let v = |x: [f64; 3]| Vec3::new(x[0] * upf, x[1] * upf, x[2] * upf);
-            beam(&mut r, v(*a), v(*b), 0.15 * upf);
-        }
-        // Guards: a panel from the landing up to exactly 42″ above it.
-        let mut gm = super::wallgen::empty_mesh();
-        for q in &g.guards {
-            super::wallgen::add_box(&mut gm, q.a * upf, q.b * upf, 0.15 * upf, q.z0 * upf, q.z1 * upf);
-        }
-        let source = st.objects.first().and_then(|h| u64::from_str_radix(h, 16).ok()).map_or(Handle(0), Handle);
-        let tag = |part: &str| {
-            let t = |code: i32, v: String| RawTag { code, value: v };
-            vec![
-                t(1001, super::wallgen::APP.into()),
-                t(1000, part.into()),
-                t(1000, st.level.chars().take(255).collect()),
-                t(1000, source.hex()),
-                t(1000, format!("stair:{}", st.name)),
-            ]
-        };
-        let part = if st.ramp { "ramp" } else { "stair" };
-        if !m.faces.is_empty()
-            && d.add(&Space::Model, Common { layer: "3D-Stairs".into(), xdata: tag(part).into(), ..Common::default() }, EntityKind::Mesh(m)).is_ok()
-        {
-            if st.ramp {
-                ramps += 1;
-            } else {
-                stairs += 1;
+        match pieces(sp, st, upf, &open_rule, false) {
+            Ok(ps) => {
+                for p in ps {
+                    let common = Common { layer: p.layer.into(), xdata: p.tags.into(), ..Common::default() };
+                    if d.add(&Space::Model, common, EntityKind::Mesh(p.mesh)).is_ok() {
+                        count(&mut built, p.part);
+                    }
+                }
             }
-        }
-        if !r.faces.is_empty()
-            && d.add(&Space::Model, Common { layer: "3D-Railings".into(), xdata: tag("railing").into(), ..Common::default() }, EntityKind::Mesh(r))
-                .is_ok()
-        {
-            rails += 1;
-        }
-        if !gm.faces.is_empty()
-            && d.add(&Space::Model, Common { layer: "3D-Railings".into(), xdata: tag("guard").into(), ..Common::default() }, EntityKind::Mesh(gm))
-                .is_ok()
-        {
-            guards += 1;
+            Err(Some(why)) => built.left_out.push(why),
+            Err(None) => {}
         }
     }
-    Built { stairs, ramps, railings: rails, guards, left_out }
+    built
+}
+
+/// The stairs (names, upper case) whose stringers the floor's framing lays (Q6864): a framing
+/// piece of theirs laid as a stringer along a flight.
+fn framed_stringers(d: &Drawing) -> std::collections::BTreeSet<String> {
+    d.model
+        .iter()
+        .filter(|e| super::wallgen::made_as(e).as_deref() == Some("atom"))
+        .filter_map(|e| {
+            let ps = cadaddy_doc::props::read(&e.common.xdata);
+            let part = ps.get("stair_part").map(cadaddy_doc::props::Prop::text)?;
+            part.eq_ignore_ascii_case("stringer").then(|| ps.get("stair").map(|p| p.text().to_ascii_uppercase())).flatten()
+        })
+        .take(MAX_STAIRS)
+        .collect()
+}
+
+/// After the trades' pieces are laid (Q6923): an open stringer stair whose stringers the floor's
+/// framing layout lays as drawn (Q6864) gives up its own, re-built in place without them, so
+/// the documents' members stand alone, never two sets. The stairs re-built.
+pub(crate) fn yield_stringers_to_framing(d: &mut Drawing, sp: &BuildingSpec) -> Vec<String> {
+    let framed = framed_stringers(d);
+    let mut out = Vec::new();
+    for st in sp.stairs.iter().take(MAX_STAIRS).filter(|st| st.open_stringer() && framed.contains(&st.name.to_ascii_uppercase())) {
+        if rebuild_one(d, sp, st, true).is_ok() {
+            out.push(st.name.clone());
+        }
+    }
+    out
+}
+
+/// Whether `e` is a built piece of the stair named `name`.
+fn piece_of(e: &Entity, name: &str) -> bool {
+    let want = format!("stair:{name}");
+    super::wallgen::made_as(e).is_some() && e.common.xdata.iter().any(|t| t.code == 1000 && t.value.eq_ignore_ascii_case(&want))
+}
+
+/// `x` with its build record (the `APP` group) replaced by `tags`; the other applications' data
+/// kept.
+fn with_record(x: &[RawTag], tags: Vec<RawTag>) -> Vec<RawTag> {
+    let mut out = Vec::with_capacity(x.len() + tags.len());
+    let mut ours = false;
+    for t in x {
+        if t.code == 1001 {
+            ours = t.value.trim().eq_ignore_ascii_case(super::wallgen::APP);
+        }
+        if !ours {
+            out.push(t.clone());
+        }
+    }
+    out.extend(tags);
+    out
+}
+
+/// Re-build one stair in place from the spec (`stairs.edit`): each of its pieces keeps its
+/// handle (its properties and links stay), new ones are added, ones it no longer has go.
+fn rebuild_one(d: &mut Drawing, sp: &BuildingSpec, st: &Stair, framed: bool) -> std::result::Result<Built, String> {
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let ps = match pieces(sp, st, upf, &OpenRule::of_rule(), framed) {
+        Ok(ps) => ps,
+        Err(why) => return Err(why.unwrap_or_else(|| format!("{}: its levels aren't known", st.name))),
+    };
+    stair_layers(d);
+    let mut had: Vec<(Handle, String)> =
+        d.model.iter().filter(|e| piece_of(e, &st.name)).filter_map(|e| super::wallgen::made_as(e).map(|p| (e.handle, p))).take(64).collect();
+    let mut built = Built::default();
+    for p in ps {
+        let at = had.iter().position(|(_, part)| part.eq_ignore_ascii_case(p.part));
+        let done = match at.map(|i| had.remove(i)) {
+            Some((h, _)) => d
+                .modify_entity(h, |e| {
+                    e.kind = EntityKind::Mesh(p.mesh.clone());
+                    e.common.xdata = with_record(&e.common.xdata, p.tags.clone()).into();
+                })
+                .is_ok(),
+            None => {
+                let common = Common { layer: p.layer.into(), xdata: p.tags.into(), ..Common::default() };
+                d.add(&Space::Model, common, EntityKind::Mesh(p.mesh)).is_ok()
+            }
+        };
+        if done {
+            count(&mut built, p.part);
+        }
+    }
+    for (h, _) in had {
+        d.remove_entity(h);
+    }
+    Ok(built)
 }
 
 #[cfg(test)]
@@ -745,6 +1329,120 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!((found[0].name.as_str(), found[0].level.as_str(), found[0].runs.len()), ("STAIR 1 L1", "L1", 2), "{found:?}");
         assert_eq!(found[0].runs.iter().map(|r| r.treads).sum::<u32>(), 18, "{found:?}");
+    }
+
+    #[test]
+    fn riser_and_stringer_notes_are_read_for_their_counts() {
+        assert_eq!(risers_in("18 EQ. RISERS"), Some(18));
+        assert_eq!(risers_in("UP 18R"), Some(18));
+        assert_eq!(risers_in("17 EQUAL RISERS @ 7 1/8\""), Some(17));
+        assert_eq!(risers_in("(9) RISERS"), Some(9));
+        assert_eq!(risers_in("3/4\" PLY RISERS"), None);
+        assert_eq!(risers_in("UP"), None);
+        assert_eq!(risers_in("ROOM 18"), None);
+        assert_eq!(stringers_in("2X TREADS ON (3) LSL STRINGERS"), Some(3));
+        assert_eq!(stringers_in("4 LSL STRINGERS W/ HANGERS"), Some(4));
+        assert_eq!(stringers_in("2X12 STRINGERS"), None);
+        assert_eq!(stringers_in("WOOD STAIR ON STRINGERS"), None);
+        assert_eq!(ft_in(74.0), "6'-2\"");
+    }
+
+    #[test]
+    fn a_stair_in_its_space_lands_as_deep_as_the_space_draws_it() {
+        // Everything on layer 0, as a print set reads (Q6923): a U stair, two 48" flights of 8
+        // treads, turning on a landing to the shaft's face 74" past their heads, a stringer note
+        // at it; read through its stair space.
+        let mut s = Session::new();
+        let line = |s: &mut Session, a: [f64; 2], b: [f64; 2]| {
+            s.execute("line", &json!({"points": [a, b]})).unwrap();
+        };
+        for y0 in [0.0, 48.0] {
+            for i in 0..=8 {
+                let x = 58.0 + 11.0 * f64::from(i);
+                line(&mut s, [x, y0], [x, y0 + 48.0]);
+            }
+            line(&mut s, [58.0, y0], [146.0, y0]);
+            line(&mut s, [58.0, y0 + 48.0], [146.0, y0 + 48.0]);
+        }
+        for (a, b) in [([0.0, 0.0], [220.0, 0.0]), ([220.0, 0.0], [220.0, 96.0]), ([220.0, 96.0], [0.0, 96.0]), ([0.0, 96.0], [0.0, 0.0])] {
+            line(&mut s, a, b);
+        }
+        s.execute("text", &json!({"at": [40, 22], "text": "UP", "height": 4})).unwrap();
+        s.execute("text", &json!({"at": [60, 110], "text": "WOOD STAIR ON (3) LSL STRINGERS", "height": 4})).unwrap();
+        s.execute(
+            "bspec.set",
+            &json!({"replace": true, "spec": {
+                "levels": [
+                    {"name": "L1", "elevation_ft": 0, "height_ft": 10.5, "ceiling_ft": 9, "region": [-500, -500, 2000, 2000], "base": [0, 0]},
+                    {"name": "L2", "elevation_ft": 10.5, "height_ft": 10.5, "ceiling_ft": 9, "region": [4000, -500, 6000, 2000], "base": [4000, 0]}
+                ],
+                "circulation": [{"kind": "stair", "level": "L1", "name": "STAIR 1", "at": [30, 48], "rects": [[[0, 0], [220, 96]]]}]
+            }}),
+        )
+        .unwrap();
+        let (sp, _) = current(&s, "test").unwrap();
+        let found = detect_in_circulation(&s, &sp).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        let st = &found[0];
+        assert_eq!(st.landing_depth_in, Some(74.0), "{st:?}");
+        assert!(st.open_stringer() && st.stringers == Some(3), "{st:?}");
+        // Built: the landing to the shaft's face, the stair open on its stringers.
+        let mut sp = sp;
+        sp.stairs = found;
+        let mut d = Drawing::default();
+        let b = build(&mut d, &sp);
+        assert_eq!(b.stairs, 1, "{b:?}");
+        let m = d.model.iter().find_map(|e| match (&e.kind, super::super::wallgen::made_as(e).as_deref()) {
+            (EntityKind::Mesh(m), Some("stair")) => Some(m.clone()),
+            _ => None,
+        });
+        let m = m.unwrap();
+        let east = m.vertices.iter().filter(|v| (v.z - 63.0).abs() < 1e-6).map(|v| v.x).fold(f64::NEG_INFINITY, f64::max);
+        assert!((east - 220.0).abs() < 1.0, "{east}");
+        assert_eq!(m.vertices.iter().filter(|v| v.z.abs() < 1e-6).count(), 4 + 3 * 2);
+    }
+
+    #[test]
+    fn an_open_stair_gives_up_its_stringers_where_the_floor_framing_lays_them() {
+        // An open stringer stair built with its own 3 stringers a flight; then the floor's
+        // framing layout lays a stringer of it (Q6864): the stair is re-built without its own.
+        let st: Stair = serde_json::from_value(json!({
+            "name": "S1", "level": "L1", "width_in": 48, "confirmed": true, "construction": "open_stringer", "stringers": 3,
+            "runs": [{"from": [58, 24], "to": [146, 24], "treads": 8}, {"from": [146, 72], "to": [58, 72], "treads": 8}]
+        }))
+        .unwrap();
+        let mut sp: BuildingSpec = serde_json::from_value(json!({"levels": [
+            {"name": "L1", "elevation_ft": 0, "height_ft": 10.5, "ceiling_ft": 9},
+            {"name": "L2", "elevation_ft": 10.5, "height_ft": 10.5, "ceiling_ft": 9}
+        ]}))
+        .unwrap();
+        sp.stairs = vec![st];
+        let mut d = Drawing::default();
+        build(&mut d, &sp);
+        let stair =
+            |d: &Drawing| d.model.iter().find(|e| super::super::wallgen::made_as(e).as_deref() == Some("stair")).map(|e| (**e).clone()).unwrap();
+        let on_floor = |e: &Entity| match &e.kind {
+            EntityKind::Mesh(m) => m.vertices.iter().filter(|v| v.z.abs() < 1e-6).count(),
+            _ => 0,
+        };
+        let before = stair(&d);
+        assert_eq!(on_floor(&before), 4 + 3 * 2);
+        // No framing stringer of it yet: nothing changes.
+        assert!(yield_stringers_to_framing(&mut d, &sp).is_empty());
+        let mut ps = cadaddy_doc::props::Props::default();
+        let c = cadaddy_doc::props::Source::computed;
+        ps.set("stair", cadaddy_doc::props::Prop::new("S1", c()));
+        ps.set("stair_part", cadaddy_doc::props::Prop::new("stringer", c()));
+        let tags = vec![RawTag { code: 1001, value: super::super::wallgen::APP.into() }, RawTag { code: 1000, value: "atom".into() }];
+        let xdata = cadaddy_doc::props::write(&tags, &ps);
+        d.add(&Space::Model, Common { xdata: xdata.into(), ..Common::default() }, EntityKind::Mesh(super::super::wallgen::empty_mesh())).unwrap();
+        assert_eq!(yield_stringers_to_framing(&mut d, &sp), vec!["S1".to_string()]);
+        let after = stair(&d);
+        assert_eq!(after.handle, before.handle);
+        assert_eq!(on_floor(&after), 4, "only the first riser on the floor: the framing's stringers carry it");
+        let prop = |e: &Entity, k: &str| super::super::bimlook::made_prop(e, k).map(str::to_string);
+        assert_eq!(prop(&after, "STRINGERS_PER_FLIGHT"), None);
+        assert!(prop(&after, "STRINGERS_BASIS").is_some_and(|b| b.contains("framing layout")), "{:?}", after.common.xdata);
     }
 
     #[test]

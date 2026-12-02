@@ -129,7 +129,7 @@ fn a_circuit_label_by_an_equipment_drawing_is_its_circuit_not_a_receptacle() {
     job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
     job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 1000.0, 1000.0], ..region("E-1", "1", "E", "plan", 0.0) });
     let census = device_census(&s, &job, &[], &[]);
-    let mut receptacles: Vec<&str> = census.placed.iter().filter(|d| d.kind == "receptacle").map(|d| d.circuit.as_str()).collect();
+    let mut receptacles: Vec<&str> = census.placed.iter().filter(|d| d.kind == "receptacle".into()).map(|d| d.circuit.as_str()).collect();
     receptacles.sort_unstable();
     assert_eq!(receptacles, ["Q-1", "Q-2"], "only the legend's receptacle drawings: {:#?}", census.placed);
     // Each label left out says why: the fan's legend row, the range's other drawing.
@@ -197,7 +197,7 @@ fn a_mark_is_a_device_type_by_the_legends_that_speak_for_its_sheet() {
     let a: Vec<_> = on("Q-1").into_iter().filter(|d| d.tag == "A").collect();
     assert_eq!(a.len(), 6, "the two plan As, the one a wall passes, the corridor's two, the stacked one: {:?}", job.devices);
     assert!(!a.iter().any(|d| d.at == [100.0, 600.0]), "the grid bubble: {a:?}");
-    assert!(a.iter().all(|d| d.kind == "luminaire" && d.ifc_class == "IfcLightFixture"), "{a:?}");
+    assert!(a.iter().all(|d| d.kind == "luminaire".into() && d.ifc_class == "IfcLightFixture"), "{a:?}");
     assert_eq!(a.first().map(|d| d.kind_source.as_str()), Some("Q-1 LIGHTING FIXTURE SCHEDULE: A 2X4 LED TROFFER"));
     assert_eq!(r["device_types"]["not_devices"]["a grid bubble"], json!(2), "the A and B bubbles: {:#}", r["device_types"]);
     let hp = on("Q-1").into_iter().find(|d| d.tag == "HP").unwrap_or_else(|| panic!("the heat pump's connection: {:?}", job.devices));
@@ -426,7 +426,7 @@ fn a_plumbing_legend_not_loaded_does_not_type_an_electrical_plans_marks() {
     let legend = |sheet: &str| {
         let rows: BTreeMap<String, LegendRow> =
             [("G".to_string(), LegendRow { table: "PIPING LEGEND".into(), description: "NATURAL GAS".into() })].into_iter().collect();
-        (sheet.to_string(), Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows })
+        (sheet.to_string(), Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows, ..Default::default() })
     };
     let gas = |c: &DeviceCensus| {
         c.placed.iter().filter(|d| d.tag == "G" && format!("{} {}", d.kind, d.kind_source).to_ascii_uppercase().contains("GAS")).count()
@@ -518,13 +518,13 @@ fn another_trades_legend_types_no_device_mark() {
     job.sheet_regions.push(SheetRegion { rect: [6000.0, 0.0, 7000.0, 1000.0], ..region("QG-0", "", "G", "schedule", 6000.0) });
     let census = device_census(&s, &job, &[], &[]);
     let of = |tag: &str| census.placed.iter().filter(|d| d.tag == tag).collect::<Vec<_>>();
-    let kinds: Vec<(String, String, String)> = census.placed.iter().map(|d| (d.tag.clone(), d.kind.clone(), d.kind_source.clone())).collect();
+    let kinds: Vec<(String, String, String)> = census.placed.iter().map(|d| (d.tag.clone(), d.kind.to_string(), d.kind_source.clone())).collect();
     assert!(of("A").is_empty() && of("C").is_empty(), "marks typed by another trade's legend: {kinds:?} ({:?})", census.not_device);
     assert!(census.placed.iter().all(|d| !d.kind_source.starts_with("QA-0 SYMBOLS LEGEND: A") && !d.kind_source.starts_with("QS-0")), "{kinds:?}");
     // Unlisted: `A`, printed three times, a question; `C`, printed twice, stray lettering.
     assert!(census.unlisted.contains_key("A") && census.stray.contains("C"), "{:?} {:?} ({:?})", census.unlisted, census.stray, census.not_device);
-    assert!(of("D").len() == 2 && of("D").iter().all(|d| d.kind == "receptacle"), "a row naming a device: {kinds:?}");
-    assert!(of("Q").len() == 2 && of("Q").iter().all(|d| d.kind == "legend:night glow marker 24v"), "an electrical legend: {kinds:?}");
+    assert!(of("D").len() == 2 && of("D").iter().all(|d| d.kind == "receptacle".into()), "a row naming a device: {kinds:?}");
+    assert!(of("Q").len() == 2 && of("Q").iter().all(|d| d.kind == "legend:night glow marker 24v".into()), "an electrical legend: {kinds:?}");
     assert!(of("J").len() == 2 && of("J").iter().all(|d| d.kind_source.is_empty() || d.kind_source.contains("JUNCTION")), "{kinds:?}");
 }
 
@@ -1147,7 +1147,7 @@ fn a_keyed_mark_on_a_power_plan_survives_the_second_count() {
     // The schedule on a sheet not loaded: one luminaire type.
     let rows: BTreeMap<String, LegendRow> =
         [("LA-1".to_string(), LegendRow { table: "LIGHTING FIXTURE SCHEDULE".into(), description: "LED STRIP 120V".into() })].into_iter().collect();
-    let schedule = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows };
+    let schedule = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows, ..Default::default() };
     let first = device_census(&s, &job, &[], &[]);
     let second = device_census(&s, &job, &[], &[("E-6".to_string(), schedule)]);
     for (count, c) in [("first", &first), ("second", &second)] {
@@ -1155,7 +1155,7 @@ fn a_keyed_mark_on_a_power_plan_survives_the_second_count() {
         assert_eq!(ac.len(), 1, "{count} count keeps the air curtain's receptacle: {:?} unlisted {:?}", c.placed, c.unlisted.keys());
         if count == "second" {
             let Some(dv) = ac.first() else { panic!("no AC") };
-            assert_eq!(dv.kind, "receptacle", "{dv:?}");
+            assert_eq!(dv.kind, "receptacle".into(), "{dv:?}");
             assert!(dv.kind_source.starts_with("E-1 keynote 2: AIR CURTAIN RECEPTACLE"), "{dv:?}");
             assert!(dv.keynotes.iter().any(|k| k.contains("keynote 2")), "{dv:?}");
             assert_eq!(dv.equipment, "AC-1", "{dv:?}");
@@ -1231,7 +1231,7 @@ fn a_bare_fixture_mark_is_a_luminaire_at_its_outline() {
     let mut got: Vec<(String, String, [i64; 2])> = job
         .devices
         .iter()
-        .filter(|d| d.kind.contains("luminaire"))
+        .filter(|d| d.kind.as_str().contains("luminaire"))
         .map(|d| (d.tag.clone(), d.leg.clone(), [d.at[0].round() as i64, d.at[1].round() as i64]))
         .collect();
     got.sort();
@@ -1241,7 +1241,161 @@ fn a_bare_fixture_mark_is_a_luminaire_at_its_outline() {
         .collect();
     assert_eq!(got, want, "{r:#}");
     assert_eq!(r["luminaires_by_bare_mark"], json!(3), "{r:#}");
-    assert!(job.devices.iter().all(|d| d.kind.contains("luminaire") || d.tag != "D"), "{:?}", job.devices);
+    assert!(job.devices.iter().all(|d| d.kind.as_str().contains("luminaire") || d.tag != "D"), "{:?}", job.devices);
+}
+
+/// fix-tagged-luminaires-dropped-ex1-regression (Q6906): every luminaire-schedule mark a lighting
+/// plan prints as a fixture tag is a luminaire at its drawing, whatever the drawing. The schedule
+/// is on a sheet not loaded; its marks are printed in brackets with no circuit label under them.
+/// An emergency twin-head type (a row whose words read as an exit sign) is a luminaire's mark, at
+/// the circle beside its tag; a strip type drawn as two long lines closed at each end (loose
+/// lines, no closed outline) is at its strip; a type whose tag stands by no drawing the readers
+/// know is placed at its tag, unsure, rather than left on no plan; a type found at its drawing
+/// elsewhere leaves its loose copy (a note) alone; a strip whose fixture a symbol read already
+/// (at the strip's end) is that one, no second. Before the fix the twin-head and the strip
+/// were dropped and the third type was on no plan.
+#[test]
+fn every_tagged_schedule_mark_is_a_luminaire_whatever_its_drawing() {
+    use cadaddy_doc::Line;
+    use cadaddy_mepfix::device_types::{Legend, LegendRow};
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheets = Some(json!({"sheets": [{"number": "E-4", "sheet_type": "plan", "discipline": "E"}]}));
+    job.sheets_loaded = true;
+    let texts: Vec<(&str, f64, f64, f64)> = vec![
+        ("LIGHTING PLAN", 300.0, 150.0, 6.0),
+        ("(EM-7)", 300.0, 500.0, 4.0),
+        ("(LS-3)", 500.0, 520.0, 4.0),
+        ("(QZ-5)", 700.0, 500.0, 4.0),
+        ("(DN-2)", 900.0, 520.0, 4.0),
+        ("(DN-2)", 1200.0, 300.0, 4.0),
+        ("(LS-3)", 600.0, 520.0, 4.0),
+    ];
+    let lo = s.doc().map_or(0, |d| d.handseed);
+    add_sheet(&mut s, &texts, &[("LS-3", 605.0, 472.0)]);
+    if let Ok(d) = s.doc_mut() {
+        let line = |a: (f64, f64), b: (f64, f64)| EntityKind::Line(Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) });
+        for k in [
+            // The twin-head unit's body beside its tag.
+            EntityKind::Circle(Circle { center: Vec3::new(292.0, 502.0, 0.0), radius: 2.5 }),
+            // The strip under its tag: two long sides and a tick across each end.
+            line((502.0, 470.0), (502.0, 517.0)),
+            line((508.0, 517.0), (508.0, 470.0)),
+            line((500.0, 517.0), (510.0, 517.0)),
+            line((510.0, 470.0), (500.0, 470.0)),
+            // A second strip, its fixture read by the symbol at its lower end.
+            line((602.0, 470.0), (602.0, 517.0)),
+            line((608.0, 517.0), (608.0, 470.0)),
+            line((600.0, 517.0), (610.0, 517.0)),
+            line((610.0, 470.0), (600.0, 470.0)),
+            // A downlight under the first DN-2.
+            EntityKind::Circle(Circle { center: Vec3::new(905.0, 512.0, 0.0), radius: 3.0 }),
+        ] {
+            d.add(&Space::Model, Common { layer: "PDF".into(), ..Common::default() }, k).ok();
+        }
+    }
+    let hi = s.doc().map_or(0, |d| d.handseed);
+    job.sheet_spans.push(SheetSpan { sheet: "E-4".into(), lo, hi });
+    job.sheet_regions.push(SheetRegion {
+        number: "E-4".into(),
+        level: "1".into(),
+        discipline: "E".into(),
+        kind: "plan".into(),
+        rect: [0.0, 0.0, 2000.0, 1000.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    });
+    let row = |d: &str| LegendRow { table: "LIGHTING FIXTURE SCHEDULE".into(), description: d.into() };
+    let rows: BTreeMap<String, LegendRow> = [
+        ("EM-7", row("COMBO EMERGENCY LED EXIT SIGN, WITH 2 LED LAMPS, SINGLE FACE, BATTERY")),
+        ("LS-3", row("LED STRIP; VAPOR TIGHT 4 FT")),
+        ("QZ-5", row("DECORATIVE PENDANT")),
+        ("DN-2", row("6 IN LED DOWNLIGHT")),
+    ]
+    .into_iter()
+    .map(|(k, r)| (k.to_string(), r))
+    .collect();
+    let schedule = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows, ..Default::default() };
+    let c = device_census(&s, &job, &[], &[("E-6".to_string(), schedule)]);
+    let second_strip = |d: &&super::super::readers::ReadDevice| d.at[0] > 590.0 && d.at[0] < 620.0;
+    assert_eq!(c.placed.iter().filter(second_strip).count(), 1, "{:?}", c.placed);
+    let mut got: Vec<(String, String, [i64; 2], bool)> = c
+        .placed
+        .iter()
+        .filter(|d| d.kind.as_str().contains("luminaire") && !second_strip(d))
+        .map(|d| {
+            let unsure = d.notes.iter().any(|(k, v)| k == "confidence" && v == "unsure");
+            (d.tag.clone(), d.kind.to_string(), [d.at[0].round() as i64, d.at[1].round() as i64], unsure)
+        })
+        .collect();
+    got.sort();
+    let want: Vec<(String, String, [i64; 2], bool)> =
+        [("DN-2", [905, 512], false), ("EM-7", [292, 502], false), ("LS-3", [505, 494], false), ("QZ-5", [700, 500], true)]
+            .iter()
+            .map(|(t, p, u)| (t.to_string(), "luminaire".to_string(), *p, *u))
+            .collect();
+    assert_eq!(got, want, "{:?}", c.placed);
+    assert_eq!(c.by_type.get("EM-7"), Some(&1), "{:?}", c.by_type);
+    assert_eq!(c.by_type.get("DN-2"), Some(&1), "{:?}", c.by_type);
+}
+
+/// fix-photometric-luminaires-duplicated (Q6888): a lighting plan's tag of a scheduled type that
+/// stands by no drawing the readers know is still placed at its tag (Q6906) when the only drawing
+/// of that type read anywhere is on the photometric plan: that sheet is the lighting designer's
+/// copy for the light calculation, not built, so it reads no type on the plans. Before the fix
+/// the photometric plan's symbol made the lighting plan's tag lettering and the type was built
+/// nowhere.
+#[test]
+fn a_photometric_plans_reading_leaves_the_lighting_plans_tags_standing() {
+    use cadaddy_mepfix::device_types::{Legend, LegendRow};
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheets = Some(json!({"sheets": [
+        {"number": "E-4", "sheet_type": "plan", "discipline": "E", "title": "LIGHTING PLAN"},
+        {"number": "E-9", "sheet_type": "plan", "discipline": "E", "title": "PHOTOMETRIC PLAN"},
+    ]}));
+    job.sheets_loaded = true;
+    let region = |number: &str, x0: f64| SheetRegion {
+        number: number.into(),
+        level: "1".into(),
+        discipline: "E".into(),
+        kind: "plan".into(),
+        rect: [x0, 0.0, x0 + 2000.0, 1000.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    };
+    // The lighting plan: the wall sconce's tag printed clear of its (unread) drawing.
+    let lo = s.doc().map_or(0, |d| d.handseed);
+    add_sheet(&mut s, &[("LIGHTING PLAN", 300.0, 150.0, 6.0), ("(QZ-5)", 700.0, 500.0, 4.0)], &[]);
+    let hi = s.doc().map_or(0, |d| d.handseed);
+    job.sheet_spans.push(SheetSpan { sheet: "E-4".into(), lo, hi });
+    job.sheet_regions.push(region("E-4", 0.0));
+    // The photometric plan: the same sconce as a symbol typed by its mark.
+    add_sheet(&mut s, &[("PHOTOMETRIC PLAN", 3300.0, 150.0, 6.0)], &[("QZ-5", 3700.0, 480.0)]);
+    let top = s.doc().map_or(0, |d| d.handseed);
+    job.sheet_spans.push(SheetSpan { sheet: "E-9".into(), lo: hi, hi: top });
+    job.sheet_regions.push(region("E-9", 3000.0));
+    let rows: BTreeMap<String, LegendRow> =
+        [("QZ-5".to_string(), LegendRow { table: "LIGHTING FIXTURE SCHEDULE".into(), description: "LED WALL SCONCE".into() })].into_iter().collect();
+    let schedule = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows, ..Default::default() };
+    let c = device_census(&s, &job, &[], &[("E-6".to_string(), schedule)]);
+    let on = |sheet: &str| -> Vec<[i64; 2]> {
+        c.placed
+            .iter()
+            .filter(|d| d.sheet == sheet && d.tag == "QZ-5" && d.kind.as_str().contains("luminaire"))
+            .map(|d| [d.at[0].round() as i64, d.at[1].round() as i64])
+            .collect()
+    };
+    assert_eq!(on("E-9").len(), 1, "the photometric plan's symbol is read: {:?}", c.placed);
+    assert_eq!(on("E-4"), vec![[700, 500]], "{:?}", c.placed);
+    let unsure = c.placed.iter().filter(|d| d.sheet == "E-4").all(|d| d.notes.iter().any(|(k, v)| k == "confidence" && v == "unsure"));
+    assert!(unsure, "{:?}", c.placed);
 }
 
 /// fix-leader-symbol-at-tag (Q6718): a wall fixture's type tag printed clear of its symbol with
@@ -1345,7 +1499,7 @@ fn a_tag_on_a_leader_names_the_symbol_at_the_leaders_far_end() {
         view: None,
     });
     let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    let lums: Vec<&super::super::readers::ReadDevice> = job.devices.iter().filter(|d| d.kind.contains("luminaire")).collect();
+    let lums: Vec<&super::super::readers::ReadDevice> = job.devices.iter().filter(|d| d.kind.as_str().contains("luminaire")).collect();
     let at = |dv: &super::super::readers::ReadDevice| cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]);
     // Each arc drawn (four on the corridor face, the twin on the other face) has its luminaire.
     let arcs: Vec<cadaddy_geom::Vec2> =
@@ -1663,16 +1817,16 @@ fn a_junction_box_tagged_with_a_luminaire_type_is_that_luminaire_built_into_case
     // At their boxes, one object each: no junction box beside, no receptacle on the label.
     let xs: Vec<f64> = x3.iter().map(|(x, _)| *x).collect();
     assert_eq!(xs, [3300.0, 3700.0, 4100.0], "{on_e1:#?}");
-    assert!(!on_e1.iter().any(|d| d.tag == "J" || d.kind.contains("junction")), "{on_e1:#?}");
-    let recs: Vec<&str> = on_e1.iter().filter(|d| d.kind == "receptacle").map(|d| d.circuit.as_str()).collect();
+    assert!(!on_e1.iter().any(|d| d.tag == "J" || d.kind.as_str().contains("junction")), "{on_e1:#?}");
+    let recs: Vec<&str> = on_e1.iter().filter(|d| d.kind == "receptacle".into()).map(|d| d.circuit.as_str()).collect();
     assert_eq!(recs, ["K-8"], "{on_e1:#?}");
     for d in on_e1.iter().filter(|d| d.tag == "X3") {
-        assert_eq!(d.kind, "luminaire", "{d:?}");
+        assert_eq!(d.kind, "luminaire".into(), "{d:?}");
         assert!(d.kind_source.contains("LIGHT FIXTURE SCHEDULE") && d.kind_source.contains("MILLWORK"), "{d:?}");
         assert!(d.connection.contains("junction box") && d.connection.contains("X3") && d.connection.contains("E-1"), "{d:?}");
     }
     let h = on_e1.iter().find(|d| d.tag == "H").unwrap_or_else(|| panic!("{on_e1:#?}"));
-    assert!(h.connection.is_empty() && h.kind == "luminaire", "{h:?}");
+    assert!(h.connection.is_empty() && h.kind == "luminaire".into(), "{h:?}");
     // In the model: mounted in the casework (not at the ceiling), the connection and where it
     // stands said.
     super::super::readers::place_devices(&mut s, &job.devices, "test").unwrap_or_else(|e| panic!("{e}"));
@@ -1803,1095 +1957,28 @@ fn a_circuit_label_under_a_luminaires_type_mark_is_no_receptacle() {
     });
     let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
     let mut receptacles: Vec<(String, String)> =
-        job.devices.iter().filter(|d| d.kind == "receptacle").map(|d| (d.tag.clone(), d.circuit.clone())).collect();
+        job.devices.iter().filter(|d| d.kind == "receptacle".into()).map(|d| (d.tag.clone(), d.circuit.clone())).collect();
     receptacles.sort();
     assert_eq!(receptacles, [("GFCI".to_string(), "Q-7".to_string()), ("REC".to_string(), "Q-5".to_string())], "{r:#}");
 }
 
-/// A lone fixture mark is printed as the schedule prints its type, in its label's lettering: a
-/// lower-case leg letter over a circuit (`d` over `Q-11`) is a switch leg, and a letter read
-/// from linework at another size is no mark: neither is a luminaire of type D.
+/// Q6887: a luminaire type the set schedules in a circuit's shape (`W7-3`, `W7-5`: a family of
+/// wall lights) is that luminaire's mark where no electrical sheet letters another circuit of
+/// panel `W7`: the symbol it tags is that luminaire, not a receptacle on circuit 5. Where the
+/// plans do letter that panel's circuits (`Q-5`, a receptacle's), a scheduled `Q-4` stays a
+/// circuit label, as before.
 #[test]
-fn a_lone_leg_letter_over_a_circuit_is_no_luminaire() {
+fn a_scheduled_type_shaped_like_a_circuit_is_that_luminaire() {
     let mut s = crate::Session::new();
     let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
     job.sheets = Some(json!({"sheets": [{"number": "E-1", "sheet_type": "plan"}]}));
     job.sheets_loaded = true;
-    job.luminaire_types = vec!["D".into()];
-    // And a `D` read from linework, lettered two and a half times the label's height, over a
-    // feeder's tag.
-    let texts: Vec<(&str, f64, f64, f64)> = vec![
-        ("D", 300.0, 506.0, 4.0),
-        ("Q-2", 300.0, 494.0, 4.0),
-        ("d", 700.0, 506.0, 4.0),
-        ("Q-11", 700.0, 494.0, 4.0),
-        ("D", 1100.0, 508.0, 10.0),
-        ("QP1-5", 1110.0, 494.0, 4.0),
-    ];
-    let lo = s.doc().map_or(0, |d| d.handseed);
-    add_sheet(&mut s, &texts, &[]);
-    let hi = s.doc().map_or(0, |d| d.handseed);
-    job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
-    job.sheet_regions.push(SheetRegion {
-        number: "E-1".into(),
-        level: "1".into(),
-        discipline: "E".into(),
-        kind: "plan".into(),
-        rect: [0.0, 0.0, 2000.0, 1000.0],
-        area: None,
-        title_block: None,
-        not_built: String::new(),
-        levels: Vec::new(),
-        view: None,
-    });
-    let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    let luminaires: Vec<(String, String)> =
-        job.devices.iter().filter(|d| d.kind.contains("luminaire")).map(|d| (d.tag.clone(), d.circuit.clone())).collect();
-    assert_eq!(luminaires, [("D".to_string(), "Q-2".to_string())], "{r:#}");
-}
-
-/// A unit's PTAC no plan connects (its feed only a keynote) takes its connection on the circuit
-/// the typical panel's schedule names it on; a fan the plans connect gets no second one.
-#[test]
-fn a_unit_ptac_is_connected_on_its_panel_schedules_circuit() {
-    let mut sp = cadaddy_walk3d::BuildingSpec::default();
-    sp.mep.panel_schedules = vec![cadaddy_walk3d::PanelSchedule {
-        panel: "G".into(),
-        typical_of: Some(124),
-        source: "E-2".into(),
-        circuits: vec![
-            cadaddy_walk3d::PanelCircuit { number: "11".into(), description: "RANGE EXHAUST (ADA ONLY)".into(), poles: 1, ..Default::default() },
-            cadaddy_walk3d::PanelCircuit { number: "13".into(), description: "GUESTROOM PTAC-1".into(), poles: 2, ..Default::default() },
-        ],
-        ..Default::default()
-    }];
-    let unit = |kind: &str, at: f64| {
-        let mut e =
-            cadaddy_walk3d::MepEquipment { kind: kind.into(), level: "Level 2".into(), min: [at, 0.0], max: [at + 40.0, 12.0], ..Default::default() };
-        e.properties.insert("room".into(), "202".into());
-        e
-    };
-    sp.mep.equipment = vec![unit("ptac", 100.0), unit("exhaust_fan", 300.0)];
-    let fan = super::super::readers::ReadDevice { tag: "EF".into(), room: "202".into(), ..Default::default() };
-    let got = scheduled_connections(&sp.mep.panel_schedules, &sp.mep.equipment, &[fan]);
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!((got[0].tag.as_str(), got[0].circuit.as_str(), got[0].room.as_str(), got[0].at), ("PTAC", "G-13,15", "202", [120.0, 6.0]));
-    assert!(got[0].kind_source.contains("GUESTROOM PTAC-1"));
-}
-
-/// A water closet in no room but inside a unit's footprint (its bath: the unit's label's room
-/// leaves it out) is the unit's; one outside every footprint, or on another floor, stays out.
-#[test]
-fn a_device_in_a_units_bath_is_booked_to_the_unit() {
-    let v = |x: f64, y: f64| cadaddy_geom::Vec2::new(x, y);
-    let quad = |x0: f64, y0: f64, x1: f64, y1: f64| vec![v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y1)];
-    // Two units back to back at x = 144: their footprints overlap 12 past the shared wall; their
-    // bedrooms (the label-traced rooms) north of the baths.
-    let foot = vec![
-        ("2".to_string(), "202".to_string(), quad(0.0, 0.0, 156.0, 348.0), quad(0.0, 100.0, 144.0, 348.0)),
-        ("2".to_string(), "204".to_string(), quad(132.0, 0.0, 300.0, 348.0), quad(144.0, 100.0, 300.0, 348.0)),
-    ];
-    let wc = |x: f64, y: f64, level: &str| super::super::readers::ReadDevice {
-        tag: "P-1".into(),
-        kind: "plumbing fixture".into(),
-        sheet: "P-2".into(),
-        at: [x, y],
-        level: level.into(),
-        ..Default::default()
-    };
-    let mut devices = vec![
-        wc(40.0, 30.0, "Level 2"),
-        wc(400.0, 30.0, "Level 2"),
-        wc(40.0, 30.0, "Level 3"),
-        wc(150.0, 60.0, "Level 2"),
-        wc(138.0, 60.0, "Level 2"),
-    ];
-    let own: BTreeMap<String, BTreeSet<String>> =
-        [("202".to_string(), ["P-1@P".to_string()].into()), ("204".to_string(), ["P-1@P".to_string()].into())].into();
-    let none = BTreeMap::new();
-    assert_eq!(book_into_units(&mut devices, &foot, &own, &none, &BTreeMap::new(), 0.0), 3);
-    // Read before the unit's own (only in its footprint): a water closet at the shared wall
-    // still goes to the unit that has none, whatever order the plans list them in.
-    let mut order = vec![wc(138.0, 60.0, "Level 2"), wc(40.0, 30.0, "Level 2")];
-    assert_eq!(book_into_units(&mut order, &foot, &own, &none, &BTreeMap::new(), 0.0), 2);
-    assert_eq!(order.iter().map(|d| d.room.as_str()).collect::<Vec<_>>(), vec!["204", "202"]);
-    // The second unit's footprint fitted short of its own bath (from 160): its water closet at
-    // 150, only in the first's footprint, is still its own, not the first's second.
-    let short = vec![foot[0].clone(), ("2".to_string(), "204".to_string(), quad(160.0, 0.0, 300.0, 348.0), quad(160.0, 100.0, 300.0, 348.0))];
-    let mut back = vec![wc(150.0, 60.0, "Level 2"), wc(138.0, 60.0, "Level 2")];
-    let same: BTreeMap<String, BTreeSet<String>> =
-        [("202".to_string(), ["Q".to_string()].into()), ("204".to_string(), ["Q".to_string()].into())].into();
-    assert_eq!(book_into_units(&mut back, &short, &own, &none, &same, 36.0), 2);
-    assert_eq!(back.iter().map(|d| d.room.as_str()).collect::<Vec<_>>(), vec!["204", "202"]);
-    // Out of reach it stays where it was booked.
-    let mut far = vec![wc(150.0, 60.0, "Level 2"), wc(138.0, 60.0, "Level 2")];
-    assert_eq!(book_into_units(&mut far, &short, &own, &none, &same, 6.0), 2);
-    assert_eq!(far.iter().map(|d| d.room.as_str()).collect::<Vec<_>>(), vec!["202", "202"]);
-    // Nor to a unit of another type, none of whose kind has that fixture (the accessible
-    // unit's second sink is its own).
-    let other: BTreeMap<String, BTreeSet<String>> =
-        [("202".to_string(), ["ADA".to_string(), "Q".to_string()].into()), ("204".to_string(), ["Q".to_string()].into())].into();
-    let mut ada = vec![wc(150.0, 60.0, "Level 2"), wc(138.0, 60.0, "Level 2")];
-    assert_eq!(book_into_units(&mut ada, &short, &own, &none, &other, 36.0), 2);
-    assert_eq!(ada.iter().map(|d| d.room.as_str()).collect::<Vec<_>>(), vec!["202", "202"]);
-    // A smoke detector off the fire alarm plan is the unit's; a corridor's sconce by the door,
-    // no tag the unit's plans show, stays out.
-    let mut fa = vec![super::super::readers::ReadDevice {
-        tag: "S".into(),
-        kind: "fire alarm device".into(),
-        at: [40.0, 30.0],
-        level: "Level 2".into(),
-        ..Default::default()
-    }];
-    assert_eq!(book_into_units(&mut fa, &foot, &own, &none, &BTreeMap::new(), 0.0), 1);
-    let mut g = vec![super::super::readers::ReadDevice { tag: "G".into(), at: [40.0, 30.0], level: "Level 2".into(), ..Default::default() }];
-    assert_eq!(book_into_units(&mut g, &foot, &own, &none, &BTreeMap::new(), 0.0), 0);
-    // A receptacle on the unit's panel is the unit's; one on a house panel's circuit (the
-    // corridor's, across the entry wall) is not.
-    let own: BTreeMap<String, BTreeSet<String>> = [("202".to_string(), ["REC@E".to_string(), "F@E".to_string()].into())].into();
-    let fed: BTreeMap<String, BTreeSet<String>> = [("202".to_string(), ["G".to_string()].into())].into();
-    let rec = |circuit: &str| super::super::readers::ReadDevice {
-        tag: "REC".into(),
-        circuit: circuit.into(),
-        sheet: "E-3".into(),
-        at: [40.0, 30.0],
-        level: "Level 2".into(),
-        ..Default::default()
-    };
-    // An `F` off a mechanical plan isn't the unit's electrical wall light.
-    let f_on = |sheet: &str| super::super::readers::ReadDevice {
-        tag: "F".into(),
-        sheet: sheet.into(),
-        at: [40.0, 30.0],
-        level: "Level 2".into(),
-        ..Default::default()
-    };
-    let mut recs = vec![rec("G-9"), rec("A-3"), rec(""), f_on("M-2"), f_on("E-3")];
-    assert_eq!(book_into_units(&mut recs, &foot, &own, &fed, &BTreeMap::new(), 0.0), 3);
-    assert_eq!(recs.iter().map(|d| d.room.as_str()).collect::<Vec<_>>(), vec!["202", "", "202", "", "202"]);
-    assert_eq!(devices.iter().map(|d| d.room.as_str()).collect::<Vec<_>>(), vec!["202", "", "", "204", "202"]);
-}
-
-/// A room's two copies of a tag at one spot are one; the same tag a foot away, another room's
-/// at that spot, or one on another circuit, stay.
-#[test]
-fn one_device_per_room_tag_and_spot() {
-    let dv = |tag: &str, room: &str, x: f64| super::super::readers::ReadDevice {
-        tag: tag.into(),
-        room: room.into(),
-        at: [x, 0.0],
-        level: "Level 2".into(),
-        ..Default::default()
-    };
-    let mut d = vec![dv("S", "219", 10.0), dv("S", "219", 10.5), dv("S", "219", 22.0), dv("S", "221", 10.0), dv("SD", "219", 10.0)];
-    assert_eq!(one_per_spot(&mut d, 3.0, 12.0), 1);
-    assert_eq!(d.len(), 4);
-    // Two receptacles side by side on two circuits are two.
-    let on = |mut d: super::super::readers::ReadDevice, c: &str| {
-        d.circuit = c.into();
-        d
-    };
-    let mut r = vec![on(dv("REC", "219", 10.0), "G-5"), on(dv("REC", "219", 10.2), "G-6"), on(dv("REC", "219", 10.1), "G-5")];
-    assert_eq!(one_per_spot(&mut r, 3.0, 12.0), 1);
-    assert_eq!(r.iter().map(|d| d.circuit.as_str()).collect::<Vec<_>>(), vec!["G-5", "G-6"]);
-    // Test finding (fix-box-collisions): one fixture read twice 3.6 in apart (its symbol on
-    // `LP1-3` and its mark over its circuit label `LP1-3,a`) got two luminaires with overlapping
-    // boxes. Within a foot it is one (the leg letter is no other circuit), and it keeps the
-    // switch leg the other copy read; two receptacles that near stay two, and two of one
-    // fixture type 3 ft apart are two.
-    let lum = |x: f64, leg: &str| {
-        let mut d = on(dv("F7", "A1", x), if leg.is_empty() { "LP1-3" } else { "LP1-3,a" });
-        d.kind = "luminaire".into();
-        d.leg = leg.into();
-        d
-    };
-    let mut l = vec![lum(30.0, ""), lum(33.6, "a"), lum(66.0, ""), on(dv("REC", "A1", 40.0), "LP1-5"), on(dv("REC", "A1", 43.6), "LP1-5")];
-    assert_eq!(one_per_spot(&mut l, 3.0, 12.0), 1);
-    assert_eq!(
-        l.iter().map(|d| (d.tag.as_str(), d.at[0], d.leg.as_str())).collect::<Vec<_>>(),
-        vec![("F7", 30.0, "a"), ("F7", 66.0, ""), ("REC", 40.0, ""), ("REC", 43.6, "")]
-    );
-    let cl = |a: &str, b: &str| (a.to_string(), b.to_string());
-    assert_eq!(circuit_and_leg("LP1-3,a"), cl("LP1-3", "A"));
-    assert_eq!(
-        (circuit_and_leg("lp2-9,11,13"), circuit_and_leg("LP1-7, d"), circuit_and_leg("")),
-        (cl("LP2-9,11,13", ""), cl("LP1-7", "D"), cl("", ""))
-    );
-    // Two switches side by side on legs a and b of one circuit are two.
-    let sw = |x: f64, c: &str| on(dv("S", "A1", x), c);
-    let mut w = vec![sw(50.0, "LP1-3,a"), sw(51.0, "LP1-3,b"), sw(52.0, "LP1-3")];
-    assert_eq!(one_per_spot(&mut w, 3.0, 12.0), 1);
-    assert_eq!(w.iter().map(|d| d.circuit.as_str()).collect::<Vec<_>>(), vec!["LP1-3,a", "LP1-3,b"]);
-}
-
-/// A fan two plans tag (the electrical plan's EF and the mechanical plan's) is one connection
-/// per room; two rooms' fans are two.
-#[test]
-fn one_connection_per_rooms_equipment() {
-    let dv = |tag: &str, room: &str| super::super::readers::ReadDevice {
-        tag: tag.into(),
-        room: room.into(),
-        level: "Level 1".into(),
-        ..Default::default()
-    };
-    let mut stamped = vec![dv("EF", "103"), dv("EF", "105"), dv("REC", "103"), dv("REC", "103")];
-    let mut placed = vec![dv("EF", "103"), dv("PTAC", "103")];
-    assert_eq!(one_connection_each(&mut stamped, &mut placed, 12.0), 1);
-    assert_eq!((stamped.len(), placed.len()), (4, 1));
-    // The floor plans' tags of a unit's fan, put at it (in no room), are its one; a corridor's
-    // fan elsewhere stays.
-    let at = |mut d: super::super::readers::ReadDevice, x: f64| {
-        d.at = [x, 0.0];
-        d
-    };
-    let mut stamped = vec![at(dv("EF", "103"), 100.0)];
-    let mut placed = vec![at(dv("EF", ""), 100.0), at(dv("EF", ""), 104.0), at(dv("EF", ""), 400.0)];
-    assert_eq!(one_connection_each(&mut stamped, &mut placed, 12.0), 2);
-    assert_eq!(placed.iter().map(|d| d.at[0]).collect::<Vec<_>>(), vec![400.0]);
-}
-
-/// A detector's subscript `R` the import hung on no symbol (a lone letter among the sheet's
-/// texts at its `S`'s lower right) still makes it `SR`; a letter at its left (`P` by a pull
-/// station) or one already used does not.
-#[test]
-fn a_subscript_left_as_free_text_still_joins_its_mark() {
-    use cadaddy_geom::Vec2;
-    use cadaddy_mepfix::sheet_facts::TextItem;
-    let sym = |t: &str, x: f64, n: u64| (t.to_string(), Vec2::new(x, 0.0), cadaddy_doc::Handle(n), Some((Vec2::new(x, 0.0), 1.0)));
-    let syms = vec![sym("S", 0.0, 1), sym("S", 10.0, 2), sym("S", 20.0, 3), sym("S", 30.0, 4), sym("R", 30.9, 5)];
-    let text = |v: &str, x: f64, y: f64| TextItem { value: v.into(), at: Vec2::new(x, y), height: 1.0, rotation: 0.0 };
-    // An R at the first S, a P at the left of the second, nothing by the third; the fourth's R
-    // is a symbol's tag (at its lower right).
-    let free = vec![text("R", 0.9, -0.8), text("P", 8.5, -0.8)];
-    let syms = {
-        let mut v = syms;
-        v[4].3 = Some((Vec2::new(30.9, -0.8), 1.0));
-        v
-    };
-    let (subs, compound) = fire_alarm_subscripts(&syms, &free);
-    assert_eq!(compound.get(&cadaddy_doc::Handle(1)).map(String::as_str), Some("SR"));
-    assert_eq!(compound.get(&cadaddy_doc::Handle(4)).map(String::as_str), Some("SR"));
-    assert!(!compound.contains_key(&cadaddy_doc::Handle(2)) && !compound.contains_key(&cadaddy_doc::Handle(3)));
-    assert_eq!(subs.into_iter().collect::<Vec<_>>(), vec![cadaddy_doc::Handle(5)]);
-}
-
-/// A made-up two-sheet job: sheet Q-1 has a fixture schedule (types A, B) beside its plan;
-/// sheet Q-2 lies over the same paper area with no legend. Its symbols over Q-1's schedule
-/// are devices; Q-1's own sample symbol in the schedule isn't.
-#[test]
-fn device_types_come_from_the_legend_and_schedules() {
-    let tmp = std::env::temp_dir();
-    let mut s = crate::Session::new();
-    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
-    job.sheets = Some(
-        json!({"sheets": [{"number": "Q-1", "sheet_type": "plan"}, {"number": "Q-2", "sheet_type": "plan"}, {"number": "E1", "sheet_type": "schedule"}]}),
-    );
-    job.sheets_loaded = true;
-    let schedule: Vec<(&str, f64, f64, f64)> = vec![
-        ("LIGHTING FIXTURE SCHEDULE", 1000.0, 800.0, 8.0),
-        ("TYPE", 1000.0, 785.0, 5.0),
-        ("DESCRIPTION", 1030.0, 785.0, 5.0),
-        ("A", 1000.0, 772.0, 5.0),
-        ("2X4 LED TROFFER", 1030.0, 772.0, 5.0),
-        ("B", 1000.0, 760.0, 5.0),
-        ("LED DOWNLIGHT", 1030.0, 760.0, 5.0),
-    ];
-    let mut q1: Vec<(&str, f64, f64)> = vec![("A", 990.0, 772.0)]; // the schedule's sample symbol
-    q1.extend((0..5).map(|i| ("A", 100.0 + 40.0 * f64::from(i), 300.0)));
-    q1.extend((0..3).map(|i| ("B", 100.0 + 40.0 * f64::from(i), 200.0)));
-    q1.extend((0..4).map(|i| ("ZZ", 100.0 + 40.0 * f64::from(i), 100.0))); // unlisted, repeated
-    q1.extend([("QQ", 500.0, 100.0), ("s", 520.0, 100.0), ("s", 540.0, 100.0), ("12", 560.0, 100.0)]); // stray, switch legs, keynote
-    q1.extend([("D-1", 600.0, 100.0), ("E1", 620.0, 100.0), ("", 640.0, 100.0), ("OS", 660.0, 100.0)]); // circuit, sheet number, untagged, known mark
-    for (i, (texts, syms, name)) in
-        [(schedule, q1, "Q-1"), (Vec::new(), vec![("A", 1000.0, 772.0), ("A", 1010.0, 760.0)], "Q-2")].into_iter().enumerate()
-    {
-        let lo = s.doc().map_or(0, |d| d.handseed);
-        add_sheet(&mut s, &texts, &syms);
-        let hi = s.doc().map_or(0, |d| d.handseed);
-        assert!(hi > lo, "sheet {i}");
-        job.sheet_spans.push(SheetSpan { sheet: name.into(), lo, hi });
-    }
-    let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    let dev = &r["devices"];
-    assert_eq!(dev["by_type"], json!({"A": 7, "B": 3, "OS": 1}), "{r:#}");
-    assert_eq!(dev["count"], json!(11));
-    let dt = &r["device_types"];
-    assert_eq!(dt["legend_types"], json!(["A", "B"]));
-    assert_eq!(dt["legend_samples"], json!(1));
-    assert_eq!(dt["untagged_symbols"], json!(1));
-    assert_eq!(dt["not_devices"], json!({"lettering": 3, "sheet number": 1, "unlisted, printed once or twice": 1}), "{dt:#}");
-    assert_eq!(r["circuit_tagged_symbols"], json!(1));
-    // ZZ: a question with a crop of the first symbol printing it.
-    let unk = dev["unknowns"].as_array().cloned().unwrap_or_default();
-    assert_eq!(unk.len(), 1, "{unk:?}");
-    assert_eq!(unk[0]["tag"], json!("ZZ"));
-    assert_eq!(unk[0]["count"], json!(4));
-    assert_eq!(unk[0]["sheet"], json!("Q-1"));
-    let crop = unk[0]["crop_path"].as_str().unwrap_or_else(|| panic!("no crop: {unk:?}"));
-    assert!(std::path::Path::new(crop).starts_with(&tmp), "{crop}");
-    let png = std::fs::read(crop).unwrap_or_else(|e| panic!("{crop}: {e}"));
-    assert!(png.starts_with(b"\x89PNG"), "{crop}");
-    // Q6031: crop is >= 800 px.
-    assert!(png.len() >= 24, "PNG too short for IHDR");
-    let w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
-    let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
-    assert!(w >= 800 && h >= 800, "crop too small: {w}x{h}");
-    // Q6031: crop filename includes sheet info.
-    assert!(crop.contains("Q_1") || crop.contains("Q-1"), "crop should mention sheet: {crop}");
-    let stage = job.stage_mut(StageName::Devices).map(|st| st.completeness.clone()).unwrap_or_default();
-    let q = stage.iter().find(|q| q.question.contains("'ZZ'")).unwrap_or_else(|| panic!("no ZZ question"));
-    assert!(q.question.contains("no legend or schedule lists it"), "{}", q.question);
-    assert_eq!(q.evidence.as_ref().and_then(|e| e.crop_png_path.as_deref()), Some(crop));
-    assert_eq!(q.evidence.as_ref().map_or(0, |e| e.handles.len()), 4);
-    // Q6031: unknown-tag questions always have choices.
-    assert!(!q.choices.is_empty(), "unknown-tag question must have choices");
-    assert!(q.choices.iter().any(|c| c == "skip"), "must offer 'skip'");
-    assert!(q.choices.iter().any(|c| c.contains("not a device")), "must offer 'not a device'");
-    // Q6031: unknown-tag evidence includes sheet info.
-    assert_eq!(q.evidence.as_ref().and_then(|e| e.sheet.as_deref()), Some("Q-1"));
-    // Answering it makes ZZ a device type on the recount.
-    let mut answered = q.clone();
-    answered.answer = Some(json!({"device_type": "wall_sconce"}));
-    learn_from_answer(&mut job, &answered);
-    let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(r["devices"]["by_type"]["ZZ"], json!(4), "{r:#}");
-    assert_eq!(r["devices"]["count"], json!(15));
-    assert_eq!(r["devices"]["unknowns"], json!([]));
-    let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("cadaddy-{}", job.id)));
-}
-
-#[test]
-fn no_switch_is_built_where_a_keynote_says_sensors_only_no_manual_control() {
-    let (mut s, mut job, mut devices) = no_manual_control_set();
-    let corridor = |dv: &super::super::readers::ReadDevice| dv.at[0] > 100.0 && dv.at[0] < 900.0 && dv.at[1] > 300.0 && dv.at[1] < 360.0;
-    let is_switch = |dv: &super::super::readers::ReadDevice| read_kind(dv).contains("switch");
-    assert_eq!(devices.iter().filter(|dv| is_switch(dv) && corridor(dv)).count(), 4, "{devices:?}");
-    // The keynotes (Q6720).
-    let pages = discipline_pages_upto(s.doc().unwrap_or_else(|e| panic!("{e}")), &job, "E", MAX_EXCLUSION_PAGES);
-    let rooms = job_rooms(&job);
-    let place = |at: [f64; 2], _: &str| Some([at[0] - 4000.0, at[1]]);
-    let ex = keynote_exclusions(&pages, &job, &rooms, &place, &mut devices);
-    let report = exclusions_record(&mut job, &ex);
-    // No switch in the corridor, whatever made it: the lettering's, the mechanical sheet's, the
-    // check's, and the one the plan draws (a conflict, listed); the room's switch, the
-    // corridor's sensor, lights and receptacle (a limited note's) stay; the room's receptacle
-    // went by note 2's marker.
-    assert_eq!(devices.iter().filter(|dv| is_switch(dv) && corridor(dv)).count(), 0, "{devices:?}");
-    assert_eq!(devices.iter().filter(|dv| is_switch(dv)).count(), 1, "{devices:?}");
-    assert_eq!(devices.iter().filter(|dv| read_kind(dv) == "occupancy sensor").count(), 1, "{devices:?}");
-    assert_eq!(devices.iter().filter(|dv| dv.kind == "luminaire").count(), 4, "{devices:?}");
-    let recs: Vec<_> = devices.iter().filter(|dv| dv.kind == "receptacle").map(|dv| dv.at).collect();
-    assert_eq!(recs, vec![[450.0, 302.0]], "{devices:?}");
-    assert_eq!((report["left_out"].clone(), report["drawn_left_out"].clone()), (json!(5), json!(2)), "{report:#}");
-    assert_eq!(
-        report["by_note"]["E-101 keynote 1: CORRIDOR LIGHTING CONTROLLED BY OCCUPANCY SENSORS ONLY, NO MANUAL CONTROL."],
-        json!(4),
-        "{report:#}"
-    );
-    let notes = report["notes"].as_array().cloned().unwrap_or_default();
-    assert_eq!(notes.len(), 3, "{report:#}");
-    assert_eq!(
-        (notes[0]["rooms"].clone(), notes[0]["rooms_by"].clone()),
-        (json!(["CORRIDOR 100 (Level 1)"]), json!("the rooms its words name")),
-        "{report:#}"
-    );
-    assert_eq!(
-        (notes[1]["rooms"].clone(), notes[1]["rooms_by"].clone()),
-        (json!(["SNACK ALCOVE 112 (Level 1)"]), json!("its markers")),
-        "{report:#}"
-    );
-    assert_eq!(notes[2]["limited_by"], json!("WITHIN"), "{report:#}");
-    // The job says what went and why; the drawn ones are a conflict to confirm.
-    let finding = |w: &str| job.findings.iter().find(|f| f.description.contains(w)).map(|f| (f.description.clone(), f.why.clone()));
-    let (d, why) = finding("a keynote forbids in its area left out").unwrap_or_else(|| panic!("{:?}", job.findings));
-    assert!(
-        d.starts_with("3 ")
-            && why.contains("inferred from A-601")
-            && why.contains("made from its lettering on E-101")
-            && why.contains("read off M-101"),
-        "{d} {why}"
-    );
-    let (d, why) = finding("an electrical plan draws where its keynote forbids").unwrap_or_else(|| panic!("{:?}", job.findings));
-    assert!(d.starts_with("2 ") && why.contains("drawn on E-101") && why.contains("CORRIDOR 100"), "{d} {why}");
-    assert!(finding("not applied").is_some_and(|(_, w)| w.contains("keynote 3") && w.contains("WITHIN")), "{:?}", job.findings);
-    let fate_of = |h: &str| job.mark_fates.iter().find(|(k, _)| k.eq_ignore_ascii_case(h)).map(|(_, f)| f.clone());
-    assert!(
-        fate_of("7706").is_some_and(|f| f.status == super::super::inventory::NOT_BUILT && f.reason.contains("keynote 1")),
-        "{:?}",
-        job.mark_fates
-    );
-    // Built: no switch in the corridor; the room keeps its own.
-    super::super::readers::place_devices(&mut s, &devices, "test").unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(switch_tags(&s), (0, 1));
-    // Rebuilt from the same reading: the same.
-    let mut again = devices.clone();
-    let ex = keynote_exclusions(&pages, &job, &rooms, &place, &mut again);
-    assert!(ex.removed.is_empty() && again.len() == devices.len(), "{:?}", ex.removed);
-}
-
-#[test]
-fn circuits_come_out_of_the_job_as_conduit_and_wire() {
-    let mut s = crate::Session::new();
-    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
-    job.sheets = Some(json!({"sheets": [{"number": "E-1", "sheet_type": "plan", "level": "1", "discipline": "E"}]}));
-    job.sheets_loaded = true;
-    let mut texts: Vec<(&str, f64, f64, f64)> = vec![
-        ("LIGHTING FIXTURE SCHEDULE", 1400.0, 800.0, 8.0),
-        ("TYPE", 1400.0, 785.0, 5.0),
-        ("DESCRIPTION", 1430.0, 785.0, 5.0),
-        ("A", 1400.0, 772.0, 5.0),
-        ("2X4 LED TROFFER", 1430.0, 772.0, 5.0),
-        ("B", 1400.0, 760.0, 5.0),
-        ("LED DOWNLIGHT", 1430.0, 760.0, 5.0),
-        // The homerun's label, and panel D's lettering above its box.
-        ("D-7", 532.0, 328.0, 6.0),
-        ("D", 996.0, 110.0, 6.0),
-    ];
-    let mut syms: Vec<(&str, f64, f64)> = vec![("A", 1390.0, 772.0)];
-    for x in [100.0, 300.0, 500.0] {
-        syms.push(("A", x, 300.0));
-        texts.push(("D-7", x + 8.0, 296.0, 2.0));
-    }
-    for x in [100.0, 300.0] {
-        syms.push(("B", x, 600.0));
-        texts.push(("D-9", x + 8.0, 596.0, 2.0));
-    }
-    let lo = s.doc().map_or(0, |d| d.handseed);
-    add_sheet(&mut s, &texts, &syms);
-    s.execute("line", &json!({"points": [[500, 300], [530, 330]]})).unwrap_or_else(|e| panic!("{e}"));
-    s.execute("pline", &json!({"points": [[988, 94], [1012, 94], [1012, 106], [988, 106]], "closed": true})).unwrap_or_else(|e| panic!("{e}"));
-    let hi = s.doc().map_or(0, |d| d.handseed);
-    job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
-    job.sheet_regions.push(SheetRegion {
-        number: "E-1".into(),
-        level: "1".into(),
-        discipline: "E".into(),
-        kind: "plan".into(),
-        rect: [0.0, 0.0, 2000.0, 1000.0],
-        area: None,
-        title_block: None,
-        not_built: String::new(),
-        levels: Vec::new(),
-        view: None,
-    });
-    let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(r["devices"]["count"], json!(5), "{r:#}");
-    assert_eq!(job.devices.iter().filter(|d| d.circuit == "D-7").count(), 3, "{:?}", job.devices);
-
-    let m = run_mep_read_stage(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    let c = &m["conduit"];
-    assert_eq!((c["circuits"].clone(), c["homeruns"].clone(), c["sheets"][0]["panels"].clone()), (json!(2), json!(1), json!(["D"])), "{c:#}");
-    assert!(m["trade_summary"].as_str().unwrap_or_default().contains("2 circuit(s) on 1 electrical plan(s)"), "{m:#}");
-    // D-7: 400 units of chain + 700 of home run; D-9: 200 + 1200 (12 units a foot).
-    assert!((c["estimated_ft"].as_f64().unwrap_or(0.0) - 2500.0 / 12.0).abs() < 0.1, "{c:#}");
-
-    // The estimate as Q6007 reads it (routing it through the model is Q6152's, switched off
-    // here; tests/conduitroute.rs routes).
-    super::super::conduitroute::set_enabled(s.doc_mut().unwrap_or_else(|e| panic!("{e}")), false);
-    let built = run_bim_build(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(built["circuits"], json!(2), "{built:#}");
-    // Q6172: the build took the print inventory of the sheet and kept it.
-    assert!(built["inventory"]["coverage"]["marks"].as_u64().is_some_and(|n| n > 0), "{built:#}");
-    let inv = s.doc().ok().and_then(super::super::inventory::stored).unwrap_or_else(|| panic!("no inventory kept"));
-    let fixtures: Vec<&super::super::inventory::Mark> = inv.marks.iter().filter(|m| m.what == "symbol" && m.object).collect();
-    assert_eq!(fixtures.len(), 5, "{fixtures:#?}");
-    assert!(inv.marks.iter().any(|m| m.what == "legend_row"), "the schedule's rows");
-    let d = s.doc().unwrap_or_else(|e| panic!("{e}"));
-    let sp = cadaddy_walk3d::BuildingSpec::from_json(d.building_spec.as_deref().unwrap_or("")).unwrap_or_else(|e| panic!("{e}"));
-    let tags: Vec<&cadaddy_walk3d::tags::ElementTag> = sp.tags.iter().filter(|t| t.kind == "circuit").collect();
-    assert_eq!(tags.len(), 2);
-    assert!(tags.iter().all(|t| t.fields["route"].value == super::super::printcond::ESTIMATED && t.fields["panel_at"].value == "E-1"));
-    let runs: Vec<&cadaddy_walk3d::MepRun> = sp.mep.runs.iter().filter(|r| r.system == super::super::printcond::CIRCUIT_SYSTEM).collect();
-    assert_eq!(runs.len(), 5, "two home runs and three legs: {runs:#?}");
-    let ceiling = sp.level("Level 1").map_or(0.0, |l| l.ceiling_ft);
-    assert!(runs.iter().all(|r| r.bottoms_ft.iter().all(|b| (b - ceiling - 0.25).abs() < 1e-9)), "just above the ceiling: {runs:#?}");
-
-    // The BOM by circuit: conduit (an estimated route, marked), wire, boxes.
-    let bom = s.execute("bim.bom", &json!({"group_by": "circuit"})).unwrap_or_else(|e| panic!("{e}"));
-    let lines: Vec<&Value> = bom["lines"].as_array().into_iter().flatten().filter(|l| l["circuit"] == "D-7").collect();
-    let get = |item: &str| lines.iter().find(|l| l["item"] == item).copied().unwrap_or(&Value::Null);
-    let conduit = get("EMT conduit");
-    // The route's 91.67', each end landing on its fixture's box (Q6157 mepatoms: an inch or
-    // so to the box's top at each; Q6806: a ceiling box stands on its ring over the fixture,
-    // its top a little higher than the box that hung through the ceiling did).
-    let ft = conduit["net"].as_f64().unwrap_or(0.0);
-    assert!((1100.0 / 12.0 - 0.2..1100.0 / 12.0 + 0.5).contains(&ft), "{lines:#?}");
-    assert_eq!(conduit["status"], json!("rule"));
-    assert!(conduit["rule"].as_str().unwrap_or_default().contains("estimated route"));
-    // 2#12 + 1#12G (the default) over the conduit plus the box makeup (rules data: 300.14's
-    // 6" and the field allowance) at each end of 3 pulls.
-    let wire = lines.iter().find(|l| l["item"] == "THHN copper" && l["size"] == "#12").copied().unwrap_or(&Value::Null);
-    let mk = super::super::mepatoms::rules().makeup_ft;
-    assert!((wire["net"].as_f64().unwrap_or(0.0) - 2.0 * (ft + 6.0 * mk)).abs() < 0.02, "{lines:#?}");
-    // On EMT the box is the trade's 4" square with a round ring (fix-box-count-high).
-    assert_eq!(get("Box, 4\" square")["net"], json!(3.0), "one box per fixture on the circuit: {lines:#?}");
-    assert!(get("Box, 4\" octagon").is_null(), "{lines:#?}");
-    assert!(get("EMT connector")["net"].as_f64().unwrap_or(0.0) >= 6.0);
-
-    // The takeoff stage: by level and circuit.
-    let t = run_takeoff(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    let d9 = t["circuits"].as_array().into_iter().flatten().find(|c| c["circuit"] == "D-9").unwrap_or(&Value::Null);
-    assert_eq!(d9["level"], json!("Level 1"), "{t:#}");
-    // The routes' feet, plus the landings on the boxes (Q6157 mepatoms; Q6806: on the top of
-    // a ceiling box standing on its ring).
-    assert!((1400.0 / 12.0 - 0.3..1400.0 / 12.0 + 0.5).contains(&d9["conduit_ft"].as_f64().unwrap_or(0.0)), "{d9:#}");
-    // Its two fixtures' boxes and their round rings (the boxes category; on EMT a 4" square).
-    assert!(d9["wire_ft"]["#12"].as_f64().unwrap_or(0.0) > 0.0 && d9["boxes"] == json!(4.0), "{d9:#}");
-    assert!((2500.0 / 12.0 - 0.4..2500.0 / 12.0 + 1.0).contains(&t["summary"]["conduit_ft"].as_f64().unwrap_or(0.0)), "{:#}", t["summary"]);
-    let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("cadaddy-{}", job.id)));
-}
-
-#[test]
-fn a_receptacles_designations_are_the_words_printed_by_it() {
-    assert_eq!(receptacle_designations(&["G-3", "GFCI"]), ["GFCI"]);
-    assert_eq!(receptacle_designations(&["WP/GFI"]), ["GFCI", "WP"], "in a fixed order");
-    assert_eq!(receptacle_designations(&["USB", "TR", "A-1"]), ["TR", "USB"]);
-    assert!(receptacle_designations(&["WPT", "TRUCK", "A-1"]).is_empty(), "whole words only");
-}
-
-#[test]
-fn a_fire_alarm_plan_read_as_drawn_finds_its_unmarked_symbols_by_their_parts() {
-    use cadaddy_doc::{Entity, EntityKind, Line, LwPolyline, Text};
-    use cadaddy_geom::{PolyVertex, Vec2, Vec3};
-    fn push(d: &mut cadaddy_doc::Drawing, k: EntityKind) {
-        let h = cadaddy_doc::Handle(d.handseed.max(0x100));
-        d.handseed = h.0 + 1;
-        d.model.push(Entity::new(h, k));
-    }
-    fn text(d: &mut cadaddy_doc::Drawing, at: [f64; 2], v: &str) {
-        push(
-            d,
-            EntityKind::Text(Text {
-                insert: Vec3::new(at[0], at[1], 0.0),
-                align_pt: None,
-                height: 2.0,
-                value: v.into(),
-                rotation: 0.0,
-                width_factor: 1.0,
-                oblique: 0.0,
-                style: "Standard".into(),
-                halign: Default::default(),
-                valign: Default::default(),
-            }),
-        );
-    }
-    fn poly(d: &mut cadaddy_doc::Drawing, pts: &[Vec2], closed: bool) {
-        let vertices = pts.iter().map(|p| PolyVertex { p: *p, bulge: 0.0, start_width: 0.0, end_width: 0.0 }).collect();
-        push(d, EntityKind::LwPolyline(LwPolyline { vertices, closed, const_width: 0.0, elevation: 0.0, plinegen: false }));
-    }
-    // A made-up horn/strobe: a box with an X and a ring in it, a flag at its side; `q` quarter turns.
-    fn horn_strobe(d: &mut cadaddy_doc::Drawing, c: Vec2, s: f64, r: f64, q: u8) {
-        let p = |x: f64, y: f64| {
-            let mut v = Vec2::new(x, y);
-            for _ in 0..q {
-                v = Vec2::new(-v.y, v.x);
-            }
-            v + c
-        };
-        let h = s / 2.0;
-        poly(d, &[p(-h, -h), p(h, -h), p(h, h), p(-h, h)], true);
-        for (a, b) in [((-h, -h), (-0.25, -0.25)), ((h, h), (0.25, 0.25)), ((-h, h), (-0.25, 0.25)), ((h, -h), (0.25, -0.25))] {
-            let (a, b) = (p(a.0, a.1), p(b.0 * s, b.1 * s));
-            push(d, EntityKind::Line(Line { a: Vec3::new(a.x, a.y, 0.0), b: Vec3::new(b.x, b.y, 0.0) }));
-        }
-        let ring: Vec<Vec2> = (0..10).map(|i| p(r * (f64::from(i) * 0.628).cos(), r * (f64::from(i) * 0.628).sin())).collect();
-        poly(d, &ring, true);
-        poly(d, &[p(h, 0.0), p(h + 0.87 * s, h), p(h + 0.87 * s, -h)], true);
-    }
-    // The page as drawn: a symbol list (a lettered pull station row, a horn/strobe row), the
-    // plan's two horn/strobes (one turned, its ring bigger) and lettering.
-    let mut page = cadaddy_doc::Drawing::new_imperial();
-    text(&mut page, [500.0, 530.0], "SYMBOL");
-    // (The DESCRIPTION header centred over its column, the rows flush left.)
-    text(&mut page, [545.0, 530.0], "DESCRIPTION");
-    text(&mut page, [530.0, 524.0], "FIRE ALARM PULL STATION");
-    poly(&mut page, &[Vec2::new(502.0, 523.0), Vec2::new(506.0, 523.0), Vec2::new(506.0, 527.0), Vec2::new(502.0, 527.0)], true);
-    text(&mut page, [503.0, 524.0], "P");
-    text(&mut page, [530.0, 519.0], "COMBINATION F.A. HORN & STROBE");
-    horn_strobe(&mut page, Vec2::new(504.0, 520.0), 4.0, 1.0, 0);
-    horn_strobe(&mut page, Vec2::new(100.0, 100.0), 4.0, 1.0, 0);
-    horn_strobe(&mut page, Vec2::new(200.0, 150.0), 4.0, 1.3, 1);
-    for (at, v) in [([100.0, 50.0], "FIRE ALARM - FIRST FLOOR"), ([400.0, 300.0], "FIRE ALARM GENERAL NOTES"), ([800.0, 40.0], "SHEET TITLE BLOCK")] {
-        text(&mut page, at, v);
-    }
-    // The model's copy of the sheet: its lettering 1000 to the right, its symbols lost.
-    let mut s = crate::Session::new();
-    let lo = s.doc().unwrap().handseed;
-    for (at, v) in
-        [([1100.0, 50.0], "FIRE ALARM - FIRST FLOOR"), ([1400.0, 300.0], "FIRE ALARM GENERAL NOTES"), ([1800.0, 40.0], "SHEET TITLE BLOCK")]
-    {
-        s.execute("text", &json!({"at": at, "text": v, "height": 2.0})).unwrap();
-    }
-    let marks = s.doc().unwrap().handseed;
-    for x in [1150.0, 1160.0, 1170.0] {
-        s.execute("text", &json!({"at": [x, 400.0], "text": "S", "height": 2.0})).unwrap();
-    }
-    let hi = s.doc().unwrap().handseed;
-    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
-    job.sheet_regions = vec![SheetRegion {
-        number: "E-313".into(),
-        level: "6".into(),
-        discipline: "E".into(),
-        kind: "plan".into(),
-        rect: [1000.0, 0.0, 2000.0, 1000.0],
-        area: None,
-        title_block: None,
-        not_built: String::new(),
-        levels: Vec::new(),
-        view: None,
-    }];
-    job.sheet_spans = vec![SheetSpan { sheet: "E-313".into(), lo, hi }];
-    job.sheets = Some(json!({"sheets": [{"number": "E-313", "title": "FIRE ALARM PLAN"}]}));
-    let mut pages = BTreeMap::new();
-    pages.insert("E-313".to_string(), page);
-    // The sheet's registration onto its level's plan: 1000 back to the left.
-    let onto_plan = |p: [f64; 2], level: &str| (level == "6").then_some([p[0] - 1000.0, p[1]]);
-    let (found, st) = fa_loose_devices(s.doc().unwrap(), &job, &BTreeMap::new(), &[], &pages, &onto_plan);
-    let mut at: Vec<(i64, i64)> = found.iter().map(|d| (d.at[0].round() as i64, d.at[1].round() as i64)).collect();
-    at.sort_unstable();
-    assert_eq!(at.len(), 2, "{found:?} {st:?}");
-    assert!((at[0].0 - 101).abs() <= 2 && (at[1].0 - 200).abs() <= 2, "on the plan: {at:?}");
-    // A sheet no registration places: none.
-    let (none, st) = fa_loose_devices(s.doc().unwrap(), &job, &BTreeMap::new(), &[], &pages, &|_, _| None);
-    assert!(none.is_empty() && st.unplaceable == 2, "{st:?}");
-    assert!(
-        found.iter().all(|d| d.tag == "HORN/STROBE" && d.kind_source == "E-313 legend: COMBINATION F.A. HORN & STROBE" && d.level == "6"),
-        "{found:?}"
-    );
-    assert_eq!((st.as_drawn.len(), st.rows), (1, 1), "the horn/strobe row only (the pull station's is lettered): {st:?}");
-    // Lettering that can't place the page: nothing read off it.
-    job.sheet_spans = vec![SheetSpan { sheet: "E-313".into(), lo: marks, hi }];
-    let (none, st) = fa_loose_devices(s.doc().unwrap(), &job, &BTreeMap::new(), &[], &pages, &|p, _| Some(p));
-    assert!(none.is_empty() && st.unplaced == ["E-313: 0 words written once on both (3 needed)"], "{st:?}");
-}
-
-#[test]
-fn a_fire_alarm_plans_symbols_with_no_mark_are_their_legend_rows() {
-    let mut s = crate::Session::new();
-    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
-    let lo = s.doc().unwrap().handseed;
-    // A made-up strobe: a circle with an X and a stem, at `c` (6 units across).
-    let strobe = |s: &mut crate::Session, c: [f64; 2]| {
-        s.execute("circle", &json!({"center": c, "radius": 1.8})).unwrap();
-        s.execute("line", &json!({"points": [[c[0] - 1.2, c[1] - 1.2], [c[0] + 1.2, c[1] + 1.2]]})).unwrap();
-        s.execute("line", &json!({"points": [[c[0] - 1.2, c[1] + 1.2], [c[0] + 1.2, c[1] - 1.2]]})).unwrap();
-        s.execute("line", &json!({"points": [[c[0] - 3.0, c[1] - 1.5], [c[0] - 3.0, c[1] + 1.5]]})).unwrap();
-        s.execute("line", &json!({"points": [[c[0] - 3.0, c[1]], [c[0] - 1.8, c[1]]]})).unwrap();
-    };
-    let text = |s: &mut crate::Session, at: [f64; 2], v: &str| {
-        s.execute("text", &json!({"at": at, "text": v, "height": 2.0})).unwrap();
-    };
-    // The symbol list: its strobe row's sample, and the plan's two copies and a pull station's mark.
-    text(&mut s, [500.0, 530.0], "SYMBOL");
-    text(&mut s, [530.0, 530.0], "DESCRIPTION");
-    strobe(&mut s, [503.0, 520.0]);
-    text(&mut s, [530.0, 519.0], "WALL STROBE");
-    strobe(&mut s, [100.0, 100.0]);
-    strobe(&mut s, [200.0, 100.0]);
-    text(&mut s, [300.0, 100.0], "P");
-    let hi = s.doc().unwrap().handseed;
-    let sample: Vec<cadaddy_doc::EntityKind> = s
-        .doc()
-        .unwrap()
-        .model
-        .iter()
-        .filter(|e| e.handle.0 >= lo && e.handle.0 < hi && !matches!(e.kind, cadaddy_doc::EntityKind::Text(_)))
-        .take(5)
-        .map(|e| e.kind.clone())
-        .collect();
-    let mut legend = BTreeMap::new();
-    legend.insert(shape_of(sample.iter()).unwrap(), ("WALL STROBE".to_string(), "E-313".to_string()));
-    // The same shape in another legend, a low voltage row: not a fire alarm device.
-    let mut av = BTreeMap::new();
-    av.insert(shape_of(sample.iter()).unwrap(), ("AUDIO/VISUAL OUTLET".to_string(), "E-314".to_string()));
-    job.sheet_regions = vec![SheetRegion {
-        number: "E-313".into(),
-        level: "6".into(),
-        discipline: "E".into(),
-        kind: "plan".into(),
-        rect: [0.0, 0.0, 1000.0, 1000.0],
-        area: None,
-        title_block: None,
-        not_built: String::new(),
-        levels: Vec::new(),
-        view: None,
-    }];
-    job.sheet_spans = vec![SheetSpan { sheet: "E-313".into(), lo, hi }];
-    job.sheets = Some(json!({"sheets": [{"number": "E-313", "title": "FIRE ALARM PLAN"}]}));
-    let (found, st) = fa_loose_devices(s.doc().unwrap(), &job, &legend, &[], &BTreeMap::new(), &|p, _| Some(p));
-    assert_eq!((st.sheets.len(), st.rows, st.found), (1, 1, 2), "{st:?}");
-    let mut at: Vec<f64> = found.iter().map(|d| d.at[0].round()).collect();
-    at.sort_by(f64::total_cmp);
-    assert_eq!(at, [99.0, 199.0], "the plan's two copies, not the legend's sample: {found:?}");
-    assert!(
-        found.iter().all(|d| d.tag == "STROBE" && d.kind == "fire alarm device" && d.kind_source == "E-313 legend: WALL STROBE" && d.level == "6"),
-        "{found:?}"
-    );
-    // One read there with no mark is not read twice; a device another mark names there is
-    // another device; a sheet that isn't a fire alarm plan has none.
-    let have = vec![super::super::readers::ReadDevice { at: [100.0, 100.0], ..Default::default() }];
-    assert_eq!(fa_loose_devices(s.doc().unwrap(), &job, &legend, &have, &BTreeMap::new(), &|p, _| Some(p)).0.len(), 1);
-    let have = vec![super::super::readers::ReadDevice { tag: "P".into(), at: [100.0, 100.0], ..Default::default() }];
-    assert_eq!(fa_loose_devices(s.doc().unwrap(), &job, &legend, &have, &BTreeMap::new(), &|p, _| Some(p)).0.len(), 2);
-    assert!(
-        fa_loose_devices(s.doc().unwrap(), &job, &av, &[], &BTreeMap::new(), &|p, _| Some(p)).0.is_empty(),
-        "an electrical legend's audio/visual outlet"
-    );
-    job.sheets = Some(json!({"sheets": [{"number": "E-313", "title": "POWER PLAN"}]}));
-    assert!(fa_loose_devices(s.doc().unwrap(), &job, &legend, &[], &BTreeMap::new(), &|p, _| Some(p)).0.is_empty());
-}
-
-#[test]
-fn a_note_limiting_a_typical_rooms_device_to_one_floor_keeps_it_off_the_others() {
-    assert_eq!(floor_only("ICE MAKER (FIRST FLOOR ONLY)").as_deref(), Some("1"));
-    assert_eq!(floor_only("5. RANGES ARE PROVIDED ON 1ST FLOOR ONLY.").as_deref(), Some("1"));
-    assert_eq!(floor_only("WET BAR - THIRD FLOOR ONLY").as_deref(), Some("3"));
-    assert_eq!(floor_only("COFFEE MAKER, LEVEL 2 ONLY").as_deref(), Some("2"));
-    for none in ["ICE MAKER", "FLOOR BOX ONLY", "ONLY ONE PER FLOOR", "ROOF ONLY", "EACH FLOOR ONLY", ""] {
-        assert_eq!(floor_only(none), None, "{none}");
-    }
-    let schedule: cadaddy_walk3d::PanelSchedule = serde_json::from_value(json!({
-        "panel": "U", "typical_of": 40, "source": "E-9",
-        "circuits": [
-            {"number": "5", "description": "KITCHENETTE RECEPTACLE", "poles": 1},
-            {"number": "7", "description": "ICE MAKER (SECOND FLOOR ONLY)", "poles": 1},
-            {"number": "9,11", "description": "RANGE - 2ND FLOOR ONLY", "poles": 2}
-        ]
-    }))
-    .unwrap();
-    let dv = |circuit: &str, level: &str, room: &str| super::super::readers::ReadDevice {
-        tag: "WP".into(),
-        circuit: circuit.into(),
-        level: level.into(),
-        room: room.into(),
-        ..Default::default()
-    };
-    let mut stamped = vec![
-        dv("U-7", "Level 1", "171"),
-        dv("U-7", "Level 2", "271"),
-        dv("U-7,a", "Level 3", "371"),
-        dv("U-9,11", "Level 3", "371"),
-        dv("U-5", "Level 3", "371"),
-        // Not a stamped room's (a floor plan's own), or another panel's line: kept.
-        dv("U-7", "Level 4", ""),
-        dv("H-7", "Level 4", "471"),
-    ];
-    let gone = floor_limited(&[schedule], &mut stamped);
-    let kept: Vec<(&str, &str)> = stamped.iter().map(|d| (d.circuit.as_str(), d.level.as_str())).collect();
-    assert_eq!(kept, vec![("U-7", "Level 2"), ("U-5", "Level 3"), ("U-7", "Level 4"), ("H-7", "Level 4")]);
-    assert_eq!(gone.values().sum::<usize>(), 3, "{gone:?}");
-    assert!(gone.keys().any(|k| k.starts_with("U-7 ICE MAKER")), "{gone:?}");
-    // No schedules: nothing goes.
-    let mut all = vec![dv("U-7", "Level 1", "171")];
-    assert!(floor_limited(&[], &mut all).is_empty());
-    assert_eq!(all.len(), 1);
-}
-
-#[test]
-fn a_fire_alarm_plans_marks_are_fire_alarm_devices() {
-    let mut s = crate::Session::new();
-    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
-    job.sheets = Some(json!({"sheets": [{"number": "Q-7", "sheet_type": "plan", "level": "1", "title": "FIRE ALARM - 1ST FLOOR"}]}));
-    job.sheets_loaded = true;
-    let texts: Vec<(&str, f64, f64, f64)> = vec![
-        ("DEVICE SCHEDULE", 1000.0, 800.0, 8.0),
-        ("TYPE", 1000.0, 785.0, 5.0),
-        ("DESCRIPTION", 1030.0, 785.0, 5.0),
-        ("S", 1000.0, 772.0, 5.0),
-        ("SMOKE DETECTOR", 1030.0, 772.0, 5.0),
-        // A lone letter on a fire alarm plan is no switch's leg.
-        ("c", 400.0, 100.0, 2.0),
-    ];
-    let syms: Vec<(&str, f64, f64)> = (0..3).map(|k| ("S", 100.0 + 40.0 * f64::from(k), 300.0)).collect();
-    let lo = s.doc().map_or(0, |d| d.handseed);
-    add_sheet(&mut s, &texts, &syms);
-    let hi = s.doc().map_or(0, |d| d.handseed);
-    job.sheet_spans.push(SheetSpan { sheet: "Q-7".into(), lo, hi });
-    job.sheet_regions.push(SheetRegion {
-        number: "Q-7".into(),
-        level: "1".into(),
-        discipline: "E".into(),
-        kind: "plan".into(),
-        rect: [0.0, 0.0, 2000.0, 1000.0],
-        area: None,
-        title_block: None,
-        not_built: String::new(),
-        levels: Vec::new(),
-        view: None,
-    });
-    run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(job.devices.len(), 3, "{:?}", job.devices);
-    assert!(job.devices.iter().all(|d| d.tag == "S" && d.kind == "fire alarm device" && d.leg.is_empty()), "{:?}", job.devices);
-}
-
-/// A fire alarm plan's resident room detector (`S` with a subscript `R` at its lower right) is
-/// one device marked `SR`; the corridor's plain `S` stays an `S`.
-#[test]
-fn a_fire_alarm_marks_subscript_is_part_of_its_mark() {
-    let mut s = crate::Session::new();
-    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
-    job.sheets = Some(json!({"sheets": [{"number": "Q-7", "sheet_type": "plan", "level": "1", "title": "FIRE ALARM - 1ST FLOOR"}]}));
-    job.sheets_loaded = true;
-    let syms: Vec<(&str, f64, f64)> = vec![("S", 100.0, 300.0), ("R", 102.4, 297.6), ("S", 200.0, 300.0)];
+    job.luminaire_types = vec!["W7-3".into(), "W7-5".into(), "Q-4".into()];
+    let syms: Vec<(&str, f64, f64)> =
+        vec![("W7-3", 300.0, 502.0), ("W7-5", 500.0, 502.0), ("W7-5", 700.0, 502.0), ("Q-5", 900.0, 502.0), ("Q-4", 1100.0, 502.0)];
     let lo = s.doc().map_or(0, |d| d.handseed);
     add_sheet(&mut s, &[], &syms);
     let hi = s.doc().map_or(0, |d| d.handseed);
-    job.sheet_spans.push(SheetSpan { sheet: "Q-7".into(), lo, hi });
-    job.sheet_regions.push(SheetRegion {
-        number: "Q-7".into(),
-        level: "1".into(),
-        discipline: "E".into(),
-        kind: "plan".into(),
-        rect: [0.0, 0.0, 2000.0, 1000.0],
-        area: None,
-        title_block: None,
-        not_built: String::new(),
-        levels: Vec::new(),
-        view: None,
-    });
-    run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    let mut tags: Vec<&str> = job.devices.iter().map(|d| d.tag.as_str()).collect();
-    tags.sort_unstable();
-    assert_eq!(tags, vec!["S", "SR"], "{:?}", job.devices);
-}
-
-#[test]
-fn devices_read_reach_the_model_and_the_bom() {
-    let mut s = crate::Session::new();
-    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
-    job.sheets =
-        Some(json!({"sheets": [{"number": "Q-1", "sheet_type": "plan", "level": "1"}, {"number": "Q-2", "sheet_type": "plan", "level": "2"}]}));
-    job.sheets_loaded = true;
-    let mut want_by_level = BTreeMap::new();
-    for (i, (name, level, a, b)) in [("Q-1", "1", 5, 3), ("Q-2", "2", 4, 2)].into_iter().enumerate() {
-        let x0 = 3000.0 * i as f64;
-        let texts: Vec<(&str, f64, f64, f64)> = vec![
-            ("LIGHTING FIXTURE SCHEDULE", x0 + 1000.0, 800.0, 8.0),
-            ("TYPE", x0 + 1000.0, 785.0, 5.0),
-            ("DESCRIPTION", x0 + 1030.0, 785.0, 5.0),
-            ("A", x0 + 1000.0, 772.0, 5.0),
-            ("2X4 LED TROFFER", x0 + 1030.0, 772.0, 5.0),
-            ("B", x0 + 1000.0, 760.0, 5.0),
-            ("LED DOWNLIGHT", x0 + 1030.0, 760.0, 5.0),
-            // The circuit printed beside the first A.
-            ("D-7", x0 + 108.0, 296.0, 2.0),
-        ];
-        let mut syms: Vec<(&str, f64, f64)> = vec![("A", x0 + 990.0, 772.0)]; // the schedule's sample
-        syms.extend((0..a).map(|k| ("A", x0 + 100.0 + 40.0 * f64::from(k), 300.0)));
-        syms.extend((0..b).map(|k| ("B", x0 + 100.0 + 40.0 * f64::from(k), 200.0)));
-        // Junk: the sheet's own number, a keynote, an untagged symbol; a receptacle, its
-        // circuit printed by its symbol; and a switch, its leg letter printed by its symbol.
-        syms.extend([
-            ("D-1", x0 + 600.0, 100.0),
-            (name, x0 + 620.0, 100.0),
-            ("s", x0 + 640.0, 100.0),
-            ("12", x0 + 660.0, 100.0),
-            ("", x0 + 680.0, 100.0),
-        ]);
-        let lo = s.doc().map_or(0, |d| d.handseed);
-        add_sheet(&mut s, &texts, &syms);
-        let hi = s.doc().map_or(0, |d| d.handseed);
-        job.sheet_spans.push(SheetSpan { sheet: name.into(), lo, hi });
-        job.sheet_regions.push(SheetRegion {
-            number: name.into(),
-            level: level.into(),
-            discipline: "E".into(),
-            kind: "plan".into(),
-            rect: [x0, 0.0, x0 + 2000.0, 1000.0],
-            area: None,
-            title_block: None,
-            not_built: String::new(),
-            levels: Vec::new(),
-            view: None,
-        });
-        want_by_level.insert(format!("Level {level}"), a + b + 2);
-    }
-    let n: i32 = want_by_level.values().sum();
-    let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(r["devices"]["count"], json!(n), "{r:#}");
-    assert_eq!(r["devices"]["by_type"], json!({"A": 9, "B": 5, "REC": 2, "S": 2}));
-    assert_eq!(job.devices.iter().filter(|d| d.kind == "receptacle" && d.circuit == "D-1").count(), 2, "a receptacle on D-1 a sheet");
-    assert_eq!(job.devices.iter().filter(|d| d.tag == "S" && d.leg == "s").count(), 2, "a switch on leg s a sheet");
-    // No building model yet: the bim_build stage puts them in.
-    assert_eq!(r["model"]["pending"], json!(n), "{:#}", r["model"]);
-    assert_eq!(job.devices.len(), n as usize);
-    let first = job.devices.iter().find(|d| d.sheet == "Q-1" && d.at == [100.0, 300.0]).unwrap_or_else(|| panic!("{:?}", job.devices));
-    assert_eq!((first.level.as_str(), first.circuit.as_str()), ("1", "D-7"));
-    assert_eq!(job.devices.iter().filter(|d| !d.circuit.is_empty() && d.kind != "receptacle").count(), 2, "one circuit is printed by an A a sheet");
-
-    let built = run_bim_build(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(built["devices"]["inserted"], json!(n), "{:#}", built["devices"]);
-    assert_eq!(built["devices"]["by_level"], json!(want_by_level));
-    let d = s.doc().unwrap_or_else(|e| panic!("{e}"));
-    let sp = cadaddy_walk3d::BuildingSpec::from_json(d.building_spec.as_deref().unwrap_or("")).unwrap_or_else(|e| panic!("{e}"));
-    let devs: Vec<&cadaddy_walk3d::tags::ElementTag> = sp.tags.iter().filter(|t| t.id.starts_with("device:")).collect();
-    assert_eq!(devs.len(), n as usize);
-    let e = devs.iter().find(|t| t.fields.contains_key("circuit")).unwrap_or_else(|| panic!("no circuit on any device"));
-    assert_eq!((e.fields["circuit"].value.as_str(), e.fields["type"].value.as_str()), ("D-7", "A"));
-    assert!(e.level.starts_with("Level ") && e.fields["sheet"].value.starts_with("Q-"), "{e:?}");
-    assert_eq!(crate::cmd::readers::model_device_counts(d)["count"], json!(n));
-
-    // The BOM: one electrical device line per type and level, with as many units.
-    let bom = s.execute("bim.bom", &json!({"group_by": "level"})).unwrap_or_else(|e| panic!("{e}"));
-    let lines: Vec<&Value> = bom["lines"].as_array().into_iter().flatten().filter(|l| l["category"] == "devices").collect();
-    let units = |lv: &str| lines.iter().filter(|l| l["level"] == lv).filter_map(|l| l["net"].as_f64()).sum::<f64>();
-    // The draft spec has one level, `Level 1`; sheet level 2 is named alike.
-    assert_eq!((units("Level 1"), units("Level 2")), (10.0, 8.0), "{lines:#?}");
-    assert!(lines.iter().any(|l| l["item"] == "duplex receptacle"), "{lines:#?}");
-    assert!(lines.iter().all(|l| l["trade"] == "electrical"));
-    // A and B are the lighting fixture schedule's rows: luminaires, the row their source.
-    assert!(lines.iter().any(|l| l["item"] == "luminaire A" && l["level"] == "Level 2" && l["net"] == json!(4.0)), "{lines:#?}");
-    assert!(!lines.iter().any(|l| l["item"].as_str().is_some_and(|i| i.starts_with("device type") || i.starts_with("UNRESOLVED"))), "{lines:#?}");
-    let a = devs.iter().find(|t| t.fields.get("type").is_some_and(|f| f.value == "A")).unwrap_or_else(|| panic!("no A"));
-    assert_eq!(a.fields["kind_source"].value, "Q-1 LIGHTING FIXTURE SCHEDULE: A 2X4 LED TROFFER", "{a:?}");
-    // The takeoff stage uses the model takeoff (bim.takeoff) and reports a summary.
-    let t = run_takeoff(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    let summary = &t["summary"];
-    assert!(summary["line_count"].as_u64().unwrap_or(0) > 0, "takeoff should have lines: {t:#}");
-    assert!(summary["trades"].as_array().is_some_and(|a| a.iter().any(|v| v == "electrical")), "trades should include electrical: {summary:#}");
-    assert!(summary["levels"].as_array().is_some_and(|a| !a.is_empty()), "levels should be reported: {summary:#}");
-    // The device lines in bim.takeoff should account for at least the device count.
-    let device_count: f64 =
-        t["lines"].as_array().into_iter().flatten().filter(|l| l["category"] == "devices").filter_map(|l| l["qty"].as_f64()).sum();
-    assert!(device_count >= f64::from(n), "device count {device_count} should be >= {n}: {:#}", t["lines"]);
-    // Built again: the same devices, not twice as many.
-    let again = run_bim_build(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(again["devices"]["inserted"], json!(n));
-    assert_eq!(s.doc().map(crate::cmd::readers::model_device_counts).unwrap_or_default()["count"], json!(n));
-}
-
-/// Q6292: one set of plans for two buildings. The titles name them: a plan naming one goes to
-/// that building only, a plan naming both is built in each, and the BOM counts both.
-/// (Through the job's JSON only: on a build that makes one building, it fails.)
-#[test]
-fn a_plan_for_two_buildings_is_built_once_per_building() {
-    let mut s = crate::Session::new();
-    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
-    // (sheet, its title, luminaires on it)
-    let plans =
-        [("Q-11", "LIGHTING PLAN - BUILDING A", 3), ("Q-12", "LIGHTING PLAN - BUILDING B", 2), ("Q-13", "LIGHTING PLAN - BUILDINGS A & B", 4)];
-    job.sheets = Some(
-        json!({"sheets": plans.iter().map(|(n, t, _)| json!({"number": n, "sheet_type": "plan", "level": "1", "discipline": "E", "title": t})).collect::<Vec<_>>()}),
-    );
-    job.sheets_loaded = true;
-    for (i, (name, _, n)) in plans.iter().enumerate() {
-        let x0 = 3000.0 * i as f64;
-        let texts: Vec<(&str, f64, f64, f64)> = vec![
-            ("LIGHTING FIXTURE SCHEDULE", x0 + 1000.0, 800.0, 8.0),
-            ("TYPE", x0 + 1000.0, 785.0, 5.0),
-            ("DESCRIPTION", x0 + 1030.0, 785.0, 5.0),
-            ("A", x0 + 1000.0, 772.0, 5.0),
-            ("2X4 LED TROFFER", x0 + 1030.0, 772.0, 5.0),
-        ];
-        let syms: Vec<(&str, f64, f64)> = (0..*n).map(|k| ("A", x0 + 100.0 + 40.0 * f64::from(k), 300.0)).collect();
-        let lo = s.doc().map_or(0, |d| d.handseed);
-        add_sheet(&mut s, &texts, &syms);
-        let hi = s.doc().map_or(0, |d| d.handseed);
-        job.sheet_spans.push(SheetSpan { sheet: (*name).into(), lo, hi });
-        job.sheet_regions.push(SheetRegion {
-            number: (*name).into(),
-            level: "1".into(),
-            discipline: "E".into(),
-            kind: "plan".into(),
-            rect: [x0, 0.0, x0 + 2000.0, 1000.0],
-            area: None,
-            title_block: None,
-            not_built: String::new(),
-            levels: Vec::new(),
-            view: None,
-        });
-    }
-    let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(r["devices"]["count"], json!(9), "{r:#}");
-    let built = run_bim_build(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    // Two buildings: A where the plans draw it, B beside it (no site plan: inferred).
-    let b = &built["buildings"]["buildings"];
-    assert_eq!((b[0]["name"].clone(), b[1]["name"].clone()), (json!("A"), json!("B")), "{:#}", built["buildings"]);
-    assert_eq!((b[0]["place"].clone(), b[1]["place"].clone()), (json!("drawn"), json!("inferred")));
-    assert!(b[1]["offset_ft"][0].as_f64().is_some_and(|x| x > 0.0), "{b:#}");
-    // A: its own 3 and the shared 4; B: its own 2 and a copy of the shared 4.
-    let in_building = |s: &mut crate::Session, name: &str| {
-        s.execute("bim.props.find", &json!({"kind": "light_fixture", "where": {"building": name}, "limit": 1000}))
-            .map_or(0, |v| v["count"].as_u64().unwrap_or(0))
-            + s.execute("bim.props.find", &json!({"kind": "device", "where": {"building": name}, "limit": 1000}))
-                .map_or(0, |v| v["count"].as_u64().unwrap_or(0))
-    };
-    assert_eq!((in_building(&mut s, "A"), in_building(&mut s, "B")), (7, 6));
-    assert!(job.findings.iter().any(|f| f.description.contains("2 buildings")), "a finding says what was assumed");
-    // The BOM counts each building's: 3 + 2 + 4 twice.
-    let bom = s.execute("bim.bom", &json!({"group_by": "level"})).unwrap_or_else(|e| panic!("{e}"));
-    let units: f64 = bom["lines"].as_array().into_iter().flatten().filter(|l| l["category"] == "devices").filter_map(|l| l["net"].as_f64()).sum();
-    assert_eq!(units, 13.0, "{:#}", bom["lines"]);
-    // Placed again: the same.
-    s.execute("model.buildings", &json!({})).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!((in_building(&mut s, "A"), in_building(&mut s, "B")), (7, 6));
-}
-
-#[test]
-fn a_device_takes_the_circuit_stacked_under_its_own_tag() {
-    use cadaddy_geom::Vec2;
-    use cadaddy_mepfix::sheet_facts::TextItem;
-    let text = |v: &str, x: f64, y: f64| TextItem { value: v.into(), at: Vec2::new(x, y), height: 1.0, rotation: 0.0 };
-    // Another device's pair above the symbol, this one's tag and circuit below it.
-    let texts = vec![text("A", 0.0, 4.0), text("A-3,e", 0.0, 2.6), text("L4", 1.0, -2.0), text("A-2", 1.0, -3.4)];
-    let circuits: Vec<&TextItem> = texts.iter().filter(|t| circuit_text(&t.value, &BTreeSet::new())).collect();
-    let symbol = Vec2::new(1.5, 0.8);
-    assert_eq!(super::super::readers::circuit_of(&texts, &circuits, "L4", None, symbol), "A-2");
-    // The import keeps the tag on the symbol, where it was printed.
-    let kept: Vec<TextItem> = texts.iter().filter(|t| t.value != "L4").cloned().collect();
-    let circuits: Vec<&TextItem> = kept.iter().filter(|t| circuit_text(&t.value, &BTreeSet::new())).collect();
-    assert_eq!(super::super::readers::circuit_of(&kept, &circuits, "L4", Some((Vec2::new(1.0, -2.0), 1.0)), symbol), "A-2");
-    // No tag text found: the circuit nearest the symbol.
-    assert_eq!(super::super::readers::circuit_of(&kept, &circuits, "L4", None, symbol), "A-3,e");
-}
-
-#[test]
-fn circuit_tags_are_not_device_types() {
-    for t in ["D-1", "DP1-13", "DP2-4", "B-12", "A-2"] {
-        assert!(super::is_circuit_tag(t), "{t}");
-    }
-    for t in ["A", "OS", "EF", "L4", "XA", "DH", "REC", "-1", "A-", "D-1A"] {
-        assert!(!super::is_circuit_tag(t), "{t}");
-    }
-}
-
-/// Q6031: question payloads always have choices, crops are >= 800 px, and completeness
-/// questions offer "drawn as" alternatives from unlisted tags.
-#[test]
-fn askcrops_questions_have_choices_and_readable_crops() {
-    let mut s = crate::Session::new();
-    let mut job = GuidedJob::new("/nonexistent/askcrops-test", JobGoal::Takeoff);
-    job.sheets = Some(json!({"sheets": [{"number": "E-1", "sheet_type": "plan", "discipline": "E"}]}));
-    job.sheets_loaded = true;
-    // A legend with types A (lights) and B, then 3 x A, 3 x B, plus 4 x unlisted "W1"
-    // and 4 x unlisted "JL".
-    let schedule: Vec<(&str, f64, f64, f64)> = vec![
-        ("LIGHTING FIXTURE SCHEDULE", 1000.0, 800.0, 8.0),
-        ("TYPE", 1000.0, 785.0, 5.0),
-        ("DESCRIPTION", 1030.0, 785.0, 5.0),
-        ("A", 1000.0, 772.0, 5.0),
-        ("2X4 LED TROFFER", 1030.0, 772.0, 5.0),
-        ("B", 1000.0, 760.0, 5.0),
-        ("LED DOWNLIGHT", 1030.0, 760.0, 5.0),
-    ];
-    let mut syms: Vec<(&str, f64, f64)> = vec![("A", 990.0, 772.0)]; // legend sample
-    // 3 x A and 3 x B on the plan
-    for i in 0..3 {
-        syms.push(("A", 100.0 + 40.0 * f64::from(i), 300.0));
-    }
-    for i in 0..3 {
-        syms.push(("B", 100.0 + 40.0 * f64::from(i), 200.0));
-    }
-    // 4 x unlisted "W1" and 4 x "JL"
-    for i in 0..4 {
-        syms.push(("W1", 100.0 + 40.0 * f64::from(i), 500.0));
-    }
-    for i in 0..4 {
-        syms.push(("JL", 100.0 + 40.0 * f64::from(i), 600.0));
-    }
-    let lo = s.doc().map_or(0, |d| d.handseed);
-    add_sheet(&mut s, &schedule, &syms);
-    let hi = s.doc().map_or(0, |d| d.handseed);
     job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
     job.sheet_regions.push(SheetRegion {
         number: "E-1".into(),
@@ -2905,562 +1992,98 @@ fn askcrops_questions_have_choices_and_readable_crops() {
         levels: Vec::new(),
         view: None,
     });
-    let _r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    let completeness = job.stage(StageName::Devices).map(|st| st.completeness.clone()).unwrap_or_default();
-
-    // ── Unknown-tag questions: every one must have choices ──
-    let unkn_qs: Vec<&Question> = completeness.iter().filter(|q| q.question.contains("Unknown")).collect();
-    assert!(unkn_qs.len() >= 2, "expected questions for W1 and JL: {}", unkn_qs.len());
-    for q in &unkn_qs {
-        assert!(!q.choices.is_empty(), "unknown-tag question must have choices: {}", q.question);
-        assert!(q.choices.iter().any(|c| c == "skip"), "missing 'skip' in: {:?}", q.choices);
-        assert!(q.choices.iter().any(|c| c.contains("not a device")), "missing 'not a device' in: {:?}", q.choices);
-        // Should include legend types as choices.
-        assert!(q.choices.iter().any(|c| c == "A" || c == "B"), "missing legend types in choices: {:?}", q.choices);
-        // Crop evidence: sheet info present.
-        let ev = q.evidence.as_ref().expect("evidence");
-        assert_eq!(ev.sheet.as_deref(), Some("E-1"), "evidence should name the sheet");
-    }
-
-    // ── Completeness questions: must have choices ──
-    let comp_qs: Vec<&Question> = completeness.iter().filter(|q| q.question.starts_with("I counted")).collect();
-    assert!(!comp_qs.is_empty(), "no completeness questions");
-    for q in &comp_qs {
-        assert!(q.choices.len() >= 2, "completeness question needs choices: {} -> {:?}", q.question, q.choices);
-        // Should offer "drawn as" alternatives for the unlisted tags.
-        let has_drawn_as = q.choices.iter().any(|c| c.starts_with("They are drawn as"));
-        assert!(has_drawn_as, "completeness question should offer 'drawn as' alternatives from unlisted tags: {:?}", q.choices);
-    }
-
-    // ── Crop size check for unknown tags ──
-    for q in &unkn_qs {
-        if let Some(ev) = &q.evidence
-            && let Some(path) = &ev.crop_png_path
-        {
-            let png = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
-            assert!(png.starts_with(b"\x89PNG"), "not PNG: {path}");
-            assert!(png.len() >= 24, "PNG too short");
-            let w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
-            let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
-            assert!(w >= 800 && h >= 800, "crop {path} too small: {w}x{h}");
-        }
-    }
-
-    let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("cadaddy-{}", job.id)));
+    let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
+    let mut luminaires: Vec<String> = job.devices.iter().filter(|d| d.kind.as_str().contains("luminaire")).map(|d| d.tag.clone()).collect();
+    luminaires.sort();
+    assert_eq!(luminaires, ["W7-3", "W7-5", "W7-5"], "{r:#}");
+    let mut receptacles: Vec<String> = job.devices.iter().filter(|d| d.kind == "receptacle".into()).map(|d| d.circuit.clone()).collect();
+    receptacles.sort();
+    assert_eq!(receptacles, ["Q-4", "Q-5"], "{r:#}");
 }
 
-/// Q6172: on one sheet a device, a dimension, a keynote marker and a detail bubble are one
-/// object and three not-objects, each with its reason; the device's mark links to the element
-/// it became. A device the enlarged plan shows and the overall plan shows too is one object
-/// with two marks: the overall plan's copy says which mark it is.
-#[test]
-fn the_inventory_says_what_each_mark_is_and_what_became_of_it() {
-    let (mut s, mut job, (lo, hi)) = inventory_job();
-    run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    assert!(!job.devices.is_empty());
-    let handles: Vec<String> = job.devices.iter().map(|dv| dv.handle.clone()).filter(|h| !h.is_empty()).collect();
-    for h in &handles {
-        built_device(&mut s, h);
+/// An electrical plan's region for these tests: sheet `number` over `x0..x1` on level 1.
+fn plan_region(number: &str, x0: f64, x1: f64) -> SheetRegion {
+    SheetRegion {
+        number: number.into(),
+        level: "1".into(),
+        discipline: "E".into(),
+        kind: "plan".into(),
+        rect: [x0, 0.0, x1, 1000.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
     }
-    let inv = job_inventory(&s, &job);
-    let on_e1: Vec<&super::super::inventory::Mark> = inv.marks.iter().filter(|m| m.sheet == "E-1").collect();
-    let handle_in = |m: &super::super::inventory::Mark| u64::from_str_radix(&m.handle, 16).is_ok_and(|h| (lo..hi).contains(&h));
-    assert!(on_e1.iter().all(|m| m.handle.is_empty() || handle_in(m)), "E-1's marks are its own objects");
-    let find = |text: &str, near: [f64; 2]| {
-        on_e1
-            .iter()
-            .copied()
-            .filter(|m| m.text == text)
-            .min_by(|a, b| (a.at[0] - near[0]).hypot(a.at[1] - near[1]).total_cmp(&(b.at[0] - near[0]).hypot(b.at[1] - near[1])))
-            .unwrap_or_else(|| panic!("no {text} on E-1: {on_e1:#?}"))
-    };
-    // The device (an F receptacle outside the enlarged core): an object, built.
-    let device = find("F", [13.0, 15.5]);
-    assert_eq!((device.what.as_str(), device.object, device.status.as_str()), ("symbol", true, super::super::inventory::BUILT), "{device:?}");
-    assert_eq!(device.elements.len(), 1, "{device:?}");
-    assert_eq!((device.level.as_str(), device.trade.as_str()), ("1", "E"));
-    // The dimension, the keynote and the detail bubble 2/E-4: not objects, and why.
-    let dim = find("12'-6\"", [2.0, 20.0]);
-    assert_eq!((dim.object, dim.status.as_str(), dim.reason.as_str()), (false, super::super::inventory::NOT_OBJECT, "dimension"), "{dim:?}");
-    let keynote = find("3", [25.0, 10.0]);
-    assert_eq!((keynote.object, keynote.reason.as_str()), (false, "keynote or view number"), "{keynote:?}");
-    for text in ["2", "E-4"] {
-        let b = find(text, [14.2, 16.6]);
-        assert_eq!((b.what.as_str(), b.object), ("callout", false), "{b:?}");
-        assert!(b.reason.starts_with("view bubble (detail_bubble"), "{b:?}");
-    }
-    // The core's devices: the enlarged plan E-3's marks are the objects; the overall plan's
-    // copies are duplicates of them, and the kept mark lists its copy.
-    let copies: Vec<&super::super::inventory::Mark> =
-        on_e1.iter().copied().filter(|m| m.what == "symbol" && m.status == super::super::inventory::DUPLICATE).collect();
-    assert_eq!(copies.len(), 3, "{on_e1:#?}");
-    for c in &copies {
-        let kept = c.same_as.and_then(|i| inv.marks.get(i)).unwrap_or_else(|| panic!("no kept mark: {c:?}"));
-        assert_eq!((kept.sheet.as_str(), kept.text.as_str(), kept.status.as_str()), ("E-3", "A", super::super::inventory::BUILT), "{kept:?}");
-        assert!(kept.also_on.contains(&c.id), "{kept:?}");
-        assert!(c.object && c.elements.is_empty(), "{c:?}");
-    }
-    // Every object mark is built or says why not; the summary counts the core once.
-    let s2 = inv.summary(true);
-    let c = &s2["coverage"];
-    assert_eq!(c["objects"].as_u64().map(|n| n + 3), c["object_marks"].as_u64(), "{s2:#}");
-    assert!(
-        inv.marks.iter().filter(|m| m.object).all(|m| m.status != super::super::inventory::UNEXPLAINED),
-        "{:#?}",
-        inv.marks.iter().filter(|m| m.object && m.status == "unexplained").collect::<Vec<_>>()
-    );
-    // E-0 and A-101 are listed, not drawn: sheets not read.
-    let unread: Vec<&str> = inv.sheets_not_read.iter().map(|x| x.number.as_str()).collect();
-    assert_eq!(unread, vec!["E-0", "E-2", "A-101"]);
 }
 
-/// Q6172 (answers 11-02): the sheets the job didn't load are read again at the end and their
-/// marks inventoried: a legend row of a type the model has links to its devices, a row of a
-/// kind nothing knows mints `legend:<its words>`, a note is a note; a page that can't be read
-/// says why; the coverage counts the loaded and the end-read sheets apart.
+/// Q6885: a luminaire schedule's mark in a circuit's shape (`EM-2`, `XT-3`) printed over the
+/// circuit label the import tagged a symbol with (`EM-2` over `L2-8`) is that symbol's type: the
+/// symbol is that luminaire on circuit L2-8, never a receptacle on it, and the mark outranks what
+/// its drawing resembles. A symbol its circuit alone labels stays a receptacle.
 #[test]
-fn the_sheets_not_loaded_are_read_at_the_end() {
-    use super::super::inventory::{self, NOT_OBJECT};
-    let (mut s, mut job, _) = inventory_job();
-    run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    s.execute(
-        "bspec.set",
-        &json!({"replace": true, "spec": {"levels": [{"name": "Level 1", "elevation_ft": 0, "height_ft": 12, "ceiling_ft": 9, "region": [-1000, -1000, 1000, 1000], "base": [0, 0]}]}}),
-    )
-    .unwrap_or_else(|e| panic!("{e}"));
-    super::super::readers::place_devices(&mut s, &job.devices, "test").unwrap_or_else(|e| panic!("{e}"));
-    for h in job.devices.iter().map(|dv| dv.handle.clone()).filter(|h| !h.is_empty()).collect::<Vec<_>>() {
-        built_device(&mut s, &h);
-    }
-    let receptacles = job.devices.iter().filter(|dv| dv.tag == "F").count();
-    assert!(receptacles > 0);
-    // A made-up symbol legend page (heading, F and an unknown QG row), a note and a dimension.
-    let mut page = cadaddy_doc::Drawing::default();
-    let lettering = [
-        ("ELECTRICAL SYMBOL LEGEND", 1500.0, 1000.0, 8.0),
-        ("F", 1505.0, 985.0, 5.0),
-        ("DUPLEX RECEPTACLE", 1530.0, 985.0, 5.0),
-        ("QG", 1505.0, 973.0, 5.0),
-        ("NIGHT GLOW MARKER, 24V", 1530.0, 973.0, 5.0),
-        ("ALL WORK SHALL MEET THE ADOPTED CODE", 200.0, 300.0, 5.0),
-        ("3'-0\"", 600.0, 200.0, 5.0),
-    ];
-    for (v, x, y, h) in lettering {
-        page.add(&Space::Model, Common::default(), EntityKind::Text(text(v, x, y, h))).unwrap_or_else(|e| panic!("{e}"));
-    }
-    // Two fills on one layer: one mark of two pieces.
-    for x in [0.0, 50.0] {
-        let corners = [Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0, 0.0, 0.0), Vec3::new(x, 10.0, 0.0), Vec3::new(x + 10.0, 10.0, 0.0)];
-        let common = Common { layer: "SHADE".into(), ..Common::default() };
-        page.add(&Space::Model, common, EntityKind::Solid(cadaddy_doc::Solid { corners })).unwrap_or_else(|e| panic!("{e}"));
-    }
-    // Its frame: a border and a title-block rule; lettering in the title block is the block's.
-    let border = cadaddy_doc::LwPolyline {
-        vertices: [(0.0, -50.0), (2000.0, -50.0), (2000.0, 1200.0), (0.0, 1200.0)]
-            .iter()
-            .map(|(x, y)| cadaddy_geom::PolyVertex { p: cadaddy_geom::Vec2::new(*x, *y), bulge: 0.0, start_width: 0.0, end_width: 0.0 })
-            .collect(),
-        closed: true,
-        const_width: 0.0,
-        elevation: 0.0,
-        plinegen: false,
-    };
-    page.add(&Space::Model, Common::default(), EntityKind::LwPolyline(border)).unwrap_or_else(|e| panic!("{e}"));
-    let rule = cadaddy_doc::Line { a: Vec3::new(1800.0, -50.0, 0.0), b: Vec3::new(1800.0, 1200.0, 0.0) };
-    page.add(&Space::Model, Common::default(), EntityKind::Line(rule)).unwrap_or_else(|e| panic!("{e}"));
-    page.add(&Space::Model, Common::default(), EntityKind::Text(text("JOB REF:", 1850.0, 100.0, 5.0))).unwrap_or_else(|e| panic!("{e}"));
-    // A schedule's cell (a box) holding lettering no other rule explains.
-    let cell = cadaddy_doc::LwPolyline {
-        vertices: [(100.0, 500.0), (200.0, 500.0), (200.0, 510.0), (100.0, 510.0)]
-            .iter()
-            .map(|(x, y)| cadaddy_geom::PolyVertex { p: cadaddy_geom::Vec2::new(*x, *y), bulge: 0.0, start_width: 0.0, end_width: 0.0 })
-            .collect(),
-        closed: true,
-        const_width: 0.0,
-        elevation: 0.0,
-        plinegen: false,
-    };
-    page.add(&Space::Model, Common::default(), EntityKind::LwPolyline(cell)).unwrap_or_else(|e| panic!("{e}"));
-    page.add(&Space::Model, Common::default(), EntityKind::Text(text("VACANT ROW", 110.0, 503.0, 5.0))).unwrap_or_else(|e| panic!("{e}"));
-    // The same words outside any cell: nothing explains them.
-    page.add(&Space::Model, Common::default(), EntityKind::Text(text("UNUSED ROW", 110.0, 700.0, 5.0))).unwrap_or_else(|e| panic!("{e}"));
-    // The lettering, the fills, the frame's and the cell's line work, the title block's and
-    // the two cells' lettering.
-    let n = lettering.len() + 5;
-    // The index lists a view of a loaded sheet by its own number: that sheet is read already.
-    if let Some(list) = job.sheets.as_mut().and_then(|v| v.get_mut("sheets")).and_then(Value::as_array_mut) {
-        list.push(json!({"number": "E-1/2", "title": "A VIEW OF E-1", "discipline": "E", "type": "plan"}));
-    }
-    let (fates, pages) = mark_fates(&s, &job);
-    let mut asked: Vec<String> = Vec::new();
-    let mut reader = |sh: &Value| {
-        let number = sh.get("number").and_then(Value::as_str).unwrap_or("").to_string();
-        asked.push(number.clone());
-        match number.as_str() {
-            "E-0" => Ok(page.clone()),
-            "E-2" => Ok(cadaddy_doc::Drawing::default()),
-            _ => Err("a made-up page that can't be read".to_string()),
-        }
-    };
-    let d = s.doc().unwrap_or_else(|e| panic!("{e}"));
-    let inv = inventory::take(d, &job, &pages, &fates, Some(&mut reader));
-    assert_eq!(asked, vec!["E-0", "E-2", "A-101"]);
-    let sheet = |n: &str| inv.sheets_not_read.iter().find(|x| x.number == n).unwrap_or_else(|| panic!("{n}: {:?}", inv.sheets_not_read));
-    assert!(sheet("E-0").read && sheet("E-0").marks == n, "{:?}", sheet("E-0"));
-    assert!(inv.sheets_not_read.iter().all(|x| x.number != "E-1/2"), "a view of a loaded sheet is no sheet not read");
-    assert!(sheet("E-2").read && sheet("E-2").marks == 0);
-    assert_eq!((sheet("A-101").read, sheet("A-101").why.as_str()), (false, "a made-up page that can't be read"));
-    let on_e0: Vec<&inventory::Mark> = inv.marks.iter().filter(|m| m.sheet == "E-0").collect();
-    assert_eq!(on_e0.len(), n);
-    assert_eq!(on_e0.iter().find(|m| m.text == "JOB REF:").map(|m| m.reason.as_str()), Some("title block"), "{on_e0:#?}");
-    let said = |t: &str| on_e0.iter().find(|m| m.text == t).map(|m| (m.status.clone(), m.reason.clone())).unwrap_or_default();
-    assert_eq!(said("VACANT ROW"), (NOT_OBJECT.to_string(), "a table's cell (a schedule's or a diagram's lettering)".to_string()));
-    assert_eq!(said("UNUSED ROW").0, inventory::UNEXPLAINED);
-    let fills = on_e0.iter().find(|m| m.what == "hatch").unwrap_or_else(|| panic!("no fills: {on_e0:#?}"));
-    assert_eq!((fills.count, fills.status.as_str(), fills.text.as_str()), (2, NOT_OBJECT, "fills on layer SHADE"), "{fills:?}");
-    assert!(on_e0.iter().all(|m| m.end_read && m.handle.is_empty() && m.trade == "E"), "{on_e0:#?}");
-    assert!(inv.marks.iter().filter(|m| m.sheet != "E-0").all(|m| !m.end_read));
-    let mark = |t: &str| on_e0.iter().copied().find(|m| m.text == t).unwrap_or_else(|| panic!("no {t}: {on_e0:#?}"));
-    // The F row: receptacles, the model's F devices linked.
-    let f = mark("F");
-    assert_eq!((f.what.as_str(), f.object, f.status.as_str(), f.kind.as_str()), ("legend_row", false, NOT_OBJECT, "receptacle"), "{f:?}");
-    assert_eq!(f.count, receptacles, "{f:?}");
-    assert!(!f.elements.is_empty() && f.elements.len() <= receptacles, "{f:?}");
-    assert_eq!(f.source, "E-0 ELECTRICAL SYMBOL LEGEND: F DUPLEX RECEPTACLE");
-    // The QG row: a kind of its own words, no device of it in the model.
-    let qg = mark("QG");
-    assert_eq!(qg.kind, "legend:night glow marker 24v", "{qg:?}");
-    assert!(qg.elements.is_empty() && qg.reason.contains("no device in the model"), "{qg:?}");
-    assert_eq!((mark("ALL WORK SHALL MEET THE ADOPTED CODE").reason.as_str(), mark("3'-0\"").reason.as_str()), ("note", "dimension"));
-    // Coverage: the loaded sheets and the end-read ones apart; the unreadable page named.
-    let v = inv.summary(true);
-    let n = n as u64;
-    assert_eq!(v["coverage_by_read"]["end_read"]["marks"].as_u64(), Some(n), "{v:#}");
-    let loaded = v["coverage_by_read"]["loaded"]["marks"].as_u64().unwrap_or(0);
-    assert_eq!(Some(loaded + n), v["coverage"]["marks"].as_u64());
-    assert_eq!(v["sheets_end_read"], 2);
-    assert_eq!(v["sheets_unreadable"][0]["sheet"], "A-101");
-    assert_eq!(v["by_sheet"]["E-0"]["marks"].as_u64(), Some(n));
-}
-
-/// Q6172: `bim.inventory` lists marks by sheet and status, pages within the answer size, and
-/// keeps what it took in the drawing.
-#[test]
-fn bim_inventory_lists_and_filters_marks() {
-    let (mut s, mut job, _) = inventory_job();
-    run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
-    save_job(&mut s, &job).unwrap_or_else(|e| panic!("{e}"));
-    let v = s.execute("bim.inventory", &json!({"sheet": "E-1", "status": "not_object", "limit": 200})).unwrap_or_else(|e| panic!("{e}"));
-    assert!(v.to_string().len() <= super::super::agentready::ANSWER_MAX, "{}", v.to_string().len());
-    let marks = v["marks"].as_array().cloned().unwrap_or_default();
-    assert!(!marks.is_empty());
-    assert!(marks.iter().all(|m| m["sheet"] == "E-1" && m["status"] == "not_object" && m["reason"].as_str().is_some_and(|r| !r.is_empty())), "{v:#}");
-    assert!(v["total"].as_u64() >= Some(marks.len() as u64));
-    assert!(s.doc().is_ok_and(|d| super::super::inventory::stored(d).is_some()), "kept in the drawing");
-    // The job's report gives its coverage by trade and sheet.
-    let report = s.execute("job.report", &json!({})).unwrap_or_else(|e| panic!("{e}"));
-    let inv = &report["inventory"];
-    assert!(inv["coverage"]["marks"].as_u64().is_some_and(|n| n > 0), "{report:#}");
-    assert!(inv["by_sheet"]["E-1"]["marks"].as_u64().is_some_and(|n| n > 0) && inv["by_trade"]["E"].is_object(), "{inv:#}");
-    let objects = s.execute("bim.inventory", &json!({"object": true, "kind": "luminaire"})).unwrap_or_else(|e| panic!("{e}"));
-    assert!(objects["marks"].as_array().is_some_and(|a| a.iter().all(|m| m["object"] == true && m["kind"] == "luminaire")), "{objects:#}");
-    // No job: an error that says what to do.
-    let mut empty = Session::new();
-    let e = empty.execute("bim.inventory", &json!({})).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(e.contains("job.start"), "{e}");
-}
-
-#[test]
-fn the_lighting_step_gives_luminaires_their_documents_fields_links_controls_and_queues_each_conflict() {
-    use cadaddy_doc::props::{self, SourceKind};
+fn a_scheduled_mark_shaped_like_a_circuit_over_its_label_is_that_luminaire() {
     let mut s = crate::Session::new();
-    s.execute("new", &json!({})).unwrap();
-    let row = |tag: &str, model: &str, lamp: &str, install: &str, desc: &str| cadaddy_walk3d::FixtureType {
-        tag: tag.into(),
-        manufacturer: "MAKER ONE".into(),
-        model: model.into(),
-        lamp: lamp.into(),
-        va: super::super::lighting::watts_of(lamp),
-        voltage: "120".into(),
-        installation: install.into(),
-        description: desc.into(),
-        source: "E-9 LIGHT FIXTURE SCHEDULE".into(),
-        ..Default::default()
-    };
-    let mut sp = cadaddy_walk3d::BuildingSpec { units_per_foot: 12.0, ..Default::default() };
-    sp.mep.fixture_schedule = vec![
-        row("Q1", "AB12 L48 3500LM MVOLT 35K", "LED 30VA", "RECESSED", "OFFICE TROFFER"),
-        row("Q8", "EM2", "LED 1VA", "7'-6\" AFF", "EMERGENCY LIGHT"),
-        row("Q5", "X1", "LED 5VA", "SURFACE", "DECORATIVE WALL LIGHT"),
-    ];
-    sp.unit_instances = json!([{"number": "C1", "type": "TYPE 7A"}]);
-    s.doc_mut().unwrap().building_spec = Some(sp.to_json()).into();
-    let sub = [("manufacturer", "Maker One Lighting"), ("catalog_number", "AB12 L48 4000LM MVOLT 40K")];
-    let l1 = lit_device(&mut s, "luminaire", "Q1", "A1", "a", [0.0, 0.0], &sub);
-    let l2 = lit_device(&mut s, "luminaire", "Q1", "A1", "a", [10.0, 0.0], &sub);
-    let w1 = lit_device(&mut s, "3way_switch", "S3", "A1", "a", [2.0, 0.0], &[]);
-    let w2 = lit_device(&mut s, "3way_switch", "S3", "A1", "a", [30.0, 0.0], &[]);
-    let em = lit_device(&mut s, "luminaire", "Q8", "A1", "", [8.0, 8.0], &[]);
-    lit_device(&mut s, "luminaire", "Q9", "A2", "b", [200.0, 0.0], &[]);
-    lit_device(&mut s, "luminaire", "Q1", "C1", "c", [400.0, 0.0], &sub);
-    lit_device(&mut s, "switch", "S", "C1", "c", [402.0, 0.0], &[]);
     let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
-    if let Some(st) = job.stage_mut(StageName::Rooms) {
-        st.result = Some(json!({"rooms": [{"name": "TYPE 7A", "level": "1", "number": "C1", "outline": [[0, 0], [10, 0], [10, 10]]}]}));
-    }
-    let mut result = json!({
-        "submittal_products": {
-            "Q1": {"manufacturer": "Maker One Lighting", "catalog_number": "AB12 L48 4000LM MVOLT 40K", "category": "luminaire", "doc": "Package p.4"},
-            "Q7": {"manufacturer": "Maker Three", "catalog_number": "ZZ1", "category": "luminaire", "doc": "Package p.12"},
-            "QTY": {"manufacturer": "", "catalog_number": "VX-1", "category": "", "doc": "Other Package p.2"},
-        }
-    });
-    lighting_step(&mut s, &mut job, &[], &mut result).unwrap();
-    let d = s.doc().unwrap();
-    let get = |h: cadaddy_doc::Handle, k: &str| {
-        d.model.get(h).and_then(|e| props::read(&e.common.xdata).get(k).cloned()).map(|p| (p.text(), p.source.kind, p.source.doc.unwrap_or_default()))
-    };
-    // Each field from the first document that gives it, with its source.
-    assert_eq!(get(l1, "cct").map(|x| (x.0, x.1)), Some(("4000K".to_string(), SourceKind::Submittal)), "decoded from the submitted catalog number");
-    // Corrected for the field (Q6216): the submittal's value installed, the schedule's kept
-    // beside it as the design value, with the rule.
-    assert_eq!(get(l1, "design:cct").map(|x| (x.0, x.1)), Some(("3500K".to_string(), SourceKind::Schedule)), "the schedule's CCT kept");
-    assert!(get(l1, "correction:cct").is_some_and(|x| x.0.starts_with("G-DOC-ORDER")), "{:?}", get(l1, "correction:cct"));
-    let cf = job.conflicts();
-    assert!(cf["corrected"].as_u64().is_some_and(|n| n >= 1), "{cf}");
-    assert!(
-        job.findings.iter().any(|f| f.description.starts_with("Lighting conflicts, CCT") && f.corrected.is_some_and(|c| c[0] == c[1] && c[0] > 0)),
-        "the CCT conflict is corrected"
-    );
-    assert_eq!(get(l1, "lamp").map(|x| x.1), Some(SourceKind::Schedule), "the submittal says nothing of it");
-    assert_eq!(get(l1, "mounting_type").map(|x| x.0), Some("RECESSED".to_string()));
-    assert_eq!(get(em, "manufacturer").map(|x| (x.0, x.1)), Some(("MAKER ONE".to_string(), SourceKind::Schedule)), "no submittal: the schedule's");
-    // The controls, both ways; the 3-way pair; the emergency light unswitched.
-    assert_eq!(get(l1, "controlled_by").map(|x| x.0), Some(format!("{}, {}", w1.hex(), w2.hex())));
-    assert_eq!(get(w1, "controls").map(|x| x.0), Some(format!("{}, {}", l1.hex(), l2.hex())));
-    assert_eq!(get(w1, "three_way_with").map(|x| x.0), Some(w2.hex()));
-    assert_eq!(get(em, "unswitched").map(|x| x.0), Some("yes".to_string()));
-    assert!(get(em, "emergency").is_some_and(|x| x.2.contains("EMERGENCY LIGHT")));
-    // Every disagreement a review item of kind conflict, both sides cited.
-    let rfis = s.execute("rfi.list", &json!({"kind": "conflict"})).unwrap();
-    let items = rfis["items"].as_array().unwrap();
-    let topics: Vec<&str> = items.iter().filter_map(|r| r["topic"].as_str()).collect();
-    for want in [
-        "lighting: CCT",
-        "lighting: lumens",
-        "lighting: plan type with no schedule row",
-        "lighting: scheduled type on no plan",
-        "lighting: submitted type with no schedule row",
-        "lighting: fixture leg with no switch",
-        "lighting: guest room master control",
+    job.sheets = Some(json!({"sheets": [{"number": "E-1", "sheet_type": "plan"}]}));
+    job.sheets_loaded = true;
+    job.luminaire_types = vec!["EM-2".into(), "XT-3".into()];
+    // Lettering 2 high: each mark printed just over its symbol's circuit label.
+    let texts: Vec<(&str, f64, f64, f64)> = vec![("EM-2", 300.0, 505.2, 2.0), ("XT-3", 700.0, 505.2, 2.0)];
+    let syms: Vec<(&str, f64, f64)> = vec![("L2-8", 300.0, 502.0), ("L2-8", 700.0, 502.0), ("L2-9", 1100.0, 502.0)];
+    let lo = s.doc().map_or(0, |d| d.handseed);
+    add_sheet(&mut s, &texts, &syms);
+    let hi = s.doc().map_or(0, |d| d.handseed);
+    job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
+    job.sheet_regions.push(plan_region("E-1", 0.0, 2000.0));
+    let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
+    let mut luminaires: Vec<(String, String)> =
+        job.devices.iter().filter(|d| d.kind.as_str().contains("luminaire")).map(|d| (d.tag.clone(), d.circuit.clone())).collect();
+    luminaires.sort();
+    assert_eq!(luminaires, [("EM-2".to_string(), "L2-8".to_string()), ("XT-3".to_string(), "L2-8".to_string())], "{r:#}");
+    let receptacles: Vec<String> = job.devices.iter().filter(|d| d.kind == "receptacle".into()).map(|d| d.circuit.clone()).collect();
+    assert_eq!(receptacles, ["L2-9"], "{r:#}");
+}
+
+/// Q6885: on a lighting plan (its title names lighting and no power) a circuit label at a symbol
+/// no legend drawing makes a receptacle (a homerun's arrow labelled `L2-14`) is wiring
+/// annotation: the circuit of the fixtures on that run, never a receptacle. A receptacle mark
+/// printed by it (`GFCI`) still makes one, and a power plan's, or a combined lighting and power
+/// plan's, circuit label by a symbol is a receptacle as before. The devices are reported per
+/// sheet by kind.
+#[test]
+fn a_circuit_label_on_a_lighting_plan_is_no_receptacle() {
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheets = Some(json!({"sheets": [
+        {"number": "E-2", "sheet_type": "plan", "title": "LEVEL 1 LIGHTING PLAN"},
+        {"number": "E-3", "sheet_type": "plan", "title": "LEVEL 1 POWER PLAN"},
+        {"number": "E-4", "sheet_type": "plan", "title": "LIGHTING AND POWER PLAN"}
+    ]}));
+    job.sheets_loaded = true;
+    for (sheet, x0, texts, syms) in [
+        ("E-2", 0.0, vec![("GFCI", 1100.0, 504.5, 2.0)], vec![("L2-14", 300.0, 502.0), ("L2-15", 700.0, 502.0), ("L2-3", 1100.0, 502.0)]),
+        ("E-3", 2000.0, vec![], vec![("L2-5", 2300.0, 502.0)]),
+        ("E-4", 4000.0, vec![], vec![("L2-11", 4300.0, 502.0)]),
     ] {
-        assert!(topics.contains(&want), "{want} in {topics:?}");
-    }
-    assert!(!items.iter().any(|r| r["issue"].as_str().is_some_and(|i| i.contains("QTY"))), "a header word is no type");
-    assert!(items.iter().all(|r| r["sides"].as_array().is_some_and(|a| a.len() >= 2)), "{items:?}");
-    let review = s.execute("review.list", &json!({"kind": "conflict", "limit": 50})).unwrap();
-    let listed = review["items"].as_array().unwrap();
-    assert_eq!(listed.len(), items.len(), "{review}");
-    assert!(listed.iter().all(|i| i["kind"] == "conflict"));
-    assert_eq!(result["lighting"]["controls"]["leg"], json!(3), "{}", result["lighting"]);
-    // A second build replaces the open items (no doubles).
-    lighting_step(&mut s, &mut job, &[], &mut result).unwrap();
-    let again = s.execute("rfi.list", &json!({"kind": "conflict"})).unwrap();
-    assert_eq!(again["total"], rfis["total"]);
-}
-
-/// fix-lum-schedule-type-column-wrong: a schedule with a QTY column: the takeoff shows each
-/// type's luminaires in the model beside the schedule's quantity (neither replaces the other)
-/// and a difference is a review item.
-#[test]
-fn the_takeoff_shows_the_schedules_quantity_beside_the_models_count() {
-    let mut s = crate::Session::new();
-    s.execute("new", &json!({})).unwrap();
-    let row = |tag: &str, q: Option<u32>| cadaddy_walk3d::FixtureType {
-        tag: tag.into(),
-        description: "DOWNLIGHT".into(),
-        source: "E-9 LIGHTING FIXTURE SCHEDULE".into(),
-        quantity: q,
-        ..Default::default()
-    };
-    let mut sp = cadaddy_walk3d::BuildingSpec { units_per_foot: 12.0, ..Default::default() };
-    sp.mep.fixture_schedule = vec![row("Q1", Some(3)), row("Q8", Some(1)), row("Q5", None)];
-    s.doc_mut().unwrap().building_spec = Some(sp.to_json()).into();
-    lit_device(&mut s, "luminaire", "Q1", "A1", "", [0.0, 0.0], &[]);
-    lit_device(&mut s, "luminaire", "Q1", "A1", "", [10.0, 0.0], &[]);
-    lit_device(&mut s, "luminaire", "Q8", "A1", "", [20.0, 0.0], &[]);
-    lit_device(&mut s, "luminaire", "Q5", "A1", "", [30.0, 0.0], &[]);
-    let t = s.execute("bim.takeoff", &json!({"group_by": "type", "keep": false})).unwrap();
-    assert_eq!(
-        t["luminaire_schedule_quantities"],
-        json!([
-            {"type": "Q1", "plans": 2, "model": 2, "schedule": 3, "differ": true, "source": "E-9 LIGHTING FIXTURE SCHEDULE"},
-            {"type": "Q8", "plans": 1, "model": 1, "schedule": 1, "differ": false, "source": "E-9 LIGHTING FIXTURE SCHEDULE"}
-        ]),
-        "{t:#}"
-    );
-    // The job read three Q8s off the plans (two on a sheet placed on no level): the plans'
-    // count is the read one, the model's beside it.
-    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
-    let lum = |x: f64| super::super::readers::ReadDevice { tag: "Q8".into(), at: [x, 0.0], kind: "luminaire".into(), ..Default::default() };
-    job.devices = vec![lum(0.0), lum(1.0), lum(2.0)];
-    save_job(&mut s, &job).unwrap();
-    let t = s.execute("bim.takeoff", &json!({"group_by": "type", "keep": false})).unwrap();
-    assert_eq!(t["luminaire_schedule_quantities"][1]["plans"], json!(3), "{t:#}");
-    assert_eq!(
-        (t["luminaire_schedule_quantities"][1]["model"].clone(), t["luminaire_schedule_quantities"][1]["differ"].clone()),
-        (json!(1), json!(true))
-    );
-    job.devices.clear();
-    let mut result = json!({});
-    lighting_step(&mut s, &mut job, &[], &mut result).unwrap();
-    let rfis = s.execute("rfi.list", &json!({"kind": "conflict"})).unwrap();
-    let qty: Vec<&Value> = rfis["items"].as_array().into_iter().flatten().filter(|r| r["topic"] == "lighting: plan count vs quantity").collect();
-    assert_eq!(qty.len(), 1, "Q1 only: {rfis:#}");
-    assert!(qty[0]["issue"].as_str().is_some_and(|i| i.contains("show 2") && i.contains("quantity is 3")), "{:?}", qty[0]);
-}
-
-/// Q6336: a luminaire whose submittal page header names a product its own cut sheet doesn't
-/// show (`bim.submittals` said it as `submittal_header`, no catalog number) is built as its
-/// schedule row, not corrected to the header. Q6653: the header is one copied from another
-/// product's page, so it is a record citing both, never a conflict RFI.
-#[test]
-fn a_submittal_header_its_cut_sheet_contradicts_is_recorded_not_a_correction() {
-    use cadaddy_doc::props::{self, SourceKind};
-    let mut s = crate::Session::new();
-    s.execute("new", &json!({})).unwrap();
-    let mut sp = cadaddy_walk3d::BuildingSpec { units_per_foot: 12.0, ..Default::default() };
-    sp.mep.fixture_schedule = vec![cadaddy_walk3d::FixtureType {
-        tag: "Q4".into(),
-        manufacturer: "MAKER ONE".into(),
-        model: "EU2-B-K-4M".into(),
-        lamp: "LED 2VA".into(),
-        voltage: "120".into(),
-        installation: "WALL".into(),
-        description: "EMERGENCY UNIT".into(),
-        source: "E-9 LIGHT FIXTURE SCHEDULE".into(),
-        ..Default::default()
-    }];
-    s.doc_mut().unwrap().building_spec = Some(sp.to_json()).into();
-    let sub = [("submittal_header", "OTHERCO LIGHTING ZQ50RB")];
-    let a = lit_device(&mut s, "luminaire", "Q4", "A1", "", [0.0, 0.0], &sub);
-    let b = lit_device(&mut s, "luminaire", "Q4", "A1", "", [10.0, 0.0], &sub);
-    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
-    let mut result = json!({"submittal_products": {"Q4": {"manufacturer": "", "catalog_number": "", "category": "luminaire", "doc": "Package p.4"}}});
-    lighting_step(&mut s, &mut job, &[], &mut result).unwrap();
-    let d = s.doc().unwrap();
-    let get = |h: cadaddy_doc::Handle, k: &str| {
-        d.model.get(h).and_then(|e| props::read(&e.common.xdata).get(k).cloned()).map(|p| (p.text(), p.source.kind))
-    };
-    for h in [a, b] {
-        assert_eq!(get(h, "catalog_number"), Some(("EU2-B-K-4M".to_string(), SourceKind::Schedule)), "the schedule's, the cut sheet's");
-        assert_eq!(get(h, "manufacturer"), Some(("MAKER ONE".to_string(), SourceKind::Schedule)));
-        assert!(get(h, "correction:catalog_number").is_none() && get(h, "design:catalog_number").is_none(), "no correction from the header");
-    }
-    let rfis = s.execute("rfi.list", &json!({"kind": "conflict"})).unwrap();
-    let mine: Vec<&Value> =
-        rfis["items"].as_array().into_iter().flatten().filter(|r| r["topic"] == "lighting: submittal header vs its cut sheet").collect();
-    assert!(mine.is_empty(), "a record, not an RFI: {rfis}");
-    let rec = job.findings.iter().find(|f| f.description.starts_with("Lighting records, submittal header vs its cut sheet: 1")).expect("recorded");
-    assert!(rec.description.contains("OTHERCO LIGHTING ZQ50RB") && rec.description.contains("MAKER ONE EU2-B-K-4M"), "{}", rec.description);
-    assert!(rec.severity == 1 && rec.corrected.is_none(), "information, not a conflict finding");
-    assert_eq!(result["lighting"]["records"]["submittal header vs its cut sheet"], 1, "{result}");
-}
-
-/// fix-lv-plan-devices-not-read: a set numbers its low-voltage sheets in the landscape series:
-/// `QL-1 LOW VOLTAGE LEGEND AND NOTES` (its legend: CAMERA with its keyed lines `C =` ceiling dome, `W =`
-/// wall dome 8' to 10' AFF, `W/B=` exterior bullet 12' to 18' from the ground; CARD READER `CR`;
-/// DOOR POWER SUPPLY `PS`) and `QL-2 LOW VOLTAGE PLAN - LEVELS 1 & 2` (two floor
-/// views). On each view two of each mark and two data outlets marked `2D`. Filed as the
-/// low-voltage trade's by their titles (the classifier's rule), each mark is a device of its
-/// legend row on its view's floor: the cameras of their keyed lines with the row's mounting,
-/// `CR` and `PS` the legend's (not the electrical plan's usual occupancy sensor or outlet),
-/// `2D` a data outlet of two drops. Filed by their number alone (landscape), none is.
-#[test]
-fn a_low_voltage_set_numbered_in_the_landscape_series_reads_its_devices_on_each_floor_view() {
-    let build = |classified: bool| {
-        let mut s = crate::Session::new();
-        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
-        let discipline = |title: &str| if classified { cadaddy_mepfix::printset::title_trade_discipline("L", title) } else { "L".to_string() };
-        let (notes, plans) = ("LOW VOLTAGE LEGEND AND NOTES", "LOW VOLTAGE PLAN - LEVELS 1 & 2");
-        job.sheets = Some(json!({"sheets": [
-            {"number": "QL-1", "title": notes, "discipline": discipline(notes), "type": "general"},
-            {"number": "QL-2", "title": plans, "discipline": discipline(plans), "type": "plan", "level": "1"}
-        ]}));
-        job.sheets_loaded = true;
         let lo = s.doc().map_or(0, |d| d.handseed);
-        let h = 5.0;
-        let legend = [
-            ("ELECTRICAL LEGEND", 100.0, 900.0, 8.0),
-            ("SYMBOL", 100.0, 880.0, h),
-            ("DESCRIPTION- LOW VOLTAGE DEVICES", 140.0, 880.0, h),
-            ("TV", 104.0, 860.0, h),
-            ("TELEVISION OUTLET", 140.0, 860.0, h),
-            ("C", 110.0, 845.0, h),
-            ("CAMERA", 140.0, 845.0, h),
-            ("C", 150.0, 838.0, h),
-            ("=", 160.0, 838.0, h),
-            ("CEILING MOUNTED DOME. ONE DROP RUN TO THE HEAD END.", 172.0, 838.0, h),
-            ("W =", 150.0, 831.0, h),
-            ("ONE DROP RUN TO THE HEAD END. DOME CAMERA WALL", 172.0, 831.0, h),
-            ("MOUNTED 8' TO 10' AFF. PROVIDE A RECESSED BOX.", 172.0, 824.0, h),
-            ("W/B=", 150.0, 817.0, h),
-            ("EXTERIOR BULLET CAMERA, MOUNTED 12' TO18'", 172.0, 817.0, h),
-            ("ABOVE GRADE.", 172.0, 810.0, h),
-            ("WIRELESS ACCESS POINT", 140.0, 800.0, h),
-            ("CR", 104.0, 790.0, h),
-            ("CARD READER", 140.0, 790.0, h),
-            ("PS", 104.0, 780.0, h),
-            ("DOOR POWER SUPPLY", 140.0, 780.0, h),
-        ];
-        add_sheet(&mut s, &legend, &[]);
-        let mid = s.doc().map_or(0, |d| d.handseed);
-        job.sheet_spans.push(SheetSpan { sheet: "QL-1".into(), lo, hi: mid });
-        // The plan sheet: its two floor views side by side, each with two of every mark.
-        let titles = [("LEVEL 1 - LOW VOLTAGE", 1000.0), ("LEVEL 2 - LOW VOLTAGE", 1500.0)];
-        let texts: Vec<(&str, f64, f64, f64)> = titles.iter().map(|(t, x)| (*t, x + 100.0, 120.0, 8.0)).collect();
-        let mut marks: Vec<(&str, f64, f64)> = Vec::new();
-        for (_, x) in titles {
-            for (i, m) in ["C", "W", "W/B", "CR", "PS", "2D"].iter().enumerate() {
-                for k in 0..2 {
-                    marks.push((m, x + 40.0 + 50.0 * i as f64, 200.0 + 60.0 * f64::from(k)));
-                }
-            }
-        }
-        add_sheet(&mut s, &texts, &marks);
+        add_sheet(&mut s, &texts, &syms);
         let hi = s.doc().map_or(0, |d| d.handseed);
-        job.sheet_spans.push(SheetSpan { sheet: "QL-2".into(), lo: mid, hi });
-        job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 950.0, 1000.0], ..region("QL-1", "", &discipline(notes), "general", 0.0) });
-        for ((_, x), level) in titles.iter().zip(["1", "2"]) {
-            job.sheet_regions.push(SheetRegion { rect: [*x, 0.0, x + 450.0, 1000.0], ..region("QL-2", level, &discipline(plans), "plan", 0.0) });
-        }
-        device_census(&s, &job, &[], &[])
-    };
-    let census = build(true);
-    let mut by: BTreeMap<(String, String, String), usize> = BTreeMap::new();
-    for dv in &census.placed {
-        *by.entry((dv.level.clone(), dv.tag.clone(), dv.kind.clone())).or_default() += 1;
+        job.sheet_spans.push(SheetSpan { sheet: sheet.into(), lo, hi });
+        job.sheet_regions.push(plan_region(sheet, x0, x0 + 2000.0));
     }
-    let want: BTreeMap<(String, String, String), usize> = ["1", "2"]
+    let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
+    let mut receptacles: Vec<(String, String, String)> =
+        job.devices.iter().filter(|d| d.kind == "receptacle".into()).map(|d| (d.sheet.clone(), d.tag.clone(), d.circuit.clone())).collect();
+    receptacles.sort();
+    let want: Vec<(String, String, String)> = [("E-2", "GFCI", "L2-3"), ("E-3", "REC", "L2-5"), ("E-4", "REC", "L2-11")]
         .iter()
-        .flat_map(|l| {
-            [("C", "camera"), ("W", "camera"), ("W/B", "camera"), ("CR", "low_voltage_device"), ("PS", "low_voltage_device"), ("2D", "data_outlet")]
-                .map(|(t, k)| ((l.to_string(), t.to_string(), k.to_string()), 2))
-        })
+        .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()))
         .collect();
-    assert_eq!(by, want, "{:#?}", census.placed);
-    let of = |tag: &str| census.placed.iter().filter(|d| d.tag == tag).collect::<Vec<_>>();
-    // The cameras' mountings by their keyed lines: the ceiling dome at the ceiling, the wall
-    // dome and the bullet at the middle of their ranges, the range kept in the note.
-    assert!(of("C").iter().all(|d| d.notes.contains(&("mounting".into(), "ceiling".into())) && d.aff_in.is_none()), "{:?}", of("C"));
-    assert!(of("W").iter().all(|d| d.aff_in == Some(108.0) && d.aff_note.contains("8' to 10'")), "{:?}", of("W"));
-    assert!(of("W/B").iter().all(|d| d.aff_in == Some(180.0) && d.aff_note.contains("12' to 18'")), "{:?}", of("W/B"));
-    assert!(of("W").iter().all(|d| d.kind_source.starts_with("QL-1 ELECTRICAL LEGEND: W CAMERA: ")), "{:?}", of("W"));
-    assert!(of("PS").iter().all(|d| d.kind_source.contains("DOOR POWER SUPPLY")), "{:?}", of("PS"));
-    assert!(of("2D").iter().all(|d| d.notes.contains(&("drops".into(), "2".into())) && d.ifc_class == "IfcOutlet"), "{:?}", of("2D"));
-    // Filed as landscape sheets by their number alone: nothing on them is a device.
-    let before = build(false);
-    assert!(before.placed.is_empty(), "{:#?}", before.placed);
+    assert_eq!(receptacles, want, "{r:#}");
+    let by_sheet = &r["devices_by_sheet"];
+    assert_eq!(by_sheet["E-2"]["receptacle"], 1, "{r:#}");
+    assert_eq!(by_sheet["E-3"]["receptacle"], 1, "{r:#}");
 }
 
 /// Q6881: an OCR reading the PDF import kept for review (a lone letter misread off a hatch or a

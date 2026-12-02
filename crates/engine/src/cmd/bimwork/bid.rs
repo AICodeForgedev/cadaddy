@@ -29,6 +29,7 @@
 //!   Alternates, Allowances, Scope and Quotes) and `letter` (.pdf: a one-page proposal, CADaddy
 //!   branding only; a person's or company's name only as the user entered it).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
@@ -168,8 +169,8 @@ fn circuit_parts(c: &str) -> Vec<String> {
 /// The line's system by the rules' words, and why.
 fn classify(r: &Rules, l: &Value) -> Option<(String, String)> {
     let s = |k: &str| l[k].as_str().unwrap_or_default();
-    let (item, category, size, line_system) = (s("item"), s("category"), s("size"), s("system").replace(|c: char| !c.is_alphanumeric(), " "));
-    let on_circuit = !s("circuit").is_empty();
+    let (item, category, size, line_system) = (s("item"), s("category"), s("size"), s(key::SYSTEM).replace(|c: char| !c.is_alphanumeric(), " "));
+    let on_circuit = !s(key::CIRCUIT).is_empty();
     for rule in &r.rules {
         if !rule.categories.is_empty() && !rule.categories.iter().any(|c| norm(c) == norm(category)) {
             continue;
@@ -249,7 +250,7 @@ fn allowances(r: &Rules, v: &Value) -> Result<Vec<Allowance>> {
         let (Some(amount), false) = (amount, name.is_empty()) else {
             return Err(bad(CMD, "each allowance has a `name` and an `amount` in dollars"));
         };
-        let system = text_of(&x["system"]);
+        let system = text_of(&x[key::SYSTEM]);
         let system = if system.is_empty() { r.allowance_system.clone() } else { system };
         if !r.systems.iter().any(|s| s.id == system) {
             let ids: Vec<&str> = r.systems.iter().map(|s| s.id.as_str()).collect();
@@ -299,7 +300,7 @@ fn labor_table(path: &str) -> Result<(Vec<LaborRow>, usize)> {
             continue;
         };
         out.push(LaborRow {
-            item: norm(&get(r, &["item", "kind", "atom", "description"]).unwrap_or_default()),
+            item: norm(&get(r, &["item", key::KIND, "atom", "description"]).unwrap_or_default()),
             category: norm(&get(r, &["category"]).unwrap_or_default()),
             size: norm(&get(r, &["size"]).unwrap_or_default()),
             unit: get(r, &["unit"]).unwrap_or_else(|| "each".into()),
@@ -390,8 +391,8 @@ impl Line {
     }
     fn json(&self, rate: f64) -> Value {
         json!({
-            "line": self.id, "bid": self.bid.name(), "system": self.system, "system_why": self.system_why,
-            "level": self.src["level"], "circuit": self.src["circuit"], "trade": self.src["trade"], "category": self.src["category"],
+            "line": self.id, "bid": self.bid.name(), key::SYSTEM: self.system, "system_why": self.system_why,
+            key::LEVEL: self.src[key::LEVEL], key::CIRCUIT: self.src["circuit"], "trade": self.src["trade"], "category": self.src["category"],
             "item": self.src["item"], "size": self.src["size"], "unit": self.src["unit"], "qty": r3(self.qty), "waste_pct": r3(self.waste_pct),
             "qty_bought": r3(self.bought), "status": if self.unit_price.is_some() { "priced" } else if self.bid == Bid::Excluded { "excluded" } else { "unpriced" },
             "matched_by": self.matched_by, "price_keys": self.parts.iter().map(|c| c.quote.key.clone()).collect::<Vec<_>>(),
@@ -422,7 +423,7 @@ fn underground_lines(s: &mut Session, r: &Rules) -> Vec<Value> {
         let proposed = l["status"] == "proposed";
         let source =
             if proposed { "underground plan: PROPOSED by CADaddy, not called on the documents" } else { "underground plan: called on the documents" };
-        let base = json!({"level": "underground", "trade": "electrical", "system": r.underground_system, "size": size, "status": l["status"], "proposed": proposed, "source": source, "element_count": 0});
+        let base = json!({key::LEVEL: "underground", "trade": "electrical", key::SYSTEM: r.underground_system, "size": size, "status": l["status"], "proposed": proposed, "source": source, "element_count": 0});
         if let Some(ft) = l["ft"].as_f64().filter(|f| *f > 0.0) {
             let mut x = base.clone();
             x["category"] = json!("conduit");
@@ -551,12 +552,12 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         None => (Vec::new(), 0),
     };
     if unsourced > 0 {
-        warnings.push(json!({"kind": "labor_units_unsourced", "message": format!("{unsourced} labor-unit rows have no source: not used"), "fix": "give each row its source (the labor table, page, edition)"}));
+        warnings.push(json!({key::KIND: "labor_units_unsourced", "message": format!("{unsourced} labor-unit rows have no source: not used"), "fix": "give each row its source (the labor table, page, edition)"}));
     }
     let baseline = est.get("baseline").cloned().unwrap_or(Value::Null);
 
     // The takeoff, by level and circuit.
-    let all = super::takeoff::lines(s, "circuit", &Value::Null)?;
+    let all = super::takeoff::lines(s, key::CIRCUIT, &Value::Null)?;
     let mut other_trades: BTreeMap<String, usize> = BTreeMap::new();
     let mut src: Vec<Value> = Vec::new();
     for l in all.iter().take(MAX_LINES) {
@@ -577,11 +578,12 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let classified: Vec<Option<(String, String)>> = src.iter().map(|l| classify(&r, l)).collect();
     if let Ok((sp, _)) = crate::cmd::bspec::current(s, CMD) {
         for t in sp.tags.iter().take(MAX_LINES) {
-            let Some(c) = t.fields.get("circuit").map(|v| v.value.clone()).filter(|c| !c.trim().is_empty()) else { continue };
+            let Some(c) = t.fields.get(key::CIRCUIT).map(|v| v.value.clone()).filter(|c| !c.trim().is_empty()) else { continue };
             if matches!(t.kind.as_str(), "circuit" | "homerun" | "conduit") {
                 continue;
             }
-            let what = t.fields.get("device_type").map_or_else(|| t.kind.replace('_', " "), |v| format!("{} {}", t.kind.replace('_', " "), v.value));
+            let what =
+                t.fields.get(key::DEVICE_TYPE).map_or_else(|| t.kind.replace('_', " "), |v| format!("{} {}", t.kind.replace('_', " "), v.value));
             if let Some((sys, _)) = classify(&r, &json!({"item": what, "category": "devices"})) {
                 for part in circuit_parts(&c) {
                     *circuit_sys.entry(part).or_default().entry(sys.clone()).or_default() += 1.0;
@@ -714,14 +716,14 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         .zip(&sys_share)
         .filter(|(((_, _, ids, _, _, a), _), _)| !ids.is_empty() || *a != 0.0)
         .map(|(((id, name, ids, mat, h, a), d), sh)| {
-            json!({"system": id, "name": name, "lines": ids.len(), "line_ids": ids.iter().take(5_000).collect::<Vec<_>>(), "material": cents(*mat),
+            json!({key::SYSTEM: id, "name": name, "lines": ids.len(), "line_ids": ids.iter().take(5_000).collect::<Vec<_>>(), "material": cents(*mat),
                    "labor_hours": r3(*h), "labor": cents(h * rate), "allowances": cents(*a), "direct": cents(*d), "share": *sh as f64 / 100.0})
         })
         .collect();
     // By floor: the lines' levels (allowances are the job's).
     let mut floors: BTreeMap<String, (usize, f64, f64)> = BTreeMap::new();
     for l in &base {
-        let lv = l.s("level");
+        let lv = l.s(key::LEVEL);
         let e = floors.entry(if lv.is_empty() { "job-wide".to_string() } else { lv.to_string() }).or_default();
         e.0 += 1;
         e.1 += l.material;
@@ -738,7 +740,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         .zip(&floor_direct)
         .zip(&floor_share)
         .map(|(((lv, (n, mat, h)), d), sh)| {
-            json!({"level": lv, "lines": n, "material": cents(*mat), "labor_hours": r3(*h), "labor": cents(h * rate), "direct": cents(*d), "share": *sh as f64 / 100.0})
+            json!({key::LEVEL: lv, "lines": n, "material": cents(*mat), "labor_hours": r3(*h), "labor": cents(h * rate), "direct": cents(*d), "share": *sh as f64 / 100.0})
         })
         .collect();
     // Quotes used.
@@ -861,7 +863,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let bom = s.execute("bim.bom", &json!({})).unwrap_or(Value::Null);
     let mut by_others: BTreeMap<(String, String), (usize, String, Vec<String>, String)> = BTreeMap::new();
     for x in bom["by_others"].as_array().into_iter().flatten().take(MAX_LINES) {
-        let kind = x["kind"].as_str().unwrap_or_default().replace('_', " ");
+        let kind = x[key::KIND].as_str().unwrap_or_default().replace('_', " ");
         let owner = x["owner"].as_str().or(x["scope"].as_str()).unwrap_or_default().to_string();
         let e =
             by_others.entry((kind, owner)).or_insert_with(|| (0, x["source"].as_str().unwrap_or_default().to_string(), Vec::new(), String::new()));
@@ -924,7 +926,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             v["items"].as_array().into_iter().flatten().filter(|x| matches!(x["status"].as_str(), Some("open" | "sent") | None)).collect();
         let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
         for x in &open {
-            *kinds.entry(x["kind"].as_str().unwrap_or("other").to_string()).or_default() += 1;
+            *kinds.entry(x[key::KIND].as_str().unwrap_or("other").to_string()).or_default() += 1;
         }
         if !open.is_empty() {
             let k: Vec<String> = kinds.iter().map(|(k, n)| format!("{k} {n}")).collect();
@@ -958,7 +960,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         if !k.is_empty() {
             clarifications.push(entry(format!("Open review items ({}): quantities they touch may change.", k.join(", ")), "review.list"));
         }
-        for x in v["items"].as_array().into_iter().flatten().filter(|x| matches!(x["kind"].as_str(), Some("question" | "conflict"))).take(10) {
+        for x in v["items"].as_array().into_iter().flatten().filter(|x| matches!(x[key::KIND].as_str(), Some("question" | "conflict"))).take(10) {
             clarifications
                 .push(entry(format!("Review {}: {}", x["id"].as_str().unwrap_or_default(), x["title"].as_str().unwrap_or_default()), "review.list"));
         }
@@ -1025,7 +1027,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             format!("{stale_n} lines are priced from quotes older than {stale_days} days: confirm them before the bid date."),
             &book_name,
         ));
-        warnings.push(json!({"kind": "stale_prices", "message": format!("{stale_n} lines priced from quotes older than {stale_days} days"), "fix": "update those Price List rows' prices and dates"}));
+        warnings.push(json!({key::KIND: "stale_prices", "message": format!("{stale_n} lines priced from quotes older than {stale_days} days"), "fix": "update those Price List rows' prices and dates"}));
     }
     let mut lab_sources: BTreeMap<&str, usize> = BTreeMap::new();
     for l in lines.iter().filter(|l| l.labor_unit.is_some()) {
@@ -1035,12 +1037,12 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         assumptions.push(entry(format!("Labor hours on {n} lines from {src_name}."), src_name));
     }
     if lab_sources.keys().any(|k| k.contains("placeholder")) {
-        warnings.push(json!({"kind": "placeholder_labor", "message": "some labor comes from CADaddy's placeholder hours (the starter book, the labor book)", "fix": "give labor_units: your company's labor-unit table with its source"}));
+        warnings.push(json!({key::KIND: "placeholder_labor", "message": "some labor comes from CADaddy's placeholder hours (the starter book, the labor book)", "fix": "give labor_units: your company's labor-unit table with its source"}));
     }
     if rate > 0.0 {
         assumptions.push(entry(format!("Labor at {}/h ({rate_from}).", money(rate)), &rate_from));
     } else {
-        warnings.push(json!({"kind": "no_labor_rate", "message": "no labor rate: labor hours are counted but not priced", "fix": "give labor_rate (or estimate.settings crew_rate)"}));
+        warnings.push(json!({key::KIND: "no_labor_rate", "message": "no labor rate: labor hours are counted but not priced", "fix": "give labor_rate (or estimate.settings crew_rate)"}));
     }
     let rule_lines = base.iter().filter(|l| l.s("status") == "rule").count();
     if rule_lines > 0 {
@@ -1073,7 +1075,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         "allowances": cents(allowances_total), "direct": cents(direct), "overhead": cents(overhead), "profit": cents(profit), "contingency": cents(contingency),
         "bond": cents(bond), "total": total_cents as f64 / 100.0});
     let list = |v: &[&Line]| {
-        v.iter().take(MAX_LIST).map(|l| json!({"line": l.id, "item": l.s("item"), "size": l.s("size"), "level": l.s("level"), "qty": r3(l.qty), "unit": l.s("unit"), "reason": l.reason})).collect::<Vec<_>>()
+        v.iter().take(MAX_LIST).map(|l| json!({"line": l.id, "item": l.s("item"), "size": l.s("size"), key::LEVEL: l.s(key::LEVEL), "qty": r3(l.qty), "unit": l.s("unit"), "reason": l.reason})).collect::<Vec<_>>()
     };
     let mut text = format!("# Bid summary\n\nBase bid: {}\n\n## By system\n", money(total_cents as f64 / 100.0));
     for x in &by_system {
@@ -1081,7 +1083,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     }
     text += "\n## By floor\n";
     for x in &by_floor {
-        text += &format!("- {}: {}\n", x["level"].as_str().unwrap_or_default(), money(x["share"].as_f64().unwrap_or(0.0)));
+        text += &format!("- {}: {}\n", x[key::LEVEL].as_str().unwrap_or_default(), money(x["share"].as_f64().unwrap_or(0.0)));
     }
     if !alternates.is_empty() {
         text += "\n## Alternates (not in the base bid)\n";
@@ -1105,7 +1107,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut out = json!({
         "base_bid": base_bid, "markups": m.json(), "by_system": by_system, "by_floor": by_floor, "quotes": quotes_json,
-        "allowances": allow.iter().map(|a| json!({"name": a.name, "amount": a.amount, "system": a.system, "note": a.note})).collect::<Vec<_>>(),
+        "allowances": allow.iter().map(|a| json!({"name": a.name, "amount": a.amount, key::SYSTEM: a.system, "note": a.note})).collect::<Vec<_>>(),
         "alternates": alternates,
         "proposed": {"lines": prop.iter().map(|l| l.id).collect::<Vec<_>>(), "material": cents(prop_mat), "labor_hours": r3(prop_h), "total": cents(prop_total)},
         "inclusions": inclusions, "exclusions": exclusions, "clarifications": clarifications, "assumptions": assumptions,
@@ -1257,13 +1259,13 @@ fn workbook(c: &Ctx) -> Vec<(String, Vec<Vec<Cell>>)> {
             Cell::Number(l.id as f64),
             t(l.bid.name()),
             t(&l.system),
-            t(l.s("level")),
-            t(l.s("circuit")),
+            t(l.s(key::LEVEL)),
+            t(l.s(key::CIRCUIT)),
             t(l.s("trade")),
             t(l.s("category")),
             t(l.s("item")),
             t(l.s("size")),
-            t(l.s("type_mark")),
+            t(l.s(key::TYPE_MARK)),
             t(l.s("catalog")),
             t(l.s("unit")),
             Cell::Number(r3(l.qty)),
@@ -1323,7 +1325,7 @@ fn workbook(c: &Ctx) -> Vec<(String, Vec<Vec<Cell>>)> {
     let first = sm.len() + 1;
     for x in c.out["by_system"].as_array().into_iter().flatten() {
         let r = sm.len() + 1;
-        let id = x["system"].as_str().unwrap_or_default();
+        let id = x[key::SYSTEM].as_str().unwrap_or_default();
         sm.push(vec![
             t(id),
             t(x["name"].as_str().unwrap_or_default()),
@@ -1368,7 +1370,7 @@ fn workbook(c: &Ctx) -> Vec<(String, Vec<Vec<Cell>>)> {
     sm.push(["Floor", "Lines", "", "Material $", "Labor h", "Labor $", "", "Direct $"].iter().map(|h| t(h)).collect());
     for x in c.out["by_floor"].as_array().into_iter().flatten() {
         let r = sm.len() + 1;
-        let lv = x["level"].as_str().unwrap_or_default();
+        let lv = x[key::LEVEL].as_str().unwrap_or_default();
         if lv == "allowances" {
             sm.push(vec![
                 t(lv),

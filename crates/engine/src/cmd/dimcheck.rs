@@ -13,6 +13,8 @@
 //!   whose leg mixes two is a question, one whose fixtures say nothing is unknown. `bim.submittals`
 //!   puts it on the dimmer (`dimming`) and the takeoff buys dimmers by it.
 
+use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::BTreeMap;
 
 use cadaddy_doc::props::{self, SourceKind};
@@ -207,19 +209,20 @@ fn read_legs(d: &Drawing) -> Legs {
         }
         let store = props::read(&e.common.xdata);
         let text = |k: &str| store.get(k).filter(|p| p.has_value()).map(|p| p.text().trim().to_string()).filter(|v| !v.is_empty());
-        let Some(mark) = text("type_mark") else { continue };
+        let Some(mark) = text(key::TYPE_MARK) else { continue };
         // A switch or sensor (or a device its legend calls a dimmer, not a luminaire): the leg it
         // controls.
         let item = text("type").unwrap_or_default();
-        if matches!(super::propfill::kind_of(&mark), "switch" | "occupancy sensor") || (kind == "device" && control_dims(&mark, &item) == Some(true))
+        if matches!(super::propfill::kind_of(&mark), "switch" | "occupancy sensor")
+            || (kind == Kind::Device && control_dims(&mark, &item) == Some(true))
         {
-            if let (Some(leg), Some(at)) = (text("switch_leg"), super::bspec::centre(d, e)) {
+            if let (Some(leg), Some(at)) = (text(key::SWITCH_LEG), super::bspec::centre(d, e)) {
                 kept += 1;
-                let key = (super::bspec::made_level(e).unwrap_or_default(), text("room").unwrap_or_default(), leg);
+                let key = (super::bspec::made_level(e).unwrap_or_default(), text(key::ROOM).unwrap_or_default(), leg);
                 let dims = control_dims(&mark, &item);
                 // Its own product's or a person's dimming (not one worked out from its leg).
                 let own =
-                    store.get("dimming").filter(|p| p.has_value() && matches!(p.source.kind, SourceKind::User | SourceKind::Submittal)).map(|p| {
+                    store.get(key::DIMMING).filter(|p| p.has_value() && matches!(p.source.kind, SourceKind::User | SourceKind::Submittal)).map(|p| {
                         let from = if p.source.kind == SourceKind::User {
                             "a person".to_string()
                         } else {
@@ -227,26 +230,26 @@ fn read_legs(d: &Drawing) -> Legs {
                         };
                         (p.text().trim().to_string(), from)
                     });
-                let devid = super::bimlook::made_tag(e, "devid").map(str::to_string);
+                let devid = super::bimlook::made_tag(e, key::DEVID).map(str::to_string);
                 controls.entry(key).or_default().push(Control { mark, at, dims, handle: e.handle, devid, own });
             }
             continue;
         }
-        let dimming = text("dimming");
+        let dimming = text(key::DIMMING);
         // A fixture is what its submittal says dims (or doesn't); a switch or a box is neither.
         if dimming.is_none() && text("submittal").is_none() {
             continue;
         }
         kept += 1;
         let level = super::bspec::made_level(e).unwrap_or_default();
-        let circuit = text("circuit").unwrap_or_default();
-        let Some(leg) = text("switch_leg") else {
+        let circuit = text(key::CIRCUIT).unwrap_or_default();
+        let Some(leg) = text(key::SWITCH_LEG) else {
             if !circuit.is_empty() {
                 *no_leg.entry((level, circuit)).or_default() += 1;
             }
             continue;
         };
-        let room = text("room").unwrap_or_default();
+        let room = text(key::ROOM).unwrap_or_default();
         let l = legs.entry((level, room, circuit, leg)).or_default();
         *l.fixtures.entry(mark.clone()).or_default() += 1;
         match dimming {
@@ -419,12 +422,12 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
         }
         if listed.len() < MAX_LISTED {
             let mut row = json!({
-                "level": level,
-                "room": room,
-                "circuit": circuit,
+                key::LEVEL: level,
+                key::ROOM: room,
+                key::CIRCUIT: circuit,
                 "leg": leg,
                 "fixtures": l.fixtures,
-                "dimming": l.dimming,
+                key::DIMMING: l.dimming,
                 "verdict": verdict,
                 "pair_fixtures": l.pair.len(),
                 "controls": ctl.iter().map(|c| c.mark.as_str()).collect::<Vec<_>>(),
@@ -495,7 +498,7 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
     let dimmer_list: Vec<Value> = dimmers
         .iter()
         .take(MAX_LISTED)
-        .map(|x| json!({"level": x.level, "room": x.room, "leg": x.leg, "mark": x.mark, "protocol": x.protocol, "why": x.why}))
+        .map(|x| json!({key::LEVEL: x.level, key::ROOM: x.room, "leg": x.leg, "mark": x.mark, "protocol": x.protocol, "why": x.why}))
         .collect();
     let no_leg_fixtures: usize = no_leg.values().sum();
     Ok(json!({

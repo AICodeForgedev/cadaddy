@@ -6,6 +6,7 @@
 //! documents draw in a room is that room's. Everything the rule fills in is inferred, with its
 //! basis: trade practice `E-SENSOR-POWER-PACK` in `tradepractice.json` (its words and numbers).
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_doc::Drawing;
@@ -322,10 +323,10 @@ pub(crate) fn from_model(d: &Drawing) -> (Vec<Sensor>, Vec<Load>, Vec<(String, S
         let store = props::read(&e.common.xdata);
         let text = |k: &str| store.get(k).filter(|p| p.has_value()).map(Prop::text).map(|t| t.trim().to_string()).unwrap_or_default();
         let level = {
-            let l = text("level");
+            let l = text(key::LEVEL);
             if l.is_empty() { super::bspec::made_level(e).unwrap_or_default() } else { l }
         };
-        let room = text("room").to_ascii_uppercase();
+        let room = text(key::ROOM).to_ascii_uppercase();
         let at = {
             let v: Vec<f64> = text("location").split(',').filter_map(|x| x.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).collect();
             match v[..] {
@@ -333,7 +334,7 @@ pub(crate) fn from_model(d: &Drawing) -> (Vec<Sensor>, Vec<Load>, Vec<(String, S
                 _ => None,
             }
         };
-        let words = ["type", "device_type", "product", "configuration", "required_features", "catalog_number", "description", "dimming"]
+        let words = ["type", key::DEVICE_TYPE, "product", "configuration", "required_features", "catalog_number", "description", key::DIMMING]
             .iter()
             .map(|k| text(k))
             .filter(|t| !t.is_empty())
@@ -348,7 +349,7 @@ pub(crate) fn from_model(d: &Drawing) -> (Vec<Sensor>, Vec<Load>, Vec<(String, S
             continue;
         }
         let sensor_kind =
-            matches!(kind.as_str(), "occupancy_sensor" | "vacancy_sensor") || super::propfill::kind_of(&text("type_mark")) == "occupancy sensor";
+            matches!(kind.as_str(), "occupancy_sensor" | "vacancy_sensor") || super::propfill::kind_of(&text(key::TYPE_MARK)) == "occupancy sensor";
         if !sensor_kind {
             continue;
         }
@@ -356,10 +357,10 @@ pub(crate) fn from_model(d: &Drawing) -> (Vec<Sensor>, Vec<Load>, Vec<(String, S
             handle: e.handle.hex(),
             level,
             room,
-            leg: text("switch_leg").to_ascii_lowercase(),
+            leg: text(key::SWITCH_LEG).to_ascii_lowercase(),
             words,
-            mounting: text("mounting"),
-            height_in: text("mount_height").parse::<f64>().ok().filter(|v| v.is_finite()),
+            mounting: text(key::MOUNTING),
+            height_in: text(key::MOUNT_HEIGHT).parse::<f64>().ok().filter(|v| v.is_finite()),
             spec: store
                 .get(CONTROL_POWER)
                 .filter(|p| p.has_value() && said(&p.text(), &r.pack_words).is_some())
@@ -380,8 +381,8 @@ pub(crate) fn from_tags(sp: &cadaddy_walk3d::BuildingSpec) -> (Vec<Sensor>, Vec<
     for t in sp.tags.iter().take(MAX_ELEMENTS) {
         let f = |k: &str| t.fields.get(k).map(|v| v.value.trim().to_string()).unwrap_or_default();
         let at = Some(t.at_ft).filter(|p| p[0].is_finite() && p[1].is_finite());
-        let room = f("room").to_ascii_uppercase();
-        let words = ["type", "device_type", "product", "catalog_number", "dimming"]
+        let room = f(key::ROOM).to_ascii_uppercase();
+        let words = ["type", key::DEVICE_TYPE, "product", "catalog_number", key::DIMMING]
             .iter()
             .map(|k| f(k))
             .filter(|t| !t.is_empty())
@@ -398,15 +399,15 @@ pub(crate) fn from_tags(sp: &cadaddy_walk3d::BuildingSpec) -> (Vec<Sensor>, Vec<
         if !matches!(t.kind.as_str(), "occupancy_sensor" | "vacancy_sensor") {
             continue;
         }
-        let leg = [f("switch_leg"), f("leg")].into_iter().find(|l| !l.is_empty()).unwrap_or_default().to_ascii_lowercase();
+        let leg = [f(key::SWITCH_LEG), f("leg")].into_iter().find(|l| !l.is_empty()).unwrap_or_default().to_ascii_lowercase();
         sensors.push(Sensor {
             handle: t.id.clone(),
             level: t.level.clone(),
             room,
             leg,
             words,
-            mounting: f("mounting"),
-            height_in: f("mount_height_in").parse::<f64>().ok().filter(|v| v.is_finite()),
+            mounting: f(key::MOUNTING),
+            height_in: f(key::MOUNT_HEIGHT_IN).parse::<f64>().ok().filter(|v| v.is_finite()),
             spec: String::new(),
             at,
             controls: Vec::new(),

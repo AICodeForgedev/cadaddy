@@ -121,7 +121,7 @@ fn a_fixture_schedule_on_another_trades_sheet_types_the_plans_luminaires() {
     assert_eq!(dt["legend_samples"], json!(1), "{dt:#}");
     assert_eq!(r["devices"]["by_type"], json!({"A": 4, "BE": 3}), "{r:#}");
     let on_e: Vec<_> = job.devices.iter().filter(|d| d.sheet == "E-1").collect();
-    assert!(on_e.iter().all(|d| d.kind == "luminaire" && d.ifc_class == "IfcLightFixture"), "{on_e:?}");
+    assert!(on_e.iter().all(|d| d.kind == "luminaire".into() && d.ifc_class == "IfcLightFixture"), "{on_e:?}");
     let a = on_e.iter().find(|d| d.tag == "A").unwrap_or_else(|| panic!("{on_e:?}"));
     assert_eq!(a.kind_source, "A-1 LIGHT FIXTURE SCHEDULE: A 2X4 LED TROFFER MAKER ONE");
     let be = on_e.iter().find(|d| d.tag == "BE").unwrap_or_else(|| panic!("{on_e:?}"));
@@ -307,10 +307,10 @@ fn a_schedule_on_a_sheet_not_loaded_types_the_plans_luminaires_by_its_first_type
     assert!(legends.iter().all(|(n, l)| n == "X-602" && l.regions.is_empty()), "another page's extents: {legends:?}");
     let census = device_census(&s, &job, &[], &legends);
     let of = |tag: &str| census.placed.iter().filter(|d| d.tag == tag).collect::<Vec<_>>();
-    assert!(before.placed.iter().filter(|d| d.tag == "S").all(|d| d.kind != "luminaire"), "S: a switch by its mark alone");
+    assert!(before.placed.iter().filter(|d| d.tag == "S").all(|d| d.kind != "luminaire".into()), "S: a switch by its mark alone");
     assert_eq!((of("A").len(), of("B").len(), of("S").len()), (4, 3, 2), "{:?}", census.placed);
     assert!(
-        of("A").iter().chain(of("B").iter()).chain(of("S").iter()).all(|d| d.kind == "luminaire" && d.ifc_class == "IfcLightFixture"),
+        of("A").iter().chain(of("B").iter()).chain(of("S").iter()).all(|d| d.kind == "luminaire".into() && d.ifc_class == "IfcLightFixture"),
         "{:?}",
         census.placed
     );
@@ -469,13 +469,17 @@ fn a_keynote_names_its_first_device() {
 /// another trade's schedule sheet is not read for window types.
 #[test]
 fn a_window_schedule_sheet_the_drawing_lacks_gives_the_window_types() {
-    let loaded: BTreeSet<String> = ["QA-101".to_string()].into();
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-601", "a", "schedule", "WINDOW SCHEDULE"), Some(0));
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-602", "a", "elevation", "STOREFRONT ELEVATIONS"), Some(0));
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-603", "a", "schedule", "SCHEDULES"), Some(1));
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-101", "a", "schedule", "WINDOW SCHEDULE"), None);
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-102", "a", "plan", "WINDOW PLAN"), None);
-    assert_eq!(window_type_sheet_rank(&loaded, "QM-601", "m", "schedule", "SCHEDULES"), None);
+    let loaded: BTreeSet<String> = ["QA-101".to_string(), "QA-103".to_string()].into();
+    // QA-103: a loaded floor plan sheet that prints a window schedule's title (Q6910).
+    let heads: BTreeSet<String> = ["QA-103".to_string()].into();
+    let rank = |n: &str, disc: &str, kind: &str, title: &str| window_type_sheet_rank(&loaded, &heads, n, disc, kind, title);
+    assert_eq!(rank("QA-601", "a", "schedule", "WINDOW SCHEDULE"), Some(0));
+    assert_eq!(rank("QA-602", "a", "elevation", "STOREFRONT ELEVATIONS"), Some(0));
+    assert_eq!(rank("QA-603", "a", "schedule", "SCHEDULES"), Some(1));
+    assert_eq!(rank("QA-101", "a", "schedule", "WINDOW SCHEDULE"), None);
+    assert_eq!(rank("QA-102", "a", "plan", "WINDOW PLAN"), None);
+    assert_eq!(rank("QM-601", "m", "schedule", "SCHEDULES"), None);
+    assert_eq!(rank("QA-103", "a", "plan", "FLOOR PLAN / SCHEDULES"), Some(0));
     let mut d = cadaddy_doc::Drawing::default();
     let mut put = |v: &str, x: f64, y: f64| {
         let t = cadaddy_doc::Text {
@@ -509,6 +513,53 @@ fn a_window_schedule_sheet_the_drawing_lacks_gives_the_window_types() {
     let got: Vec<(&str, Option<f64>, Option<f64>)> = sc.rows.iter().map(|r| (r.mark.as_str(), r.width_in, r.height_in)).collect();
     assert_eq!(got, [("W5", Some(48.0), Some(60.0)), ("W6", Some(72.0), Some(36.0)), ("W7", Some(144.0), Some(120.0))]);
     assert!(sc.rows.iter().all(|r| r.kind == cadaddy_walk3d::FamilyKind::Window));
+}
+
+/// Q6874: a door schedule printed on a sheet the job's drawing doesn't hold is the set's door
+/// schedule: its rows come back with the window types, a mark an earlier sheet gave once; a
+/// sheet titled for doors is read first.
+#[test]
+fn a_door_schedule_sheet_the_drawing_lacks_gives_the_door_rows() {
+    let loaded: BTreeSet<String> = ["QA-101".to_string()].into();
+    assert_eq!(window_type_sheet_rank(&loaded, &BTreeSet::new(), "QA-611", "a", "detail", "DOOR SCHEDULE AND DETAILS"), Some(0));
+    // A sheet of no type (its title misread off a note) is read after the typed ones.
+    assert_eq!(window_type_sheet_rank(&loaded, &BTreeSet::new(), "QA-002", "a", "unknown", "BOTTOM OF SOFFIT"), Some(2));
+    assert_eq!(window_type_sheet_rank(&loaded, &BTreeSet::new(), "QM-002", "m", "unknown", "BOTTOM OF SOFFIT"), None);
+    let page = |marks: &[(&str, &str, &str)]| {
+        let mut d = cadaddy_doc::Drawing::default();
+        let mut put = |v: &str, x: f64, y: f64| {
+            let t = cadaddy_doc::Text {
+                insert: cadaddy_geom::Vec3::new(x, y, 0.0),
+                align_pt: None,
+                height: 0.1,
+                value: v.into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: cadaddy_doc::HAlign::default(),
+                valign: cadaddy_doc::VAlign::default(),
+            };
+            d.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), cadaddy_doc::EntityKind::Text(t)).ok();
+        };
+        put("DOOR SCHEDULE", 21.5, 19.0);
+        for (v, x) in [("DOOR NO.", 21.0), ("WIDTH", 22.0), ("HEIGHT", 23.0)] {
+            put(v, x, 18.3);
+        }
+        for (i, (m, w, h)) in marks.iter().enumerate() {
+            for (v, x) in [(*m, 21.0), (*w, 22.0), (*h, 23.0)] {
+                put(v, x, 18.0 - 0.3 * i as f64);
+            }
+        }
+        d
+    };
+    let a = page(&[("101", "3'-0\"", "8'-0\""), ("102", "3'-0\"", "7'-0\"")]);
+    let b = page(&[("102", "2'-8\"", "7'-0\""), ("103", "6'-0\"", "7'-0\"")]);
+    let typed = window_types_on(&[("QA-611".into(), "DOOR SCHEDULE".into(), &a), ("QA-612".into(), "SCHEDULES".into(), &b)]);
+    assert!(typed.iter().all(|t| t["kind"] == "door"), "{typed:#?}");
+    let sc = super::super::schedules::read_back(&json!({"schedules": typed, "tags": []})).unwrap_or_default();
+    let got: Vec<(&str, Option<f64>, Option<f64>)> = sc.rows.iter().map(|r| (r.mark.as_str(), r.width_in, r.height_in)).collect();
+    assert_eq!(got, [("101", Some(36.0), Some(96.0)), ("102", Some(36.0), Some(84.0)), ("103", Some(72.0), Some(84.0))]);
 }
 
 /// A fire alarm symbol list as E-7 prints it: each row's letters (an `S` with its subscript
@@ -807,11 +858,11 @@ fn a_fixture_tag_with_two_leaders_is_two_fixtures_at_their_ends() {
         extent: [0.0; 4],
         ..Default::default()
     };
-    let (found, left) = plumbing_fixtures_in(s.doc().unwrap(), &job, &schedule, &SheetViews::default());
+    let (found, left) = plumbing_fixtures_in(s.doc().unwrap(), &job, &schedule, &SheetViews::default(), None);
     let mut got: Vec<[i64; 2]> = found.iter().map(|f| [f.at[0].round() as i64, f.at[1].round() as i64]).collect();
     got.sort();
     assert_eq!(got, [[264, 262], [350, 262], [600, 300], [800, 300]], "left out: {left:?}");
-    assert!(found.iter().all(|f| f.tag == "ZZ-8" && f.kind == "plumbing fixture"), "{found:?}");
+    assert!(found.iter().all(|f| f.tag == "ZZ-8" && f.kind == "plumbing fixture".into()), "{found:?}");
 }
 
 /// Q6705: a plumbing sheet with a floor plan and a riser diagram beside it, and a keynote
@@ -883,7 +934,7 @@ fn riser_diagram_tags_and_keynote_markers_are_no_more_plumbing_fixtures() {
         extent: [0.0; 4],
         ..Default::default()
     };
-    let (found, left) = plumbing_fixtures_in(s.doc().unwrap(), &job, &schedule, &SheetViews::default());
+    let (found, left) = plumbing_fixtures_in(s.doc().unwrap(), &job, &schedule, &SheetViews::default(), None);
     let mut got: Vec<(&str, [i64; 2])> = found.iter().map(|f| (f.tag.as_str(), [f.at[0].round() as i64, f.at[1].round() as i64])).collect();
     got.sort();
     assert_eq!(got, [("2", [225, 305]), ("4", [175, 245]), ("ZZ-1", [125, 245])], "left out: {left:?}");
@@ -983,13 +1034,145 @@ fn untitled_scale_riser_tags_hexagon_note_markers_and_callouts_are_no_plumbing_f
         extent: [0.0; 4],
         ..Default::default()
     };
-    let (found, left) = plumbing_fixtures_in(s.doc().unwrap(), &job, &schedule, &SheetViews::default());
+    let (found, left) = plumbing_fixtures_in(s.doc().unwrap(), &job, &schedule, &SheetViews::default(), None);
     let mut got: Vec<(&str, [i64; 2])> = found.iter().map(|f| (f.tag.as_str(), [f.at[0].round() as i64, f.at[1].round() as i64])).collect();
     got.sort();
     assert_eq!(got, [("2", [215, 245]), ("ZZ-1", [125, 225])], "left out: {left:?}");
     assert!(left.iter().any(|(_, why)| why.contains("ZZ-1") && why.contains("no plan")), "{left:?}");
     assert!(left.iter().any(|(_, why)| why.contains("hexagon")), "{left:?}");
     assert!(left.iter().any(|(_, why)| why.contains("callout")), "{left:?}");
+}
+
+/// Q6893: a schedule marking its fixtures 1 to 4, the legend's fixture tag an `X` in a square.
+/// On the plan the same numbers are fixture tags in that square, plan notes in hexagons (none
+/// past the schedule's last mark, so the notes' shape can't be voted), a detail's number in a
+/// circle (no sheet number under it), a table's row number lettered plain and one in a cell far
+/// bigger than the tag: only the squares are fixtures, and the legend on another page says so.
+#[test]
+fn bare_number_marks_are_fixtures_only_in_the_legends_tag_shape() {
+    use crate::cmd::fixturetags::{OutlineKind, legend_tag};
+    let h = 4.6;
+    let common = || Common { layer: "PDF".into(), ..Common::default() };
+    let seg = |d: &mut cadaddy_doc::Drawing, a: [f64; 2], b: [f64; 2]| {
+        let (a, b) = (cadaddy_geom::Vec3::new(a[0], a[1], 0.0), cadaddy_geom::Vec3::new(b[0], b[1], 0.0));
+        d.add(&Space::Model, common(), EntityKind::Line(cadaddy_doc::Line { a, b })).ok();
+    };
+    let put = |d: &mut cadaddy_doc::Drawing, v: &str, x: f64, y: f64, h: f64| {
+        d.add(&Space::Model, common(), EntityKind::Text(text(v, x, y, h))).ok();
+    };
+    let middle = |v: &str, x: f64, y: f64, h: f64| [x + 0.3 * h * v.len() as f64, y + 0.5 * h];
+    let rect = |d: &mut cadaddy_doc::Drawing, c: [f64; 2], hw: f64, hh: f64| {
+        let (x0, y0, x1, y1) = (c[0] - hw, c[1] - hh, c[0] + hw, c[1] + hh);
+        for (a, b) in [([x0, y0], [x1, y0]), ([x1, y0], [x1, y1]), ([x1, y1], [x0, y1]), ([x0, y1], [x0, y0])] {
+            seg(d, a, b);
+        }
+    };
+    // The legend page: the plumbing fixtures' tag, an X in a square, beside its words (another
+    // tag's square beside a drain's words, and a luminaire's on the same page, are not it).
+    let mut legend = cadaddy_doc::Drawing::default();
+    let lh = 0.08;
+    put(&mut legend, "PLUMBING FIXTURES:", 6.4, 11.7, 0.15);
+    put(&mut legend, "X", 7.02, 11.37, lh);
+    rect(&mut legend, middle("X", 7.02, 11.37, lh), 1.25 * lh, 1.25 * lh);
+    put(&mut legend, "PLUMBING FIXTURE PLAN MARK TAG", 7.8, 11.44, lh);
+    put(&mut legend, "(REFERENCE PLUMBING FIXTURE SCHEDULE)", 7.8, 11.33, lh);
+    put(&mut legend, "Y", 7.02, 9.37, lh);
+    put(&mut legend, "DRAINAGE PIPE SPECIALTY TAG", 7.8, 9.40, lh);
+    let tag = legend_tag("M-5", &legend, false).unwrap_or_else(|| panic!("the legend's fixture tag is read"));
+    assert_eq!(tag.outline.kind, OutlineKind::Box, "{tag:?}");
+    assert!((tag.outline.w - 2.5).abs() < 0.3 && (tag.outline.h - 2.5).abs() < 0.3, "{tag:?}");
+    assert_eq!(tag.sheet, "M-5");
+    // A luminaire tag's line is no plumbing fixture's, even on a plumbing sheet's legend.
+    let mut lights = cadaddy_doc::Drawing::default();
+    put(&mut lights, "A", 7.02, 11.37, lh);
+    rect(&mut lights, middle("A", 7.02, 11.37, lh), 1.25 * lh, 1.25 * lh);
+    put(&mut lights, "LIGHT FIXTURE TAG", 7.8, 11.40, lh);
+    assert_eq!(legend_tag("P-0", &lights, true), None);
+
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    let lo = s.doc().unwrap().handseed;
+    {
+        let d = s.doc_mut().unwrap_or_else(|e| panic!("{e}"));
+        for (a, b) in [([0.0, 0.0], [1000.0, 0.0]), ([1000.0, 0.0], [1000.0, 800.0]), ([1000.0, 800.0], [0.0, 800.0]), ([0.0, 800.0], [0.0, 0.0])] {
+            seg(d, a, b);
+        }
+        d.add(&Space::Model, common(), EntityKind::Text(text("LEVEL 1 PLUMBING PLAN", 100.0, 110.0, 7.4))).ok();
+        d.add(&Space::Model, common(), EntityKind::Text(text("SCALE: 1/4\" = 1'-0\"", 100.0, 101.0, 4.6))).ok();
+        // Fixture tags in the legend's square: two 1s, a 4 (its square a little smaller).
+        for (v, x, y, half) in [("1", 200.0, 300.0, 1.25 * h), ("1", 300.0, 300.0, 1.25 * h), ("4", 400.0, 300.0, 1.1 * h)] {
+            put(d, v, x, y, h);
+            rect(d, middle(v, x, y, h), half, half);
+        }
+        // Plan notes 1 and 2 in hexagons.
+        for (v, x, y) in [("1", 200.0, 400.0), ("2", 300.0, 400.0)] {
+            put(d, v, x, y, h);
+            let c = middle(v, x, y, h);
+            let p = [[-1.4, 0.0], [-0.7, 1.1], [0.7, 1.1], [1.4, 0.0], [0.7, -1.1], [-0.7, -1.1]].map(|[x, y]| [c[0] + x * h, c[1] + y * h]);
+            for k in 0..6 {
+                seg(d, p[k], p[(k + 1) % 6]);
+            }
+        }
+        // A detail's number in a circle (a circle drawn as such, and one flattened to chords).
+        put(d, "2", 500.0, 400.0, h);
+        let c = middle("2", 500.0, 400.0, h);
+        d.add(&Space::Model, common(), EntityKind::Circle(cadaddy_doc::Circle { center: cadaddy_geom::Vec3::new(c[0], c[1], 0.0), radius: 1.6 * h }))
+            .ok();
+        put(d, "3", 600.0, 400.0, h);
+        let c = middle("3", 600.0, 400.0, h);
+        let chords: Vec<cadaddy_geom::PolyVertex> = (0..16)
+            .map(|k| {
+                let a = std::f64::consts::TAU * f64::from(k) / 16.0;
+                cadaddy_geom::PolyVertex { p: cadaddy_geom::Vec2::new(c[0] + 1.6 * h * a.cos(), c[1] + 1.6 * h * a.sin()), ..Default::default() }
+            })
+            .collect();
+        d.add(
+            &Space::Model,
+            common(),
+            EntityKind::LwPolyline(cadaddy_doc::LwPolyline { vertices: chords, closed: true, const_width: 0.0, elevation: 0.0, plinegen: false }),
+        )
+        .ok();
+        // A table's row number lettered plain, and one in a cell far wider than the tag.
+        put(d, "3", 700.0, 300.0, h);
+        put(d, "4", 800.0, 300.0, h);
+        rect(d, middle("4", 800.0, 300.0, h), 5.0 * h, 1.25 * h);
+    }
+    let hi = s.doc().unwrap().handseed;
+    job.sheet_regions = vec![SheetRegion {
+        number: "P-2".into(),
+        level: "1".into(),
+        discipline: "P".into(),
+        kind: "plan".into(),
+        rect: [0.0, 0.0, 1000.0, 800.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    }];
+    job.sheet_spans = vec![SheetSpan { sheet: "P-2".into(), lo, hi }];
+    let row = |tag: &str, fixture: &str| cadaddy_mepfix::fixture_schedule::ScheduledFixture {
+        tag: tag.into(),
+        fixture: fixture.into(),
+        ..Default::default()
+    };
+    let schedule = cadaddy_mepfix::fixture_schedule::FixtureSchedule {
+        rows: vec![row("1", "HAND SINK"), row("2", "MOP BASIN"), row("3", "ICE MAKER BOX"), row("4", "WALL HYDRANT")],
+        extent: [0.0; 4],
+        ..Default::default()
+    };
+    // Without the legend's tag every one of them was a fixture (the R02 case: 40 for 15).
+    let (all, _) = plumbing_fixtures_in(s.doc().unwrap(), &job, &schedule, &SheetViews::default(), None);
+    assert_eq!(all.len(), 9, "{all:?}");
+    let (found, left) = plumbing_fixtures_in(s.doc().unwrap(), &job, &schedule, &SheetViews::default(), Some(&tag));
+    let mut got: Vec<(&str, [i64; 2])> = found.iter().map(|f| (f.tag.as_str(), [f.at[0].round() as i64, f.at[1].round() as i64])).collect();
+    got.sort();
+    assert_eq!(got, [("1", [200, 300]), ("1", [300, 300]), ("4", [400, 300])], "left out: {left:?}");
+    assert_eq!(left.len(), 6, "{left:?}");
+    assert_eq!(left.iter().filter(|(_, why)| why.contains("hexagon")).count(), 2, "{left:?}");
+    assert_eq!(left.iter().filter(|(_, why)| why.contains("circle")).count(), 2, "{left:?}");
+    // The plain number and the one in the wide cell (its sides far longer than a tag's).
+    assert_eq!(left.iter().filter(|(_, why)| why.contains("no outline")).count(), 2, "{left:?}");
 }
 
 #[test]
@@ -1016,6 +1199,61 @@ fn a_plumbing_plan_under_another_trades_number_is_read_for_its_fixtures_by_its_t
     let found = plumbing_fixtures(s.doc().unwrap(), &job, &schedule);
     let sheets: Vec<&str> = found.iter().map(|f| f.sheet.as_str()).collect();
     assert_eq!(sheets, ["M-201", "M-201"], "{found:?}");
+}
+
+/// Q6893: fixture tags are read on the plumbing plans and a combined MEP plan (by its title), not
+/// on an architectural sheet titled for plumbing (an architect's dimensioned plumbing plan, its
+/// own notes numbered like the fixtures).
+#[test]
+fn fixture_tags_are_read_on_plumbing_and_mep_plans_not_an_architects_plumbing_plan() {
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    let mut spans = Vec::new();
+    for (i, n) in ["P-2", "A-103", "ME-3", "M-1"].into_iter().enumerate() {
+        let lo = s.doc().unwrap().handseed;
+        s.execute("text", &json!({"at": [5000.0 * i as f64 + 100.0, 100.0], "text": "WC-1", "height": 2.0})).unwrap();
+        spans.push(SheetSpan { sheet: n.into(), lo, hi: s.doc().unwrap().handseed });
+    }
+    job.sheets = Some(json!({"sheets": [
+        {"number": "P-2", "title": "FIRST FLOOR PLUMBING PLAN", "discipline": "P", "type": "plan"},
+        {"number": "A-103", "title": "DIMENSIONED PLUMBING PLAN", "discipline": "A", "type": "plan"},
+        {"number": "ME-3", "title": "MEP ROOF PLAN", "discipline": "M", "type": "plan"},
+        {"number": "M-1", "title": "FIRST FLOOR HVAC PLAN", "discipline": "M", "type": "plan"}
+    ]}));
+    job.sheet_spans = spans;
+    let sheets = fixture_tag_sheets(&job);
+    assert!(sheets.contains("P-2") && sheets.contains("ME-3"), "{sheets:?}");
+    assert!(!sheets.contains("A-103") && !sheets.contains("M-1"), "{sheets:?}");
+    let row =
+        |tag: &str| cadaddy_mepfix::fixture_schedule::ScheduledFixture { tag: tag.into(), fixture: "WATER CLOSET".into(), ..Default::default() };
+    let schedule = cadaddy_mepfix::fixture_schedule::FixtureSchedule { rows: vec![row("WC-1")], extent: [0.0; 4], ..Default::default() };
+    let found = plumbing_fixtures(s.doc().unwrap(), &job, &schedule);
+    let mut got: Vec<&str> = found.iter().map(|f| f.sheet.as_str()).collect();
+    got.sort_unstable();
+    assert_eq!(got, ["ME-3", "P-2"], "{found:?}");
+}
+
+/// Q6893: a rough-in table printed on the plumbing plan (MARK | CW | HW | WASTE | VENT) lists each
+/// mark once, one under another, a row the plans don't tag leaving a gap: its column is no
+/// fixtures. A row of water closets tagged alike, or two different tags one over the other, are.
+#[test]
+fn a_tables_column_of_marks_on_the_plan_is_no_fixtures() {
+    let h = 7.3;
+    let tag = |m: &str, x: f64, y: f64, n: u64| (m.to_string(), [x, y], h, "P-102".to_string(), cadaddy_doc::Handle(n));
+    let mut found: Vec<FixtureTag> = Vec::new();
+    // The table's column, centred: rows 2h apart, two rows not in the schedule skipped.
+    for (k, (m, row)) in [("L-1", 0.0), ("U-1", 1.0), ("WC-1", 2.0), ("JS-1", 3.0), ("FS-1", 5.0), ("FD-1", 8.0)].into_iter().enumerate() {
+        found.push(tag(m, 2170.0 - 0.3 * h * m.len() as f64, 1500.0 - 2.0 * h * row, k as u64 + 1));
+    }
+    // A row of water closets tagged alike, one over another; a lavatory's tag over a water
+    // closet's beside them.
+    for k in 0..4u64 {
+        found.push(tag("WC-1", 600.0, 900.0 - 2.0 * h * k as f64, 20 + k));
+    }
+    found.push(tag("L-1", 800.0, 900.0, 30));
+    found.push(tag("WC-1", 800.0, 900.0 - 2.0 * h, 31));
+    let column = table_key_columns(&found);
+    assert_eq!(column, (0..6).collect::<BTreeSet<usize>>());
 }
 
 #[test]
@@ -1064,7 +1302,7 @@ fn a_legend_row_of_no_known_kind_mints_its_kind() {
     assert!(!unresolved_mark(&a), "a minted kind is a kind");
     let mut b = dv("QG");
     resolve_mark(&mut b, Some(("QE-0", &row("SYMBOL LEGEND", "DUPLEX RECEPTACLE"))), false, &[], None);
-    assert_eq!(b.kind, "receptacle");
+    assert_eq!(b.kind, "receptacle".into());
     // Words of no letter mint nothing: still unresolved, a question.
     let mut c = dv("QG");
     resolve_mark(&mut c, Some(("QE-0", &row("SYMBOL LEGEND", "-- 24 --"))), false, &[], None);
@@ -1075,4 +1313,112 @@ fn a_legend_row_of_no_known_kind_mints_its_kind() {
     assert!(e.kind.is_empty());
     assert_eq!(kind_of_row(&row("LIGHTING FIXTURE SCHEDULE", "2X4 LED TROFFER"), false).as_deref(), Some("luminaire"));
     assert_eq!(kind_of_row(&row("LEGEND", "Glow   Marker / Wall"), false).as_deref(), Some("legend:glow marker wall"));
+}
+
+/// Q6880: a schedule row's words carry electrical data by a voltage, a load, a plug or wiring
+/// words; a food-service row's category, size, maker, model and a title block's address on its
+/// line carry none.
+#[test]
+fn a_schedule_rows_electrical_data_is_read_from_its_words() {
+    for with in [
+        "ICE MACHINE 6.0 115 1 5-15P",
+        "OVEN, CONVECTION, ELECTRIC 22.0 4.6 208V 1",
+        "DISHWASHER 30 AMPS 120/208 1",
+        "MIXER 1/2 HP",
+        "GRIDDLE 12 KW 3PH",
+        "DISPLAY CASE, HARDWIRED",
+        "PANINI PRESS PROVIDE POWER FOR 2 PRESSES",
+        "HOT WELL L14-30R",
+    ] {
+        assert!(row_has_electrical_data(with), "{with}");
+    }
+    for without in [
+        "TABLE, WORK; 30 X 72 W/ CASTERS MAKER ONE WT-3072 KITCHEN EQUIPMENT SUPPLIER",
+        "SHELVING, WIRE; 18 X 48 WALL SHELF WS-1848",
+        "SINK, SCULLERY, 3 COMPARTMENTS 318-24-3-20 1200 W ELM STREET P: 555-010-0199",
+        "CO2 TANK OWNER",
+        "LID W/ PUMP (FITS #10 CAN) LP-10 12000",
+        "RACK, DUNNAGE; 18 X 48 CUSTOM",
+    ] {
+        assert!(!row_has_electrical_data(without), "{without}");
+    }
+    let row = |table: &str, description: &str| cadaddy_mepfix::device_types::LegendRow { table: table.into(), description: description.into() };
+    let r = |d: &str| row("FOOD SERVICE EQUIPMENT SCHEDULE", d);
+    assert!(unpowered_equipment_row(&r("TABLE, WORK; 24 X 60")));
+    assert!(!unpowered_equipment_row(&r("FRYER, COUNTERTOP 208V 1PH 5.6 KW")));
+    assert!(!unpowered_equipment_row(&r("DUPLEX RECEPTACLE")), "a row naming a device is that device");
+    assert!(!unpowered_equipment_row(&row("SYMBOL LEGEND", "TABLE")), "not an equipment table");
+}
+
+/// Q6880: an electrical sheet's kitchen schedule numbers its items under an `ITEM` header, two
+/// sides of it side by side, rows a few blank lines apart: each item's row by its number with
+/// its words left to right. The plan's marks of one letter prefix that name three or more of the
+/// numbers are those items' tags; a prefix only one or two marks share is not, and a mark another
+/// electrical row lists keeps its own.
+#[test]
+fn an_item_numbered_equipment_schedule_types_the_plans_prefixed_marks() {
+    use cadaddy_mepfix::sheet_facts::TextItem;
+    let t = |v: &str, x: f64, y: f64, h: f64| TextItem { value: v.into(), at: cadaddy_geom::Vec2::new(x, y), height: h, rotation: 0.0 };
+    let mut texts = vec![t("KITCHEN ELECTRICAL SCHEDULE", 300.0, 1000.0, 12.0), t("PLAN NOTES", 1500.0, 1000.0, 6.0)];
+    for (x0, items) in [
+        (100.0, [("3", "ICE MACHINE", "X"), ("6", "STEAMER", "208"), ("12", "DISHWASHER", "120/208")]),
+        (600.0, [("21B", "SOUP WELL", "120"), ("30", "REACH-IN FREEZER", "115"), ("36", "BEVERAGE COOLER", "115")]),
+    ] {
+        texts.push(t("ITEM", x0, 970.0, 4.0));
+        texts.push(t("NO", x0, 964.0, 4.0));
+        for (i, (k, d, v)) in items.iter().enumerate() {
+            let y = 940.0 - 50.0 * i as f64;
+            texts.push(t(k, x0, y, 4.0));
+            texts.push(t(d, x0 + 30.0, y, 4.0));
+            texts.push(t(v, x0 + 300.0, y, 4.0));
+        }
+    }
+    // A keyed note list's numbers far off the table's columns are no items.
+    texts.push(t("7", 1500.0, 940.0, 4.0));
+    texts.push(t("ROUTE CABLE TO THE NETWORK BOX", 1520.0, 940.0, 4.0));
+    let rows = item_schedule_rows(&texts);
+    assert_eq!(rows.keys().map(String::as_str).collect::<Vec<_>>(), ["12", "21B", "3", "30", "36", "6"], "{rows:?}");
+    assert!(rows.get("30").is_some_and(|r| r.table == "KITCHEN ELECTRICAL SCHEDULE" && r.description == "REACH-IN FREEZER 115"), "{rows:?}");
+    let items: BTreeMap<String, (String, cadaddy_mepfix::device_types::LegendRow)> =
+        rows.into_iter().map(|(k, r)| (k, ("QE-2".to_string(), r))).collect();
+    let marks = ["K12", "K21B", "K30", "K36", "K30", "P3", "P6", "Q7"];
+    let got = item_marks(marks.iter().copied(), &items, &|m| m == "K36");
+    assert_eq!(got.keys().map(String::as_str).collect::<Vec<_>>(), ["K12", "K21B", "K30"], "{got:?}");
+    assert!(got.get("K21B").is_some_and(|(sh, r)| sh == "QE-2" && r.description.starts_with("SOUP WELL")), "{got:?}");
+}
+
+/// Q6895: a schedule whose lettering was read off its picture (a raster table, read by the PDF
+/// import into texts of the picture style) carries how it was read: derived, read off a
+/// picture, on its sheet; one lettered as text carries nothing of the kind.
+#[test]
+fn a_panel_schedule_read_off_a_picture_says_so() {
+    let page = |style: &str| {
+        let mut d = cadaddy_doc::Drawing::default();
+        for t in crate::cmd::panelsched::tests::designated_panel() {
+            let text = cadaddy_doc::Text {
+                insert: cadaddy_geom::Vec3::new(t.at.x, t.at.y, 0.0),
+                align_pt: None,
+                height: t.height,
+                value: t.value.clone(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: style.into(),
+                halign: cadaddy_doc::HAlign::default(),
+                valign: cadaddy_doc::VAlign::default(),
+            };
+            d.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), cadaddy_doc::EntityKind::Text(text)).expect("text");
+        }
+        d
+    };
+    let read = super::super::schedule_tables::panel_schedules(&[("E-6".to_string(), page(cadaddy_io::pdf_pictures::PICTURE_TEXT_STYLE))]);
+    let bg = read.iter().find(|p| p.panel == "LP3").expect("LP3 read");
+    let how = bg.header.get(super::super::schedule_tables::PICTURE_READ).expect("read off a picture");
+    assert!(how.starts_with("derived: read off a picture") && how.contains("E-6"), "{how}");
+    let text = super::super::schedule_tables::panel_schedules(&[("E-6".to_string(), page("Standard"))]);
+    assert!(text.iter().all(|p| !p.header.contains_key(super::super::schedule_tables::PICTURE_READ)), "{text:#?}");
+    // the share and sureness of a page's picture lettering
+    let (all, picture, sure, values) = super::super::schedule_tables::picture_texts(&page(cadaddy_io::pdf_pictures::PICTURE_UNSURE_STYLE), None);
+    assert_eq!((picture, sure), (all, 0));
+    assert!(values.contains("WATER HEATER WH-2"));
 }

@@ -62,7 +62,7 @@ fn door(d: &mut Drawing, c: (f64, f64), w: f64, h: f64, level: &str) -> Handle {
 }
 
 fn doors(s: &Session) -> Vec<Handle> {
-    s.doc().unwrap().model.iter().filter(|e| element_kind(e).as_deref() == Some("door")).map(|e| e.handle).collect()
+    s.doc().unwrap().model.iter().filter(|e| element_kind(e).is_some_and(|k| k.as_str() == "door")).map(|e| e.handle).collect()
 }
 
 /// Three plan sheets of Level 1 side by side, 1000 wide: A-101 at x 0, E-101 at x 2000 (the same

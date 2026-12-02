@@ -740,3 +740,57 @@ fn a_rooms_pipes_come_from_its_own_floors_plans_or_the_room_it_stacks_with() {
     // The turned room on floor 5: none.
     assert!(!copies.iter().any(|r| r.points[0][0] >= 40_000.0 && r.points[0][0] < 40_300.0), "{got:?}");
 }
+
+/// Q6919: a plumbing note asking for a wall cleanout at the base of each stack puts one at every
+/// stack base, not only where a tag is drawn, and never two at one stack (a mirrored room's copy
+/// on the other face of the wall they share).
+#[test]
+fn a_cleanout_note_fits_every_stack_base_once() {
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
+    // Two mirrored rooms (inch drawing) sharing the wall x = 240; four waste stacks each, standing
+    // on the floor over the under-slab main; a vent stack beside them.
+    let mut runs = Vec::new();
+    for (x, y) in [(240.0, 60.0), (240.0, 120.0), (60.0, 360.0), (120.0, 360.0), (240.0, 240.0), (240.0, 300.0), (420.0, 360.0), (360.0, 360.0)] {
+        runs.push(json!({"system": "SAN", "level": "Level 1", "points": [[x, y]], "size_in": [3, 0], "bottoms_ft": [0], "top_ft": 9, "height_source": "drawn"}));
+    }
+    runs.push(json!({"system": "V", "level": "Level 1", "points": [[30.0, 360.0]], "size_in": [2, 0], "bottoms_ft": [0], "top_ft": 9}));
+    // The plans tag a cleanout at one stack of room A; room B's copy of the template put two at
+    // its first stack, one on each face of the shared wall.
+    let wco = |id: &str, x: f64, y: f64, status: Option<&str>| {
+        let mut f = json!({"type": {"value": "WCO", "source": "plan"}, "device_type": {"value": "plumbing fixture WCO", "source": "plan"}, "symbol": {"value": id, "source": "plan"}});
+        if let Some(st) = status {
+            f["status"] = json!({"value": st, "source": "rule"});
+        }
+        json!({"id": format!("device:Level 1:{id}"), "kind": "plumbing_fixture", "level": "Level 1", "at_ft": [x / 12.0, y / 12.0], "fields": f})
+    };
+    let sp: cadaddy_walk3d::BuildingSpec = serde_json::from_value(json!({
+        "version": 1, "units_per_foot": 12,
+        "levels": [{"name": "Level 1", "elevation_ft": 0, "height_ft": 10, "base": [0, 0]}],
+        "mep": {"runs": runs},
+        "tags": [wco("1A", 236.0, 60.0, None), wco("1B", 236.0, 240.0, Some("derived")), wco("1C", 244.0, 240.0, Some("derived"))],
+    }))
+    .expect("spec");
+    s.doc_mut().unwrap().building_spec = Some(sp.to_json()).into();
+    // The plumbing plan's general note, wrapped onto two lines.
+    job.sheet_regions = vec![SheetRegion { rect: [10_000.0, 0.0, 13_000.0, 2_000.0], ..region("P-101", "1", "P", "plan", 0.0) }];
+    for (i, l) in ["3. PROVIDE WALL CLEANOUT AT BASE OF EACH WASTE STACK,", "12 IN ABOVE FLOOR."].iter().enumerate() {
+        let t = text(l, 12_000.0, 1_500.0 - 14.0 * i as f64, 9.0);
+        s.doc_mut().unwrap().add(&Space::Model, Common { layer: "PDF".into(), ..Common::default() }, EntityKind::Text(t)).ok();
+    }
+    let out = stack_fittings_step(&mut s, &mut job, None).expect("step");
+    let cleanouts = |s: &crate::Session| -> Vec<cadaddy_walk3d::tags::ElementTag> {
+        let sp = cadaddy_walk3d::BuildingSpec::from_json(s.doc().unwrap().building_spec.as_deref().unwrap_or("")).expect("model");
+        sp.tags.into_iter().filter(|t| t.fields.get("type").is_some_and(|f| f.value == "WCO")).collect()
+    };
+    let all = cleanouts(&s);
+    // Cleanouts = stack bases: 8 (was 3, two of them on one stack).
+    assert_eq!(all.len(), 8, "{out}\n{all:#?}");
+    assert_eq!(out["fittings"][0]["noted_bases"], 8, "{out}");
+    assert_eq!(out["fittings"][0]["removed"], 1, "{out}");
+    assert!(all.iter().all(|t| t.fields.get("mount_height_in").is_some_and(|f| f.value == "12")), "{all:#?}");
+    assert!(job.findings.iter().any(|f| f.description.contains("8 of 8")), "{:#?}", job.findings);
+    // Run again (a rerun of the build): the same.
+    stack_fittings_step(&mut s, &mut job, None).expect("step");
+    assert_eq!(cleanouts(&s).len(), 8);
+}

@@ -333,6 +333,8 @@ fn census(s: &Session) -> BTreeMap<&'static str, BTreeSet<String>> {
             }
         }
         match (kind, system, mpart) {
+            // A run's insulation, hangers and riser clamps (Q6868) are not the run.
+            ("pipe" | "duct", _, m) if m.starts_with("atom:") => {}
             ("duct", "SA", m) if !m.starts_with("terminal") && tag(&t, "size") == Some("24x12") => put("main_duct"),
             ("duct", "SA", "segment") => put("branch_duct"),
             ("duct", "SA", m) if m.starts_with("terminal") => put("diffuser"),

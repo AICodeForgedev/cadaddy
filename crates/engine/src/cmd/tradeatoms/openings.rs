@@ -8,6 +8,7 @@
 //!   fire-rated wall (the wall type's rating), and where a riser passes through a floor.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// Most doors, windows, penetrants and rated walls looked at.
 const MAX_OPENINGS: usize = 100_000;
@@ -124,6 +125,9 @@ pub(super) struct HwKind {
     pub backset_in: f64,
     /// Along the leaf, across it, high, inches (0: the opening's).
     pub size_in: [f64; 3],
+    /// The words a mounting-height list's entry uses for it (`KNOBS/LEVERS` for a lever):
+    /// that entry's height is its height.
+    pub note_words: Vec<String>,
 }
 
 /// The kind of a hardware schedule item: the first of the rules' kinds whose words its item type
@@ -141,7 +145,7 @@ pub(super) fn hardware_kind(r: &Rules, ty: &str, row: &str) -> Option<HwKind> {
             if !hit {
                 continue;
             }
-            let name = k.get("kind").and_then(Value::as_str).unwrap_or_default();
+            let name = k.get(key::KIND).and_then(Value::as_str).unwrap_or_default();
             let kind = HW_KINDS.iter().copied().find(|x| x.eq_ignore_ascii_case(name.trim())).unwrap_or("hardware_item");
             let num = |key: &str| k.get(key).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0 && *v <= 240.0);
             let size: Vec<f64> = k
@@ -155,10 +159,46 @@ pub(super) fn hardware_kind(r: &Rules, ty: &str, row: &str) -> Option<HwKind> {
                 z_in: num("z_in"),
                 backset_in: num("backset_in").unwrap_or(2.75),
                 size_in: [size.first().copied().unwrap_or(0.0), size.get(1).copied().unwrap_or(0.0), size.get(2).copied().unwrap_or(0.0)],
+                note_words: k
+                    .get("note_words")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().take(32).filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default(),
             });
         }
     }
     None
+}
+
+/// The mounting height the set's notes give an item of kind `hk` (`item`: its type and model):
+/// its centre's height above the floor, inches, and what says so. The entry is a door hardware
+/// list's (`DOOR HARDWARE: KNOBS/ LEVERS`, `mountlist`) naming one of the kind's note words; of
+/// several (`PUSH PLATES`, `PULL HANDLES` for a push/pull), the one whose word the item's own
+/// words use (a door pull: `PULL`). A height measured to the item's top or bottom is moved to its
+/// centre by its height. None when no note names it.
+fn noted_height(hk: &HwKind, item: &str, notes: &[cadaddy_walk3d::MountNote]) -> Option<(f64, String)> {
+    use super::super::mountlist::{Datum, names_words, topics};
+    if hk.note_words.is_empty() {
+        return None;
+    }
+    let own = |n: &cadaddy_walk3d::MountNote| n.subject.split_once(':').map_or(n.subject.clone(), |(_, b)| b.to_string());
+    let named: Vec<&cadaddy_walk3d::MountNote> = notes
+        .iter()
+        .take(super::super::mountlist::MAX_ENTRIES)
+        .filter(|n| n.inches.or(n.ada_inches).is_some_and(|h| h.is_finite() && h > 0.0 && h <= 120.0))
+        .filter(|n| topics(&n.subject).contains("door_hardware") && names_words(&own(n), &hk.note_words))
+        .collect();
+    let n = named.iter().find(|n| hk.note_words.iter().any(|w| names_words(&own(n), &[w]) && names_words(item, &[w]))).or(named.first())?;
+    let h = n.inches.or(n.ada_inches)?;
+    let datum = Datum::parse(&n.datum);
+    let half = hk.size_in[2].max(0.0) / 2.0;
+    let centre = match datum {
+        Datum::Top => h - half,
+        Datum::Bottom => h + half,
+        Datum::Centre => h,
+    };
+    let said = format!("{} in to its {} (sheet {}: {})", num_text(h), datum.name(), n.sheet, n.text.chars().take(120).collect::<String>());
+    Some((centre.max(0.0), said))
 }
 
 /// A door's leaf as hardware is placed on it: the hinge end and the latch end of the shut leaf on
@@ -585,7 +625,25 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
                     z_in: Some(42.0),
                     backset_in: 6.0,
                     size_in: [1.0, 1.0, 1.0],
+                    note_words: Vec::new(),
                 });
+                // Its height: the one the set's notes give its kind, else the kind's default.
+                let mut hk = hk;
+                let item_words = format!("{} {}", it.ty, it.model);
+                let mount = match noted_height(&hk, &item_words, &sp.mount_notes) {
+                    Some((z, said)) => {
+                        hk.z_in = Some(z);
+                        hw.noted += 1;
+                        Some(said)
+                    }
+                    None => hk.z_in.filter(|_| !hk.note_words.is_empty()).map(|z| {
+                        hw.defaulted += 1;
+                        format!(
+                            "{} in to its centre (default: trade practice, rules openings.hardware_kinds; no note of the set gives one)",
+                            num_text(z)
+                        )
+                    }),
+                };
                 let per = if pairs.contains(&it.uom.to_ascii_uppercase()) { 2.0 } else { 1.0 };
                 let units = (it.qty * per).round().clamp(0.0, 10_000.0) as usize;
                 if units == 0 {
@@ -602,6 +660,9 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
                         .computed("position", basis.clone())
                         .computed("hand", hand.clone())
                         .computed("family", DOOR_HARDWARE_FAMILY);
+                    if let Some(m) = &mount {
+                        p = p.computed(key::MOUNT_HEIGHT, m.clone());
+                    }
                     for (key, v) in [("model", &it.model), ("finish", &it.finish), ("manufacturer", &it.mfr), ("unit", &it.uom)] {
                         if !v.is_empty() {
                             p = p.with(key, v.clone(), src.clone());
@@ -685,6 +746,9 @@ struct HwTally {
     practice_doors: Vec<String>,
     items: usize,
     practice_items: usize,
+    /// Items whose height a note of the set gave, and those left at the default.
+    noted: usize,
+    defaulted: usize,
 }
 
 impl HwTally {
@@ -693,6 +757,7 @@ impl HwTally {
             "doors": self.doors, "sets_read": sets,
             "set_by_door_list": self.by_list, "set_by_door_schedule": self.by_schedule, "set_by_size": self.by_size,
             "trade_practice_set": self.practice, "items_from_sets": self.items, "items_trade_practice": self.practice_items,
+            "height_from_notes": self.noted, "height_default": self.defaulted,
         })
     }
 }
@@ -720,7 +785,7 @@ fn practice_items(r: &Rules, height_in: f64) -> Vec<super::docs::HwItem> {
 fn penetrant(e: &cadaddy_doc::Entity) -> Option<(Vec3, Vec3, String, String)> {
     let ps = props::read(&e.common.xdata);
     let size = super::super::bimlook::made_tag(e, "size").unwrap_or_default().to_string();
-    let kind = super::super::bimlook::made_tag(e, "kind").unwrap_or("pipe").to_string();
+    let kind = super::super::bimlook::made_tag(e, key::KIND).unwrap_or("pipe").to_string();
     let body = super::super::fieldview::mesh_box(e).filter(|(lo, hi)| lo.iter().chain(hi.iter()).all(|v| v.is_finite()));
     if let Some((a, b)) = super::super::mepatoms::build::stick_ends(&ps) {
         let Some((lo, hi)) = body else { return Some((a, b, size, kind)) };

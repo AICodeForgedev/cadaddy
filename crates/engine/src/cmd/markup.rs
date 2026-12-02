@@ -11,6 +11,7 @@
 use cadaddy_doc::markup::{Markup, MarkupKind, MarkupPage, MarkupReader};
 use cadaddy_doc::{EntityKind, Handle, RawTag, Space};
 use cadaddy_geom::{PolyVertex, Vec2};
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, has_doc, str_param};
@@ -344,7 +345,7 @@ fn run_import(s: &mut Session, p: &Value) -> Result<Value> {
             })?;
         }
         let kind = serde_json::to_value(m.kind).unwrap_or(Value::Null);
-        placed.push(json!({ "id": id, "kind": kind, "layer": on, "handles": hs.iter().map(|h| h.hex()).collect::<Vec<_>>() }));
+        placed.push(json!({ "id": id, key::KIND: kind, "layer": on, "handles": hs.iter().map(|h| h.hex()).collect::<Vec<_>>() }));
     }
     skipped += page.markups.len().saturating_sub(MAX_MARKUPS);
     let scaled_msg = scaled.map(|k| format!(", scaled {k:.4}×")).unwrap_or_default();
@@ -367,7 +368,7 @@ fn run_list(s: &mut Session, _p: &Value) -> Result<Value> {
                 }
             }
             None => {
-                list.push((id.clone(), json!({ "id": id, "status": status, "kind": kind, "author": author, "text": text, "handles": [h.hex()] })))
+                list.push((id.clone(), json!({ "id": id, "status": status, key::KIND: kind, "author": author, "text": text, "handles": [h.hex()] })))
             }
         }
     }

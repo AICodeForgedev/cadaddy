@@ -26,6 +26,7 @@
 //! what became of them; a requirement that found no object to look at "did not run", never
 //! "clean".
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
@@ -261,6 +262,9 @@ pub(crate) struct Evaluation {
     schedules: Option<super::loadcalc::arith::Report>,
 }
 
+/// The start of this check's RFIs' topic (`requirement: E-LUM-CIRCUIT (luminaire)`).
+pub(crate) const REQUIREMENT_TOPIC: &str = "requirement: ";
+
 fn lower(v: &[String]) -> Vec<String> {
     v.iter().map(|x| x.trim().to_ascii_lowercase()).collect()
 }
@@ -298,7 +302,7 @@ fn fed_gear(sp: Option<&BuildingSpec>) -> BTreeSet<String> {
 
 /// A device's own kind (its `kind` property), lower case.
 fn device_kind(el: &El) -> String {
-    el.text("kind").unwrap_or_default().to_ascii_lowercase()
+    el.text(key::KIND).unwrap_or_default().to_ascii_lowercase()
 }
 
 /// Whether a requirement applies to an object.
@@ -454,8 +458,8 @@ impl ModelFacts {
         let documented = |p: &Prop| rules.documented(p.source.kind);
         for el in m.els.iter().take(MAX_OBJECTS) {
             let is_control = el.kind.eq_ignore_ascii_case("device") && controls.contains(&device_kind(el));
-            let (level, room) = (el.level().to_ascii_uppercase(), el.text("room").unwrap_or_default().to_ascii_uppercase());
-            let own_leg = ["switch_leg", "leg"].iter().find_map(|k| el.get(k).map(|p| (p.text().trim().to_ascii_lowercase(), documented(p))));
+            let (level, room) = (el.level().to_ascii_uppercase(), el.text(key::ROOM).unwrap_or_default().to_ascii_uppercase());
+            let own_leg = [key::SWITCH_LEG, "leg"].iter().find_map(|k| el.get(k).map(|p| (p.text().trim().to_ascii_lowercase(), documented(p))));
             if is_control {
                 if let Some((leg, _)) = own_leg.filter(|(l, _)| !l.is_empty()) {
                     f.control_legs.insert((level, room, leg));
@@ -486,8 +490,8 @@ impl ModelFacts {
                 continue;
             }
             let mut carried: Vec<(String, u32, bool)> = Vec::new();
-            if let Some(c) = el.get("circuit").filter(|p| !rules.empty(&p.text())) {
-                let panel = el.text("panel").unwrap_or_default();
+            if let Some(c) = el.get(key::CIRCUIT).filter(|p| !rules.empty(&p.text())) {
+                let panel = el.text(key::PANEL).unwrap_or_default();
                 carried.extend(circuits_in(&c.text(), &panel).into_iter().map(|(p, n)| (p, n, documented(c))));
             }
             if let Some(c) = super::breakers::made_prop(el.e, "CIRCUIT").filter(|c| !rules.empty(c)) {
@@ -515,8 +519,8 @@ impl ModelFacts {
         match r.or_model.as_str() {
             "controlled_loads" => self.controlled(el, r.reach_ft.max(0.0) * upf),
             "emergency_circuit" => {
-                let c = el.text("circuit")?;
-                let why = circuits_in(&c, &el.text("panel").unwrap_or_default()).into_iter().find_map(|k| self.emergency.get(&k))?;
+                let c = el.text(key::CIRCUIT)?;
+                let why = circuits_in(&c, &el.text(key::PANEL).unwrap_or_default()).into_iter().find_map(|k| self.emergency.get(&k))?;
                 Some((true, format!("unswitched: on the emergency system's circuit ({why}; NEC 700.21)")))
             }
             _ => None,
@@ -537,10 +541,10 @@ impl ModelFacts {
         if let Some(loads) = self.named.get(&el.handle().hex()).filter(|l| !l.is_empty()) {
             return Some(say(loads, "that name it as their control"));
         }
-        let (level, room) = (el.level().to_ascii_uppercase(), el.text("room").unwrap_or_default().to_ascii_uppercase());
-        let Some(leg) = el.first(&["switch_leg", "leg"]).map(|l| l.to_ascii_lowercase()) else {
+        let (level, room) = (el.level().to_ascii_uppercase(), el.text(key::ROOM).unwrap_or_default().to_ascii_uppercase());
+        let Some(leg) = el.first(&[key::SWITCH_LEG, "leg"]).map(|l| l.to_ascii_lowercase()) else {
             // Its mark as written (`S`, `OS2`): one word, never a description.
-            let mark = el.first(&["type_mark", "tag", "type"]).filter(|m| m.len() <= MAX_MARK && !m.contains(char::is_whitespace))?;
+            let mark = el.first(&[key::TYPE_MARK, "tag", "type"]).filter(|m| m.len() <= MAX_MARK && !m.contains(char::is_whitespace))?;
             let loads: Vec<(String, bool)> = self
                 .by_mark
                 .get(&(level, room))
@@ -601,7 +605,7 @@ fn documented_value(rules: &Rules, el: &El, keys: &[String]) -> Option<(String, 
 fn propose(rules: &Rules, r: &Requirement, m: &Model, idx: &[usize], i: usize, el: &El, upf: f64) -> (String, Option<(String, String)>) {
     let at = plan_at(el);
     let level = el.level();
-    let room = el.text("room").unwrap_or_default();
+    let room = el.text(key::ROOM).unwrap_or_default();
     match r.propose.as_str() {
         "neighbour" => {
             let reach = r.reach_ft.max(0.0) * upf;
@@ -613,7 +617,7 @@ fn propose(rules: &Rules, r: &Requirement, m: &Model, idx: &[usize], i: usize, e
                 .filter(|o| same_level(&o.level(), &level))
                 .filter_map(|o| documented_value(rules, o, r.propose_keys()).map(|v| (o, v)))
                 .map(|(o, v)| {
-                    let in_room = !room.is_empty() && o.text("room").is_some_and(|x| x.eq_ignore_ascii_case(&room));
+                    let in_room = !room.is_empty() && o.text(key::ROOM).is_some_and(|x| x.eq_ignore_ascii_case(&room));
                     (o, v, in_room, dist(plan_at(o), at))
                 })
                 .filter(|(_, _, in_room, d)| *in_room || *d <= reach)
@@ -640,7 +644,7 @@ fn propose(rules: &Rules, r: &Requirement, m: &Model, idx: &[usize], i: usize, e
                 .filter(|o| o.handle() != el.handle() && rules.panel_keys.iter().any(|k| o.get(k).is_some()))
                 .filter(|o| o.tag().is_some())
                 .filter(|o| {
-                    let theirs = o.text("room").unwrap_or_default();
+                    let theirs = o.text(key::ROOM).unwrap_or_default();
                     let unit =
                         !theirs.is_empty() && o.tag().is_some_and(|t| t.to_ascii_uppercase().ends_with(&format!("-{}", theirs.to_ascii_uppercase())));
                     !unit || theirs.eq_ignore_ascii_case(&room)
@@ -669,7 +673,7 @@ fn propose(rules: &Rules, r: &Requirement, m: &Model, idx: &[usize], i: usize, e
                 .els
                 .iter()
                 .filter(|o| o.kind == "light_fixture" && same_level(&o.level(), &level))
-                .filter(|o| o.text("room").is_some_and(|x| x.eq_ignore_ascii_case(&room)))
+                .filter(|o| o.text(key::ROOM).is_some_and(|x| x.eq_ignore_ascii_case(&room)))
                 .count();
             if n == 0 {
                 ("none: its room has no luminaire".to_string(), None)
@@ -725,7 +729,7 @@ fn rfi_for(rules: &Rules, r: &Requirement, level: &str, room: &str, open: &[&Ope
     rfi.severity = r.severity();
     rfi.extent = extent;
     rfi.sheets = sheets;
-    rfi.topic = format!("requirement: {} ({})", r.id, r.object);
+    rfi.topic = format!("{REQUIREMENT_TOPIC}{} ({})", r.id, r.object);
     rfi.proposed = Some(format!("{} {}", r.ask, proposals.first().map(|p| format!("Proposed: {p}.")).unwrap_or_default()).trim().to_string());
     rfi.sides = vec![
         RfiSide { document: shown, says: format!("shows {n} {} {place} and does not give {}", r.object, r.what) },
@@ -772,7 +776,7 @@ fn from_build(rules: &Rules, r: &Requirement, report: Option<&super::breakers::R
         let mut rfi = Rfi::new(RfiKind::Requirement, &m.level, [0.0, 0.0], place.clone(), m.title(), String::new());
         rfi.id = stable_id(&r.id, &m.level, &format!("{}|{}|{}", m.kind, m.panel, m.circuit));
         rfi.severity = r.severity();
-        rfi.topic = format!("requirement: {} ({})", r.id, r.object);
+        rfi.topic = format!("{REQUIREMENT_TOPIC}{} ({})", r.id, r.object);
         rfi.assumed =
             "Built as the plans show it meanwhile (the schedule's row, or the plans' circuit, kept as printed beside the other)".to_string();
         rfi.proposed = Some(r.ask.clone());
@@ -859,7 +863,7 @@ fn fa_supervisory(rules: &Rules, r: &Requirement, sp: Option<&BuildingSpec>, m: 
         );
         rfi.id = stable_id(&r.id, &e.level, &e.tag);
         rfi.severity = r.severity();
-        rfi.topic = format!("requirement: {} ({})", r.id, r.object);
+        rfi.topic = format!("{REQUIREMENT_TOPIC}{} ({})", r.id, r.object);
         rfi.proposed = Some(format!("{} Proposed: an addressable monitor module for it, on the fire alarm's signaling line circuit.", r.ask));
         rfi.sheets = prop("DOCUMENTS").split("; ").filter(|x| !x.is_empty()).map(str::to_string).collect();
         rfi.sides = vec![
@@ -932,7 +936,7 @@ fn fa_outputs(rules: &Rules, r: &Requirement, sp: Option<&BuildingSpec>, m: &Mod
             let mut rfi = Rfi::new(RfiKind::Requirement, &level, [0.0, 0.0], format!("fire alarm output: {}", f.text), issue, assumed);
             rfi.id = stable_id(&r.id, "", &format!("{}|{}", c.id, f.text.trim().to_ascii_uppercase()));
             rfi.severity = Severity::parse(&c.severity).unwrap_or_else(|| r.severity());
-            rfi.topic = format!("requirement: {} ({})", r.id, r.object);
+            rfi.topic = format!("{REQUIREMENT_TOPIC}{} ({})", r.id, r.object);
             rfi.proposed = Some(format!("{} Proposed: {}.", c.ask, c.proposal));
             rfi.sheets = f.sheets.clone();
             rfi.sides = vec![
@@ -973,7 +977,7 @@ fn fa_outputs(rules: &Rules, r: &Requirement, sp: Option<&BuildingSpec>, m: &Mod
             );
             rfi.id = stable_id(&r.id, &f.level, &format!("{}|{}", f.panel, f.circuit));
             rfi.severity = r.severity();
-            rfi.topic = format!("requirement: {} ({})", r.id, r.object);
+            rfi.topic = format!("{REQUIREMENT_TOPIC}{} ({})", r.id, r.object);
             rfi.proposed = Some(r.ask.clone());
             if !f.sheet.is_empty() {
                 rfi.sheets = vec![f.sheet.clone()];
@@ -1019,7 +1023,7 @@ fn from_schedules(rules: &Rules, r: &Requirement, report: Option<&super::loadcal
         let mut rfi = Rfi::new(RfiKind::Requirement, "", [0.0, 0.0], place, m.message.clone(), format!("Corrected for the field: {}", m.correction));
         rfi.id = stable_id(&r.id, "", &format!("{}|{}|{}", m.kind, m.panel, m.item));
         rfi.severity = r.severity();
-        rfi.topic = format!("requirement: {} ({})", r.id, r.object);
+        rfi.topic = format!("{REQUIREMENT_TOPIC}{} ({})", r.id, r.object);
         rfi.proposed = Some(r.ask.clone());
         rfi.sheets = m.sheets.clone();
         let doc = if m.sheets.is_empty() { "the panel schedules".to_string() } else { m.sheets.join(", ") };
@@ -1117,7 +1121,7 @@ pub(crate) fn evaluate(d: &Drawing, sp: Option<&BuildingSpec>) -> Evaluation {
                 handle: el.handle(),
                 label: el.label(),
                 level: el.level(),
-                room: el.text("room").unwrap_or_default(),
+                room: el.text(key::ROOM).unwrap_or_default(),
                 at: plan_at(el),
                 lo: [pl.min.x, pl.min.y],
                 hi: [pl.max.x, pl.max.y],
@@ -1186,6 +1190,18 @@ fn answered(rules: &Rules, sp: Option<&BuildingSpec>, measured: &HashMap<&str, H
     out
 }
 
+/// This check's open items it no longer raises go; an answered one stays, and so does another
+/// step's open item of the same kind (its topic not this check's: an unplaced piece of equipment,
+/// a fixture tag no schedule row lists, Q6878; a fixture no run of its line reaches, Q6883).
+fn drop_stale(rfis: &mut Vec<Rfi>, raised: &BTreeSet<&str>) {
+    rfis.retain(|x| {
+        x.kind != Some(RfiKind::Requirement)
+            || !x.topic.starts_with(REQUIREMENT_TOPIC)
+            || x.status != RfiStatus::Open
+            || raised.contains(x.id.as_str())
+    });
+}
+
 /// Write an evaluation into the model: each open object's proposal and mark (a proposal never
 /// overwrites a value; a mark is replaced), and the RFIs into the spec (an item answered keeps
 /// its answer; an open item no longer raised goes).
@@ -1227,7 +1243,7 @@ pub(crate) fn apply(s: &mut Session, ev: &Evaluation) -> Result<usize> {
         written += super::loadcalc::arith::correct(&mut sp, rep);
     }
     let raised: BTreeSet<&str> = ev.rfis.iter().map(|r| r.id.as_str()).collect();
-    sp.rfis.retain(|x| x.kind != Some(RfiKind::Requirement) || x.status != RfiStatus::Open || raised.contains(x.id.as_str()));
+    drop_stale(&mut sp.rfis, &raised);
     for (id, answer, by) in &ev.closed {
         if let Some(x) = sp.rfis.iter_mut().find(|x| &x.id == id && x.status == RfiStatus::Open) {
             x.status = RfiStatus::Closed;
@@ -1258,7 +1274,7 @@ pub(crate) fn summary(ev: &Evaluation) -> Value {
         .outcomes
         .iter()
         .map(|o| {
-            let raised = ev.rfis.iter().filter(|r| r.topic.starts_with(&format!("requirement: {} ", o.id))).count();
+            let raised = ev.rfis.iter().filter(|r| r.topic.starts_with(&format!("{REQUIREMENT_TOPIC}{} ", o.id))).count();
             let basis = rules.requirements.iter().find(|r| r.id == o.id).map_or("", |r| r.basis.as_str());
             o.json(raised, basis)
         })
@@ -1290,7 +1306,11 @@ pub(crate) fn documents_pass(devices: &[super::readers::ReadDevice]) -> Value {
         let mut missing = 0usize;
         let mut sample: Vec<String> = Vec::new();
         for d in devices.iter().take(MAX_OBJECTS) {
-            let kind = if d.kind.trim().is_empty() { super::readers::device_kind(&d.tag).to_string() } else { d.kind.to_ascii_lowercase() };
+            let kind = if d.kind.as_str().trim().is_empty() {
+                super::readers::device_kind(&d.tag).to_string()
+            } else {
+                d.kind.as_str().to_ascii_lowercase()
+            };
             let fits = if luminaire(&kind) {
                 kinds.iter().any(|k| k == "light_fixture")
             } else {
@@ -1372,7 +1392,7 @@ pub(crate) fn item_json(r: &Rfi) -> Value {
     let rules = rules();
     let mut v = serde_json::to_value(r).unwrap_or(Value::Null);
     let step = rules.step_of(r).to_string();
-    v["kind"] = json!(r.kind_name());
+    v[key::KIND] = json!(r.kind_name());
     v["title"] = json!(r.kind.map_or("Other", RfiKind::title));
     v["before_label"] = json!(rules.step_label(&step));
     v["before"] = json!(step);
@@ -1428,6 +1448,26 @@ mod tests {
     }
 
     #[test]
+    fn an_evaluation_drops_only_its_own_items_it_no_longer_raises() {
+        let item = |id: &str, topic: &str| {
+            let mut x = Rfi::new(RfiKind::Requirement, "1", [0.0, 0.0], id, "issue", "");
+            x.id = id.into();
+            x.topic = topic.into();
+            x
+        };
+        let mut list = vec![
+            item("R1", "requirement: E-LUM-CIRCUIT (luminaire)"),
+            item("R2", "requirement: E-REC-CIRCUIT (receptacle)"),
+            // Q6883: another step's item of the kind (a fixture no run of its line reaches).
+            item("P1", "plumbing: fixture far from its line's runs"),
+        ];
+        let raised: BTreeSet<&str> = ["R2"].into();
+        drop_stale(&mut list, &raised);
+        let ids: Vec<&str> = list.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["R2", "P1"]);
+    }
+
+    #[test]
     fn items_are_ordered_by_the_step_they_block_then_severity() {
         let mut a = Rfi::new(RfiKind::Lighting, "1", [0.0, 0.0], "a", "cct", "");
         a.topic = "lighting: CCT".into();
@@ -1447,6 +1487,26 @@ mod tests {
         let ids: Vec<&str> = list.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["B", "D", "C", "A"], "underground first, a rough-in control before a medium one, the CCT at trim");
         assert_eq!(rules().step_of(&list[3]), "trim");
+    }
+
+    #[test]
+    fn only_this_checks_stale_items_go() {
+        let item = |id: &str, topic: &str| {
+            let mut r = Rfi::new(RfiKind::Requirement, "1", [0.0, 0.0], id, "x", "");
+            r.id = id.into();
+            r.topic = topic.into();
+            r
+        };
+        let mut rfis = vec![
+            item("A", &format!("{REQUIREMENT_TOPIC}E-REC-CIRCUIT (receptacle)")),
+            item("B", &format!("{REQUIREMENT_TOPIC}E-LUM-CIRCUIT (luminaire)")),
+            item("C", "plumbing fixtures: tags with no schedule row"),
+            item("D", "equipment: no drawn position"),
+        ];
+        let raised: BTreeSet<&str> = ["B"].into_iter().collect();
+        drop_stale(&mut rfis, &raised);
+        let ids: Vec<&str> = rfis.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["B", "C", "D"]);
     }
 
     #[test]

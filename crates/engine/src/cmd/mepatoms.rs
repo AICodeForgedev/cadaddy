@@ -20,6 +20,7 @@
 //! support spacing, box volumes of NEC Table 314.16(A), conductor colours), every value with its
 //! source; a material or wiring method the documents name wins over the defaults there.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use cadaddy_doc::props::{self, Prop, Source, SourceKind};
@@ -35,6 +36,7 @@ pub(crate) mod bodyfollow;
 pub(crate) mod boxcircuit;
 pub(crate) mod boxclear;
 pub(crate) mod build;
+pub(crate) mod erasedlegs;
 pub(crate) mod follow;
 pub(crate) mod jboxaccess;
 pub(crate) mod joinfix;
@@ -1162,7 +1164,7 @@ pub(crate) fn cable_pieces(path: &[Vec3], upf: f64, kind: &str, cr: &CableRule, 
         source: cr.strap_source.clone(),
         ..Atom::default()
     };
-    cable.extra.push(("conductors", count.to_string(), "computed".into()));
+    cable.extra.push((key::CONDUCTORS, count.to_string(), "computed".into()));
     cable.extra.push(("run_ft", format!("{run_ft:.2}"), "computed".into()));
     cable.extra.push(("makeup_ft", format!("{makeup_ft}"), rules.makeup_source.clone()));
     out.length_ft = run_ft;
@@ -1465,11 +1467,11 @@ impl Index {
             total.merge(t);
             if let Some(g) = group_by {
                 let v = match g {
-                    "kind" => &k.kind,
+                    key::KIND => &k.kind,
                     "item" => &k.item,
                     "size" => &k.size,
                     "type" => &k.ty,
-                    "level" => &k.level,
+                    key::LEVEL => &k.level,
                     "room" => &k.room,
                     "circuit" => &k.circuit,
                     "trade" => &k.trade,
@@ -1677,6 +1679,16 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&std::sync::Arc<Draw
         (Some(b), Ok(st)) if uid.is_none_or(|u| u == st.uid) && !std::sync::Arc::ptr_eq(b, &st.doc) => wirefollow::touched_wires(b, &st.doc),
         _ => Default::default(),
     };
+    // And the sticks it erased by hand: their legs stay erased at every re-cut (Q6926).
+    let erased = match (before, s.state()) {
+        (Some(b), Ok(st)) if uid.is_none_or(|u| u == st.uid) && !std::sync::Arc::ptr_eq(b, &st.doc) => erasedlegs::erased_by_hand(b, &st.doc),
+        _ => Vec::new(),
+    };
+    if !erased.is_empty()
+        && let Ok(d) = s.doc_mut()
+    {
+        erasedlegs::after_command(d, erased);
+    }
     // First the boxes follow the devices the command moved (Q6725): the index takes them in.
     follow::after_command(s, before, uid);
     // Then each box the command could have changed takes its devices' circuits (Q6807).
@@ -1824,8 +1836,8 @@ fn norm_kind(s: &str) -> String {
         "riser_clamps" => "riser_clamp".into(),
         "roof_supports" | "rooftop_support" | "rooftop_supports" | "roof_base" | "roof_bases" => "roof_support".into(),
         "boxes" | "outlet_box" | "junction_box" => "box".into(),
-        "mud_ring" | "plaster_ring" | "rings" => "ring".into(),
-        "wires" | "conductor" | "conductors" => "wire".into(),
+        key::MUD_RING | "plaster_ring" | "rings" => "ring".into(),
+        "wires" | "conductor" | key::CONDUCTORS => "wire".into(),
         "cables" | "romex" => "cable".into(),
         "breakers" | "circuit_breaker" | "circuit_breakers" | "cb" => "breaker".into(),
         "outlet" | "receptacles" => "receptacle".into(),
@@ -1840,13 +1852,13 @@ impl Filter {
             p.get(k).and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_f64().map(|n| n.to_string()))).filter(|s| !s.trim().is_empty())
         };
         Filter {
-            kind: g("kind"),
+            kind: g(key::KIND),
             size: g("size"),
             ty: g("type"),
-            level: g("level"),
-            room: g("room"),
-            circuit: g("circuit"),
-            system: g("system"),
+            level: g(key::LEVEL),
+            room: g(key::ROOM),
+            circuit: g(key::CIRCUIT),
+            system: g(key::SYSTEM),
             trade: g("trade"),
             item: g("item"),
             made: g("made"),
@@ -1908,9 +1920,9 @@ fn counted_as(e: &Entity, ps: &props::Props) -> Option<(Key, Measure)> {
                 size: text("size"),
                 ty: text("type"),
                 level,
-                room: text("room"),
-                circuit: text("circuit"),
-                system: text("system"),
+                room: text(key::ROOM),
+                circuit: text(key::CIRCUIT),
+                system: text(key::SYSTEM),
                 trade: text("trade"),
                 made: String::new(),
             },
@@ -1918,16 +1930,16 @@ fn counted_as(e: &Entity, ps: &props::Props) -> Option<(Key, Measure)> {
         ));
     }
     if part.eq_ignore_ascii_case("device") {
-        let kind = ps.get("kind").map(Prop::text).filter(|k| !k.trim().is_empty()).unwrap_or_else(|| "device".into());
+        let kind = ps.get(key::KIND).map(Prop::text).filter(|k| !k.trim().is_empty()).unwrap_or_else(|| "device".into());
         return Some((
             Key {
                 kind: kind.replace(' ', "_").to_ascii_lowercase(),
                 item: String::new(),
                 size: String::new(),
-                ty: text("type_mark"),
+                ty: text(key::TYPE_MARK),
                 level,
-                room: text("room"),
-                circuit: text("circuit"),
+                room: text(key::ROOM),
+                circuit: text(key::CIRCUIT),
                 system: String::new(),
                 trade: String::new(),
                 made: String::new(),
@@ -1942,9 +1954,9 @@ fn counted_as(e: &Entity, ps: &props::Props) -> Option<(Key, Measure)> {
                 kind: "casework".into(),
                 item: text("item"),
                 size: text("size"),
-                ty: text("type_mark"),
+                ty: text(key::TYPE_MARK),
                 level,
-                room: text("room"),
+                room: text(key::ROOM),
                 circuit: String::new(),
                 system: String::new(),
                 trade: "specialties".into(),
@@ -1960,9 +1972,9 @@ fn counted_as(e: &Entity, ps: &props::Props) -> Option<(Key, Measure)> {
                 kind: part.to_ascii_lowercase(),
                 item: text("item"),
                 size: text("size"),
-                ty: text("type_mark"),
+                ty: text(key::TYPE_MARK),
                 level,
-                room: text("room"),
+                room: text(key::ROOM),
                 circuit: String::new(),
                 system: String::new(),
                 trade: "openings".into(),
@@ -2001,7 +2013,7 @@ fn run_count(s: &mut Session, p: &Value) -> Result<Value> {
     let started = web_time::Instant::now();
     let group_by = p.get("group_by").and_then(Value::as_str).map(str::to_ascii_lowercase);
     if let Some(g) = group_by.as_deref()
-        && !matches!(g, "kind" | "item" | "size" | "type" | "level" | "room" | "circuit" | "system" | "trade" | "made")
+        && !matches!(g, key::KIND | "item" | "size" | "type" | key::LEVEL | "room" | "circuit" | key::SYSTEM | "trade" | "made")
     {
         return Err(bad(CMD, format!("`group_by` must be kind, item, size, type, level, room, circuit, system, trade or made, not `{g}`")));
     }
@@ -2114,11 +2126,16 @@ fn uncounted_elements(d: &Drawing, k: &str) -> Option<(String, usize)> {
     };
     let mut found: Option<(String, usize)> = None;
     for e in d.model.iter().take(MAX_ELEMENTS) {
-        let Some(kind) = super::elemprops::element_kind(e).filter(|kind| is(kind)) else { continue };
-        if counted(e).is_some() {
-            return None;
+        let Some(kind) = super::elemprops::element_kind(e).filter(|kind| is(kind.as_str())) else { continue };
+        // Counted: the kind is counted, unless it is counted as a piece of another kind (a pipe's
+        // hanger or insulation, Q6868: the pipe itself is still not a counted piece).
+        if let Some((key, _)) = counted(e) {
+            if is(&key.kind) || key.kind == want {
+                return None;
+            }
+            continue;
         }
-        found.get_or_insert((kind, 0)).1 += 1;
+        found.get_or_insert((kind.into(), 0)).1 += 1;
     }
     found
 }
@@ -2277,7 +2294,7 @@ fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
     s.touch();
     Ok(json!({
         "handle": h.hex(),
-        "kind": old_key.kind,
+        key::KIND: old_key.kind,
         "before": before,
         "after": atom_view(&ps2),
         "bends": bends.map(|(b, a)| json!({ "before": b, "after": a })),
@@ -2300,7 +2317,7 @@ pub(crate) fn circuit_list(text: &str) -> Vec<String> {
 /// The handles an element's `connects` property names.
 pub(crate) fn connects_of(e: &Entity) -> Vec<Handle> {
     props::read(&e.common.xdata)
-        .get("connects")
+        .get(key::CONNECTS)
         .map(Prop::text)
         .map(|t| t.split([',', ' ']).filter_map(Handle::parse_hex).take(64).collect())
         .unwrap_or_default()
@@ -2309,9 +2326,12 @@ pub(crate) fn connects_of(e: &Entity) -> Vec<Handle> {
 fn node_json(e: &Entity) -> Value {
     let ps = props::read(&e.common.xdata);
     let t = |k: &str| ps.get(k).map(Prop::text).unwrap_or_default();
-    let kind =
-        ps.get(ATOM_KEY).map(Prop::text).or_else(|| ps.get("kind").map(Prop::text)).unwrap_or_else(|| super::wallgen::made_as(e).unwrap_or_default());
-    let mut j = json!({ "handle": e.handle.hex(), "kind": kind, "item": t("item"), "size": t("size"), "circuit": t("circuit") });
+    let kind = ps
+        .get(ATOM_KEY)
+        .map(Prop::text)
+        .or_else(|| ps.get(key::KIND).map(Prop::text))
+        .unwrap_or_else(|| super::wallgen::made_as(e).unwrap_or_default());
+    let mut j = json!({ "handle": e.handle.hex(), key::KIND: kind, "item": t("item"), "size": t("size"), key::CIRCUIT: t(key::CIRCUIT) });
     if let Some(tag) = super::bimlook::made_tag(e, "tag") {
         j["tag"] = json!(tag);
     }
@@ -2336,7 +2356,7 @@ fn run_chain(s: &mut Session, p: &Value) -> Result<Value> {
     let other_system = |e: &Entity| {
         fa_system.as_ref().is_some_and(|sy| {
             let ps = props::read(&e.common.xdata);
-            ps.get(ATOM_KEY).is_some() && ps.get("system").map(Prop::text).is_some_and(|s| !s.eq_ignore_ascii_case(sy))
+            ps.get(ATOM_KEY).is_some() && ps.get(key::SYSTEM).map(Prop::text).is_some_and(|s| !s.eq_ignore_ascii_case(sy))
         })
     };
     let source_gear = |e: &Entity| {
@@ -2408,7 +2428,7 @@ fn run_chain(s: &mut Session, p: &Value) -> Result<Value> {
     let mut hops = 0;
     while let Some(x) = at {
         let Some(e) = d.model.get(x) else { break };
-        let up = props::read(&e.common.xdata).get("fed_from").map(Prop::text).and_then(|t| Handle::parse_hex(t.trim()));
+        let up = props::read(&e.common.xdata).get(key::FED_FROM).map(Prop::text).and_then(|t| Handle::parse_hex(t.trim()));
         match up.and_then(|u| d.model.get(u)) {
             Some(g) if hops < 32 && !upstream.iter().any(|v: &Value| v["handle"] == json!(g.handle.hex())) => {
                 upstream.push(node_json(g));
@@ -2440,7 +2460,7 @@ fn run_chain(s: &mut Session, p: &Value) -> Result<Value> {
         "path": path.iter().filter_map(|x| d.model.get(*x)).map(|e| node_json(e)).collect::<Vec<_>>(),
         "source": found.and_then(|x| d.model.get(x)).map(|e| node_json(e)),
         "upstream": upstream,
-        "circuit": fa_system.as_ref().map(|sy| json!({"system": sy, "name": sps.get("fa_circuit").map(Prop::text), "source": fa_source})),
+        key::CIRCUIT: fa_system.as_ref().map(|sy| json!({key::SYSTEM: sy, "name": sps.get("fa_circuit").map(Prop::text), "source": fa_source})),
         "length_ft": (length_ft * 100.0).round() / 100.0,
         "note": if found.is_none() { json!("no panel reached through what it connects to (an open end, or a run of no circuit)") } else { Value::Null },
     }))
@@ -2490,17 +2510,17 @@ pub(crate) fn element_detail(d: &Drawing, e: &Entity, upf: f64) -> Option<Value>
     let neighbours = |hs: &[Handle]| -> Vec<Value> { hs.iter().take(64).filter_map(|h| d.model.get(*h)).map(|n| node_json(n)).collect() };
     if let Some(kind) = ps.get(ATOM_KEY).map(Prop::text) {
         let mut j = json!({
-            "kind": kind,
+            key::KIND: kind,
             "item": t("item"),
             "type": t("type"),
             "size": t("size"),
             "run": t("run"),
-            "circuit": t("circuit"),
-            "panel": t("panel"),
-            "system": t("system"),
-            "room": t("room"),
+            key::CIRCUIT: t(key::CIRCUIT),
+            key::PANEL: t(key::PANEL),
+            key::SYSTEM: t(key::SYSTEM),
+            key::ROOM: t(key::ROOM),
             "estimated": t("estimated") == "true",
-            "connects": neighbours(&connects_of(e)),
+            key::CONNECTS: neighbours(&connects_of(e)),
         });
         if let Some(l) = ps.get("length_ft").map(Prop::text).and_then(|v| v.parse::<f64>().ok()) {
             j["length_ft"] = json!(l);
@@ -2510,10 +2530,10 @@ pub(crate) fn element_detail(d: &Drawing, e: &Entity, upf: f64) -> Option<Value>
             "cubic_in",
             "color",
             "conductor",
-            "conductors",
+            key::CONDUCTORS,
             "cut",
             "depth_in",
-            "box_of",
+            key::BOX_OF,
             "source_rule",
             "bends_deg",
             "review",

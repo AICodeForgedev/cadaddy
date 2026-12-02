@@ -29,6 +29,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 const RULES: &str = include_str!("winframe.json");
+/// The `kinds` entry a storefront assembly's frame is (Q6904).
+const STOREFRONT_KIND: &str = "storefront";
 /// Most statements kept (hostile sheets and submittals).
 const MAX_SAID: usize = 256;
 /// Most characters of a quote, a source or a basis kept.
@@ -467,7 +469,20 @@ impl Frames {
     }
 
     /// The frame of a window of type `mark`.
+    #[cfg(test)]
     pub fn frame(&self, mark: Option<&str>) -> Frame {
+        self.frame_as(mark, false)
+    }
+
+    /// Whether `mark`'s schedule row names a storefront kind (`kinds` entry `storefront`).
+    pub fn storefront(&self, mark: Option<&str>) -> bool {
+        let words = mark.and_then(|m| self.rows.iter().find(|(x, _)| x.eq_ignore_ascii_case(m.trim()))).map(|(_, w)| w.as_str()).unwrap_or("");
+        !words.is_empty() && rules().kinds.iter().any(|k| k.name == STOREFRONT_KIND && any_word(words, &k.words))
+    }
+
+    /// [`Self::frame`]; a window its row gives no kind is the storefront kind when `storefront`
+    /// (a glazed opening built as a storefront assembly by its width, Q6904).
+    pub fn frame_as(&self, mark: Option<&str>, storefront: bool) -> Frame {
         let r = rules();
         // The documents first: the type's own before the typical, the product before the detail.
         let rank = |s: &FrameSaid| (if s.names(mark) { 0 } else { 2 }) + usize::from(s.from == Origin::Detail);
@@ -479,7 +494,12 @@ impl Frames {
         let plane = docs.iter().find_map(|s| s.plane.map(|p| (p, *s)));
         // The window's kind by its row's words, else the default.
         let words = mark.and_then(|m| self.rows.iter().find(|(x, _)| x.eq_ignore_ascii_case(m.trim()))).map(|(_, w)| w.as_str()).unwrap_or("");
-        let kind = r.kinds.iter().find(|k| !words.is_empty() && any_word(words, &k.words)).unwrap_or(&r.default);
+        let kind = r
+            .kinds
+            .iter()
+            .find(|k| !words.is_empty() && any_word(words, &k.words))
+            .or_else(|| r.kinds.iter().find(|k| storefront && k.name == STOREFRONT_KIND))
+            .unwrap_or(&r.default);
         let kind_depth = if fits(kind.depth_in) { kind.depth_in } else { FALLBACK_DEPTH_IN };
         let kind_plane = kind.plane.unwrap_or(Plane::Sheathing);
         let made = if depth.is_some() || plane.is_some() { Made::Derived } else { Made::Inferred };

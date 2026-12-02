@@ -1181,3 +1181,381 @@ fn a_rooms_point_goes_back_to_the_view_for_every_turn() {
     let loose = RoomFit { k: 0, from: cadaddy_geom::Vec2::new(0.0, 0.0), to: cadaddy_geom::Vec2::new(0.0, 0.0), rigid: false, fine: None, ties: 0 };
     assert!(view_point([1.0, 1.0], loose).is_none());
 }
+
+/// Q6887: a mezzanine's lighting plan, its one titled view, printed beside its schedules (a
+/// table a few feet off the plan), and a kitchen equipment sheet filed on the mezzanine for the
+/// small mezzanine view it prints beside the floor below's kitchen plan. The lighting sheet was
+/// the whole sheet's linework (nothing to weigh against the small plan, its plan and schedules one
+/// block, its one view taking all of it): every device was left out. The kitchen sheet's frame
+/// laid its kitchen plan on the mezzanine's walls (the mezzanine sits over a part of the floor
+/// and shares its walls). Now the lighting plan is fitted on its own extent, the mezzanine's
+/// equipment view by itself, and the kitchen plan never goes onto the mezzanine.
+#[test]
+fn a_level_is_registered_by_the_view_its_title_names_never_by_another_levels_plan() {
+    let mut s = crate::Session::new();
+    // A floor of rooms either side of a line, each of its own width and door place.
+    let floor = |at: [f64; 2], widths: &[f64]| -> Vec<([f64; 2], [f64; 2])> {
+        let total: f64 = widths.iter().sum();
+        let mut segs = vec![([0.0, 0.0], [total, 0.0]), ([0.0, 720.0], [total, 720.0])];
+        let mut x = 0.0;
+        for (i, w) in widths.iter().enumerate() {
+            for (y, h, door) in [(360.0, 360.0, 24.0 + 12.0 * i as f64), (0.0, 300.0, 30.0 + 9.0 * i as f64)] {
+                segs.extend([
+                    ([x, y], [x + door, y]),
+                    ([x + door + 36.0, y], [x + w, y]),
+                    ([x + w, y], [x + w, y + h]),
+                    ([x + w, y + h], [x, y + h]),
+                    ([x, y + h], [x, y]),
+                ]);
+            }
+            x += w;
+        }
+        segs.into_iter().map(|(a, b)| ([at[0] + a[0], at[1] + a[1]], [at[0] + b[0], at[1] + b[1]])).collect()
+    };
+    // The ground floor; the mezzanine over its first four rooms (the same walls).
+    let ground: &[f64] = &[180.0, 240.0, 156.0, 300.0, 204.0, 168.0, 276.0, 192.0, 228.0, 216.0];
+    let mezz = ground.get(..4).unwrap_or_default();
+    // Sheets of one title block 10000 apart (6000 x 2000): the two levels' plans (each where the
+    // page puts it), the lighting plan (elsewhere on its page), the kitchen sheet (its kitchen
+    // plan where the floor plans are, its mezzanine view to the right), two of the title block.
+    let light_at = [20800.0, 900.0];
+    let (kitchen_at, upper_at) = ([30400.0, 800.0], [33300.0, 800.0]);
+    {
+        let d = s.doc_mut().unwrap_or_else(|e| panic!("{e}"));
+        // The title block's border and rules, each one stroke.
+        for x0 in [0.0, 10000.0, 20000.0, 30000.0, 40000.0, 50000.0] {
+            for (a, b) in [
+                ([x0 + 20.0, 20.0], [x0 + 5980.0, 20.0]),
+                ([x0 + 5980.0, 20.0], [x0 + 5980.0, 1980.0]),
+                ([x0 + 5980.0, 1980.0], [x0 + 20.0, 1980.0]),
+                ([x0 + 20.0, 1980.0], [x0 + 20.0, 20.0]),
+                ([x0 + 5700.0, 20.0], [x0 + 5700.0, 1980.0]),
+                ([x0 + 5700.0, 600.0], [x0 + 5980.0, 600.0]),
+                ([x0 + 5700.0, 1300.0], [x0 + 5980.0, 1300.0]),
+            ] {
+                d.add(
+                    &Space::Model,
+                    Common { layer: "PDF".into(), ..Common::default() },
+                    EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a[0], a[1], 0.0), b: Vec3::new(b[0], b[1], 0.0) }),
+                )
+                .ok();
+            }
+        }
+        let mut segs = floor([400.0, 800.0], ground);
+        segs.extend(floor([10400.0, 800.0], mezz));
+        segs.extend(floor(light_at, mezz));
+        segs.extend(floor(kitchen_at, ground));
+        segs.extend(floor(upper_at, mezz));
+        // The lighting plan's schedules: a table 50 (4') right of the plan, wider than it.
+        let x0 = light_at[0] + mezz.iter().sum::<f64>() + 50.0;
+        segs.extend((0..60).map(|i| ([x0, light_at[1] + 12.0 * f64::from(i)], [x0 + 2400.0, light_at[1] + 12.0 * f64::from(i)])));
+        segs.extend((0..16).map(|i| ([x0 + 160.0 * f64::from(i), light_at[1]], [x0 + 160.0 * f64::from(i), light_at[1] + 708.0])));
+        // Each line in 2' strokes, as a print's linework comes in.
+        for (a, b) in segs {
+            let n = ((b[0] - a[0]).hypot(b[1] - a[1]) / 24.0).ceil().max(1.0);
+            for i in 0..n as usize {
+                let at = |f: f64| Vec3::new(a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, 0.0);
+                d.add(
+                    &Space::Model,
+                    Common { layer: "PDF".into(), ..Common::default() },
+                    EntityKind::Line(cadaddy_doc::Line { a: at(i as f64 / n), b: at((i + 1) as f64 / n) }),
+                )
+                .ok();
+            }
+        }
+        // Each view's title and scale under it.
+        for (at, number, title) in [
+            ([400.0, 800.0], "1", "FIRST FLOOR PLAN"),
+            ([10400.0, 800.0], "1", "MEZZANINE FLOOR PLAN"),
+            (light_at, "1", "MEZZANINE LIGHTING PLAN"),
+            (kitchen_at, "1", "KITCHEN EQUIPMENT PLAN"),
+            (upper_at, "2", "MEZZANINE EQUIPMENT PLAN"),
+        ] {
+            for (v, x, y, h) in [
+                (number, at[0] - 30.0, at[1] - 70.0, 24.0),
+                (title, at[0] + 40.0, at[1] - 56.0, 24.0),
+                ("SCALE:  1/4\" = 1'-0\"", at[0] + 40.0, at[1] - 84.0, 12.0),
+            ] {
+                d.add(&Space::Model, Common { layer: "PDF".into(), ..Common::default() }, EntityKind::Text(text(v, x, y, h))).ok();
+            }
+        }
+    }
+    let sp: cadaddy_walk3d::BuildingSpec = serde_json::from_value(json!({
+        "units_per_foot": 12.0,
+        "levels": [
+            {"name": "Level 1", "elevation_ft": 0.0, "height_ft": 12.0, "ceiling_ft": 9.0, "region": [350, 750, 2650, 1570]},
+            {"name": "Mezzanine", "elevation_ft": 12.0, "height_ft": 12.0, "ceiling_ft": 9.0, "region": [10350, 750, 13000, 1570]}
+        ],
+        "sheets": [
+            {"number": "A-101", "discipline": "A", "level": "Level 1", "rect": [0, 0, 6000, 2000]},
+            {"number": "A-120", "discipline": "A", "level": "Mezzanine", "rect": [10000, 0, 16000, 2000]},
+            {"number": "E-305", "discipline": "E", "level": "Mezzanine", "rect": [20000, 0, 26000, 2000]},
+            {"number": "Q-305", "discipline": "K", "level": "Mezzanine", "rect": [30000, 0, 36000, 2000]},
+            {"number": "Z-001", "discipline": "G", "rect": [40000, 0, 46000, 2000]},
+            {"number": "Z-002", "discipline": "G", "rect": [50000, 0, 56000, 2000]}
+        ]
+    }))
+    .unwrap_or_else(|e| panic!("{e}"));
+    let (place, log) =
+        arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], Vec::new(), &[], "A", &SheetViews::default(), Default::default());
+    let logged = || log.lock().map(|l| l.clone()).unwrap_or_default();
+    // A light in the lighting plan's second room lands in that room of the mezzanine, by the
+    // plan's own fit (the device pass names the level by its code), to the linework's resolution
+    // (its lines are sampled every 2').
+    let (dx, dy) = (300.0, 540.0);
+    for level in ["Mezzanine", "M"] {
+        let p = [light_at[0] + dx, light_at[1] + dy];
+        let got = place(p, level).map(|m| m.apply(p)).unwrap_or_else(|| panic!("{p:?} not placed on {level}: {:#?}", logged()));
+        assert!((got[0] - 10400.0 - dx).abs() < 24.0 && (got[1] - 800.0 - dy).abs() < 24.0, "{got:?}: {:#?}", logged());
+    }
+    // A tag on the schedule beside the plan is none of the plan's: the plan's fit doesn't place it
+    // (it would land on the mezzanine's plan region, past its walls).
+    let t = [light_at[0] + 1300.0, light_at[1] + 400.0];
+    assert_eq!(place(t, "Mezzanine"), None, "{:#?}", logged());
+    assert!(
+        logged()
+            .iter()
+            .any(|v| v["sheet"] == "E-305" && v["method"] == "linework view" && v["view"] == "MEZZANINE LIGHTING PLAN" && v["used"] == true),
+        "{:#?}",
+        logged()
+    );
+    // The kitchen plan's second room is under the mezzanine on the page, yet never on it.
+    let q = [kitchen_at[0] + dx, kitchen_at[1] + dy];
+    assert_eq!(place(q, "Mezzanine"), None, "{:#?}", logged());
+    assert_eq!(place(q, "M"), None, "{:#?}", logged());
+    // The mezzanine's equipment view lands on the mezzanine by its own fit; the log says the
+    // sheet is placed onto the mezzanine by that view alone, and no sheet went through it.
+    let r = [upper_at[0] + dx, upper_at[1] + dy];
+    let got = place(r, "Mezzanine").map(|m| m.apply(r)).unwrap_or_else(|| panic!("{r:?} not placed: {:#?}", logged()));
+    assert!((got[0] - 10400.0 - dx).abs() < 24.0 && (got[1] - 800.0 - dy).abs() < 24.0, "{got:?}: {:#?}", logged());
+    let l = logged();
+    assert!(
+        l.iter().any(|v| v["sheet"] == "Q-305"
+            && v["level"] == "Mezzanine"
+            && v["method"] == "views by level"
+            && v["level_views"] == json!(["MEZZANINE EQUIPMENT PLAN"])
+            && v["other_views"] == json!(["KITCHEN EQUIPMENT PLAN"])),
+        "{l:#?}"
+    );
+    assert!(!l.iter().any(|v| v["method"] == "sibling" && v["onto"] == "Q-305"), "{l:#?}");
+    // Asked for the floor below, the kitchen plan goes there.
+    let got = place(q, "Level 1").map(|m| m.apply(q)).unwrap_or_else(|| panic!("{q:?} not placed on Level 1: {:#?}", logged()));
+    assert!((got[0] - 400.0 - dx).abs() < 18.0 && (got[1] - 800.0 - dy).abs() < 18.0, "{got:?}: {:#?}", logged());
+}
+
+/// Q6887: the level codes a level's name gives, and what a sheet's view titles say of each of
+/// its points.
+#[test]
+fn view_titles_say_which_level_a_sheets_point_may_go_onto() {
+    let codes = |l: &str| level_codes(l).into_iter().collect::<Vec<_>>();
+    assert_eq!(codes("Level 1"), vec!["1"]);
+    assert_eq!(codes("Mezzanine"), vec!["M"]);
+    assert_eq!(codes("M"), vec!["M"]);
+    assert_eq!(codes("Roof"), vec!["R"]);
+    assert!(codes("Penthouse").is_empty());
+    let square = |x0: f64, side: f64| -> Vec<cadaddy_geom::Vec2> {
+        (0..400).map(|k| cadaddy_geom::Vec2::new(x0 + side * f64::from(k % 20) / 20.0, side * f64::from(k / 20) / 20.0)).collect()
+    };
+    let view = |x0: f64, side: f64, title: Option<&str>| SheetCut {
+        seed: [x0, 0.0, x0 + side, side],
+        title: title.map(str::to_string),
+        plan: true,
+        pts: square(x0, side),
+        whole: false,
+        drawn: [x0, 0.0, x0 + side, side],
+    };
+    let plan = square(0.0, 900.0);
+    let m = level_codes("Mezzanine");
+    // A mezzanine view beside the floor below's kitchen plan (no level in its title, a floor's size).
+    let cut = vec![view(0.0, 2000.0, Some("KITCHEN EQUIPMENT PLAN")), view(3000.0, 900.0, Some("MEZZANINE EQUIPMENT PLAN"))];
+    assert_eq!(view_level(&cut, view_at(&cut, [3100.0, 100.0]), &m, &plan), ViewLevel::ViewOnly);
+    assert_eq!(view_level(&cut, view_at(&cut, [100.0, 100.0]), &m, &plan), ViewLevel::Never);
+    assert_eq!(view_level(&cut, None, &m, &plan), ViewLevel::Never);
+    // Beside an enlarged view of a few of its rooms instead, the sheet is free.
+    let cut = vec![view(0.0, 300.0, Some("ENLARGED TOILET PLAN")), view(3000.0, 900.0, Some("MEZZANINE LIGHTING PLAN"))];
+    assert_eq!(view_level(&cut, view_at(&cut, [100.0, 100.0]), &m, &plan), ViewLevel::Free);
+    assert_eq!(view_level(&cut, view_at(&cut, [3100.0, 100.0]), &m, &plan), ViewLevel::Free);
+    // A view titled for another level never goes onto this one; a level of no known code is free.
+    let cut = vec![view(0.0, 900.0, Some("FIRST FLOOR POWER PLAN"))];
+    assert_eq!(view_level(&cut, view_at(&cut, [100.0, 100.0]), &m, &plan), ViewLevel::Never);
+    assert_eq!(view_level(&cut, view_at(&cut, [100.0, 100.0]), &level_codes("Level 1"), &plan), ViewLevel::Free);
+    assert_eq!(view_level(&cut, view_at(&cut, [100.0, 100.0]), &level_codes("Penthouse"), &plan), ViewLevel::Free);
+    // A view whose title is an OCR reading of a few strokes is no other level's plan.
+    let cut = vec![view(0.0, 2000.0, Some("1.\"\"")), view(3000.0, 900.0, Some("MEZZANINE EQUIPMENT PLAN"))];
+    assert_eq!(view_level(&cut, view_at(&cut, [3100.0, 100.0]), &m, &plan), ViewLevel::Free);
+    // A point in a view's drawing beyond its title's region is that view's.
+    let mut cut = vec![view(0.0, 2000.0, Some("KITCHEN EQUIPMENT PLAN")), view(3000.0, 900.0, Some("MEZZANINE EQUIPMENT PLAN"))];
+    if let Some(v) = cut.get_mut(1) {
+        v.seed = [3000.0, 0.0, 3900.0, 300.0];
+    }
+    assert_eq!(view_at(&cut, [3100.0, 800.0]), Some(1));
+}
+
+/// Q6873: inside a registered enlarged view's boundary the overall plan's device is left out as a
+/// copy only when the view shows devices of its kind; a kind it shows none of (the data outlets of
+/// a data plan a power plan was registered onto) stays on the overall plan.
+#[test]
+fn an_overall_plans_device_of_a_kind_its_enlarged_view_shows_none_of_stays() {
+    let job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    let dev = |h: &str, tag: &str, kind: &str, sheet: &str, at: [f64; 2]| super::super::readers::ReadDevice {
+        tag: tag.into(),
+        kind: kind.into(),
+        at,
+        sheet: sheet.into(),
+        handle: h.into(),
+        ..Default::default()
+    };
+    let links = cadaddy_mepfix::printlinks::SheetLinks {
+        enlarged: vec![cadaddy_mepfix::printlinks::Enlarged {
+            sheet: "E-2".into(),
+            overall_sheet: "E-3".into(),
+            title: "FIRST FLOOR POWER PLAN".into(),
+            level: "1".into(),
+            registered: true,
+            devices: 1,
+            device_handles: vec!["A1".into()],
+            ignored_handles: vec!["B1".into(), "B2".into()],
+            fit: Some(cadaddy_mepfix::tagid::Sim { tx: 1000.0, ..cadaddy_mepfix::tagid::Sim::IDENTITY }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut census = DeviceCensus {
+        placed: vec![
+            dev("A1", "R", "receptacle", "E-2", [10.0, 10.0]),
+            dev("B1", "R", "receptacle", "E-3", [1010.0, 10.0]),
+            dev("B2", "D", "data_outlet", "E-3", [1020.0, 10.0]),
+        ],
+        ..Default::default()
+    };
+    census.by_type.insert("R".into(), 2);
+    census.by_type.insert("D".into(), 1);
+    let (moved, dropped) = enlarged_authority(&job, &links, &mut census);
+    assert_eq!((moved, dropped), (1, 1), "{:#?}", census.placed);
+    let mut kept: Vec<&str> = census.placed.iter().map(|d| d.handle.as_str()).collect();
+    kept.sort_unstable();
+    assert_eq!(kept, ["A1", "B2"]);
+    assert_eq!(census.by_type.get("D"), Some(&1));
+    // The copy left out is kept aside for the symbol search's one decision (Q6920); the data
+    // outlet kept is not among them.
+    let left: Vec<&str> = census.enlarged_left_out.iter().map(|d| d.handle.as_str()).collect();
+    assert_eq!(left, ["B1"]);
+    // Two readers' names of one device are one device; a data outlet is no receptacle.
+    assert!(copy_kinds("quad_receptacle", "receptacle") && copy_kinds("disconnect", "device") && copy_kinds("data_outlet", "tv_outlet"));
+    assert!(!copy_kinds("data_outlet", "receptacle") && !copy_kinds("receptacle", "tv_outlet"));
+}
+
+/// Q6908: a trade sheet in the architect's title block that draws the floor 20' right on its
+/// page of where the plan sheet does. The floor's long corridor walls run the building's length,
+/// so laid on the plan by the frame, the sheet's corridor walls still lie on the plan's for most
+/// of their length: the frame holds at about half its linework both ways, a fixture laid 20' off.
+/// The sheet's own linework fit lands all of it on the building: that placement is used, the
+/// frame weighed against it and logged. A frame holding alone (both ways at the sibling rule's
+/// share) is still the sheet's placement, never weighed.
+#[test]
+fn a_trade_sheets_frame_under_the_sibling_share_gives_way_to_a_placement_landing_more() {
+    let mut s = crate::Session::new();
+    let d = s.doc_mut().unwrap_or_else(|e| panic!("{e}"));
+    let mut line = |a: [f64; 2], b: [f64; 2]| {
+        d.add(
+            &Space::Model,
+            Common { layer: "PDF".into(), ..Common::default() },
+            EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a[0], a[1], 0.0), b: Vec3::new(b[0], b[1], 0.0) }),
+        )
+        .ok();
+    };
+    // The floor: its outline, corridor and room walls the building's length, a few cross walls
+    // at uneven spacing and short stubs by a fixed sequence (it fits itself in one place only).
+    let mut walls: Vec<([f64; 2], [f64; 2])> = vec![
+        ([100.0, 150.0], [1300.0, 150.0]),
+        ([1300.0, 150.0], [1300.0, 900.0]),
+        ([1300.0, 900.0], [100.0, 900.0]),
+        ([100.0, 900.0], [100.0, 150.0]),
+    ];
+    walls.extend([205.0, 260.0, 330.0, 385.0, 450.0, 520.0, 575.0, 640.0, 700.0, 760.0, 815.0, 860.0].map(|y| ([100.0, y], [1300.0, y])));
+    walls.extend([270.0, 620.0, 950.0].map(|x| ([x, 150.0], [x, 900.0])));
+    let mut r: u64 = 11;
+    let mut next = |n: f64| {
+        r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((r >> 33) as f64 / f64::from(1u32 << 31)) * n
+    };
+    for _ in 0..40 {
+        let (x, y, l) = (100.0 + next(1200.0), 150.0 + next(750.0), 40.0 + next(60.0));
+        walls.push(([x, y], [x, y + l]));
+    }
+    // (sheet's left edge, how far its page moves the floor, whether it draws it): the plan,
+    // the trade sheet 240 (20') right, and two sheets of the title block alone (so the floor,
+    // on two sheets of four, is no part of the template).
+    for (x0, shift, floor) in [(0.0, 0.0, true), (2000.0, 240.0, true), (4000.0, 0.0, false), (6000.0, 0.0, false)] {
+        for (a, b) in [
+            ([20.0, 20.0], [1708.0, 20.0]),
+            ([1708.0, 20.0], [1708.0, 1132.0]),
+            ([1708.0, 1132.0], [20.0, 1132.0]),
+            ([20.0, 1132.0], [20.0, 20.0]),
+            ([1500.0, 20.0], [1500.0, 1132.0]),
+            ([1500.0, 300.0], [1708.0, 300.0]),
+            ([1500.0, 700.0], [1708.0, 700.0]),
+        ] {
+            line([x0 + a[0], a[1]], [x0 + b[0], b[1]]);
+        }
+        for (a, b) in walls.iter().filter(|_| floor) {
+            line([x0 + a[0] + shift, a[1]], [x0 + b[0] + shift, b[1]]);
+        }
+    }
+    let sp: cadaddy_walk3d::BuildingSpec = serde_json::from_value(json!({
+        "units_per_foot": 12.0,
+        "levels": [{"name": "Level 1", "elevation_ft": 0.0, "height_ft": 12.0, "ceiling_ft": 9.0, "region": [60, 100, 1450, 1060]}],
+        "sheets": [
+            {"number": "A-101", "discipline": "A", "level": "Level 1", "rect": [0, 0, 1728, 1152]},
+            {"number": "P-101", "discipline": "P", "level": "Level 1", "rect": [2000, 0, 3728, 1152]},
+            {"number": "G-001", "discipline": "G", "rect": [4000, 0, 5728, 1152]},
+            {"number": "G-002", "discipline": "G", "rect": [6000, 0, 7728, 1152]}
+        ]
+    }))
+    .unwrap_or_else(|e| panic!("{e}"));
+    let shell = vec![("Level 1".to_string(), vec![[cadaddy_geom::Vec2::new(100.0, 150.0), cadaddy_geom::Vec2::new(1300.0, 900.0)]])];
+    let (place, log) =
+        arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &shell, Vec::new(), &[], "A", &SheetViews::default(), Default::default());
+    let l = || log.lock().map(|l| l.clone()).unwrap_or_default();
+    // A fixture drawn in a room on the plumbing plan lands in that room on the floor plan (to
+    // the linework's resolution), not 240 (20') right of it where the frame lays it.
+    let p = [2000.0 + 500.0 + 240.0, 400.0];
+    let got = place(p, "Level 1").map(|m| m.apply(p)).unwrap_or_else(|| panic!("P-101 not placed: {:#?}", l()));
+    assert!((got[0] - 500.0).abs() < 15.0 && (got[1] - 400.0).abs() < 15.0, "{got:?}: {:#?}", l());
+    let l = l();
+    let entry = |method: &str| l.iter().find(|v| v["sheet"] == "P-101" && v["method"] == method).cloned().unwrap_or(Value::Null);
+    // The case: the frame holds, under the sibling rule's share one way at least.
+    let frame = entry("frame");
+    let (on_plan, plan_on) = (frame["linework_on_plan"].as_f64().unwrap_or(0.0), frame["plan_on_linework"].as_f64().unwrap_or(0.0));
+    assert!(
+        super::super::sheetreg::frame_holds(on_plan, plan_on) && on_plan.min(plan_on) < super::super::sheetreg::SIBLING_SHARE,
+        "{on_plan} {plan_on}: {l:#?}"
+    );
+    assert_eq!((frame["used"].clone(), frame["alone"].clone()), (json!(true), json!(false)), "{l:#?}");
+    // Weighed: the frame lands less of the sheet's drawing on the building than its linework's fit.
+    let weighed = entry("frame weighed");
+    assert_eq!(weighed["used"], json!(false), "{l:#?}");
+    let on = |v: &Value| v["on_building"].as_f64().unwrap_or(0.0);
+    let best = weighed["others"].as_array().map_or(0.0, |o| o.iter().map(on).fold(0.0, f64::max));
+    assert!(best > on(&weighed["frame"]), "{weighed:#?}");
+    // The plan sheet itself: placed onto itself, never weighed.
+    let q = [500.0, 400.0];
+    assert_eq!(place(q, "Level 1").map(|m| m.apply(q)), Some(q));
+    assert!(!l.iter().any(|v| v["sheet"] == "A-101" && v["method"] == "frame weighed"), "{l:#?}");
+}
+
+/// Q6908: a frame holding alone is at the sibling rule's share both ways; under it, it gives
+/// way to another placement landing clearly more of the sheet's drawing, stays against one
+/// landing about as much (a few inches apart), and stays where nothing can tell.
+#[test]
+fn a_frame_under_the_sibling_share_is_weighed_by_what_it_lands() {
+    assert!(frame_alone(0.8, 0.95) && frame_alone(0.97, 0.8));
+    assert!(!frame_alone(0.41, 0.49) && !frame_alone(0.66, 0.57) && !frame_alone(0.3, 0.95));
+    assert!(frame_gives_way(Some(0.27), Some(0.49)) && frame_gives_way(Some(0.42), Some(0.53)) && frame_gives_way(Some(0.30), Some(0.35)));
+    assert!(!frame_gives_way(Some(0.51), Some(0.51)) && !frame_gives_way(Some(0.58), Some(0.595)));
+    assert!(!frame_gives_way(Some(0.42), Some(0.39)));
+    assert!(!frame_gives_way(None, Some(0.9)) && !frame_gives_way(Some(0.3), None));
+    let w = [("a", 1, Some(0.3)), ("b", 2, None), ("c", 3, Some(0.5)), ("d", 4, Some(0.5))];
+    assert_eq!(most_landed(&w).map(|x| x.0), Some("c"));
+    assert_eq!(most_landed::<i32>(&[]).map(|x| x.0), None);
+}

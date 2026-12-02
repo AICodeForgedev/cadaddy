@@ -68,7 +68,7 @@ pub(super) struct Sizes {
 
 /// Whether the end `p` of `w` meets `o`: on (or just short of) its body, turning a corner or
 /// making a tee with it; or at its end across a corner post.
-fn end_meets(p: Vec2, w: &PlanWall, o: &PlanWall, z: &Sizes) -> bool {
+pub(super) fn end_meets(p: Vec2, w: &PlanWall, o: &PlanWall, z: &Sizes) -> bool {
     let (dw, d_o) = (w.b - w.a, o.b - o.a);
     let (lw, lo) = (dw.len(), d_o.len());
     if lw <= 1e-9 || lo <= 1e-9 {
@@ -83,7 +83,7 @@ fn end_meets(p: Vec2, w: &PlanWall, o: &PlanWall, z: &Sizes) -> bool {
 }
 
 /// Whether two pieces' bodies cross (an X of walls, each running through the other).
-fn crosses(w: &PlanWall, o: &PlanWall) -> bool {
+pub(super) fn crosses(w: &PlanWall, o: &PlanWall) -> bool {
     let side = |p: Vec2, q: Vec2, r: Vec2| (q - p).cross(r - p);
     side(o.a, o.b, w.a) * side(o.a, o.b, w.b) < 0.0 && side(w.a, w.b, o.a) * side(w.a, w.b, o.b) < 0.0
 }

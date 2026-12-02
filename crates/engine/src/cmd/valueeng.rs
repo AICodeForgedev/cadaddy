@@ -17,6 +17,7 @@
 //!   cost DB whose labor is in dollars (man-hours = labor $ ÷ the manpower rate), else the
 //!   estimate's prices; Δ material, Δ labor $, Δ man-hours, crew-days; unpriced items listed.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -532,7 +533,7 @@ pub(crate) fn study(s: &mut Session, inp: &Inputs) -> Result<Value> {
     // As designed, by kind and area: every routed circuit and feeder.
     for it in &items {
         let g = groups.entry((it.kind.to_string(), it.area.base.clone())).or_insert_with(|| {
-            json!({"kind": it.kind, "area": it.area.base, "as_designed": {"methods": {}, "items": 0, "feet": 0.0}, "allowed_now": [], "needs_rfi": [], "not_proposed": [], "not_allowed": [], "no_scope": [], "no_application": []})
+            json!({key::KIND: it.kind, "area": it.area.base, "as_designed": {"methods": {}, "items": 0, "feet": 0.0}, "allowed_now": [], "needs_rfi": [], "not_proposed": [], "not_allowed": [], "no_scope": [], "no_application": []})
         });
         let m = format!("{} ({})", if it.method.is_empty() { "raceway" } else { &it.method }, it.method_source);
         let n = g["as_designed"]["methods"][&m].as_u64().unwrap_or(0) + 1;
@@ -556,7 +557,7 @@ pub(crate) fn study(s: &mut Session, inp: &Inputs) -> Result<Value> {
                 Err(why) if why == scope::NOT_READ && alt.areas.contains(&it.area.base) => {
                     not_read_n += 1;
                     if not_read.len() < MAX_NAMED {
-                        not_read.push(json!({"id": it.id, "label": it.label, "level": it.level, "conductors": it.conductors}));
+                        not_read.push(json!({"id": it.id, "label": it.label, key::LEVEL: it.level, key::CONDUCTORS: it.conductors}));
                     }
                 }
                 Err(_) => {}
@@ -585,7 +586,7 @@ pub(crate) fn study(s: &mut Session, inp: &Inputs) -> Result<Value> {
                     }
                     if checks.len() < MAX_NAMED {
                         checks.push(json!({
-                            "item": it.id, "level": it.level, "conductor": format!("#{size}{}", if al { " AL" } else { "" }), "breaker_a": b,
+                            "item": it.id, key::LEVEL: it.level, "conductor": format!("#{size}{}", if al { " AL" } else { "" }), "breaker_a": b,
                             "column_c": alt.ampacity_column, "ampacity_a": amp, "bundled_cables": cables, "factor": factor,
                             "upsized_to": to.map(|t| format!("#{t}")), "why": alt.ampacity_why,
                             "cite": format!("{}; {}; {}", rules.ampacity.source, rules.ampacity.next_size_up_source, if factor < 1.0 { rules.ampacity.bundling.source.as_str() } else { "" }),
@@ -722,10 +723,10 @@ pub(crate) fn study(s: &mut Session, inp: &Inputs) -> Result<Value> {
         let named: Vec<Value> = taken_ref
             .iter()
             .take(MAX_NAMED)
-            .map(|i| json!({"id": i.id, "label": i.label, "level": i.level, "panel": i.panel, "to": i.to, "feet": r1(i.feet), "rooms": i.area.rooms.iter().take(6).collect::<Vec<_>>()}))
+            .map(|i| json!({"id": i.id, "label": i.label, key::LEVEL: i.level, key::PANEL: i.panel, "to": i.to, "feet": r1(i.feet), "rooms": i.area.rooms.iter().take(6).collect::<Vec<_>>()}))
             .collect();
         let mut v = json!({
-            "id": alt.id, "name": alt.name, "tier": tier, "kind": alt.circuit,
+            "id": alt.id, "name": alt.name, "tier": tier, key::KIND: alt.circuit,
             "designed": rules.method_names.get(&alt.designed).cloned().unwrap_or_else(|| alt.designed.clone()),
             "alternative_method": rules.method_names.get(&alt.alternative).cloned().unwrap_or_else(|| alt.alternative.clone()),
             "construction_type": construction,
@@ -809,7 +810,7 @@ fn all_lines(v: &Value) -> Vec<price::Line> {
         for side in ["as_designed", "alternative"] {
             for l in sc[side]["lines"].as_array().into_iter().flatten() {
                 out.push(price::Line {
-                    kind: l["kind"].as_str().unwrap_or_default().into(),
+                    kind: l[key::KIND].as_str().unwrap_or_default().into(),
                     item: l["item"].as_str().unwrap_or_default().into(),
                     size: l["size"].as_str().unwrap_or_default().into(),
                     unit: l["unit"].as_str().unwrap_or_default().into(),

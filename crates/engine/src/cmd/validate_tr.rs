@@ -23,6 +23,7 @@
 //! Known not TR is a `fail`; no fact is `unsure` ("tamper-resistance not stated in the model or
 //! documents"), never a pass.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_doc::{Drawing, Entity, EntityKind};
@@ -116,7 +117,7 @@ fn flag(text: &str) -> Option<bool> {
 
 /// The keynote properties a receptacle's plan keynote leaves on it (Q6216 keynotes): what is
 /// asked of it there.
-const KEYNOTE_PROPS: [&str; 4] = ["keynotes", "keynote", "keynote_features", "receptacle_for"];
+const KEYNOTE_PROPS: [&str; 4] = ["keynotes", key::KEYNOTE, "keynote_features", "receptacle_for"];
 
 /// Whether the keynote by a receptacle asks for it tamper-resistant, wherever it is (a
 /// requirement of the documents beyond the code's rooms): why, citing the keynote. A built part
@@ -593,7 +594,7 @@ pub(crate) fn annotate(
     let Some(code) = &r.rule.code else { return };
     let is_receptacle = |e: &Value| {
         let s = |k: &str| e.get(k).and_then(Value::as_str);
-        r.rule.applies_to_element(s("kind").unwrap_or_default(), s("category"), s("mark"))
+        r.rule.applies_to_element(s(key::KIND).unwrap_or_default(), s("category"), s("mark"))
     };
     if !elements.iter().any(is_receptacle) {
         return;

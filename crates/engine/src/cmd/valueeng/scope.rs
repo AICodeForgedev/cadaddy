@@ -2,6 +2,7 @@
 //! and feeders, each with its area classified from the model's rooms, its pieces as designed
 //! (the routed takeoff's) and the pieces the alternative method makes of the same routes.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::{Drawing, Handle};
@@ -248,7 +249,7 @@ fn pieces(d: &Drawing) -> Vec<Piece> {
     for e in d.model.iter().filter(|e| mep_piece(e)).take(MAX_PIECES) {
         let ps = props::read(&e.common.xdata);
         let g = |k: &str| ps.get(k).map(Prop::text).unwrap_or_default();
-        let system = g("system");
+        let system = g(key::SYSTEM);
         if system.is_empty() {
             continue;
         }
@@ -268,9 +269,9 @@ fn pieces(d: &Drawing) -> Vec<Piece> {
         out.push(Piece {
             handle: e.handle,
             level: super::super::bspec::made_level(e).unwrap_or_default(),
-            room: g("room"),
+            room: g(key::ROOM),
             system,
-            circuit: g("circuit"),
+            circuit: g(key::CIRCUIT),
             tag,
             at,
             ends,
@@ -325,7 +326,7 @@ pub(crate) fn items(d: &Drawing, sp: &BuildingSpec, facts: &CodeFacts, rules: &R
         let rated = p["rating"].as_str().is_some_and(|r| !r.trim().is_empty() && !r.trim().starts_with('0'));
         let at = Vec2::new(p["at"][0].as_f64().unwrap_or(f64::NAN), p["at"][1].as_f64().unwrap_or(f64::NAN));
         if rated {
-            pens.push((p["level"].as_str().unwrap_or_default().to_ascii_lowercase(), p["circuit"].as_str().unwrap_or_default().to_string(), at));
+            pens.push((p[key::LEVEL].as_str().unwrap_or_default().to_ascii_lowercase(), p["circuit"].as_str().unwrap_or_default().to_string(), at));
         }
     }
     // Below the slab on grade: under the floor of the lowest level (a riser through an upper
@@ -355,7 +356,7 @@ pub(crate) fn items(d: &Drawing, sp: &BuildingSpec, facts: &CodeFacts, rules: &R
     // no way to tell their pieces apart.
     let mut label_n: HashMap<(String, String), usize> = HashMap::new();
     for t in sp.tags.iter().filter(|t| t.kind == "circuit" && field(t, "route") == super::super::conduitroute::ROUTED).take(MAX_ITEMS) {
-        *label_n.entry((t.level.to_ascii_lowercase(), field(t, "circuit").to_string())).or_default() += 1;
+        *label_n.entry((t.level.to_ascii_lowercase(), field(t, key::CIRCUIT).to_string())).or_default() += 1;
     }
     let routed_tags: Vec<&cadaddy_walk3d::tags::ElementTag> =
         sp.tags.iter().filter(|t| t.kind == "circuit" && field(t, "route") == super::super::conduitroute::ROUTED).take(MAX_ITEMS).collect();
@@ -367,8 +368,8 @@ pub(crate) fn items(d: &Drawing, sp: &BuildingSpec, facts: &CodeFacts, rules: &R
         let g = field(t, "homerun_group").replace(['/', '#', '@'], "-");
         if !g.is_empty() {
             group_members.entry((t.level.to_ascii_lowercase(), g)).or_default().push((
-                field(t, "circuit").to_string(),
-                field(t, "conductors").to_string(),
+                field(t, key::CIRCUIT).to_string(),
+                field(t, key::CONDUCTORS).to_string(),
                 field(t, "area").to_string(),
             ));
         }
@@ -376,7 +377,9 @@ pub(crate) fn items(d: &Drawing, sp: &BuildingSpec, facts: &CodeFacts, rules: &R
     // The conductors of each circuit label on a level (a homerun's members).
     let mut conductors_of: HashMap<(String, String), String> = HashMap::new();
     for t in sp.tags.iter().filter(|t| t.kind == "circuit").take(MAX_ITEMS) {
-        conductors_of.entry((t.level.to_ascii_lowercase(), field(t, "circuit").to_string())).or_insert_with(|| field(t, "conductors").to_string());
+        conductors_of
+            .entry((t.level.to_ascii_lowercase(), field(t, key::CIRCUIT).to_string()))
+            .or_insert_with(|| field(t, key::CONDUCTORS).to_string());
     }
     // Each rated penetration to the routed circuit whose runs pass through it (a typical unit's
     // circuit carries one label in every unit).
@@ -387,7 +390,7 @@ pub(crate) fn items(d: &Drawing, sp: &BuildingSpec, facts: &CodeFacts, rules: &R
             let label = if is_homerun(t) {
                 field(t, "circuits").split(", ").map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(",")
             } else {
-                field(t, "circuit").to_string()
+                field(t, key::CIRCUIT).to_string()
             };
             keyed.entry((t.level.to_ascii_lowercase(), label)).or_default().push(t.id.as_str());
         }
@@ -521,7 +524,7 @@ pub(crate) fn items(d: &Drawing, sp: &BuildingSpec, facts: &CodeFacts, rules: &R
     let mut out: Vec<Item> = Vec::new();
     // -- Branch circuits (and homeruns) as routed. --
     for t in routed_tags.iter().copied() {
-        let label = field(t, "circuit").to_string();
+        let label = field(t, key::CIRCUIT).to_string();
         let level = t.level.clone();
         // A homerun's own tag (its circuits listed), not a circuit's (which says where its homerun goes).
         let homerun = is_homerun(t);
@@ -567,7 +570,7 @@ pub(crate) fn items(d: &Drawing, sp: &BuildingSpec, facts: &CodeFacts, rules: &R
                 _ => members
                     .iter()
                     .filter_map(|(l, _)| {
-                        sp.tags.iter().find(|x| x.kind == "circuit" && x.level.eq_ignore_ascii_case(&level) && field(x, "circuit") == l)
+                        sp.tags.iter().find(|x| x.kind == "circuit" && x.level.eq_ignore_ascii_case(&level) && field(x, key::CIRCUIT) == l)
                     })
                     .map(|x| area_word(field(x, "area")))
                     .collect(),
@@ -594,13 +597,13 @@ pub(crate) fn items(d: &Drawing, sp: &BuildingSpec, facts: &CodeFacts, rules: &R
             id: t.id.clone(),
             label: label.clone(),
             level: level.clone(),
-            panel: field(t, "panel").to_string(),
+            panel: field(t, key::PANEL).to_string(),
             to: String::new(),
-            conductors: field(t, "conductors").to_string(),
+            conductors: field(t, key::CONDUCTORS).to_string(),
             method: field(t, "conduit").to_string(),
             method_source: t.fields.get("conduit").map(|f| f.source.clone()).unwrap_or_default(),
             area,
-            breaker_a: if homerun { None } else { branch_trip(sp, field(t, "panel"), &label) },
+            breaker_a: if homerun { None } else { branch_trip(sp, field(t, key::PANEL), &label) },
             design: idx.iter().filter_map(|i| all.get(*i)).map(|p| p.handle).collect(),
             runs,
             members,
@@ -829,7 +832,7 @@ pub(crate) fn design_lines(d: &Drawing, sp: &BuildingSpec, items: &[&Item], fs_i
         let modelled_wire = feeder.is_some()
             && it.design.iter().take(MAX_PIECES).filter_map(|h| d.model.get(*h)).any(|e| {
                 let ps = props::read(&e.common.xdata);
-                ps.get(mepatoms::ATOM_KEY).map(Prop::text).as_deref() == Some("wire") && ps.get("conductors_of_feeder").is_some()
+                ps.get(mepatoms::ATOM_KEY).map(Prop::text).as_deref() == Some("wire") && ps.get("conductors_of_feeder").is_some_and(Prop::has_value)
             });
         for h in it.design.iter().take(MAX_PIECES) {
             let Some(e) = d.model.get(*h) else { continue };

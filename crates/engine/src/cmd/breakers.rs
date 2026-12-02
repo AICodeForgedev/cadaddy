@@ -20,6 +20,7 @@
 //! them by type, trip and poles per panel type and level. Nothing here knows one job: every value
 //! is the schedule's (with the sheet and row) or the rules data's (with its source).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::props::{self, Prop, Props, Source, SourceKind};
@@ -671,7 +672,7 @@ fn devices_of(d: &Drawing) -> Vec<Dev> {
         .filter_map(|e| {
             let ps = props::read(&e.common.xdata);
             let text = |k: &str| ps.get(k).filter(|p| p.has_value()).map(|p| p.text().trim().to_string()).unwrap_or_default();
-            let (panel, label) = (text("panel").to_ascii_uppercase(), text("circuit"));
+            let (panel, label) = (text(key::PANEL).to_ascii_uppercase(), text(key::CIRCUIT));
             if panel.is_empty() || label.is_empty() {
                 return None;
             }
@@ -679,15 +680,15 @@ fn devices_of(d: &Drawing) -> Vec<Dev> {
             (!numbers.is_empty()).then(|| Dev {
                 handle: e.handle,
                 fed_from: Handle::parse_hex(&text("fed_from_handle")),
-                kind: Some(text("kind"))
+                kind: Some(text(key::KIND))
                     .filter(|k| !k.is_empty() && k != "device")
                     .or_else(|| super::bimlook::made_tag(e, super::elemprops::ELEMENT_TAG).map(str::to_string))
                     .unwrap_or_default()
                     .to_ascii_lowercase(),
-                gfci: text("kind").eq_ignore_ascii_case("gfci_receptacle")
+                gfci: text(key::KIND).eq_ignore_ascii_case("gfci_receptacle")
                     || text("receptacle_type").eq_ignore_ascii_case("GFCI")
-                    || ["device", "load side"].iter().any(|g| text("gfci").eq_ignore_ascii_case(g)),
-                room: text("room"),
+                    || ["device", "load side"].iter().any(|g| text(key::GFCI).eq_ignore_ascii_case(g)),
+                room: text(key::ROOM),
                 level: super::bspec::made_level(e).unwrap_or_default(),
                 panel,
                 label,
@@ -1013,11 +1014,11 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Report {
     }
     for t in sp.tags.iter().filter(|t| t.kind == "circuit").take(MAX_DEVICES) {
         let f = |k: &str| t.fields.get(k).map(|v| v.value.trim().to_string()).unwrap_or_default();
-        let panel = f("panel").to_ascii_uppercase();
+        let panel = f(key::PANEL).to_ascii_uppercase();
         if names_no_panel(&known, &panel) {
             continue;
         }
-        let nums = circuit_numbers(&f("circuit"), &panel);
+        let nums = circuit_numbers(&f(key::CIRCUIT), &panel);
         if nums.len() > 1 {
             hints.entry(panel).or_default().insert(nums);
         }
@@ -1097,8 +1098,8 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Report {
         let cn = super::mepatoms::connects_of(e);
         let Some(pi) = cn.iter().find_map(|h| panel_handles.get(h)) else { continue };
         let ps = props::read(&e.common.xdata);
-        let circuit = ps.get("circuit").map(Prop::text).unwrap_or_default();
-        let panel = ps.get("panel").map(Prop::text).unwrap_or_default();
+        let circuit = ps.get(key::CIRCUIT).map(Prop::text).unwrap_or_default();
+        let panel = ps.get(key::PANEL).map(Prop::text).unwrap_or_default();
         for n in circuit_numbers(&circuit, &panel).into_iter().take(1) {
             lands.entry((*pi, n)).or_default().push(e.handle);
         }
@@ -1109,7 +1110,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Report {
     let mut stray_tags: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for t in sp.tags.iter().filter(|t| t.kind == "circuit").take(MAX_DEVICES) {
         let f = |k: &str| t.fields.get(k).map(|v| v.value.trim().to_string()).unwrap_or_default();
-        let (panel, label) = (f("panel").to_ascii_uppercase(), f("circuit"));
+        let (panel, label) = (f(key::PANEL).to_ascii_uppercase(), f(key::CIRCUIT));
         if names_no_panel(&known, &panel) {
             stray_tags.entry(panel).or_default().push((label, t.level.clone()));
             continue;
@@ -1364,7 +1365,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Report {
         if !m.kind.features.is_empty() {
             ps.set("features", Prop::new(m.kind.features.join(","), Source::from_doc(SourceKind::Schedule, &m.kind.source)));
         }
-        ps.set("circuit", Prop::new(m.label.clone(), row_src.clone()));
+        ps.set(key::CIRCUIT, Prop::new(m.label.clone(), row_src.clone()));
         // Its first pole's number (`1` for `1,3,5`), whichever row of its poles carries its text.
         let first = m.numbers.iter().min().map_or_else(|| c.number.trim().to_string(), u32::to_string);
         ps.set("circuit_number", Prop::new(first, row_src.clone()));
@@ -1372,7 +1373,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Report {
         if m.spare {
             ps.set("spare", Prop::new("true", row_src.clone()));
         }
-        ps.set("panel", Prop::new(p.tag.clone(), computed()));
+        ps.set(key::PANEL, Prop::new(p.tag.clone(), computed()));
         ps.set("panel_type", Prop::new(s.panel.trim().to_string(), row_src.clone()));
         ps.set(
             "source_row",
@@ -1387,12 +1388,12 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Report {
         if let Some(va) = c.load_va.filter(|v| v.is_finite() && *v >= 0.0) {
             ps.set("load_va", Prop::new(va, row_src.clone()).with_unit("VA"));
         }
-        ps.set("system", Prop::new(SYSTEM, computed()));
+        ps.set(key::SYSTEM, Prop::new(SYSTEM, computed()));
         if !p.room.is_empty() {
-            ps.set("room", Prop::new(p.room.clone(), computed()));
+            ps.set(key::ROOM, Prop::new(p.room.clone(), computed()));
         }
         ps.set("devices", Prop::new(devs.len() as u64, computed()));
-        ps.set("connects", Prop::new(cn.iter().map(|x| x.hex()).collect::<Vec<_>>().join(","), computed()));
+        ps.set(key::CONNECTS, Prop::new(cn.iter().map(|x| x.hex()).collect::<Vec<_>>().join(","), computed()));
         let _ = d.modify_entity(h, |e| {
             let x = props::write(&e.common.xdata, &ps);
             e.common.xdata = x.into();
@@ -1467,7 +1468,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Report {
         let _ = d.modify_entity(p.handle, |e| {
             let mut ps = props::read(&e.common.xdata);
             let mut all: Vec<Handle> = ps
-                .get("connects")
+                .get(key::CONNECTS)
                 .map(Prop::text)
                 .map(|t| t.split([',', ' ']).filter_map(Handle::parse_hex).filter(|h| !gone.contains(h)).collect())
                 .unwrap_or_default();
@@ -1475,7 +1476,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Report {
             all.sort_unstable();
             all.dedup();
             let src = Source::from_doc(SourceKind::Schedule, &u.schedule);
-            ps.set("connects", Prop::new(all.iter().take(4000).map(|h| h.hex()).collect::<Vec<_>>().join(","), Source::computed()));
+            ps.set(key::CONNECTS, Prop::new(all.iter().take(4000).map(|h| h.hex()).collect::<Vec<_>>().join(","), Source::computed()));
             ps.set("breakers", Prop::new(u.breakers as u64, src.clone()));
             ps.set("spares", Prop::new(u.spares as u64, src.clone()));
             ps.set("spaces", Prop::new(u.spaces as u64, src.clone()));
@@ -1483,6 +1484,10 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Report {
             let mut t = Prop::new(u.poles_total, src);
             t.note = Some(u.poles_source.clone());
             ps.set("poles_total", t);
+            // a schedule read off its picture says so on its panel (Q6895)
+            if let Some(how) = scheds.get(&p.tag.trim().to_ascii_uppercase()).and_then(|s| s.header.get(super::guided::PICTURE_READ)) {
+                ps.set(super::guided::PICTURE_READ_PROP, Prop::new(how.clone(), Source::from_doc(SourceKind::Schedule, &u.schedule)));
+            }
             let x = props::write(&e.common.xdata, &ps);
             e.common.xdata = x.into();
         });
@@ -1504,10 +1509,10 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Report {
     for dv in &strays {
         let _ = d.modify_entity(dv.handle, |e| {
             let mut ps = props::read(&e.common.xdata);
-            let old = ps.get("fed_from").filter(|p| p.has_value());
+            let old = ps.get(key::FED_FROM).filter(|p| p.has_value());
             let source = old.map_or_else(|| Source::of(SourceKind::Print), |p| p.source.clone());
             let c = super::provenance::Correction {
-                key: "fed_from".into(),
+                key: key::FED_FROM.into(),
                 design: old.map_or_else(|| format!("panel {}, circuit {}", dv.panel, dv.label), Prop::text),
                 corrected: format!("no panel of the documents: circuit label {} as printed, for review", dv.label),
                 reason: br.unknown_panel_reason.clone(),
@@ -1755,7 +1760,7 @@ fn report_json(r: &Report, panel: Option<&str>, limit: usize) -> Value {
         "devices_linked": r.devices_linked, "devices_unlinked": r.devices_unlinked,
         "mismatches_total": if panel.is_some() { mism.len() } else { r.mismatches_total },
         "mismatches_by_kind": mism.iter().fold(BTreeMap::<String, usize>::new(), |mut m, x| { *m.entry(x.kind.clone()).or_default() += 1; m }),
-        "mismatches": mism.iter().take(limit).map(|m| json!({"kind": m.kind, "panel": m.panel, "circuit": m.circuit, "level": m.level, "devices": m.devices, "rooms": m.rooms, "description": m.description, "sheet": m.sheet, "title": m.title()})).collect::<Vec<_>>(),
+        "mismatches": mism.iter().take(limit).map(|m| json!({key::KIND: m.kind, key::PANEL: m.panel, key::CIRCUIT: m.circuit, key::LEVEL: m.level, "devices": m.devices, "rooms": m.rooms, "description": m.description, "sheet": m.sheet, "title": m.title()})).collect::<Vec<_>>(),
         "schedules_without_panel": r.schedules_without_panel,
         "unknown_panels": r.unknown_panels,
         "typical": r.typical.iter().map(|t| json!({"panel_type": t.panel_type, "typical_of": t.typical_of, "panels_built": t.panels_built, "rooms_without_panel": t.rooms_without_panel.len(), "rooms": t.rooms_without_panel.iter().take(50).collect::<Vec<_>>()})).collect::<Vec<_>>(),
@@ -1764,7 +1769,7 @@ fn report_json(r: &Report, panel: Option<&str>, limit: usize) -> Value {
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let (sp, stored_spec) = super::bspec::current(s, CMD)?;
-    let panel = str_param(p, "panel").map(str::trim).filter(|t| !t.is_empty());
+    let panel = str_param(p, key::PANEL).map(str::trim).filter(|t| !t.is_empty());
     let limit = p.get("limit").and_then(Value::as_u64).map_or(50, |n| n.clamp(1, 500) as usize);
     let rebuild = bool_or(p, "rebuild", true);
     if !stored_spec || sp.mep.panel_schedules.is_empty() && sp.mep.equipment.iter().all(|e| e.circuits.is_empty()) {

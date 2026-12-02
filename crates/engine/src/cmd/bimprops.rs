@@ -9,6 +9,7 @@
 
 use cadaddy_doc::Handle;
 use cadaddy_doc::bimspec::{self, BimType, Confidence, SpecField};
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 
 use super::*;
@@ -291,7 +292,7 @@ fn parse_spec_field(cmd: &str, val: &Value) -> Result<SpecField> {
         Value::Object(obj) => {
             let value = obj.get("value").and_then(Value::as_str).ok_or_else(|| bad(cmd, "field object must have a `value` string"))?;
             let source = obj.get("source").and_then(Value::as_str).unwrap_or_default();
-            let confidence = obj.get("confidence").and_then(Value::as_str).map(Confidence::parse).unwrap_or_default();
+            let confidence = obj.get(key::CONFIDENCE).and_then(Value::as_str).map(Confidence::parse).unwrap_or_default();
             Ok(SpecField::new(value).with_source(source).with_confidence(confidence))
         }
         _ => Err(bad(cmd, "each field must be a string or {value, source?, confidence?}")),
@@ -305,22 +306,7 @@ fn type_to_json(ty: &BimType) -> Value {
         "fields": fields_to_json(&ty.fields),
     })
 }
-
-fn fields_to_json(fields: &std::collections::BTreeMap<String, SpecField>) -> Value {
-    let mut obj = serde_json::Map::new();
-    for (key, field) in fields {
-        let mut f = serde_json::Map::new();
-        f.insert("value".into(), json!(field.value));
-        if !field.source.is_empty() {
-            f.insert("source".into(), json!(field.source));
-        }
-        if field.confidence != Confidence::Stated {
-            f.insert("confidence".into(), json!(field.confidence.as_str()));
-        }
-        obj.insert(key.clone(), Value::Object(f));
-    }
-    Value::Object(obj)
-}
+use crate::cmd::helpers::fields_to_json;
 
 #[cfg(test)]
 mod tests {

@@ -31,6 +31,7 @@
 //!   `model.build` does it at its end when the spec has several buildings; a guided job reads the
 //!   buildings from the titles and does it at the end of its build.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::props::{self, Prop, Props, Source, SourceKind};
@@ -52,7 +53,7 @@ pub const COPY_OF: &str = "building_copy_of";
 /// On a site element (Q6643): why it stands once, on the site, in no building.
 pub const ON_SITE: &str = "building_site";
 /// The properties that name other elements by handle: a copy names the copies in its building.
-const REFERENCE_KEYS: [&str; 3] = ["box_of", "connects", "host_wall"];
+const REFERENCE_KEYS: [&str; 3] = [key::BOX_OF, key::CONNECTS, key::HOST_WALL];
 /// Most model objects looked at, copies made, texts read (hostile or huge drawings).
 const MAX_ELEMENTS: usize = 2_000_000;
 const MAX_COPIES: usize = 2_000_000;
@@ -585,8 +586,10 @@ pub fn apply(d: &mut Drawing, sp: &mut BuildingSpec) -> Applied {
         };
         let sheet = if placed.is_some() { None } else { own_sheet };
         let mut refs = references(&ps);
-        let mut serves: Vec<Handle> =
-            ps.get("box_of").map(|p| p.text().split([',', ' ']).filter_map(|t| Handle::parse_hex(t.trim())).take(64).collect()).unwrap_or_default();
+        let mut serves: Vec<Handle> = ps
+            .get(key::BOX_OF)
+            .map(|p| p.text().split([',', ' ']).filter_map(|t| Handle::parse_hex(t.trim())).take(64).collect())
+            .unwrap_or_default();
         if let Some(src) = made_from(d, e).filter(|h| d.entity(*h).is_some_and(|x| super::elemprops::element_kind(x).is_some())) {
             refs.insert(0, src);
             serves.insert(0, src);

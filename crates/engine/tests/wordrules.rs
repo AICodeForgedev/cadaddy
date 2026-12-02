@@ -27,7 +27,7 @@ fn source(p: &Path) -> String {
         return String::new();
     }
     let s = std::fs::read_to_string(p).unwrap_or_default();
-    match s.find("#[cfg(test)]\nmod ").or_else(|| s.find("#[cfg(test)]\npub mod ")) {
+    match s.find("#[cfg(test)]\nmod ").or_else(|| s.find("#[cfg(test)]\npub mod ")).or_else(|| s.find("#[cfg(test)]\npub(crate) mod ")) {
         Some(i) => s[..i].to_string(),
         None => s,
     }
@@ -301,27 +301,27 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "drafting convention: view, reference and table types (ELEVATION, SECTION, DETAIL, SEE SHEET, SCHEDULE), how any set is organised",
     ),
     (
-        "crates/engine/src/cmd/guided/devices_marks.rs",
+        "crates/engine/src/cmd/guided/typical_heights.rs",
+        "[ WALL ELEVATION]",
+        "drafting convention: view, reference and table types (ELEVATION, SECTION, DETAIL, SEE SHEET, SCHEDULE), how any set is organised",
+    ),
+    (
+        "crates/engine/src/cmd/guided/lighting_steps.rs",
         "switch | 3way_switch",
         "model kinds and property values: our own names (Q6211 kindenum owns them), not words read off a document",
     ),
     (
-        "crates/engine/src/cmd/guided/model_documents.rs",
+        "crates/engine/src/cmd/guided/documented_objects.rs",
         "[type fixture_description]",
         "document format: the field and column labels of schedules, cut sheets, panel schedules and title blocks",
     ),
     (
-        "crates/engine/src/cmd/guided/model_documents.rs",
-        "[type device_type]",
-        "model kinds and property values: the property keys a model element's own xdata carries (type, device_type, type_mark…), read to name a host, not words read off a document",
-    ),
-    (
-        "crates/engine/src/cmd/guided/mep_runs.rs",
+        "crates/engine/src/cmd/guided/site_work.rs",
         "const UNDERGROUND_SHEETS",
         "our own output and command vocabulary (generated sheet names, file types, command ids, CAD entity types, layer names we write)",
     ),
     (
-        "crates/engine/src/cmd/guided/walls_rooms.rs",
+        "crates/engine/src/cmd/guided/rooms_stage.rs",
         "[WALL ELEVATION]",
         "drafting convention: view, reference and table types (ELEVATION, SECTION, DETAIL, SEE SHEET, SCHEDULE), how any set is organised",
     ),
@@ -332,7 +332,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     ("crates/engine/src/cmd/guided/walls_rooms.rs", "[ST ND]", "grammar: ordinal, number, joining and markup words of the language"),
     (
-        "crates/engine/src/cmd/guided/registration.rs",
+        "crates/engine/src/cmd/guided/arch_placer.rs",
         "[ELEVATION SECTION]",
         "drafting convention: view, reference and table types (ELEVATION, SECTION, DETAIL, SEE SHEET, SCHEDULE), how any set is organised",
     ),
@@ -611,33 +611,8 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/engine/src/cmd/propfill.rs",
-        "device | switch",
-        "model kinds and property values: our own names (Q6211 kindenum owns them), not words read off a document",
-    ),
-    (
-        "crates/engine/src/cmd/propfill.rs",
-        "duct | pipe",
-        "model kinds and property values: our own names (Q6211 kindenum owns them), not words read off a document",
-    ),
-    (
-        "crates/engine/src/cmd/submittals.rs",
-        "[kind type]",
-        "our own model: the property keys an equipment element's words are read from (kind, type, description, name, title) to tell its submittal category (Q6588), not words read off a document",
-    ),
-    (
-        "crates/engine/src/cmd/propfill.rs",
-        "[keynotes keynote_features]",
-        "our own output: the property keys a keynote's device requirements give a device (Q6249), copied from its tag, not words read off a document",
-    ),
-    (
-        "crates/engine/src/cmd/propfill.rs",
         "[design_value corrected_value]",
         "our own output: the property keys of a corrected value (design value, corrected value, its reason and rule), not words read off a document",
-    ),
-    (
-        "crates/engine/src/cmd/propfill.rs",
-        "[keynote receptacle_for]",
-        "our own output: the property keys a keynoted equipment receptacle carries (keynote, rating, configuration, poles, placement...), not words read off a document",
     ),
     (
         "crates/engine/src/cmd/mep.rs",
@@ -823,6 +798,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "crates/mepfix/src/casework_reader.rs",
         "sink | lavatory",
         "model kinds and property values: our own names (Q6211 kindenum owns them), not words read off a document",
+    ),
+    (
+        "crates/mepfix/src/equip_reader.rs",
+        "thermostat | space_sensor",
+        "model kinds and property values: our own names (the control kinds of equipment.control_kinds, Q6897), not words read off a document",
     ),
     (
         "crates/mepfix/src/equip_reader.rs",
