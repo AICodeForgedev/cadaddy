@@ -26,6 +26,7 @@
 //! Every termination and through-wall piece carries what it is and why (`made`, `basis`), and
 //! `by` [`MARK`], so a rebuild replaces them; each is a piece of equipment, so the takeoff lists it.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -780,7 +781,7 @@ pub(crate) fn cap_ends(sp: &mut BuildingSpec) -> Value {
                     inferred += 1;
                 }
                 if let Some(f) = from.first() {
-                    e.sources.insert("serves".into(), f.tag.clone());
+                    e.sources.insert(key::SERVES.into(), f.tag.clone());
                 }
                 e.sources.insert("by".into(), MARK.into());
                 e.sources.insert("position".into(), format!("{}: {basis}", made.as_str()));

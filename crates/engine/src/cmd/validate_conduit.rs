@@ -43,6 +43,7 @@
 //! conductor size outside the tables, a breaker the schedule doesn't give, no wiring-methods
 //! table) is `unsure`, never a pass.
 
+use cadaddy_mepfix::key;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
@@ -140,7 +141,7 @@ const SERVES_FT: f64 = 1.0;
 /// A takeoff line off by more than this share of the recount fails (percent).
 const DEFAULT_TAKEOFF_PCT: f64 = 1.0;
 /// Device kinds whose box holds a yoke (NEC 314.16(B)(4)).
-const YOKE_KINDS: [&str; 6] = ["receptacle", "switch", "dimmer", "occupancy sensor", "outlet", "gfci"];
+const YOKE_KINDS: [&str; 6] = ["receptacle", "switch", "dimmer", "occupancy sensor", "outlet", key::GFCI];
 /// Structure the router passes through by rule (bored holes, sleeves): not a clash here.
 const PASSED: [&str; 7] = ["slab", "floor", "footing", "deck", "foundation", "roof", "framing"];
 
@@ -585,7 +586,7 @@ impl Net {
             let made = super::wallgen::made_as(e);
             if made.as_deref() == Some("device") && n.devs.len() < MAX_PIECES {
                 let ps = props::read(&e.common.xdata);
-                if ps.get("misplaced").is_some() {
+                if ps.get(key::MISPLACED).is_some() {
                     continue;
                 }
                 if ps.get(super::sitework::MARK).is_some() {
@@ -596,8 +597,8 @@ impl Net {
                 n.what.insert(e.handle, "device".into());
                 n.devs.push(Dev {
                     handle: e.handle,
-                    circuit: text(&ps, "circuit"),
-                    kind: text(&ps, "kind").replace('_', " ").to_ascii_lowercase(),
+                    circuit: text(&ps, key::CIRCUIT),
+                    kind: text(&ps, key::KIND).replace('_', " ").to_ascii_lowercase(),
                     level: super::bspec::made_level(e).unwrap_or_default(),
                     lo,
                     hi,
@@ -711,8 +712,8 @@ impl Net {
                 self.sticks.push(Stick {
                     handle: e.handle,
                     run: text(&ps, "run"),
-                    circuit: text(&ps, "circuit"),
-                    panel: text(&ps, "panel"),
+                    circuit: text(&ps, key::CIRCUIT),
+                    panel: text(&ps, key::PANEL),
                     level: level.clone(),
                     ty: text(&ps, "type"),
                     size_in,
@@ -721,7 +722,7 @@ impl Net {
                     b,
                     path,
                     r,
-                    room: text(&ps, "room"),
+                    room: text(&ps, key::ROOM),
                     vertical: text(&ps, "vertical") == "true",
                 });
             }
@@ -730,7 +731,7 @@ impl Net {
                 self.wires.push(Wire {
                     handle: e.handle,
                     run: text(&ps, "run"),
-                    circuit: text(&ps, "circuit"),
+                    circuit: text(&ps, key::CIRCUIT),
                     size: awg(&text(&ps, "size")),
                     role: {
                         let c = text(&ps, "conductor");
@@ -743,10 +744,10 @@ impl Net {
                 self.cables.push(Cable {
                     handle: e.handle,
                     run: text(&ps, "run"),
-                    circuit: text(&ps, "circuit"),
+                    circuit: text(&ps, key::CIRCUIT),
                     level: level.clone(),
                     ty: text(&ps, "type"),
-                    room: text(&ps, "room"),
+                    room: text(&ps, key::ROOM),
                     links: links.clone(),
                     at: plan_box(e).map(|(lo, hi)| (lo + hi) * 0.5),
                 });
@@ -755,7 +756,7 @@ impl Net {
                 if let Some((lo, hi)) = plan_box(e) {
                     self.boxes.push(BoxEl {
                         handle: e.handle,
-                        of: Handle::parse_hex(&text(&ps, "box_of")),
+                        of: Handle::parse_hex(&text(&ps, key::BOX_OF)),
                         ganged: text(&ps, "devices").split(',').filter_map(|h| Handle::parse_hex(h.trim())).take(64).collect(),
                         cubic_in: num(&ps, "cubic_in").filter(|v| *v > 0.0),
                         length_in: num(&ps, "length_in").filter(|v| *v > 0.0),
@@ -785,7 +786,7 @@ impl Net {
                         }
                         _ => (a, b),
                     };
-                    self.offsets.push(Join { handle: e.handle, circuit: text(&ps, "circuit"), level: level.clone(), a, b });
+                    self.offsets.push(Join { handle: e.handle, circuit: text(&ps, key::CIRCUIT), level: level.clone(), a, b });
                 }
             }
             _ => {}
@@ -795,7 +796,7 @@ impl Net {
                 handle: e.handle,
                 atom: kind.clone(),
                 run: text(&ps, "run"),
-                circuit: text(&ps, "circuit"),
+                circuit: text(&ps, key::CIRCUIT),
                 level: level.clone(),
                 item: text(&ps, "item"),
                 size: text(&ps, "size"),
@@ -1227,7 +1228,7 @@ pub(crate) fn read_takeoff(s: &mut crate::Session, rules: &[Effective], only: &[
     if !on {
         return None;
     }
-    s.execute("conduit.takeoff", &json!({"price": false, "group_by": ["level"]})).ok()
+    s.execute("conduit.takeoff", &json!({"price": false, "group_by": [key::LEVEL]})).ok()
 }
 
 /// What E-DERATE and E-VDROP read of the documents besides the model (Q6338): the panel
@@ -1545,7 +1546,7 @@ fn cover(
             (FILL | DERATE | METHOD, _) | (CLASH, "clash") if m.get("b").is_none() && !s("run").is_empty() => {
                 by_run.get(s("run").as_str()).map(|v| handles(v)).unwrap_or_default()
             }
-            (VDROP, _) => match circuit_of(&s("circuit")) {
+            (VDROP, _) => match circuit_of(&s(key::CIRCUIT)) {
                 Some((panel, nums)) => {
                     let mut ids: Vec<usize> = nums.into_iter().filter_map(|n| by_circuit.get(&(panel.clone(), n))).flatten().copied().collect();
                     ids.sort_unstable();
@@ -1555,7 +1556,7 @@ fn cover(
                 None => Vec::new(),
             },
             // A line is counted over the scope's levels.
-            (TAKEOFF, _) => by_line.get(&(s("kind"), s("item"), s("size"))).map(|v| handles(v)).unwrap_or_default(),
+            (TAKEOFF, _) => by_line.get(&(s(key::KIND), s("item"), s("size"))).map(|v| handles(v)).unwrap_or_default(),
             _ => Vec::new(),
         };
         if let Some(h) = f["handle"].as_str().and_then(Handle::parse_hex)
@@ -1620,10 +1621,10 @@ pub(crate) fn check_net(cx: &Ctx, on: On, net: &Net) -> Checked {
             rule,
             verdict,
             json!({
-                "id": id, "rule": rule, "handle": handle.map(|h| h.hex()), "kind": kind, "verdict": verdict,
+                "id": id, "rule": rule, "handle": handle.map(|h| h.hex()), key::KIND: kind, "verdict": verdict,
                 "issue": issue, "expected": expected, "found": found, "measured": measured, "evidence": [],
-                "confidence": if verdict == "unsure" { 0.5 } else { 1.0 },
-                "severity": r.rule.severity, "area": place.0.map(|a| a.id.clone()), "level": level,
+                key::CONFIDENCE: if verdict == "unsure" { 0.5 } else { 1.0 },
+                "severity": r.rule.severity, "area": place.0.map(|a| a.id.clone()), key::LEVEL: level,
                 "at": pt([r2(place.1[0]), r2(place.1[1])]), "source": source,
             }),
         ));
@@ -1665,7 +1666,7 @@ pub(crate) fn check_net(cx: &Ctx, on: On, net: &Net) -> Checked {
             let Some(place) = in_scope(&lead.level, mid) else { continue };
             let wires: &[&Wire] = run_wires.get(run).map_or(&[], Vec::as_slice);
             let ty = lead.ty.to_ascii_uppercase();
-            let base = json!({"run": run, "circuit": lead.circuit, "raceway": format!("{} {}", lead.size, lead.ty).trim(), "sticks": ids.len()});
+            let base = json!({"run": run, key::CIRCUIT: lead.circuit, "raceway": format!("{} {}", lead.size, lead.ty).trim(), "sticks": ids.len()});
             let with = |extra: Value| {
                 let mut m = base.clone();
                 if let (Some(o), Some(x)) = (m.as_object_mut(), extra.as_object()) {
@@ -1737,7 +1738,7 @@ pub(crate) fn check_net(cx: &Ctx, on: On, net: &Net) -> Checked {
                             format!("at most {} sq in of conductors ({pct}% of {total} sq in, {})", r3(allowed), rl.fill.source),
                             format!("{makeup}: {} sq in", r3(used)),
                             with(
-                                json!({"check": "fill", "conductors": wires.len(), "conductor_sq_in": r3(used), "raceway_sq_in": total, "allowed_pct": pct, "fill_pct": r1(fill_pct)}),
+                                json!({"check": "fill", key::CONDUCTORS: wires.len(), "conductor_sq_in": r3(used), "raceway_sq_in": total, "allowed_pct": pct, "fill_pct": r1(fill_pct)}),
                             ),
                             &lead.level,
                             place,
@@ -1755,7 +1756,7 @@ pub(crate) fn check_net(cx: &Ctx, on: On, net: &Net) -> Checked {
                         format!("raceway {run}: no area table for {} {} ({})", lead.size, lead.ty, rl.fill.source),
                         "conductors within Chapter 9's fill of the raceway's area".into(),
                         makeup.clone(),
-                        with(json!({"check": "fill", "conductors": wires.len()})),
+                        with(json!({"check": "fill", key::CONDUCTORS: wires.len()})),
                         &lead.level,
                         place,
                         "prescreen",
@@ -1811,7 +1812,7 @@ pub(crate) fn check_net(cx: &Ctx, on: On, net: &Net) -> Checked {
                 };
                 let least = sizes.iter().map(|s| (s.clone(), allowed(s))).min_by(|a, b| a.1.unwrap_or(-1.0).total_cmp(&b.1.unwrap_or(-1.0)));
                 let m = with(json!({
-                    "check": "derate", "ccc": ccc, "factor": factor, "conductors": makeup,
+                    "check": "derate", "ccc": ccc, "factor": factor, key::CONDUCTORS: makeup,
                     "breakers": breakers.iter().map(|b| b.as_ref().map(|(a, p, _, src)| json!({"amps": a, "poles": p, "from": src}))).collect::<Vec<_>>(),
                 }));
                 let expected = format!(
@@ -2021,7 +2022,7 @@ pub(crate) fn check_net(cx: &Ctx, on: On, net: &Net) -> Checked {
             let method_up = m.method.to_ascii_uppercase();
             let areas = &m.areas;
             let below = areas.contains(BELOW_GRADE);
-            let measured = json!({"check": "method", "run": run, "circuit": m.circuit, "method": m.method, "areas": areas, "rooms": m.rooms.iter().filter(|r| !r.is_empty()).take(12).collect::<Vec<_>>()});
+            let measured = json!({"check": "method", "run": run, key::CIRCUIT: m.circuit, "method": m.method, "areas": areas, "rooms": m.rooms.iter().filter(|r| !r.is_empty()).take(12).collect::<Vec<_>>()});
             let listed = lim.types.iter().find(|(t, _)| t.eq_ignore_ascii_case(&m.method)).map(|(_, spaces)| spaces);
             if listed.is_some() || run.starts_with(super::conduitroute::fa::TAG_PREFIX) {
                 let mut spaces: Vec<&str> = vec!["general"];
@@ -2032,7 +2033,7 @@ pub(crate) fn check_net(cx: &Ctx, on: On, net: &Net) -> Checked {
                     spaces.push("plenum");
                 }
                 let mut measured = measured;
-                measured["system"] = json!("limited-energy");
+                measured[key::SYSTEM] = json!("limited-energy");
                 measured["spaces"] = json!(spaces);
                 let (verdict, issue, expected) = match listed {
                     _ if m.raceway => (
@@ -2296,7 +2297,7 @@ pub(crate) fn check_net(cx: &Ctx, on: On, net: &Net) -> Checked {
                 let reached = node.and_then(|n| dist.get(n).copied().flatten());
                 reach.push((di, reached));
                 let Some(r) = on.continuity else { continue };
-                let measured_base = json!({"check": "continuity", "circuit": label, "device": dv.handle.hex(), "device_kind": dv.kind, "box": bi.and_then(|i| net.boxes.get(i)).map(|b| b.handle.hex()), "sticks": sticks.len()});
+                let measured_base = json!({"check": "continuity", key::CIRCUIT: label, "device": dv.handle.hex(), key::DEVICE_KIND: dv.kind, "box": bi.and_then(|i| net.boxes.get(i)).map(|b| b.handle.hex()), "sticks": sticks.len()});
                 let expected = format!(
                     "a raceway of circuit {label} from panel {panel} to its box, every drop ending on the box (within {} in)",
                     r2(touch / upf * 12.0)
@@ -2514,7 +2515,7 @@ pub(crate) fn check_net(cx: &Ctx, on: On, net: &Net) -> Checked {
                         }
                     }
                 }
-                let base = json!({"check": "vdrop", "circuit": label, "panel": gtag, "length_ft": r1(ft), "farthest": dv.handle.hex(), "conductor": smallest.as_ref().map(|s| format!("#{}", s.1))});
+                let base = json!({"check": "vdrop", key::CIRCUIT: label, key::PANEL: gtag, "length_ft": r1(ft), "farthest": dv.handle.hex(), "conductor": smallest.as_ref().map(|s| format!("#{}", s.1))});
                 let (verdict, issue, expected, found, m): (&'static str, String, String, String, Value) = 'v: {
                     let Some((rank_have, size)) = smallest else {
                         break 'v (
@@ -2678,7 +2679,7 @@ pub(crate) fn check_net(cx: &Ctx, on: On, net: &Net) -> Checked {
             let list = &fill.list;
             let mut m = json!({
                 "check": "box_fill", "box": b.handle.hex(), "size": b.size, "device": b.of.map(|h| h.hex()), "cubic_in": b.cubic_in,
-                "conductors": list, "yoke": yoke, "needed_cu_in": r2(fill.need_cu_in), "runs": bin.runs, "cables": bin.cables,
+                key::CONDUCTORS: list, "yoke": yoke, "needed_cu_in": r2(fill.need_cu_in), "runs": bin.runs, "cables": bin.cables,
             });
             if let Some(l) = fill.pull_len_in {
                 m["pull_length_in"] = json!(r2(l));
@@ -2979,7 +2980,7 @@ pub(crate) fn check_net(cx: &Ctx, on: On, net: &Net) -> Checked {
                     }
                 ),
                 format!("through or within the clearance at {:.1} ft above the floor", (at.z - floor) / upf),
-                json!({"check": "clash", "run": run, "circuit": s.circuit, "b": {"handle": oh.hex(), "category": o.category, "system": o.system, "trade": o.trade}, "clearance_in": need_in, "z_ft": r2((at.z - floor) / upf), "also_router_item": by_router}),
+                json!({"check": "clash", "run": run, key::CIRCUIT: s.circuit, "b": {"handle": oh.hex(), "category": o.category, key::SYSTEM: o.system, "trade": o.trade}, "clearance_in": need_in, "z_ft": r2((at.z - floor) / upf), "also_router_item": by_router}),
                 &s.level,
                 place,
                 "prescreen",
@@ -3013,7 +3014,7 @@ pub(crate) fn check_net(cx: &Ctx, on: On, net: &Net) -> Checked {
                     ),
                     format!("{} in clear of other conduit", cl("conduit")),
                     format!("{:.1} in clear, {}, away from any box", gap_in, if *along { "side by side" } else { "crossing" }),
-                    json!({"check": "clash", "run": a.run, "circuit": a.circuit, "gap_in": r2(*gap_in), "alongside": along, "z_ft": z_ft, "clash_id": clash_id, "pair": [s.handle.hex(), t.handle.hex()], "b": {"handle": b.handle.hex(), "category": "conduit", "run": b.run, "circuit": b.circuit, "trade": "electrical"}}),
+                    json!({"check": "clash", "run": a.run, key::CIRCUIT: a.circuit, "gap_in": r2(*gap_in), "alongside": along, "z_ft": z_ft, "clash_id": clash_id, "pair": [s.handle.hex(), t.handle.hex()], "b": {"handle": b.handle.hex(), "category": "conduit", "run": b.run, key::CIRCUIT: b.circuit, "trade": "electrical"}}),
                     &a.level,
                     place,
                     "prescreen",
@@ -3037,7 +3038,7 @@ pub(crate) fn check_net(cx: &Ctx, on: On, net: &Net) -> Checked {
                 format!("conduit {run} keeps clear of the other trades, the structure, the gear's working space and other conduit"),
                 "the clearances of the rules data".into(),
                 format!("{} stick(s), none too near", ids.len()),
-                json!({"check": "clash", "run": run, "circuit": lead.circuit, "sticks": ids.len()}),
+                json!({"check": "clash", "run": run, key::CIRCUIT: lead.circuit, "sticks": ids.len()}),
                 &lead.level,
                 place,
                 "prescreen",
@@ -3045,7 +3046,7 @@ pub(crate) fn check_net(cx: &Ctx, on: On, net: &Net) -> Checked {
         }
         // The router's own items, carried in.
         for c in &carried {
-            let level = c["level"].as_str().unwrap_or_default().to_string();
+            let level = c[key::LEVEL].as_str().unwrap_or_default().to_string();
             let at = c["at"]
                 .as_array()
                 .map(|a| (a.first().and_then(Value::as_f64).unwrap_or(f64::NAN), a.get(1).and_then(Value::as_f64).unwrap_or(f64::NAN)));
@@ -3072,7 +3073,7 @@ pub(crate) fn check_net(cx: &Ctx, on: On, net: &Net) -> Checked {
                     what,
                     c["a"]["circuit"].as_str().unwrap_or_default(),
                     c["b"]["category"].as_str().unwrap_or_default(),
-                    c["b"]["system"].as_str().unwrap_or_default(),
+                    c["b"][key::SYSTEM].as_str().unwrap_or_default(),
                     c["pair"].as_str().unwrap_or_default()
                 )
                 .trim()
@@ -3112,10 +3113,10 @@ pub(crate) fn check_net(cx: &Ctx, on: On, net: &Net) -> Checked {
             has_lines = t["lines"].is_array();
             for l in t["lines"].as_array().into_iter().flatten() {
                 let g = |k: &str| l[k].as_str().unwrap_or_default().to_string();
-                if !levels.contains(&g("level").to_ascii_lowercase()) || !super::mepatoms::PIECES.contains(&g("kind").as_str()) {
+                if !levels.contains(&g(key::LEVEL).to_ascii_lowercase()) || !super::mepatoms::PIECES.contains(&g(key::KIND).as_str()) {
                     continue;
                 }
-                *lines.entry((g("kind"), g("item"), g("size"))).or_default() += l["qty"].as_f64().unwrap_or(0.0);
+                *lines.entry((g(key::KIND), g("item"), g("size"))).or_default() += l["qty"].as_f64().unwrap_or(0.0);
             }
             if t["line_count"].as_u64().is_some_and(|n| n as usize > t["lines"].as_array().map_or(0, Vec::len)) {
                 out.unmeasured(TAKEOFF, "conduit.takeoff lines past the 5,000 it returns", 1);
@@ -3147,7 +3148,7 @@ pub(crate) fn check_net(cx: &Ctx, on: On, net: &Net) -> Checked {
                 "fail"
             };
             let m = json!({
-                "check": "takeoff", "kind": k.0, "item": k.1, "size": k.2, "unit": unit, "recount": r2(want),
+                "check": "takeoff", key::KIND: k.0, "item": k.1, "size": k.2, "unit": unit, "recount": r2(want),
                 "index": sides.iter().find(|s| s.0 == "index").and_then(|s| s.1).map(r2),
                 "takeoff": sides.iter().find(|s| s.0 == "conduit.takeoff").and_then(|s| s.1).map(r2),
                 "tolerance_pct": pct,
@@ -3297,12 +3298,12 @@ pub(crate) fn packet_raceways(net: &Net, sp: &BuildingSpec, frame: &Frame, own: 
         out.facts.insert(
             s.handle,
             json!({
-                "piece": "stick", "run": s.run, "circuit": s.circuit, "panel": s.panel, "raceway": format!("{} {}", s.size, s.ty).trim(),
+                "piece": "stick", "run": s.run, key::CIRCUIT: s.circuit, key::PANEL: s.panel, "raceway": format!("{} {}", s.size, s.ty).trim(),
                 "ends_ft": [a, b], "ends_aff_in": [za, zb], "length_ft": r2(path_len(&s.path) / upf), "vertical": s.vertical,
                 "touches": {"a": touch(s.a), "b": touch(s.b)},
                 "links": links(s.handle),
                 "wires": ws.iter().take(MAX_LISTED).map(|w| wire_json(w)).collect::<Vec<_>>(),
-                "conductors": makeup(ws),
+                key::CONDUCTORS: makeup(ws),
             }),
         );
     }
@@ -3316,7 +3317,7 @@ pub(crate) fn packet_raceways(net: &Net, sp: &BuildingSpec, frame: &Frame, own: 
         };
         out.facts.insert(
             o.handle,
-            json!({"piece": "offset", "circuit": o.circuit, "ends_ft": [a, b], "ends_aff_in": [za, zb], "touches": {"a": touch(o.a), "b": touch(o.b)}, "links": links(o.handle)}),
+            json!({"piece": "offset", key::CIRCUIT: o.circuit, "ends_ft": [a, b], "ends_aff_in": [za, zb], "touches": {"a": touch(o.a), "b": touch(o.b)}, "links": links(o.handle)}),
         );
     }
     for b in net.boxes.iter().filter(|b| own.contains(&b.handle)) {
@@ -3327,7 +3328,7 @@ pub(crate) fn packet_raceways(net: &Net, sp: &BuildingSpec, frame: &Frame, own: 
         out.facts.insert(
             b.handle,
             json!({
-                "piece": "box", "size": b.size, "cubic_in": b.cubic_in.map(r2), "box_of": b.of.map(|h| h.hex()),
+                "piece": "box", "size": b.size, "cubic_in": b.cubic_in.map(r2), key::BOX_OF: b.of.map(|h| h.hex()),
                 "devices": hex(&b.ganged), "plan_ft": [lo, hi], "aff_in": [zlo, zhi],
                 "entering": hex(&ent), "links": hex(&b.links),
             }),
@@ -3337,11 +3338,11 @@ pub(crate) fn packet_raceways(net: &Net, sp: &BuildingSpec, frame: &Frame, own: 
         let raceway: Vec<String> = run_sticks.get(w.run.as_str()).into_iter().flatten().take(MAX_LISTED).map(|s| s.handle.hex()).collect();
         out.facts.insert(
             w.handle,
-            json!({"piece": "wire", "run": w.run, "circuit": w.circuit, "size": format!("#{}", w.size), "role": w.role, "in_raceway": raceway}),
+            json!({"piece": "wire", "run": w.run, key::CIRCUIT: w.circuit, "size": format!("#{}", w.size), "role": w.role, "in_raceway": raceway}),
         );
     }
     for c in net.cables.iter().filter(|c| own.contains(&c.handle)) {
-        out.facts.insert(c.handle, json!({"piece": "cable", "run": c.run, "circuit": c.circuit, "type": c.ty, "links": hex(&c.links)}));
+        out.facts.insert(c.handle, json!({"piece": "cable", "run": c.run, key::CIRCUIT: c.circuit, "type": c.ty, "links": hex(&c.links)}));
     }
     // The fittings (couplings, connectors…): the stick ends inside them, their links.
     let rest: Vec<&Piece> = net.pieces.iter().filter(|p| own.contains(&p.handle) && !out.facts.contains_key(&p.handle)).collect();
@@ -3366,7 +3367,7 @@ pub(crate) fn packet_raceways(net: &Net, sp: &BuildingSpec, frame: &Frame, own: 
             }
         }
         touch.sort_unstable();
-        out.facts.insert(p.handle, json!({"piece": p.atom, "run": p.run, "circuit": p.circuit, "touches": hex(&touch), "links": links(p.handle)}));
+        out.facts.insert(p.handle, json!({"piece": p.atom, "run": p.run, key::CIRCUIT: p.circuit, "touches": hex(&touch), "links": links(p.handle)}));
     }
     // The runs of the packet's pieces, whole.
     let runs: BTreeSet<&str> = net.pieces.iter().filter(|p| own.contains(&p.handle) && !p.run.is_empty()).map(|p| p.run.as_str()).collect();
@@ -3378,12 +3379,12 @@ pub(crate) fn packet_raceways(net: &Net, sp: &BuildingSpec, frame: &Frame, own: 
             net.pieces.iter().filter(|p| p.run == run && own.contains(&p.handle)).take(MAX_COVER).map(|p| p.handle.hex()).collect();
         out.runs.push(json!({
             "run": run,
-            "circuit": lead.map(|s| s.circuit.clone()),
-            "panel": lead.map(|s| s.panel.clone()),
+            key::CIRCUIT: lead.map(|s| s.circuit.clone()),
+            key::PANEL: lead.map(|s| s.panel.clone()),
             "raceway": lead.map(|s| format!("{} {}", s.size, s.ty).trim().to_string()),
             "sticks": sticks.len(),
             "length_ft": r2(sticks.iter().map(|s| path_len(&s.path)).sum::<f64>() / upf),
-            "conductors": makeup(ws),
+            key::CONDUCTORS: makeup(ws),
             "wires": ws.iter().take(MAX_LISTED).map(|w| wire_json(w)).collect::<Vec<_>>(),
             "pieces_here": here,
         }));

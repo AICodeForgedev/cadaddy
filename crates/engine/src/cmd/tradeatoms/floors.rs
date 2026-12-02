@@ -15,6 +15,7 @@
 //!   at their spacing over the top storey and the roof's sheathing panels.
 
 use super::*;
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::concrete::{ConcreteElement, Rebar};
 
 /// Most bars, tendons, sheets or joists one element gets.
@@ -300,7 +301,14 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
     let mut built: HashMap<Handle, super::super::floorasm::Built> = HashMap::new();
     // Each slab floor's thickness as it was built: its pour's.
     let mut slabs: HashMap<Handle, (f64, Source)> = HashMap::new();
-    for e in d.model.iter().filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("floor")).take(MAX_ELEMENTS) {
+    // An outdoor room's slab of its own (a patio's) is no storey's floor: never its slab on grade
+    // or its framing (Q6943).
+    for e in d
+        .model
+        .iter()
+        .filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("floor") && super::super::wallgen::outdoor_slab(e).is_none())
+        .take(MAX_ELEMENTS)
+    {
         let EntityKind::Mesh(m) = &e.kind else { continue };
         if let Some((polys, z)) = floor_top(m) {
             floors.push((super::super::bspec::made_level(e).unwrap_or_default(), e.handle, polys, z));
@@ -1166,7 +1174,7 @@ fn floor_joists(r: &Rules, level: &str) -> FloorJoists {
     let depths: Vec<(f64, Source)> = mine("framing.joist_depth_in").filter_map(|f| f.number.map(|n| (n, f.source_of()))).collect();
     let building_depth = r.num("framing.joist_depth_in", 11.875);
     let (depth, depth_src, depth_from) = match depths.first() {
-        Some((n, s)) => (*n, s.clone(), "level"),
+        Some((n, s)) => (*n, s.clone(), key::LEVEL),
         None if r.is_default("framing.joist_depth_in") => (building_depth, r.source("framing.joist_depth_in"), "default"),
         // The documents give depths by level, but none for this one: the building's is a default
         // here.
@@ -1179,7 +1187,7 @@ fn floor_joists(r: &Rules, level: &str) -> FloorJoists {
         None => (r.num("framing.joist_spacing_in", 16.0), r.source("framing.joist_spacing_in")),
     };
     let building_series = || {
-        let same_depth = depth_from != "level" || (building_depth - depth).abs() < 1e-6;
+        let same_depth = depth_from != key::LEVEL || (building_depth - depth).abs() < 1e-6;
         r.facts.iter().find(|f| f.key == "framing.joist_series" && docs::scope_level(f).is_none()).filter(|_| same_depth).map(|f| f.value.clone())
     };
     let series = mine("framing.joist_series").map(|f| f.value.clone()).next().or_else(building_series).unwrap_or_default();
@@ -1468,7 +1476,7 @@ fn framed_floor(
         let src = Source::from_doc(SourceKind::Note, built.map_or("", |b| b.basis.as_str()));
         fj.depth = d;
         fj.depth_src = src.clone();
-        fj.depth_from = "level";
+        fj.depth_from = key::LEVEL;
         fj.member = member;
         if r.fact("framing.floor_framing").is_none() {
             fj.src = src;
@@ -1649,7 +1657,7 @@ fn rule_joists(
                 };
                 p.length_ft = pa.dist(pb) / upf;
                 p = p.with("spacing_in", num_text(spacing), fj.spacing_src.clone()).with("depth_in", num_text(depth), fj.depth_src.clone());
-                if fj.depth_from != "level" {
+                if fj.depth_from != key::LEVEL {
                     p = p.computed(
                         "depth_from",
                         if fj.depth_from == "default" { "default: not given for this floor" } else { "the documents' depth for the building" },
@@ -2332,7 +2340,7 @@ fn roof_members(d: &Drawing, upf: f64) -> Vec<RoofMember> {
         .filter_map(|e| {
             let EntityKind::Mesh(m) = &e.kind else { return None };
             let block = member_block(m)?;
-            let kind = match super::super::bimlook::made_tag(e, "kind") {
+            let kind = match super::super::bimlook::made_tag(e, key::KIND) {
                 Some(k) if k.eq_ignore_ascii_case("joist") => "joist",
                 _ => "truss",
             };

@@ -24,6 +24,7 @@
 
 use crate::arch_reader::{ArchResult, Shapes, Txt, cell, dist, length_in, number, shapes, tables, upper};
 use crate::envelope::{EnvOpening, Model, flags, outline_from_walls, takeoff};
+use crate::key;
 use crate::sheet_reader::{self, Alignment, SheetMap};
 use crate::struct_reader::StructuralModel;
 use crate::truth::*;
@@ -784,7 +785,7 @@ pub fn spec_patch(r: &EnvelopeResult, to_plan: &dyn Fn(&str, [f64; 2]) -> Option
         }
         let mut roof = json!({
             "name": if m.roof.tag.is_empty() { "R-1".to_string() } else { m.roof.tag.clone() },
-            "level": "R",
+            key::LEVEL: "R",
             "outline": outline,
             "assembly": {"tag": m.roof.tag, "description": "Roof assembly", "layers": m.roof.layers.iter().map(|l| assembly_layer(l, true)).collect::<Vec<_>>(), "notes": notes},
         });
@@ -797,7 +798,7 @@ pub fn spec_patch(r: &EnvelopeResult, to_plan: &dyn Fn(&str, [f64; 2]) -> Option
             .iter()
             .filter_map(|rd| {
                 let pts: Option<Vec<[f64; 2]>> = rd.outline.iter().map(|p| to_plan("R", *p)).collect();
-                pts.map(|pts| json!({"level": "R", "outline": pts, "height_ft": rd.height_in / 12.0}))
+                pts.map(|pts| json!({key::LEVEL: "R", "outline": pts, "height_ft": rd.height_in / 12.0}))
             })
             .collect();
         if !crickets.is_empty() {
@@ -829,7 +830,7 @@ pub fn spec_patch(r: &EnvelopeResult, to_plan: &dyn Fn(&str, [f64; 2]) -> Option
         }
         let words = c.layers.iter().find(|l| l.component == "cladding").map_or_else(|| c.kind.clone(), |l| l.description.clone());
         bands.push(json!({
-            "kind": "material",
+            key::KIND: "material",
             "from_ft": lo - base,
             "to_ft": hi - base,
             "material": words,

@@ -32,6 +32,8 @@
 //! changed; failures it added come back with the result (`validation.new`), and with refuse
 //! the edit is undone and refused.
 
+use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -407,8 +409,8 @@ pub(crate) fn model_of(d: &Drawing, sp: &BuildingSpec) -> (Model, Frame) {
             cadaddy_doc::bimspec::entity_type_mark(&e.common.xdata).map(str::to_string).or_else(|| ty_attr.clone()).filter(|m| !m.trim().is_empty());
         // Its kind: as a review set it, else as the build wrote it (its legend row's, its
         // sheet's), else its type, else its symbol's name.
-        let built_kind = cadaddy_doc::props::read(&e.common.xdata).get("kind").map(|p| p.text()).filter(|k| !k.trim().is_empty());
-        let kind = prov.get("kind").cloned().or(built_kind).or_else(|| ty_attr.clone()).unwrap_or_else(|| dev.block.clone()).to_ascii_lowercase();
+        let built_kind = cadaddy_doc::props::read(&e.common.xdata).get(key::KIND).map(|p| p.text()).filter(|k| !k.trim().is_empty());
+        let kind = prov.get(key::KIND).cloned().or(built_kind).or_else(|| ty_attr.clone()).unwrap_or_else(|| dev.block.clone()).to_ascii_lowercase();
         let tag = element_tag(e, &prov).or_else(|| dev.attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("TAG")).map(|(_, v)| v.clone()));
         let mut fields =
             mark.as_ref().and_then(|mk| types.iter().find(|(k, _)| k.eq_ignore_ascii_case(mk))).map(|(_, f)| f.clone()).unwrap_or_default();
@@ -521,7 +523,7 @@ pub(crate) fn model_of(d: &Drawing, sp: &BuildingSpec) -> (Model, Frame) {
                     let prov = provenance(e);
                     let (level, at) = frame.to_ft(b.center());
                     let kind = prov
-                        .get("kind")
+                        .get(key::KIND)
                         .cloned()
                         .or_else(|| fields.get("category").cloned())
                         .unwrap_or_else(|| "element".into())
@@ -624,13 +626,13 @@ fn built_device(d: &Drawing, e: &Entity, frame: &Frame, types: &BTreeMap<String,
     let prov = provenance(e);
     let props = cadaddy_doc::props::read(&e.common.xdata);
     let kind = prov
-        .get("kind")
+        .get(key::KIND)
         .cloned()
-        .unwrap_or_else(|| super::elemprops::reported_kind(e, super::elemprops::element_kind(e).unwrap_or_else(|| "device".into())));
+        .unwrap_or_else(|| super::elemprops::reported_kind(e, super::elemprops::element_kind(e).unwrap_or(Kind::Device)).into());
     let kind = super::validate_kind::words(&kind);
     let mark = cadaddy_doc::bimspec::entity_type_mark(&e.common.xdata)
         .map(str::to_string)
-        .or_else(|| ["type_mark", "type"].iter().find_map(|k| props.get(k).map(|p| p.text())))
+        .or_else(|| [key::TYPE_MARK, "type"].iter().find_map(|k| props.get(k).map(|p| p.text())))
         .filter(|m| !m.trim().is_empty());
     let mounting = v::mounting_of(&kind);
     let z_in = match (&e.kind, frame.floor_z(&level)) {
@@ -681,7 +683,7 @@ fn stud_depths(sp: &BuildingSpec) -> HashMap<String, f64> {
 /// A built wall's stored host wall records: its own `host_wall` property, else an MEP
 /// element's `prop:HOST_WALL=` tag (the handle of the wall it was put on).
 pub(crate) fn stored_host(e: &Entity) -> Option<String> {
-    let own = cadaddy_doc::props::read(&e.common.xdata).get("host_wall").map(|p| p.text().trim().to_string()).filter(|h| !h.is_empty());
+    let own = cadaddy_doc::props::read(&e.common.xdata).get(key::HOST_WALL).map(|p| p.text().trim().to_string()).filter(|h| !h.is_empty());
     own.or_else(|| {
         e.common.xdata.iter().filter(|t| t.code == 1000).take(512).find_map(|t| {
             let v = t.value.trim();
@@ -1171,7 +1173,7 @@ fn checks_param(cmd: &str, p: &Value) -> Result<Vec<Check>> {
 /// The scope a call asks for.
 fn scope_param(cmd: &str, p: &Value, frame: &Frame) -> Result<Scope> {
     let mut sc = Scope { checks: checks_param(cmd, p)?, ..Scope::default() };
-    if let Some(l) = str_param(p, "level") {
+    if let Some(l) = str_param(p, key::LEVEL) {
         sc.levels.push(l.to_string());
     }
     if p.get("handles").is_some_and(|h| !h.is_null()) {
@@ -1268,7 +1270,7 @@ pub(crate) fn prints_from_job(s: &Session, frame: &Frame) -> Option<Prints> {
         for room in rooms_arr.iter().take(v::MAX_ITEMS) {
             let number = room.get("number").or_else(|| room.get("name")).and_then(Value::as_str).unwrap_or("").to_string();
             let name = room.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-            let level = room.get("level").and_then(Value::as_str).unwrap_or("").to_string();
+            let level = room.get(key::LEVEL).and_then(Value::as_str).unwrap_or("").to_string();
             let sheet = room.get("sheet").and_then(Value::as_str).unwrap_or("").to_string();
             let unit_type = room.get("unit_type").and_then(Value::as_str).map(String::from);
             let exterior = room.get("exterior").and_then(Value::as_bool).unwrap_or(false);
@@ -1421,7 +1423,7 @@ pub(crate) fn placed_prints_from_job(s: &Session, frame: &Frame) -> Option<Print
         for room in rooms_arr.iter().take(v::MAX_ITEMS) {
             let number = room.get("number").or_else(|| room.get("name")).and_then(Value::as_str).unwrap_or("").to_string();
             let name = room.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-            let level = frame.spec_level(room.get("level").and_then(Value::as_str).unwrap_or(""));
+            let level = frame.spec_level(room.get(key::LEVEL).and_then(Value::as_str).unwrap_or(""));
             let sheet = room.get("sheet").and_then(Value::as_str).unwrap_or("").to_string();
             let unit_type = room.get("unit_type").and_then(Value::as_str).map(String::from);
             let exterior = room.get("exterior").and_then(Value::as_bool).unwrap_or(false);
@@ -1612,7 +1614,7 @@ fn run_source(s: &mut Session, p: &Value) -> Result<Value> {
     let mut tags = vec![RawTag { code: 1001, value: PROV_APP.into() }, RawTag { code: 1000, value: format!("status={}", status.name()) }];
     // Record the author so the audit trail shows who set each provenance.
     tags.push(RawTag { code: 1000, value: format!("author={}", if from_agent { "agent" } else { "user" }) });
-    for key in ["source", "homerun", "tag", "kind"] {
+    for key in ["source", "homerun", "tag", key::KIND] {
         if let Some(v) = str_param(p, key).filter(|v| !v.trim().is_empty()) {
             tags.push(RawTag { code: 1000, value: format!("{key}={}", clip(v)) });
         }

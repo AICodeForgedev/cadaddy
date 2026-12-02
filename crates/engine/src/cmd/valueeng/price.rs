@@ -8,6 +8,7 @@
 //! `# manpower_rate: 65`, `# manpower_rate_source: …`), or the same as JSON
 //! (`{price_date, escalation, manpower_rate, manpower_rate_source, items: [...]}`).
 
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 
 use super::super::*;
@@ -233,7 +234,7 @@ pub(crate) fn price(s: &mut Session, lines: &[Line], db: Option<&CostDb>, mp: &M
     let (mut tm, mut tl, mut th) = (0.0, 0.0, 0.0);
     let mut via_estimate: Vec<usize> = Vec::new();
     for (i, l) in lines.iter().enumerate() {
-        let mut v = json!({"kind": l.kind, "item": l.item, "size": l.size, "unit": l.unit, "qty": r2(l.qty)});
+        let mut v = json!({key::KIND: l.kind, "item": l.item, "size": l.size, "unit": l.unit, "qty": r2(l.qty)});
         match db {
             Some(db) => match db.find(&l.item, &l.size) {
                 Some(r) => {

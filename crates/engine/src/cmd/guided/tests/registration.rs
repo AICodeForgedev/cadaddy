@@ -1444,3 +1444,213 @@ fn an_overall_plans_device_of_a_kind_its_enlarged_view_shows_none_of_stays() {
     assert!(copy_kinds("quad_receptacle", "receptacle") && copy_kinds("disconnect", "device") && copy_kinds("data_outlet", "tv_outlet"));
     assert!(!copy_kinds("data_outlet", "receptacle") && !copy_kinds("receptacle", "tv_outlet"));
 }
+
+/// Q6908: a trade sheet in the architect's title block that draws the floor 20' right on its
+/// page of where the plan sheet does. The floor's long corridor walls run the building's length,
+/// so laid on the plan by the frame, the sheet's corridor walls still lie on the plan's for most
+/// of their length: the frame holds at about half its linework both ways, a fixture laid 20' off.
+/// The sheet's own linework fit lands all of it on the building: that placement is used, the
+/// frame weighed against it and logged. A frame holding alone (both ways at the sibling rule's
+/// share) is still the sheet's placement, never weighed.
+#[test]
+fn a_trade_sheets_frame_under_the_sibling_share_gives_way_to_a_placement_landing_more() {
+    let mut s = crate::Session::new();
+    let d = s.doc_mut().unwrap_or_else(|e| panic!("{e}"));
+    let mut line = |a: [f64; 2], b: [f64; 2]| {
+        d.add(
+            &Space::Model,
+            Common { layer: "PDF".into(), ..Common::default() },
+            EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a[0], a[1], 0.0), b: Vec3::new(b[0], b[1], 0.0) }),
+        )
+        .ok();
+    };
+    // The floor: its outline, corridor and room walls the building's length, a few cross walls
+    // at uneven spacing and short stubs by a fixed sequence (it fits itself in one place only).
+    let mut walls: Vec<([f64; 2], [f64; 2])> = vec![
+        ([100.0, 150.0], [1300.0, 150.0]),
+        ([1300.0, 150.0], [1300.0, 900.0]),
+        ([1300.0, 900.0], [100.0, 900.0]),
+        ([100.0, 900.0], [100.0, 150.0]),
+    ];
+    walls.extend([205.0, 260.0, 330.0, 385.0, 450.0, 520.0, 575.0, 640.0, 700.0, 760.0, 815.0, 860.0].map(|y| ([100.0, y], [1300.0, y])));
+    walls.extend([270.0, 620.0, 950.0].map(|x| ([x, 150.0], [x, 900.0])));
+    let mut r: u64 = 11;
+    let mut next = |n: f64| {
+        r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((r >> 33) as f64 / f64::from(1u32 << 31)) * n
+    };
+    for _ in 0..40 {
+        let (x, y, l) = (100.0 + next(1200.0), 150.0 + next(750.0), 40.0 + next(60.0));
+        walls.push(([x, y], [x, y + l]));
+    }
+    // (sheet's left edge, how far its page moves the floor, whether it draws it): the plan,
+    // the trade sheet 240 (20') right, and two sheets of the title block alone (so the floor,
+    // on two sheets of four, is no part of the template).
+    for (x0, shift, floor) in [(0.0, 0.0, true), (2000.0, 240.0, true), (4000.0, 0.0, false), (6000.0, 0.0, false)] {
+        for (a, b) in [
+            ([20.0, 20.0], [1708.0, 20.0]),
+            ([1708.0, 20.0], [1708.0, 1132.0]),
+            ([1708.0, 1132.0], [20.0, 1132.0]),
+            ([20.0, 1132.0], [20.0, 20.0]),
+            ([1500.0, 20.0], [1500.0, 1132.0]),
+            ([1500.0, 300.0], [1708.0, 300.0]),
+            ([1500.0, 700.0], [1708.0, 700.0]),
+        ] {
+            line([x0 + a[0], a[1]], [x0 + b[0], b[1]]);
+        }
+        for (a, b) in walls.iter().filter(|_| floor) {
+            line([x0 + a[0] + shift, a[1]], [x0 + b[0] + shift, b[1]]);
+        }
+    }
+    let sp: cadaddy_walk3d::BuildingSpec = serde_json::from_value(json!({
+        "units_per_foot": 12.0,
+        "levels": [{"name": "Level 1", "elevation_ft": 0.0, "height_ft": 12.0, "ceiling_ft": 9.0, "region": [60, 100, 1450, 1060]}],
+        "sheets": [
+            {"number": "A-101", "discipline": "A", "level": "Level 1", "rect": [0, 0, 1728, 1152]},
+            {"number": "P-101", "discipline": "P", "level": "Level 1", "rect": [2000, 0, 3728, 1152]},
+            {"number": "G-001", "discipline": "G", "rect": [4000, 0, 5728, 1152]},
+            {"number": "G-002", "discipline": "G", "rect": [6000, 0, 7728, 1152]}
+        ]
+    }))
+    .unwrap_or_else(|e| panic!("{e}"));
+    let shell = vec![("Level 1".to_string(), vec![[cadaddy_geom::Vec2::new(100.0, 150.0), cadaddy_geom::Vec2::new(1300.0, 900.0)]])];
+    let (place, log) =
+        arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &shell, Vec::new(), &[], "A", &SheetViews::default(), Default::default());
+    let l = || log.lock().map(|l| l.clone()).unwrap_or_default();
+    // A fixture drawn in a room on the plumbing plan lands in that room on the floor plan (to
+    // the linework's resolution), not 240 (20') right of it where the frame lays it.
+    let p = [2000.0 + 500.0 + 240.0, 400.0];
+    let got = place(p, "Level 1").map(|m| m.apply(p)).unwrap_or_else(|| panic!("P-101 not placed: {:#?}", l()));
+    assert!((got[0] - 500.0).abs() < 15.0 && (got[1] - 400.0).abs() < 15.0, "{got:?}: {:#?}", l());
+    let l = l();
+    let entry = |method: &str| l.iter().find(|v| v["sheet"] == "P-101" && v["method"] == method).cloned().unwrap_or(Value::Null);
+    // The case: the frame holds, under the sibling rule's share one way at least.
+    let frame = entry("frame");
+    let (on_plan, plan_on) = (frame["linework_on_plan"].as_f64().unwrap_or(0.0), frame["plan_on_linework"].as_f64().unwrap_or(0.0));
+    assert!(
+        super::super::sheetreg::frame_holds(on_plan, plan_on) && on_plan.min(plan_on) < super::super::sheetreg::SIBLING_SHARE,
+        "{on_plan} {plan_on}: {l:#?}"
+    );
+    assert_eq!((frame["used"].clone(), frame["alone"].clone()), (json!(true), json!(false)), "{l:#?}");
+    // Weighed: the frame lands less of the sheet's drawing on the building than its linework's fit.
+    let weighed = entry("frame weighed");
+    assert_eq!(weighed["used"], json!(false), "{l:#?}");
+    let on = |v: &Value| v["on_building"].as_f64().unwrap_or(0.0);
+    let best = weighed["others"].as_array().map_or(0.0, |o| o.iter().map(on).fold(0.0, f64::max));
+    assert!(best > on(&weighed["frame"]), "{weighed:#?}");
+    // The plan sheet itself: placed onto itself, never weighed.
+    let q = [500.0, 400.0];
+    assert_eq!(place(q, "Level 1").map(|m| m.apply(q)), Some(q));
+    assert!(!l.iter().any(|v| v["sheet"] == "A-101" && v["method"] == "frame weighed"), "{l:#?}");
+}
+
+/// Q6908: a frame holding alone is at the sibling rule's share both ways; under it, it gives
+/// way to another placement landing clearly more of the sheet's drawing, stays against one
+/// landing about as much (a few inches apart), and stays where nothing can tell.
+#[test]
+fn a_frame_under_the_sibling_share_is_weighed_by_what_it_lands() {
+    assert!(frame_alone(0.8, 0.95) && frame_alone(0.97, 0.8));
+    assert!(!frame_alone(0.41, 0.49) && !frame_alone(0.66, 0.57) && !frame_alone(0.3, 0.95));
+    assert!(frame_gives_way(Some(0.27), Some(0.49)) && frame_gives_way(Some(0.42), Some(0.53)) && frame_gives_way(Some(0.30), Some(0.35)));
+    assert!(!frame_gives_way(Some(0.51), Some(0.51)) && !frame_gives_way(Some(0.58), Some(0.595)));
+    assert!(!frame_gives_way(Some(0.42), Some(0.39)));
+    assert!(!frame_gives_way(None, Some(0.9)) && !frame_gives_way(Some(0.3), None));
+    let w = [("a", 1, Some(0.3)), ("b", 2, None), ("c", 3, Some(0.5)), ("d", 4, Some(0.5))];
+    assert_eq!(most_landed(&w).map(|x| x.0), Some("c"));
+    assert_eq!(most_landed::<i32>(&[]).map(|x| x.0), None);
+}
+
+/// Q6933: a trade's roof plan that draws only the roof's edge (its parapet) with its boxes on it,
+/// laid somewhere else on its page than the architect's roof plan, whose parapet is hatched and
+/// whose roof carries curbs and crickets the trade plan leaves out: neither its frame nor its
+/// lines (a few outlines on a dense drawing) place it, and the box on the parapet's corner lands
+/// on the roof's corner by the two outlines.
+#[test]
+fn a_roof_plan_drawing_only_the_roofs_edge_registers_by_its_outline() {
+    let mut s = crate::Session::new();
+    let d = s.doc_mut().unwrap_or_else(|e| panic!("{e}"));
+    let mut line = |a: [f64; 2], b: [f64; 2]| {
+        d.add(
+            &Space::Model,
+            Common { layer: "PDF".into(), ..Common::default() },
+            EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a[0], a[1], 0.0), b: Vec3::new(b[0], b[1], 0.0) }),
+        )
+        .ok();
+    };
+    // The roof's edge: a long roof (55' x 17') with a wider bay at one end (9' x 24').
+    let edge: Vec<([f64; 2], [f64; 2])> = vec![
+        ([200.0, 400.0], [308.0, 400.0]),
+        ([308.0, 400.0], [308.0, 440.0]),
+        ([308.0, 440.0], [860.0, 440.0]),
+        ([860.0, 440.0], [860.0, 644.0]),
+        ([860.0, 644.0], [308.0, 644.0]),
+        ([308.0, 644.0], [308.0, 688.0]),
+        ([308.0, 688.0], [200.0, 688.0]),
+        ([200.0, 688.0], [200.0, 400.0]),
+    ];
+    // The architect's: the edge, its parapet hatched (a line every 6") along the bay, curbs and
+    // crickets on the roof, by a fixed sequence.
+    let mut plan = edge.clone();
+    for k in 0..60 {
+        let x = 200.0 + 6.0 * f64::from(k);
+        plan.push(([x.min(308.0), 400.0], [(x + 40.0).min(308.0), 440.0]));
+        plan.push(([x.min(308.0), 648.0], [(x + 40.0).min(308.0), 688.0]));
+    }
+    let mut r: u64 = 7;
+    let mut next = |n: f64| {
+        r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((r >> 33) as f64 / f64::from(1u32 << 31)) * n
+    };
+    for _ in 0..30 {
+        let (x, y, w, h) = (340.0 + next(460.0), 460.0 + next(150.0), 20.0 + next(30.0), 20.0 + next(20.0));
+        plan.extend([([x, y], [x + w, y]), ([x + w, y], [x + w, y + h]), ([x + w, y + h], [x, y + h]), ([x, y + h], [x, y])]);
+        plan.push(([x, y], [x + w, y + h]));
+    }
+    // The trade's: the edge alone, 180 (15') right and 96 (8') down on its page, and a tag beside
+    // the bay with its leader.
+    let (dx, dy) = (180.0, -96.0);
+    let mut trade: Vec<([f64; 2], [f64; 2])> = edge.iter().map(|(a, b)| ([a[0] + dx, a[1] + dy], [b[0] + dx, b[1] + dy])).collect();
+    trade.extend([([150.0 + dx, 700.0 + dy], [170.0 + dx, 700.0 + dy]), ([170.0 + dx, 700.0 + dy], [200.0 + dx, 688.0 + dy])]);
+    // Sheets of four, two with the title block alone (so the roof is no part of the template).
+    for (x0, lines) in [(0.0, Some(&plan)), (2000.0, Some(&trade)), (4000.0, None), (6000.0, None)] {
+        for (a, b) in [
+            ([20.0, 20.0], [1708.0, 20.0]),
+            ([1708.0, 20.0], [1708.0, 1132.0]),
+            ([1708.0, 1132.0], [20.0, 1132.0]),
+            ([20.0, 1132.0], [20.0, 20.0]),
+            ([1500.0, 20.0], [1500.0, 1132.0]),
+            ([1500.0, 300.0], [1708.0, 300.0]),
+            ([1500.0, 700.0], [1708.0, 700.0]),
+        ] {
+            line([x0 + a[0], a[1]], [x0 + b[0], b[1]]);
+        }
+        for (a, b) in lines.into_iter().flatten() {
+            line([x0 + a[0], a[1]], [x0 + b[0], b[1]]);
+        }
+    }
+    let sp: cadaddy_walk3d::BuildingSpec = serde_json::from_value(json!({
+        "units_per_foot": 12.0,
+        "levels": [
+            {"name": "Level 1", "elevation_ft": 0.0, "height_ft": 12.0, "ceiling_ft": 9.0},
+            {"name": "Roof", "elevation_ft": 12.0, "height_ft": 4.0, "ceiling_ft": 4.0, "region": [150, 350, 920, 740]}
+        ],
+        "sheets": [
+            {"number": "A-201", "discipline": "A", "level": "Roof", "rect": [0, 0, 1728, 1152]},
+            {"number": "E-201", "discipline": "E", "level": "Roof", "rect": [2000, 0, 3728, 1152]},
+            {"number": "G-001", "discipline": "G", "rect": [4000, 0, 5728, 1152]},
+            {"number": "G-002", "discipline": "G", "rect": [6000, 0, 7728, 1152]}
+        ]
+    }))
+    .unwrap_or_else(|e| panic!("{e}"));
+    let (place, log) =
+        arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], Vec::new(), &[], "A", &SheetViews::default(), Default::default());
+    let l = || log.lock().map(|l| l.clone()).unwrap_or_default();
+    // The box on the bay's outer corner on the trade plan lands on the roof's corner.
+    let p = [2000.0 + 204.0 + dx, 684.0 + dy];
+    let got = place(p, "Roof").map(|m| m.apply(p)).unwrap_or_else(|| panic!("E-201 not placed: {:#?}", l()));
+    assert!((got[0] - 204.0).abs() < 6.0 && (got[1] - 684.0).abs() < 6.0, "{got:?}: {:#?}", l());
+    let l = l();
+    let entry = l.iter().find(|v| v["sheet"] == "E-201" && v["method"] == "outline").cloned().unwrap_or(Value::Null);
+    assert_eq!(entry["used"], json!(true), "{l:#?}");
+    assert!(entry["score"].as_f64().unwrap_or(0.0) >= 0.3 && entry["margin"].as_f64().unwrap_or(0.0) >= 0.1, "{entry:#}");
+}

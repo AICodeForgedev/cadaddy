@@ -15,6 +15,7 @@
 //! is listed. A panel's spec record takes the same correction, so a rebuild and the conduit
 //! routed to it follow. Nothing here panics; every scan is capped.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::props::{self, Prop, Source, SourceKind};
@@ -226,10 +227,10 @@ impl Measured {
     pub(crate) fn to_json(&self) -> Value {
         json!({
             "handle": self.handle.hex(),
-            "level": self.level,
-            "kind": self.kind,
+            key::LEVEL: self.level,
+            key::KIND: self.kind,
             "mark": self.mark,
-            "room": self.room,
+            key::ROOM: self.room,
             "bottom_in": r2(self.bottom_in),
             "top_in": r2(self.top_in),
             "limit_in": r2(self.limit.inches),
@@ -318,7 +319,7 @@ fn measure_with(d: &Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<Handle>>,
             continue;
         }
         let device = super::wallgen::made_as(e).as_deref() == Some("device");
-        let equipment = !device && super::bimlook::made_tag(e, "kind") == Some("equipment");
+        let equipment = !device && super::bimlook::made_tag(e, key::KIND) == Some("equipment");
         if !device && !equipment {
             continue;
         }
@@ -326,11 +327,11 @@ fn measure_with(d: &Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<Handle>>,
         let text = |k: &str| ps.get(k).map(Prop::text).map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
         let tag = super::bimlook::made_tag(e, super::propfill::DEVID).and_then(|id| tags.get(id));
         let (kind, mark, typical) = if device {
-            if text("mounting").is_some_and(|m| m != "wall") {
+            if text(key::MOUNTING).is_some_and(|m| m != "wall") {
                 continue;
             }
-            let kind = text("kind").unwrap_or_else(|| "device".into());
-            let words = [text("type"), text("type_mark"), text("description"), field(tag, "fixture"), field(tag, "device_type")]
+            let kind = text(key::KIND).unwrap_or_else(|| "device".into());
+            let words = [text("type"), text(key::TYPE_MARK), text("description"), field(tag, "fixture"), field(tag, key::DEVICE_TYPE)]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
@@ -338,7 +339,7 @@ fn measure_with(d: &Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<Handle>>,
             if !rule.device_control(&kind, &words) {
                 continue;
             }
-            (kind, text("type_mark").or_else(|| field(tag, "type")), field(tag, "typical_view").unwrap_or_default())
+            (kind, text(key::TYPE_MARK).or_else(|| field(tag, "type")), field(tag, "typical_view").unwrap_or_default())
         } else {
             let part = super::bimlook::made_tag(e, "part").unwrap_or("");
             let kind = part.strip_prefix("equipment:").unwrap_or(part).to_string();
@@ -360,7 +361,7 @@ fn measure_with(d: &Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<Handle>>,
             (len.is_finite() && len > 1e-9).then(|| v * (1.0 / len))
         });
         let area = || area_of(areas, &level.name, &b, face, upf);
-        let (room, area_words) = match text("room").or_else(|| field(tag, "room")) {
+        let (room, area_words) = match text(key::ROOM).or_else(|| field(tag, key::ROOM)) {
             Some(r) => (r, String::new()),
             None => match area() {
                 Some(a) if !a.label.trim().is_empty() => (a.label.clone(), a.words.clone()),
@@ -387,9 +388,9 @@ fn measure_with(d: &Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<Handle>>,
         }
         let name = [text("type"), text("description")].into_iter().flatten().collect::<Vec<_>>().join(" ");
         let limit = limit_for(rule, &sp.mount_notes, &kind, Some(name.as_str()).filter(|n| !n.is_empty()), mark.as_deref());
-        let user = ps.get("mount_height").is_some_and(|p| p.source.kind == SourceKind::User);
-        let mount = ps.get("mount_height").and_then(|p| p.value.as_f64().or_else(|| p.text().parse().ok())).filter(|h| h.is_finite()).map(|h| {
-            let datum = ps.get("mount_datum").map(Prop::text).map_or(Datum::Centre, |t| Datum::parse(&t));
+        let user = ps.get(key::MOUNT_HEIGHT).is_some_and(|p| p.source.kind == SourceKind::User);
+        let mount = ps.get(key::MOUNT_HEIGHT).and_then(|p| p.value.as_f64().or_else(|| p.text().parse().ok())).filter(|h| h.is_finite()).map(|h| {
+            let datum = ps.get(key::MOUNT_DATUM).map(Prop::text).map_or(Datum::Centre, |t| Datum::parse(&t));
             (h, datum)
         });
         let corrected = ps.get(&format!("{}mount_height", provenance::DESIGN_PREFIX)).is_some_and(Prop::has_value);
@@ -590,13 +591,13 @@ fn recorded_xdata(d: &Drawing, m: &Measured) -> Option<Vec<cadaddy_doc::RawTag>>
     }
     let e = d.model.get(m.handle)?;
     let mut ps = props::read(&e.common.xdata);
-    let old = ps.get("mount_height").cloned()?;
+    let old = ps.get(key::MOUNT_HEIGHT).cloned()?;
     let (rule, reason) = said.split_once(": ").unwrap_or((said.as_str(), ""));
     let h = to_top(&mut ps, m, h);
     let new = r2(if m.equipment.is_some() { m.top_in } else { at });
-    ps.set("mount_height", Prop { value: json!(new), ..old.clone() });
+    ps.set(key::MOUNT_HEIGHT, Prop { value: json!(new), ..old.clone() });
     let c = Correction {
-        key: "mount_height".into(),
+        key: key::MOUNT_HEIGHT.into(),
         design: format!("{}", r2(h)),
         corrected: format!("{new}"),
         reason: reason.to_string(),
@@ -611,12 +612,12 @@ fn recorded_xdata(d: &Drawing, m: &Measured) -> Option<Vec<cadaddy_doc::RawTag>>
 /// there): its properties' height `h`, measured to its middle or bottom, turned to its top on its
 /// box as built, its datum said so. Any other control's height stays as measured.
 fn to_top(ps: &mut props::Props, m: &Measured, h: f64) -> f64 {
-    let datum = ps.get("mount_datum").map(Prop::text).map_or(Datum::Centre, |t| Datum::parse(&t));
+    let datum = ps.get(key::MOUNT_DATUM).map(Prop::text).map_or(Datum::Centre, |t| Datum::parse(&t));
     if m.equipment.is_none() || datum == Datum::Top {
         return h;
     }
     let tall = (m.top_in - m.bottom_in).max(0.0);
-    ps.set("mount_datum", Prop::new(Datum::Top.name(), Source::computed()));
+    ps.set(key::MOUNT_DATUM, Prop::new(Datum::Top.name(), Source::computed()));
     h + if datum == Datum::Bottom { tall } else { tall / 2.0 }
 }
 
@@ -658,7 +659,7 @@ fn corrected_xdata(e: &Entity, m: &Measured, dz_in: f64, rule: &Rule) -> Vec<cad
     let mut ps = props::read(&e.common.xdata);
     let why = reason(m, dz_in);
     let rule_name = rule.name();
-    let (old, h) = match ps.get("mount_height").cloned() {
+    let (old, h) = match ps.get(key::MOUNT_HEIGHT).cloned() {
         Some(old) => {
             let h = old.value.as_f64().or_else(|| old.text().parse().ok()).filter(|h| h.is_finite());
             (Some(old), h)
@@ -671,16 +672,16 @@ fn corrected_xdata(e: &Entity, m: &Measured, dz_in: f64, rule: &Rule) -> Vec<cad
         _ => {
             let mut p = Prop::new(r2(m.top_in), Source::from_doc(SourceKind::Computed, "its top as built")).with_unit("in");
             p.note = Some("measured to its top".into());
-            ps.set("mount_height", p.clone());
-            ps.set("mount_datum", Prop::new(Datum::Top.name(), Source::computed()));
+            ps.set(key::MOUNT_HEIGHT, p.clone());
+            ps.set(key::MOUNT_DATUM, Prop::new(Datum::Top.name(), Source::computed()));
             (p, m.top_in)
         }
     };
     let h = to_top(&mut ps, m, h);
     let new = r2(h + dz_in);
-    ps.set("mount_height", Prop { value: json!(new), ..old.clone() });
+    ps.set(key::MOUNT_HEIGHT, Prop { value: json!(new), ..old.clone() });
     let c =
-        Correction { key: "mount_height".into(), design: format!("{}", r2(h)), corrected: format!("{new}"), reason: why, rule: rule_name.clone() };
+        Correction { key: key::MOUNT_HEIGHT.into(), design: format!("{}", r2(h)), corrected: format!("{new}"), reason: why, rule: rule_name.clone() };
     provenance::correct(&mut ps, &c, old.source.clone());
     keep_design_number(&mut ps, &c, h, &old);
     let src = Source::from_doc(SourceKind::Rule, &rule_name);

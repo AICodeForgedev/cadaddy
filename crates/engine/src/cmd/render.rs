@@ -3,6 +3,7 @@
 
 use cadaddy_doc::Space;
 use cadaddy_geom::{Vec2, Vec3};
+use cadaddy_mepfix::key;
 use cadaddy_render::shade::{Scene, ShadeView, fit, scene};
 use cadaddy_render::trace::{MAX_BOUNCES, MAX_SAMPLES, Preset, Render, TraceOptions, encode, pixel_budget};
 use serde_json::{Value, json};
@@ -287,7 +288,7 @@ fn run_renderenv(s: &mut Session, p: &Value) -> Result<Value> {
 
     // Background.
     if let Some(bg) = p.get("background") {
-        let kind = bg.get("kind").and_then(Value::as_str).unwrap_or("sky");
+        let kind = bg.get(key::KIND).and_then(Value::as_str).unwrap_or("sky");
         env.background = match kind {
             "sky" => BackgroundKind::Sky,
             "solid" => {

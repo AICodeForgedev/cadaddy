@@ -27,6 +27,15 @@
 //!   (`design:length_ft`) with the reason (`relaid`). A wire whose boxes no joined chain reaches
 //!   any more is LEFT where it is, length and all, with a `review` (never a straight jump across
 //!   the gap); the review goes once the raceway is closed again.
+//! - **A piece of a conductor** (Q6956: a conductor stored as several pieces, each one leg with
+//!   its own `start` and `end`) is laid again on its own leg, not as the whole run: an end of it
+//!   that stood along a stick (or at a joint of two sticks, outside its boxes) is carried with
+//!   that stick to where it now stands, the same share along it, and the piece runs through the
+//!   raceway from there to its other end, so the pieces still meet end to end. Each piece used
+//!   to be laid box to box as if it were the whole run (on a 4-storey model 54 of 145 followed
+//!   conductors came out as V's through room air). A piece the follow cannot place (the stick
+//!   it stood on was taken away, or an end on no stick and in none of its boxes) is left where
+//!   it was with a review.
 //! - **A wire the command moved itself** (a person laid it by hand) stays as the person left it,
 //!   and a run the command laid out itself (a build, a routing: its wires made with its sticks)
 //!   is left as laid.
@@ -36,6 +45,7 @@
 //! - **The check** ([`check`]): every wire lies inside a stick end to end (each corner and every
 //!   few inches along it within the stick's radius and 1/4 in).
 
+use cadaddy_mepfix::key;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 
@@ -71,6 +81,7 @@ pub(crate) const RULE: &str = "a run's conductors are pulled through the raceway
 /// begins with them, so a later pass can take it back).
 const GAP_WORDS: &str = "its raceway is not closed between its boxes";
 const GONE_WORDS: &str = "its raceway was taken away";
+const PIECE_WORDS: &str = "this piece of its conductor stands on no stick it can follow";
 
 fn text(ps: &Props, k: &str) -> String {
     ps.get(k).map(Prop::text).unwrap_or_default()
@@ -91,7 +102,7 @@ fn is_wire(e: &Entity) -> bool {
 /// The run a piece was cut with, read cheaply: its build id (`<run>/<kind><n>`) before the last
 /// `/`; a piece with no build id, its `run` property.
 fn run_key(e: &Entity) -> Option<String> {
-    if let Some((r, _)) = super::super::bimlook::made_tag(e, "mepid").and_then(|id| id.rsplit_once('/'))
+    if let Some((r, _)) = super::super::bimlook::made_tag(e, key::MEPID).and_then(|id| id.rsplit_once('/'))
         && !r.trim().is_empty()
     {
         return Some(r.to_string());
@@ -146,6 +157,65 @@ fn to_line(p: Vec3, line: &[Vec3]) -> f64 {
         [one] => (p - *one).len(),
         _ => line.windows(2).map(|w| if let [a, b] = w { to_segment(p, *a, *b) } else { f64::INFINITY }).fold(f64::INFINITY, f64::min),
     }
+}
+
+/// Where along `line` the point nearest `p` stands (its distance along the line from its first
+/// point) and how far `p` is off the line.
+fn station(p: Vec3, line: &[Vec3]) -> (f64, f64) {
+    let (mut at, mut off, mut walked) = (0.0, f64::INFINITY, 0.0);
+    for w in line.windows(2) {
+        let [a, b] = w else { continue };
+        let (d, t) = super::supportfollow::to_segment(p, *a, *b);
+        let len = (*b - *a).len();
+        if d < off {
+            (at, off) = (walked + t * len, d);
+        }
+        walked += len;
+    }
+    (at, off)
+}
+
+/// The point `at` along `line` (from its first point, clamped to the line).
+fn point_at(line: &[Vec3], at: f64) -> Option<Vec3> {
+    let mut walked = 0.0;
+    for w in line.windows(2) {
+        let [a, b] = w else { continue };
+        let len = (*b - *a).len();
+        if at <= walked + len {
+            let t = if len > 1e-12 { ((at - walked) / len).clamp(0.0, 1.0) } else { 0.0 };
+            return Some(*a + (*b - *a) * t);
+        }
+        walked += len;
+    }
+    line.last().copied()
+}
+
+/// The part of `line` from `a` to `b` along it (each its distance from the line's first point):
+/// its corners between them, in the order walked (backwards when `b` is before `a`).
+fn sub_line(line: &[Vec3], a: f64, b: f64) -> Vec<Vec3> {
+    let (lo, hi) = (a.min(b), a.max(b));
+    let mut out: Vec<Vec3> = point_at(line, lo).into_iter().collect();
+    let mut walked = 0.0;
+    for w in line.windows(2) {
+        let [p, q] = w else { continue };
+        walked += (*q - *p).len();
+        if walked > lo + 1e-9 && walked < hi - 1e-9 && out.len() < MAX_POINTS {
+            out.push(*q);
+        }
+    }
+    out.extend(point_at(line, hi));
+    if b < a {
+        out.reverse();
+    }
+    out
+}
+
+/// One end of the way a wire is laid along: a box (a stick's end inside one of the regions), or
+/// a point along a stick (the stick's index in the network and the distance along it).
+#[derive(Debug, Clone, PartialEq)]
+enum Place {
+    In(Vec<Bounds>),
+    On(usize, f64),
 }
 
 /// A box in space: its low and high corners.
@@ -363,13 +433,23 @@ impl Net {
     /// The shortest chain of sticks joined end to end from an end inside `from` to an end inside
     /// `to` (the sticks of run `run` preferred: [`FOREIGN`]): the sticks in order, each with the
     /// end it is entered by. `None`: no joined chain.
+    #[cfg(test)]
     fn chain(&self, from: &[Bounds], to: &[Bounds], run: Option<&str>) -> Option<Vec<(usize, u8)>> {
+        self.route(&Place::In(from.to_vec()), &Place::In(to.to_vec()), run).map(|r| r.0)
+    }
+
+    /// The shortest way through the raceway from `from` to `to` (the sticks of run `run`
+    /// preferred: [`FOREIGN`]), each a box (a stick's end inside it) or a point along a stick
+    /// (Q6956: a piece of a conductor ends there): the sticks in order, each with the end it is
+    /// entered by, and the path (only the part of the first and the last stick between the
+    /// points). `None`: no chain of sticks joined end to end.
+    fn route(&self, from: &Place, to: &Place, run: Option<&str>) -> Option<(Vec<(usize, u8)>, Vec<Vec3>)> {
         #[derive(PartialEq)]
-        struct Step(f64, usize, u8);
+        struct Step(f64, usize, u8, bool);
         impl Eq for Step {}
         impl Ord for Step {
             fn cmp(&self, o: &Self) -> Ordering {
-                o.0.total_cmp(&self.0).then_with(|| o.1.cmp(&self.1)).then_with(|| o.2.cmp(&self.2))
+                o.0.total_cmp(&self.0).then_with(|| o.1.cmp(&self.1)).then_with(|| o.2.cmp(&self.2)).then_with(|| o.3.cmp(&self.3))
             }
         }
         impl PartialOrd for Step {
@@ -377,31 +457,80 @@ impl Net {
                 Some(self.cmp(o))
             }
         }
-        let goal: HashSet<(usize, u8)> = self.ends_in(to).into_iter().collect();
-        if goal.is_empty() {
+        let weight =
+            |i: usize| -> f64 { if run.is_some() && self.sticks.get(i).is_some_and(|s| s.run.as_deref() == run) { 1.0 } else { 1.0 + FOREIGN } };
+        let cost = |i: usize| -> f64 { self.sticks.get(i).map_or(f64::INFINITY, |s| s.len * weight(i)) };
+        // From end `which` of stick `i` to `at` along it (or back).
+        let part = |i: usize, which: u8, at: f64| -> f64 {
+            self.sticks.get(i).map_or(f64::INFINITY, |s| if which == 0 { at } else { (s.len - at).max(0.0) } * weight(i))
+        };
+        // Both on one stick: the part of it between them.
+        if let (Place::On(i, a), Place::On(j, b)) = (from, to)
+            && i == j
+        {
+            let s = self.sticks.get(*i)?;
+            return Some((vec![(*i, u8::from(b < a))], sub_line(&s.line, *a, *b)));
+        }
+        let goal: HashSet<(usize, u8)> = match to {
+            Place::In(r) => self.ends_in(r).into_iter().collect(),
+            Place::On(..) => HashSet::new(),
+        };
+        let goal_on = match to {
+            Place::On(j, b) => Some((*j, *b)),
+            Place::In(_) => None,
+        };
+        if goal.is_empty() && goal_on.is_none() {
             return None;
         }
-        let cost = |i: usize| -> f64 {
-            self.sticks.get(i).map_or(f64::INFINITY, |s| s.len * if run.is_some() && s.run.as_deref() == run { 1.0 } else { 1.0 + FOREIGN })
-        };
-        // A node: stick `i` walked to its end `out` (entered by the other end). Its best cost and
-        // the node it came from (none: entered at the start box).
+        // A node: stick `i` walked to its end `out` (entered by the other end, or from the point
+        // `from` stands at on it). Its best cost and the node it came from (none: the start).
         let mut best: HashMap<(usize, u8), (f64, Option<(usize, u8)>)> = HashMap::new();
+        // The way onto the goal stick: its cost, the end it is entered by, the node before.
+        let mut fin: Option<(f64, u8, Option<(usize, u8)>)> = None;
         let mut heap = BinaryHeap::new();
-        for (i, which) in self.ends_in(from) {
-            let node = (i, 1 - which);
-            let c = cost(i);
+        let offer = |fin: &mut Option<(f64, u8, Option<(usize, u8)>)>, heap: &mut BinaryHeap<Step>, c: f64, by: u8, prev: Option<(usize, u8)>| {
+            let Some((j, b)) = goal_on else { return };
+            let fc = c + part(j, by, b);
+            if fin.is_none_or(|f| fc < f.0) {
+                *fin = Some((fc, by, prev));
+                heap.push(Step(fc, j, by, true));
+            }
+        };
+        let start = |best: &mut HashMap<(usize, u8), (f64, Option<(usize, u8)>)>, heap: &mut BinaryHeap<Step>, node: (usize, u8), c: f64| {
             if best.get(&node).is_none_or(|b| c < b.0) {
                 best.insert(node, (c, None));
-                heap.push(Step(c, node.0, node.1));
+                heap.push(Step(c, node.0, node.1, false));
+            }
+        };
+        match from {
+            Place::In(r) => {
+                for (i, which) in self.ends_in(r) {
+                    if goal_on.is_some_and(|(j, _)| j == i) {
+                        offer(&mut fin, &mut heap, 0.0, which, None);
+                    }
+                    start(&mut best, &mut heap, (i, 1 - which), cost(i));
+                }
+            }
+            Place::On(i, a) => {
+                for out in [0u8, 1] {
+                    start(&mut best, &mut heap, (*i, out), part(*i, out, *a));
+                }
             }
         }
         let mut popped = 0usize;
         let mut reached: Option<(usize, u8)> = None;
-        while let Some(Step(c, i, out)) = heap.pop() {
+        let mut finished = false;
+        while let Some(Step(c, i, out, last)) = heap.pop() {
             popped += 1;
             if popped > MAX_SEARCH {
                 return None;
+            }
+            if last {
+                if fin.is_some_and(|f| c <= f.0 && f.1 == out) {
+                    finished = true;
+                    break;
+                }
+                continue;
             }
             if best.get(&(i, out)).is_some_and(|b| c > b.0) {
                 continue;
@@ -413,28 +542,57 @@ impl Net {
             let Some(s) = self.sticks.get(i) else { continue };
             let Some(p) = s.end(out) else { continue };
             for (j, by, dd) in self.ends_near(p, i, s.r) {
+                if goal_on.is_some_and(|(g, _)| g == j) {
+                    offer(&mut fin, &mut heap, c + dd, by, Some((i, out)));
+                }
                 let node = (j, 1 - by);
                 let nc = c + dd + cost(j);
                 if best.get(&node).is_none_or(|b| nc < b.0) {
                     best.insert(node, (nc, Some((i, out))));
-                    heap.push(Step(nc, node.0, node.1));
+                    heap.push(Step(nc, node.0, node.1, false));
                 }
             }
         }
-        let mut at = reached?;
+        // The nodes back to the start, then in order.
+        let (mut at, tail) = match (finished, fin, reached) {
+            (true, Some((_, by, prev)), _) => (prev, goal_on.map(|(j, _)| (j, by))),
+            (false, _, Some(r)) => (Some(r), None),
+            _ => return None,
+        };
         let mut rev: Vec<(usize, u8)> = Vec::new();
         for _ in 0..self.sticks.len().min(MAX_SEARCH) + 1 {
-            rev.push((at.0, 1 - at.1));
-            match best.get(&at).and_then(|b| b.1) {
-                Some(prev) => at = prev,
-                None => break,
-            }
+            let Some(node) = at else { break };
+            rev.push((node.0, 1 - node.1));
+            at = best.get(&node).and_then(|b| b.1);
         }
         rev.reverse();
-        Some(rev)
+        let mut chain = rev;
+        chain.extend(tail);
+        // The path: the first stick from where `from` stands on it, the last to where `to` does.
+        let n = chain.len();
+        let mut pts: Vec<Vec3> = Vec::new();
+        for (k, (i, by)) in chain.iter().enumerate() {
+            let Some(s) = self.sticks.get(*i) else { continue };
+            let (enter, leave) = if *by == 0 { (0.0, s.len) } else { (s.len, 0.0) };
+            let a = match from {
+                Place::On(_, a) if k == 0 => *a,
+                _ => enter,
+            };
+            let b = match goal_on {
+                Some((_, b)) if k + 1 == n => b,
+                _ => leave,
+            };
+            for p in sub_line(&s.line, a, b) {
+                if pts.last().is_none_or(|q| (*q - p).len() > 1e-6 * (1.0 + p.len())) && pts.len() < MAX_POINTS {
+                    pts.push(p);
+                }
+            }
+        }
+        Some((chain, pts))
     }
 
     /// The path of a chain: each stick's centreline from the end it is entered by.
+    #[cfg(test)]
     fn path(&self, chain: &[(usize, u8)]) -> Vec<Vec3> {
         let mut out: Vec<Vec3> = Vec::new();
         for (i, by) in chain {
@@ -552,7 +710,7 @@ fn feet_text(v: f64) -> String {
 /// Whether the review on a wire is one this pass wrote.
 fn our_review(ps: &Props) -> bool {
     let review = text(ps, "review");
-    review.starts_with(GAP_WORDS) || review.starts_with(GONE_WORDS)
+    review.starts_with(GAP_WORDS) || review.starts_with(GONE_WORDS) || review.starts_with(PIECE_WORDS)
 }
 
 fn e_mesh(e: &Entity) -> Option<&Mesh> {
@@ -590,11 +748,13 @@ fn relaid_wire(e: &Entity, pts: &[Vec3], upf: f64) -> Option<(Mesh, Props)> {
         );
     }
     ps.set("length_ft", Prop::new(feet_text(ft), Source::computed()).with_unit("ft"));
+    let segs: Vec<(Vec3, Vec3)> = pts.windows(2).filter_map(|w| if let [a, b] = w { Some((*a, *b)) } else { None }).collect();
+    // A piece stored with its own ends (`start`, `end`) names them where it now runs.
+    super::follow::restate_ends(&mut ps, &segs, upf);
     ps.set("relaid", Prop::new(format!("laid again along its raceway as it now runs ({len_ft:.1} ft -> {ft:.1} ft)"), super::rule_source(RULE)));
     if ours {
         ps.remove("review");
     }
-    let segs: Vec<(Vec3, Vec3)> = pts.windows(2).filter_map(|w| if let [a, b] = w { Some((*a, *b)) } else { None }).collect();
     let mesh = super::follow::tubes(&segs, r, sides);
     if mesh.faces.is_empty() {
         return None;
@@ -613,20 +773,36 @@ fn relaid_wire(e: &Entity, pts: &[Vec3], upf: f64) -> Option<(Mesh, Props)> {
     Some((mesh, ps))
 }
 
+/// Why a wire is left where it was.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Left {
+    /// No chain of sticks joined end to end reaches from one of its boxes to the other.
+    Gap,
+    /// No stick of its run is left.
+    Gone,
+    /// A piece of a conductor (Q6956) with an end the follow cannot place: the stick it stood on
+    /// was taken away, or the end stands on no stick and in none of its boxes.
+    Piece,
+}
+
 /// Wire `e` whose boxes no joined chain of sticks reaches: left where it is (body and length),
 /// with a review; `None` when it already says so or carries a review of someone else's.
-fn left_wire(e: &Entity, gone: bool) -> Option<(Mesh, Props)> {
+fn left_wire(e: &Entity, why: Left) -> Option<(Mesh, Props)> {
     let mut ps = props::read(&e.common.xdata);
     let review = text(&ps, "review");
     if !review.is_empty() && !our_review(&ps) {
         return None;
     }
-    let words = if gone {
-        format!("{GONE_WORDS}: no stick stands at either of its boxes; the conductors are left where they were until a raceway is laid")
-    } else {
-        format!(
+    let words = match why {
+        Left::Gone => {
+            format!("{GONE_WORDS}: no stick stands at either of its boxes; the conductors are left where they were until a raceway is laid")
+        }
+        Left::Gap => format!(
             "{GAP_WORDS}: no chain of sticks joined end to end reaches from one of its boxes to the other; the conductors are left where they were (length unchanged) until the raceway is closed"
-        )
+        ),
+        Left::Piece => format!(
+            "{PIECE_WORDS}: an end of it stood on a stick that was taken away, or stands on no stick and in none of its boxes; it is left where it was (length unchanged), never laid as the whole run"
+        ),
     };
     if review == words {
         return None;
@@ -659,18 +835,104 @@ impl Rewired {
 /// One wire's new body and properties.
 type Change = (Handle, Mesh, Props);
 
-/// A wire's raceway in `net` as it stands: the chain from its box to its other box and its path.
-/// `None`: the wire has no body; `Some(None)`: no joined chain.
 /// A wire's raceway: the chain of sticks and the wire's path along it (its tails in its boxes
-/// kept); `Some(None)`: no joined chain.
-type Raceway = Option<(Vec<(usize, u8)>, Vec<Vec3>)>;
+/// kept), or why it has none.
+#[derive(Debug, Clone, PartialEq)]
+enum Raceway {
+    Along(Vec<(usize, u8)>, Vec<Vec3>),
+    Left(Left),
+}
+
+/// A route found once for every wire with the same two ends.
+type Routes = HashMap<String, Option<(Vec<(usize, u8)>, Vec<Vec3>)>>;
+
+/// The sticks as they stood before a command: the network's, but those the command changed
+/// (moved, made, erased: `changed`) as they were (`old`; one it made, not at all).
+pub(crate) struct AsWas<'a> {
+    net: &'a Net,
+    changed: &'a HashSet<Handle>,
+    old: &'a [Stick],
+}
+
+impl<'a> AsWas<'a> {
+    /// The network as it stands: nothing changed.
+    fn now(net: &'a Net) -> AsWas<'a> {
+        static NONE: std::sync::OnceLock<HashSet<Handle>> = std::sync::OnceLock::new();
+        AsWas { net, changed: NONE.get_or_init(HashSet::new), old: &[] }
+    }
+
+    fn sticks_near(&self, p: Vec3) -> impl Iterator<Item = &Stick> {
+        self.old.iter().chain(self.net.sticks_near(p).filter(|s| !self.changed.contains(&s.handle)))
+    }
+
+    /// The stick a wire's end `p` stood on (`inward`: a point of the wire just in from its end,
+    /// so a piece ending at a joint is the piece of the stick it runs along): the stick, where
+    /// along it `p` stands, and its length. A wire left behind for review stands where a stick
+    /// stands again now (put back): then that one.
+    fn holding(&self, p: Vec3, inward: Vec3) -> Option<(Handle, f64, f64)> {
+        self.holding_in(self.sticks_near(p), p, inward)
+            .or_else(|| self.holding_in(self.net.sticks_near(p).filter(|s| self.changed.contains(&s.handle)), p, inward))
+    }
+
+    fn holding_in<'s>(&self, sticks: impl Iterator<Item = &'s Stick>, p: Vec3, inward: Vec3) -> Option<(Handle, f64, f64)> {
+        let slack = self.net.upf / 48.0;
+        let mut best: Option<(f64, Handle, f64, f64)> = None;
+        for s in sticks {
+            if !s.bounds.grown(s.r + slack).holds(p) {
+                continue;
+            }
+            let (at, off) = station(p, &s.line);
+            let off_in = to_line(inward, &s.line);
+            if off > s.r + slack || off_in > s.r + slack {
+                continue;
+            }
+            if best.is_none_or(|b| off + off_in < b.0) {
+                best = Some((off + off_in, s.handle, at, s.len));
+            }
+        }
+        best.map(|b| (b.1, b.2, b.3))
+    }
+
+    /// Whether two sticks or more ended at `p` (a joint of the raceway, no box).
+    fn joint(&self, p: Vec3) -> bool {
+        let tol = self.net.tol;
+        let mut at: BTreeSet<Handle> = BTreeSet::new();
+        for s in self.sticks_near(p) {
+            if [s.line.first(), s.line.last()].into_iter().flatten().any(|q| (*q - p).len() <= tol) {
+                at.insert(s.handle);
+            }
+        }
+        at.len() >= 2
+    }
+}
+
+/// How one end of a wire stood: on no stick, at a stick's end (the raceway's end, in a box), or
+/// at a point along a stick (the stick, where along it as a share of its length).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum End {
+    Off,
+    Tip,
+    On(Handle, f64),
+}
+
+/// A point `step` in from `p` towards `q` (at most half way).
+fn inward(p: Vec3, q: Vec3, step: f64) -> Vec3 {
+    let d = q - p;
+    let len = d.len();
+    if len <= 1e-12 { p } else { p + d * ((step / len).min(0.5)) }
+}
 
 /// A wire's raceway in `net` as it stands (module doc): first from the stick end where the wire
 /// itself ends at each end (the raceway as built), else from the fittings and boxes its ends are
-/// set on. `None`: the wire has no body.
-fn raceway_of(d: &Drawing, net: &Net, e: &Entity, cache: &mut HashMap<String, Option<Vec<(usize, u8)>>>) -> Option<Raceway> {
+/// set on. A piece of a conductor (Q6956: an end of it stood along a stick, or at a joint of two
+/// sticks outside its boxes) runs from where that end stood on its stick (carried with the stick
+/// as it now stands) to its other end: its own leg, never the whole run. `None`: the wire has no
+/// body.
+fn raceway_of(d: &Drawing, was: &AsWas<'_>, e: &Entity, cache: &mut Routes) -> Option<Raceway> {
+    let net = was.net;
     let (line, _, _) = line_of(e)?;
     let (first, last) = (*line.first()?, *line.last()?);
+    let (second, before_last) = (*line.get(1)?, *line.get(line.len().checked_sub(2)?)?);
     let (boxes_from, boxes_to) = anchors(d, e, &line, net.tol, net.upf)?;
     let run = run_key(e);
     // Each end: the wire's own end when a stick ends there (or its `connects` names nothing),
@@ -679,41 +941,84 @@ fn raceway_of(d: &Drawing, net: &Net, e: &Entity, cache: &mut HashMap<String, Op
         let own = around(p, net.tol);
         if boxes.is_empty() || !net.ends_in(std::slice::from_ref(&own)).is_empty() { vec![own] } else { boxes.to_vec() }
     };
-    let (from, to) = (end(first, &boxes_from), end(last, &boxes_to));
-    let key = format!("{from:?}|{to:?}|{run:?}");
-    let chain = match cache.get(&key) {
-        Some(c) => c.clone(),
-        None => {
-            let c = net.chain(&from, &to, run.as_deref()).or_else(|| {
-                // The wire's own ends lead nowhere joined: from the fittings and boxes.
-                let (f2, t2): (Vec<Bounds>, Vec<Bounds>) = (
-                    boxes_from.iter().copied().chain([around(first, net.tol)]).collect(),
-                    boxes_to.iter().copied().chain([around(last, net.tol)]).collect(),
-                );
-                if f2 == from && t2 == to { None } else { net.chain(&f2, &t2, run.as_deref()) }
-            });
-            cache.insert(key, c.clone());
-            c
+    let step = net.upf / 4.0;
+    let in_box = |p: Vec3, boxes: &[Bounds]| boxes.iter().any(|b| b.holds(p));
+    let stood = |p: Vec3, q: Vec3, boxes: &[Bounds]| -> End {
+        let Some((h, at, len)) = was.holding(p, inward(p, q, step)) else { return End::Off };
+        let at_end = at <= net.tol || len - at <= net.tol;
+        if len > 1e-9 && (!at_end || (!in_box(p, boxes) && was.joint(p))) { End::On(h, (at / len).clamp(0.0, 1.0)) } else { End::Tip }
+    };
+    let ends = [stood(first, second, &boxes_from), stood(last, before_last, &boxes_to)];
+    // Where an end that stood on no stick can still be placed: in its box, or where a stick ends.
+    let placed =
+        |p: Vec3, boxes: &[Bounds]| boxes.is_empty() || in_box(p, boxes) || !net.ends_in(std::slice::from_ref(&around(p, net.tol))).is_empty();
+    let mut find = |from: &Place, to: &Place| -> Option<(Vec<(usize, u8)>, Vec<Vec3>)> {
+        let key = format!("{from:?}|{to:?}|{run:?}");
+        if let Some(c) = cache.get(&key) {
+            return c.clone();
+        }
+        let c = net.route(from, to, run.as_deref());
+        cache.insert(key, c.clone());
+        c
+    };
+    let on = |x: &End| matches!(x, End::On(..));
+    if !ends.iter().any(on) {
+        // A piece stored with its own ends (`start`, `end`) off its raceway and out of its box
+        // has no leg the follow can tell: never laid as the whole run.
+        let ps = props::read(&e.common.xdata);
+        let stored = ps.get("start").is_some() && ps.get("end").is_some();
+        if stored && ends.iter().zip([(first, &boxes_from), (last, &boxes_to)]).any(|(x, (p, b))| *x == End::Off && !placed(p, b)) {
+            return Some(Raceway::Left(Left::Piece));
+        }
+        let (from, to) = (end(first, &boxes_from), end(last, &boxes_to));
+        let found = find(&Place::In(from.clone()), &Place::In(to.clone())).or_else(|| {
+            // The wire's own ends lead nowhere joined: from the fittings and boxes.
+            let (f2, t2): (Vec<Bounds>, Vec<Bounds>) = (
+                boxes_from.iter().copied().chain([around(first, net.tol)]).collect(),
+                boxes_to.iter().copied().chain([around(last, net.tol)]).collect(),
+            );
+            if f2 == from && t2 == to { None } else { find(&Place::In(f2), &Place::In(t2)) }
+        });
+        return Some(match found {
+            Some((c, pts)) => Raceway::Along(c, with_tails(pts, &line, &boxes_from, &boxes_to)),
+            None => Raceway::Left(Left::Gap),
+        });
+    }
+    // A piece: each end where it stood on its stick (as the stick now stands), or in its box.
+    let place = |end_: End, p: Vec3, boxes: &[Bounds]| -> Option<Place> {
+        match end_ {
+            End::On(h, share) => {
+                let i = *net.by_handle.get(&h)?;
+                Some(Place::On(i, share * net.sticks.get(i)?.len))
+            }
+            End::Tip => Some(Place::In(end(p, boxes))),
+            End::Off => placed(p, boxes).then(|| Place::In(end(p, boxes))),
         }
     };
-    Some(chain.map(|c| {
-        let pts = with_tails(net.path(&c), &line, &boxes_from, &boxes_to);
-        (c, pts)
-    }))
+    let (Some(from), Some(to)) = (place(ends[0], first, &boxes_from), place(ends[1], last, &boxes_to)) else {
+        return Some(Raceway::Left(Left::Piece));
+    };
+    let tails = |p: &Place, boxes: &[Bounds]| if matches!(p, Place::In(_)) { boxes.to_vec() } else { Vec::new() };
+    let (tf, tt) = (tails(&from, &boxes_from), tails(&to, &boxes_to));
+    Some(match find(&from, &to) {
+        Some((c, pts)) => Raceway::Along(c, with_tails(pts, &line, &tf, &tt)),
+        None => Raceway::Left(Left::Gap),
+    })
 }
 
-/// Wires `wires` of `d` laid again along their raceways in `net` (each one whose raceway is
+/// Wires `wires` of `d` laid again along their raceways in `was.net` (each one whose raceway is
 /// found; the others left with a review): what it does and the changes ([`apply`] writes them).
-fn plan(d: &Drawing, net: &Net, wires: &[Handle]) -> (Rewired, Vec<Change>) {
+fn plan(d: &Drawing, was: &AsWas<'_>, wires: &[Handle]) -> (Rewired, Vec<Change>) {
+    let net = was.net;
     let mut done = Rewired::default();
     let mut changes: Vec<Change> = Vec::new();
-    let mut cache: HashMap<String, Option<Vec<(usize, u8)>>> = HashMap::new();
+    let mut cache: Routes = HashMap::new();
     let mut runs: BTreeSet<String> = BTreeSet::new();
     for h in wires.iter().take(MAX_WIRES) {
         let Some(e) = d.model.get(*h) else { continue };
-        let Some(chain) = raceway_of(d, net, e, &mut cache) else { continue };
-        let change = match chain {
-            Some((_, pts)) => {
+        let Some(way) = raceway_of(d, was, e, &mut cache) else { continue };
+        let change = match way {
+            Raceway::Along(_, pts) => {
                 if pts.len() < 2 {
                     continue;
                 }
@@ -727,11 +1032,12 @@ fn plan(d: &Drawing, net: &Net, wires: &[Handle]) -> (Rewired, Vec<Change>) {
                 }
                 (m, ps)
             }
-            None => {
+            Raceway::Left(why) => {
                 let gone = run_key(e).is_some_and(|r| !net.sticks.iter().any(|s| s.run.as_deref() == Some(r.as_str())));
-                let Some((m, ps)) = left_wire(e, gone) else { continue };
+                let why = if gone && why == Left::Gap { Left::Gone } else { why };
+                let Some((m, ps)) = left_wire(e, why) else { continue };
                 done.no_path += 1;
-                done.no_raceway += usize::from(gone);
+                done.no_raceway += usize::from(why == Left::Gone);
                 (m, ps)
             }
         };
@@ -764,6 +1070,12 @@ fn runs_along(wire: &[Vec3], s: &Stick, slack: f64) -> bool {
     let mid = s.line.get(s.line.len() / 2).copied();
     let near = |p: Option<Vec3>| p.is_some_and(|p| to_line(p, wire) <= s.r + slack);
     near(s.line.first().copied()) && near(s.line.last().copied()) && near(mid)
+}
+
+/// Whether wire body `wire` lies along a part of stick `s` (the middle of one of its legs inside
+/// it: a piece of a conductor, Q6956).
+fn rides(wire: &[Vec3], s: &Stick, slack: f64) -> bool {
+    wire.windows(2).any(|w| if let [a, b] = w { to_line((*a + *b) * 0.5, &s.line) <= s.r + slack } else { false })
 }
 
 /// After a command (and the follow-ups before this one): every wire whose raceway used a stick
@@ -840,7 +1152,9 @@ pub(crate) fn after_command(s: &mut Session, before: &Drawing, hand: &HashSet<Ha
             Some(wb) => {
                 let mut hit = false;
                 for st in &was {
-                    if st.bounds.grown(st.r + slack).meets(&wb) && line_of(e).is_some_and(|(l, _, _)| runs_along(&l, st, slack)) {
+                    if st.bounds.grown(st.r + slack).meets(&wb)
+                        && line_of(e).is_some_and(|(l, _, _)| runs_along(&l, st, slack) || rides(&l, st, slack))
+                    {
                         hit = true;
                         break;
                     }
@@ -861,18 +1175,21 @@ pub(crate) fn after_command(s: &mut Session, before: &Drawing, hand: &HashSet<Ha
     }
     let net = Net::of(&d, upf);
     let now_ix: HashSet<usize> = now.iter().filter_map(|h| net.by_handle.get(h).copied()).collect();
+    // Where the wires' ends stood: on the sticks as they were before the command.
+    let changed: HashSet<Handle> = was.iter().map(|st| st.handle).chain(now.iter().copied()).collect();
+    let as_was = AsWas { net: &net, changed: &changed, old: &was };
     // A wire's raceway used a changed stick: it ran along one moved or erased, or it now runs
     // through one moved or made. Any other wire is not this command's business.
-    let mut cache: HashMap<String, Option<Vec<(usize, u8)>>> = HashMap::new();
+    let mut cache: Routes = HashMap::new();
     let mut wires: Vec<Handle> = Vec::new();
     for (h, along) in look {
         let Some(e) = d.model.get(h) else { continue };
-        let through = matches!(raceway_of(&d, &net, e, &mut cache), Some(Some((c, _))) if c.iter().any(|(i, _)| now_ix.contains(i)));
+        let through = matches!(raceway_of(&d, &as_was, e, &mut cache), Some(Raceway::Along(c, _)) if c.iter().any(|(i, _)| now_ix.contains(i)));
         if along || through {
             wires.push(h);
         }
     }
-    let (done, changes) = plan(&d, &net, &wires);
+    let (done, changes) = plan(&d, &as_was, &wires);
     if changes.is_empty() {
         return;
     }
@@ -1030,7 +1347,7 @@ fn run_rewire(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(C, "name one run (`run` or `handle`), or give `all: true`")),
     };
     let before = check_wires(d, &net, &wires);
-    let (done, changes) = plan(d, &net, &wires);
+    let (done, changes) = plan(d, &AsWas::now(&net), &wires);
     let (done, after) = if dry {
         (done, None)
     } else if changes.is_empty() {
@@ -1144,6 +1461,43 @@ mod tests {
         // An old end outside the box (the wire moved away by hand) is not kept.
         let moved = vec![v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0), v(10.0, 24.0, -2.0)];
         assert_eq!(with_tails(vec![v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)], &moved, &start, &boxed).len(), 2);
+    }
+
+    #[test]
+    fn a_piece_is_routed_from_where_it_stands_on_its_stick_to_where_its_other_end_does() {
+        // A run of three sticks; a piece from 4 along the first to 5 along the third.
+        let n = net(&[
+            ("a", vec![v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)]),
+            ("a", vec![v(10.0, 0.0, 0.0), v(10.0, 10.0, 0.0), v(20.0, 10.0, 0.0)]),
+            ("a", vec![v(30.0, 10.0, 0.0), v(20.0, 10.0, 0.0)]),
+        ]);
+        let (c, pts) = n.route(&Place::On(0, 4.0), &Place::On(2, 5.0), Some("a")).expect("joined");
+        assert_eq!(c.iter().map(|x| x.0).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(pts, vec![v(4.0, 0.0, 0.0), v(10.0, 0.0, 0.0), v(10.0, 10.0, 0.0), v(20.0, 10.0, 0.0), v(25.0, 10.0, 0.0)]);
+        // Backwards, and both ends on one stick (round its corner): only the part between.
+        let (_, back) = n.route(&Place::On(2, 5.0), &Place::On(0, 4.0), Some("a")).expect("joined");
+        assert_eq!(back, pts.iter().rev().copied().collect::<Vec<_>>());
+        let (_, one) = n.route(&Place::On(1, 15.0), &Place::On(1, 5.0), Some("a")).expect("one stick");
+        assert_eq!(one, vec![v(15.0, 10.0, 0.0), v(10.0, 10.0, 0.0), v(10.0, 5.0, 0.0)]);
+        // From a box to a point along a stick, and from a point to a box.
+        let (_, from_box) = n.route(&Place::In(at(v(0.0, 0.0, 0.0))), &Place::On(1, 5.0), Some("a")).expect("joined");
+        assert_eq!(from_box, vec![v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0), v(10.0, 5.0, 0.0)]);
+        let (_, to_box) = n.route(&Place::On(1, 5.0), &Place::In(at(v(30.0, 10.0, 0.0))), Some("a")).expect("joined");
+        assert_eq!(to_box, vec![v(10.0, 5.0, 0.0), v(10.0, 10.0, 0.0), v(20.0, 10.0, 0.0), v(30.0, 10.0, 0.0)]);
+        // An open joint: no way.
+        let gap = net(&[("a", vec![v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)]), ("a", vec![v(16.0, 0.0, 0.0), v(30.0, 0.0, 0.0)])]);
+        assert!(gap.route(&Place::On(0, 4.0), &Place::On(1, 5.0), Some("a")).is_none());
+    }
+
+    #[test]
+    fn a_point_along_a_bent_line_and_the_part_of_it_between_two() {
+        let l = vec![v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0), v(10.0, 10.0, 0.0)];
+        assert_eq!(station(v(10.5, 4.0, 0.0), &l), (14.0, 0.5));
+        assert_eq!(point_at(&l, 14.0), Some(v(10.0, 4.0, 0.0)));
+        assert_eq!(point_at(&l, 99.0), Some(v(10.0, 10.0, 0.0)));
+        assert_eq!(sub_line(&l, 4.0, 14.0), vec![v(4.0, 0.0, 0.0), v(10.0, 0.0, 0.0), v(10.0, 4.0, 0.0)]);
+        assert_eq!(sub_line(&l, 14.0, 4.0), vec![v(10.0, 4.0, 0.0), v(10.0, 0.0, 0.0), v(4.0, 0.0, 0.0)]);
+        assert_eq!(sub_line(&l, 0.0, 20.0), l);
     }
 
     #[test]

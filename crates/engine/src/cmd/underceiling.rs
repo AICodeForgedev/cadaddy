@@ -17,6 +17,7 @@
 //! its storey's height (on the roof, on the floor over it) is in no room under this ceiling.
 //! Nothing here panics; every scan is capped.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::props::{self, Prop, Source, SourceKind};
@@ -164,8 +165,8 @@ impl Measured {
     pub(crate) fn to_json(&self) -> Value {
         json!({
             "handle": self.handle.hex(),
-            "level": self.level,
-            "kind": self.kind,
+            key::LEVEL: self.level,
+            key::KIND: self.kind,
             "mark": self.mark,
             "top_in": r2(self.top_in),
             "ceiling_in": self.ceiling_in.map(r2),
@@ -213,13 +214,13 @@ fn measure_with(d: &Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<Handle>>,
         }
         let ps = props::read(&e.common.xdata);
         let text = |k: &str| ps.get(k).map(Prop::text).map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
-        if text("mounting").as_deref() != Some("wall") {
+        if text(key::MOUNTING).as_deref() != Some("wall") {
             continue;
         }
         if text("mount_height_from").is_some_and(|f| rule.skip_from.iter().any(|x| x.eq_ignore_ascii_case(&f))) {
             continue;
         }
-        let kind = text("kind").unwrap_or_else(|| "device".into());
+        let kind = text(key::KIND).unwrap_or_else(|| "device".into());
         let device_type = text("type").unwrap_or_default();
         if rule.skips(&kind) || rule.skips(&device_type) {
             continue;
@@ -260,7 +261,7 @@ fn measure_with(d: &Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<Handle>>,
             }),
         };
         let in_room = || {
-            let room = text("room")?.to_ascii_uppercase();
+            let room = text(key::ROOM)?.to_ascii_uppercase();
             room_ceiling.get(&(level.name.trim().to_ascii_uppercase(), room)).map(|ft| ft * 12.0).filter(|i| *i > LOWEST_CEILING_IN)
         };
         let (ceiling_in, ceiling_from) = match found {
@@ -279,12 +280,12 @@ fn measure_with(d: &Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<Handle>>,
             }
             _ => (rule.clearance_for(&kind, &device_type), format!("{RULE}: the least clearance under the ceiling")),
         };
-        let user = ps.get("mount_height").is_some_and(|p| p.source.kind == SourceKind::User);
+        let user = ps.get(key::MOUNT_HEIGHT).is_some_and(|p| p.source.kind == SourceKind::User);
         out.push(Measured {
             handle: e.handle,
             level: level.name.clone(),
             kind,
-            mark: text("type_mark"),
+            mark: text(key::TYPE_MARK),
             top_in,
             ceiling_in,
             ceiling_from,
@@ -351,13 +352,13 @@ pub(crate) fn keep_under(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTree
             ft_in(m.clearance_in),
             m.clearance_from
         );
-        if let Some(old) = ps.get("mount_height").cloned()
+        if let Some(old) = ps.get(key::MOUNT_HEIGHT).cloned()
             && let Some(h) = old.value.as_f64().or_else(|| old.text().parse().ok()).filter(|h| h.is_finite())
         {
             let new = r2(h + dz_in);
             let design = old.text();
-            ps.set("mount_height", Prop { value: json!(new), ..old.clone() });
-            let c = Correction { key: "mount_height".into(), design, corrected: format!("{new}"), reason: reason.clone(), rule: RULE.into() };
+            ps.set(key::MOUNT_HEIGHT, Prop { value: json!(new), ..old.clone() });
+            let c = Correction { key: key::MOUNT_HEIGHT.into(), design, corrected: format!("{new}"), reason: reason.clone(), rule: RULE.into() };
             provenance::correct(&mut ps, &c, old.source.clone());
             // The design height kept as the number it was (a first correction's only).
             let dkey = format!("{}mount_height", provenance::DESIGN_PREFIX);

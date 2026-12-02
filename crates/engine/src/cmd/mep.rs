@@ -16,6 +16,7 @@
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Handle, Mesh, MeshFace, RawTag, Space};
 use cadaddy_geom::{Vec2, Vec3};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, DuctType, MepKind, MepRun, MepSystem, level_at};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -788,6 +789,35 @@ fn small_loop(pts: &[Vec2], upf: f64) -> bool {
     (hi.x - lo.x).max(hi.y - lo.y) <= OPEN_BOX_MAX_FT * upf
 }
 
+/// The box `[x0, y0, x1, y1]` round `pts` (none when empty or not finite).
+fn points_box(pts: impl Iterator<Item = Vec2>) -> Option<[f64; 4]> {
+    let mut b: Option<[f64; 4]> = None;
+    for p in pts.filter(|p| p.x.is_finite() && p.y.is_finite()) {
+        b = Some(match b {
+            Some([x0, y0, x1, y1]) => [x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y)],
+            None => [p.x, p.y, p.x, p.y],
+        });
+    }
+    b
+}
+
+/// A frame drawn round a plan this share of its width and height or more is the sheet's or its
+/// view's border.
+const FRAME_SHARE: f64 = 0.9;
+
+/// Whether a chain is the frame round the plan whose linework spans `plan`: it closes round on
+/// itself (within [`LOOP_CLOSE_IN`]) round at least [`FRAME_SHARE`] of the plan's width and
+/// height. No pipe comes back round the whole plan to where it started.
+fn frames(pts: &[Vec2], plan: &Option<[f64; 4]>, upf: f64) -> bool {
+    let (Some(a), Some(b), Some(plan)) = (pts.first(), pts.last(), plan) else { return false };
+    if pts.len() < 4 || a.dist(*b) > LOOP_CLOSE_IN / 12.0 * upf {
+        return false;
+    }
+    let Some([x0, y0, x1, y1]) = points_box(pts.iter().copied()) else { return false };
+    let (w, h) = (plan[2] - plan[0], plan[3] - plan[1]);
+    w > 0.0 && h > 0.0 && x1 - x0 >= FRAME_SHARE * w && y1 - y0 >= FRAME_SHARE * h
+}
+
 /// Which chains are a ruled table's (a schedule printed on the plan's sheet): its rules are at
 /// least [`TABLE_MIN_RULES`] lines along x or y of one extent (ends within [`TABLE_END_IN`]),
 /// each the next no more than [`TABLE_ROW_FT`] on, closed at both ends by a rule across them all
@@ -1002,13 +1032,7 @@ fn twin_by_labels(twin: &[(Vec<Vec2>, Vec<Handle>)], single: &[(Vec<Vec2>, Vec<H
     // drawn double) would all be dropped (Q6756).
     on_twin > on_single || (on_twin == 0 && on_single == 0)
 }
-
-fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let d = b - a;
-    let l2 = d.dot(d);
-    let t = if l2 > 1e-18 { ((p - a).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    p.dist(a + d * t)
-}
+use crate::cmd::helpers::seg_dist;
 
 /// The distance between two segments (0 where they cross).
 fn seg_seg_dist(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
@@ -1158,12 +1182,18 @@ pub(crate) struct PlanTitle {
 /// [`read`], with what the plan's titles say of its piping: the system of its untagged piping
 /// when the plan is of one system (a sanitary plan's: `SAN`; see [`plan_system`]).
 pub(crate) fn read_with(s: &Session, sp: &BuildingSpec, only: Option<&str>, title: PlanTitle) -> Result<(Vec<MepSystem>, Vec<MepRun>)> {
-    read_with_marks(s, sp, only, title).map(|(systems, runs, _)| (systems, runs))
+    read_with_marks(s, sp, only, title).map(|(systems, runs, ..)| (systems, runs))
 }
 
 /// [`read_with`], and what a printed plan's pipe reading left out of its linework as the plan's
-/// marks (Q6890: clouds, rings round tags, leaders).
-pub(crate) fn read_with_marks(s: &Session, sp: &BuildingSpec, only: Option<&str>, title: PlanTitle) -> Result<(Vec<MepSystem>, Vec<MepRun>, Marks)> {
+/// marks (Q6890: clouds, rings round tags, leaders), with the plan's self-check when its pipe was
+/// read off its tags over a screened background ([`PenCheck`], Q6889).
+pub(crate) fn read_with_marks(
+    s: &Session,
+    sp: &BuildingSpec,
+    only: Option<&str>,
+    title: PlanTitle,
+) -> Result<(Vec<MepSystem>, Vec<MepRun>, Marks, Option<PenCheck>)> {
     let plan = super::verify::plan_session(s)?;
     let d: &Drawing = plan.doc()?;
     let ents = plan_objects(d);
@@ -1194,6 +1224,7 @@ pub(crate) fn read_with_marks(s: &Session, sp: &BuildingSpec, only: Option<&str>
     let notes = texts(&ents);
     let mut runs = Vec::new();
     let mut marks = Marks::default();
+    let mut check = None;
 
     // When no MEP-standard layers are found (e.g. a PDF import with generic PDF-* layers),
     // detect piping from text tags: scan all line entities, find those near pipe-system text
@@ -1202,8 +1233,9 @@ pub(crate) fn read_with_marks(s: &Session, sp: &BuildingSpec, only: Option<&str>
         // For PDF imports, the model units are paper inches. Detect this and use the right
         // units_per_foot for length computation and tag reach.
         let effective_upf = detect_paper_upf(d, upf);
-        let (tag_systems, tag_runs, tag_marks) = read_pipes_from_tags(&ents, &notes, sp, effective_upf, only, title);
+        let (tag_systems, tag_runs, tag_marks, tag_check) = read_pipes_checked(&ents, &notes, sp, effective_upf, only, title);
         marks = tag_marks;
+        check = tag_check;
         if !tag_systems.is_empty() {
             systems = tag_systems;
             runs = tag_runs;
@@ -1355,7 +1387,7 @@ pub(crate) fn read_with_marks(s: &Session, sp: &BuildingSpec, only: Option<&str>
             }
         }
     }
-    Ok((systems, runs, marks))
+    Ok((systems, runs, marks, check))
 }
 
 /// Pipe system abbreviations: (abbreviation, canonical code, full name, default size inches,
@@ -1588,7 +1620,7 @@ fn least_drain_fix(code: &'static str, size_in: f64) -> Option<(&'static str, ca
     Some((
         to,
         cadaddy_walk3d::RunCorrection {
-            key: "system".into(),
+            key: key::SYSTEM.into(),
             design: format!("{code} {size}"),
             corrected: format!("{to} {size}"),
             reason: format!("read as {code} drainage at {size}: no drainage line is under {least}, so a line that small in its pen is {to}"),
@@ -1677,7 +1709,7 @@ pub(crate) fn is_outline(pts: &[Vec2], upf: f64) -> bool {
 /// Whether a chain goes round three sides of a box: it turns one way only (left, or right), by
 /// [`OPEN_BOX_TURN_DEG`] or more in all, inside a box [`OPEN_BOX_MIN_FT`] to [`OPEN_BOX_MAX_FT`]
 /// across both ways. A pipe's jog or offset turns back the other way; a return bend is a loop
-/// joined at both ends ([`read_pipes_from_tags`] keeps a box that meets another pipe).
+/// joined at both ends ([`read_pipes_checked`] keeps a box that meets another pipe).
 pub(crate) fn open_box(pts: &[[f64; 2]], upf: f64) -> bool {
     let mut dirs: Vec<[f64; 2]> = Vec::new();
     for w in pts.windows(2).take(MAX_OUTLINE_POINTS) {
@@ -1785,6 +1817,72 @@ pub(crate) fn screened(c: &cadaddy_doc::color::Color) -> bool {
         cadaddy_doc::color::Color::Index(i) => matches!(i, 8 | 9 | 250..=254),
         _ => false,
     }
+}
+
+/// The darkest grey a plan's background may be screened in beside a darker pen ([`plan_screens`]):
+/// a grey this dark or darker is a pen (black, a dark grey trade pen).
+const SCREEN_DARK_MAX: u8 = 80;
+/// Most greys a plan's screen is looked for among.
+const MAX_SCREEN_GREYS: usize = 16;
+
+/// The greys a plan screens its architecture in beyond [`screened`]'s light ones: a neutral grey
+/// lighter than [`SCREEN_DARK_MAX`] and no heavier than the plan's dark pen (black, or a grey at
+/// most that dark), where the plan has that dark pen and its greys hold at least
+/// [`TRADE_OVER_SCREEN_SHARE`] of its drawing (by length). A plan printed over a 60% screen
+/// (grey 102) draws its trade in black: its grey is the architecture. With no darker pen a grey
+/// is the plan's own pen. (Lettering, title block, fills and masks are not weighed, nor the
+/// leaders.)
+fn plan_screens(ents: &[&Arc<Entity>], leaders: &std::collections::HashSet<Handle>) -> Vec<cadaddy_doc::color::Color> {
+    use cadaddy_doc::color::Color;
+    let grey_of = |c: &Color| match c {
+        Color::True(rgb) => {
+            let (lo, hi) = (rgb.0.min(rgb.1).min(rgb.2), rgb.0.max(rgb.1).max(rgb.2));
+            (hi - lo <= 24).then_some(lo)
+        }
+        Color::Index(7 | 250) => Some(0),
+        _ => None,
+    };
+    let weight = |e: &Entity| match e.common.lineweight {
+        cadaddy_doc::Lineweight::Mm100(w) => Some(w),
+        _ => None,
+    };
+    let (mut all, mut light, mut dark) = (0.0, 0.0, 0.0);
+    let mut dark_weight: Option<u16> = None;
+    // Each candidate grey: its length and its heaviest weight.
+    let mut greys: Vec<(Color, f64, Option<u16>)> = Vec::new();
+    for e in ents.iter().filter(|e| matches!(&e.kind, EntityKind::Line(_) | EntityKind::LwPolyline(_)) && !leaders.contains(&e.handle)) {
+        if cadaddy_io::pdf_read::is_non_drawing_layer(&e.common.layer) {
+            continue;
+        }
+        let l: f64 = super::perceive::geometry::segments(&[e]).iter().map(|g| g.a.dist(g.b)).filter(|l| l.is_finite()).sum();
+        all += l;
+        let c = e.common.color;
+        if screened(&c) {
+            light += l;
+            continue;
+        }
+        match grey_of(&c) {
+            Some(lo) if lo <= SCREEN_DARK_MAX => {
+                dark += l;
+                dark_weight = dark_weight.max(weight(e));
+            }
+            Some(_) => {
+                if let Some(g) = greys.iter_mut().find(|g| g.0 == c) {
+                    g.1 += l;
+                    g.2 = g.2.max(weight(e));
+                } else if greys.len() < MAX_SCREEN_GREYS {
+                    greys.push((c, l, weight(e)));
+                }
+            }
+            None => {}
+        }
+    }
+    greys.retain(|g| match (g.2, dark_weight) {
+        (Some(w), Some(d)) => w <= d,
+        _ => true,
+    });
+    let grey: f64 = greys.iter().map(|g| g.1).sum();
+    if dark > 0.0 && all > 0.0 && light + grey >= TRADE_OVER_SCREEN_SHARE * all { greys.into_iter().map(|g| g.0).collect() } else { Vec::new() }
 }
 
 /// The system a plumbing plan's title says all its untagged piping is: a sanitary (waste,
@@ -2036,8 +2134,8 @@ fn follow_tagged(
         .collect()
 }
 
-/// Read pipe runs from text tags when no MEP-standard layers exist (PDF imports).
-/// Finds pipe system tags in the drawing text, then associates nearby line chains as runs.
+/// [`read_pipes_checked`] without its self-check.
+#[cfg(test)]
 fn read_pipes_from_tags(
     ents: &[&Arc<Entity>],
     notes: &[(Handle, String, Vec2, f64)],
@@ -2046,6 +2144,113 @@ fn read_pipes_from_tags(
     only: Option<&str>,
     title: PlanTitle,
 ) -> (Vec<MepSystem>, Vec<MepRun>, Marks) {
+    let (systems, runs, marks, _) = read_pipes_checked(ents, notes, sp, upf, only, title);
+    (systems, runs, marks)
+}
+
+/// A plumbing plan's self-check, read over its screened background: how much of the pipe read
+/// lies on its pipe pen (the dark linework over the screen) and how long that pen is. The pipe is
+/// kept when at least [`PEN_ON_SHARE`] of it lies within [`PEN_REACH_IN`] of the pen and it is no
+/// more than [`PEN_OVER_MAX`] times the pen's length; else it was read off the background (walls
+/// traced as pipe) and nothing is built from the plan.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PenCheck {
+    /// The pipe read (feet).
+    pub read_ft: f64,
+    /// The part of it on the pipe pen (feet).
+    pub on_pen_ft: f64,
+    /// The pipe pen's linework (feet).
+    pub pen_ft: f64,
+    /// Whether the plan's pipe is kept.
+    pub kept: bool,
+}
+
+/// The share of a plan's pipe that must lie on its pipe pen ([`PenCheck`]) ...
+const PEN_ON_SHARE: f64 = 0.8;
+/// ... within this (inches, on the plan: 6 pt at a quarter-inch scale) ...
+const PEN_REACH_IN: f64 = 4.0;
+/// ... and the most it may be, times the pen's length.
+const PEN_OVER_MAX: f64 = 1.3;
+/// A run is looked at every this far along (feet) ...
+const PEN_SAMPLE_FT: f64 = 0.5;
+/// ... at most this many points on a plan.
+const MAX_PEN_SAMPLES: usize = 400_000;
+
+impl PenCheck {
+    /// The check of `runs` read off a plan whose pipe pen is `pen` (`upf` units per foot).
+    /// (`pen`: its lines, a dashed line's dashes joined: [`join_dashes`].)
+    pub(crate) fn of(runs: &[MepRun], pen: &[Vec<Vec2>], upf: f64) -> Self {
+        let segs: Vec<(Vec2, Vec2)> = pen.iter().flat_map(|pts| pts.windows(2).filter_map(|w| Some((*w.first()?, *w.get(1)?)))).collect();
+        let pen_ft = segs.iter().map(|(a, b)| a.dist(*b)).filter(|l| l.is_finite()).sum::<f64>() / upf;
+        let reach = PEN_REACH_IN / 12.0 * upf;
+        let cell = (4.0 * reach).max(1e-9);
+        let key = |p: Vec2| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
+        let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+        for (k, (a, b)) in segs.iter().enumerate() {
+            let (lo, hi) = (key(Vec2::new(a.x.min(b.x) - reach, a.y.min(b.y) - reach)), key(Vec2::new(a.x.max(b.x) + reach, a.y.max(b.y) + reach)));
+            // (A piece crossing more cells than a plan has is no drawing's: left out.)
+            if (hi.0 - lo.0 + 1).saturating_mul(hi.1 - lo.1 + 1) > 10_000 {
+                continue;
+            }
+            for x in lo.0..=hi.0 {
+                for y in lo.1..=hi.1 {
+                    grid.entry((x, y)).or_default().push(k);
+                }
+            }
+        }
+        let near = |p: Vec2| grid.get(&key(p)).is_some_and(|ks| ks.iter().any(|k| segs.get(*k).is_some_and(|(a, b)| seg_dist(p, *a, *b) <= reach)));
+        let (mut read, mut on, mut samples) = (0.0, 0.0, 0usize);
+        for r in runs {
+            for w in r.points.windows(2) {
+                let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
+                let (a, b) = (Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]));
+                let len = a.dist(b);
+                if !len.is_finite() {
+                    continue;
+                }
+                read += len;
+                let n = ((len / (PEN_SAMPLE_FT * upf)).ceil() as usize).clamp(1, MAX_PEN_SAMPLES);
+                let mut hit = 0usize;
+                for i in 0..n {
+                    if samples >= MAX_PEN_SAMPLES {
+                        break;
+                    }
+                    samples += 1;
+                    let t = (i as f64 + 0.5) / n as f64;
+                    if near(a + (b - a) * t) {
+                        hit += 1;
+                    }
+                }
+                on += len * hit as f64 / n as f64;
+            }
+        }
+        let (read_ft, on_pen_ft) = (read / upf, on / upf);
+        let kept = read_ft <= 0.0 || (on_pen_ft >= PEN_ON_SHARE * read_ft && read_ft <= PEN_OVER_MAX * pen_ft);
+        Self { read_ft, on_pen_ft, pen_ft, kept }
+    }
+
+    /// The check's line for a sheet's report.
+    pub(crate) fn line(&self, sheet: &str) -> String {
+        let share = if self.read_ft > 0.0 { 100.0 * self.on_pen_ft / self.read_ft } else { 100.0 };
+        format!(
+            "{sheet}: pipe self-check: {:.0} ft read, {share:.0}% on the pipe pen ({:.0} ft of it): {}",
+            self.read_ft,
+            self.pen_ft,
+            if self.kept { "kept" } else { "pipe read off the background: nothing built from this plan" }
+        )
+    }
+}
+
+/// Read pipe runs from text tags when no MEP-standard layers exist (PDF imports).
+/// Finds pipe system tags in the drawing text, then associates nearby line chains as runs.
+fn read_pipes_checked(
+    ents: &[&Arc<Entity>],
+    notes: &[(Handle, String, Vec2, f64)],
+    sp: &BuildingSpec,
+    upf: f64,
+    only: Option<&str>,
+    title: PlanTitle,
+) -> (Vec<MepSystem>, Vec<MepRun>, Marks, Option<PenCheck>) {
     let untagged = title.system;
     let legend = &title.legend;
     // Step 1: find all pipe-system text tags and their positions.
@@ -2145,7 +2350,7 @@ fn read_pipes_from_tags(
         }
     }
     if pipe_tags.is_empty() && size_tags.is_empty() && letter_tags.is_empty() && untagged.is_none() {
-        return (Vec::new(), Vec::new(), Marks::default());
+        return (Vec::new(), Vec::new(), Marks::default(), None);
     }
 
     // The leaders of every tag and note, arrowheads and all: a line from lettering to an arrowhead
@@ -2178,6 +2383,10 @@ fn read_pipes_from_tags(
     // leaders.
     // A trade's plan printed over its screened architecture: its dark linework is the trade's
     // pen, a heavy pipe line the import put on the walls' layer included.
+    // (A plan screens its architecture in a light grey, or in a darker one under a darker, heavier
+    // pen: see [`plan_screens`].)
+    let screens = plan_screens(ents, &leaders);
+    let screened_here = |c: &cadaddy_doc::color::Color| screened(c) || screens.contains(c);
     let over_screen = {
         let (mut grey, mut all) = (0.0, 0.0);
         for e in ents.iter().filter(|e| matches!(&e.kind, EntityKind::Line(_) | EntityKind::LwPolyline(_)) && !leaders.contains(&e.handle)) {
@@ -2188,17 +2397,33 @@ fn read_pipes_from_tags(
             }
             let l: f64 = super::perceive::geometry::segments(&[e]).iter().map(|g| g.a.dist(g.b)).filter(|l| l.is_finite()).sum();
             all += l;
-            if screened(&e.common.color) {
+            if screened_here(&e.common.color) {
                 grey += l;
             }
         }
         // ... and its dark lines on the walls' layer are not walls drawn dark (their two faces).
+        // (A schedule's rows the import put there are no wall's faces.)
         let dark_walls: Vec<&Arc<Entity>> = ents
             .iter()
             .copied()
-            .filter(|e| e.common.layer.eq_ignore_ascii_case("A-WALL") && !screened(&e.common.color) && !leaders.contains(&e.handle))
+            .filter(|e| e.common.layer.eq_ignore_ascii_case("A-WALL") && !screened_here(&e.common.color) && !leaders.contains(&e.handle))
             .collect();
-        all > 0.0 && grey >= TRADE_OVER_SCREEN_SHARE * all && !faced(&super::perceive::geometry::segments(&dark_walls), upf)
+        let dark_lines: Vec<&Arc<Entity>> = ents
+            .iter()
+            .copied()
+            .filter(|e| {
+                matches!(&e.kind, EntityKind::Line(_) | EntityKind::LwPolyline(_))
+                    && !screened_here(&e.common.color)
+                    && !leaders.contains(&e.handle)
+                    && !e.common.layer.eq_ignore_ascii_case("PDF-SHX-SOURCE")
+            })
+            .collect();
+        let wall_tables = table_boxes(&chains(&dark_lines), upf);
+        let wall_segs: Vec<super::perceive::geometry::Seg> = super::perceive::geometry::segments(&dark_walls)
+            .into_iter()
+            .filter(|g| !(in_table(g.a, &wall_tables, upf) && in_table(g.b, &wall_tables, upf)))
+            .collect();
+        all > 0.0 && grey >= TRADE_OVER_SCREEN_SHARE * all && !faced(&wall_segs, upf)
     };
     let linework: Vec<&Arc<Entity>> = ents
         .iter()
@@ -2208,7 +2433,7 @@ fn read_pipes_from_tags(
                 return false;
             }
             let up = e.common.layer.to_ascii_uppercase();
-            if up == "A-WALL" && over_screen && !screened(&e.common.color) {
+            if up == "A-WALL" && over_screen && !screened_here(&e.common.color) {
                 return true;
             }
             !matches!(up.as_str(), "A-WALL" | "HATCH" | "TEXT" | "TITLEBLOCK" | "PDF-MASK" | "DEFPOINTS" | "E-DEVICE")
@@ -2251,7 +2476,7 @@ fn read_pipes_from_tags(
     // (the architecture printed grey under it): each pipe's middle line, as wide as it is drawn.
     // Not the strokes the import took for lettering (their pairs are letters' sides).
     let dark: Vec<&Arc<Entity>> =
-        linework.iter().copied().filter(|e| !screened(&e.common.color) && !e.common.layer.eq_ignore_ascii_case("PDF-SHX-SOURCE")).collect();
+        linework.iter().copied().filter(|e| !screened_here(&e.common.color) && !e.common.layer.eq_ignore_ascii_case("PDF-SHX-SOURCE")).collect();
     // Drawn double only when the plan's labels are on its double lines (a riser diagram or a
     // fixture's outline drawn double beside single-line piping is not the plan's way).
     // (Not the sizes and tags in a schedule on the sheet: a table's are no pipe's.)
@@ -2274,7 +2499,7 @@ fn read_pipes_from_tags(
         // Single lines: the trade's pen, not the grey background, when most of the plan's tags
         // have its lines near them (a pipe printed dark over the screened architecture); else
         // every line, as a plan printed all in one pen has to be read.
-        let pen: Vec<&Arc<Entity>> = linework.iter().copied().filter(|e| !screened(&e.common.color)).collect();
+        let pen: Vec<&Arc<Entity>> = linework.iter().copied().filter(|e| !screened_here(&e.common.color)).collect();
         let (pen_chains, pen_dashed) = join_dashes(chains(&pen), &dash_pen, upf, &breaks, false);
         let reach = 2.0 * upf;
         // (Its labels: tags and sizes printed alone.)
@@ -2293,7 +2518,7 @@ fn read_pipes_from_tags(
         } else {
             all_lines = true;
             // (A screened background's pieces stay as drawn: a wall's run on past a door is no dash.)
-            let dark_pen = |h: &Handle| by_handle.get(h).filter(|e| !screened(&e.common.color)).and_then(|_| dash_pen(h));
+            let dark_pen = |h: &Handle| by_handle.get(h).filter(|e| !screened_here(&e.common.color)).and_then(|_| dash_pen(h));
             join_dashes(chains(&linework), &dark_pen, upf, &breaks, false)
         };
         // A run drawn in a pattern (a tube's zigzag) is its middle line.
@@ -2332,7 +2557,7 @@ fn read_pipes_from_tags(
     }
     let walls = if all_lines {
         let grey: Vec<bool> =
-            all_chains.iter().map(|(_, hs)| hs.first().and_then(|h| by_handle.get(h)).is_some_and(|e| screened(&e.common.color))).collect();
+            all_chains.iter().map(|(_, hs)| hs.first().and_then(|h| by_handle.get(h)).is_some_and(|e| screened_here(&e.common.color))).collect();
         wall_faces(&all_chains, &grey, upf)
     } else {
         Vec::new()
@@ -2488,6 +2713,8 @@ fn read_pipes_from_tags(
         &pipe_tags.iter().map(|t| homerun::Tag { at: t.at, system: t.system, also: t.also }).collect::<Vec<_>>(),
         upf,
     );
+    // The box of the plan's linework (a frame round it is no pipe: [`frames`]).
+    let plan_box = points_box(all_chains.iter().flat_map(|(pts, _)| pts.iter().copied()));
     // Which run each chain became, and which tag gave it (a run of the plan's own system, untagged: none).
     let mut run_of: Vec<Option<usize>> = vec![None; all_chains.len()];
     let mut tag_of_run: Vec<Option<usize>> = Vec::new();
@@ -2521,7 +2748,12 @@ fn read_pipes_from_tags(
 
             // A small closed shape (a tag's oval, a fixture's or a unit's outline) is no pipe: a pipe
             // never comes back round to where it started.
-            if small_loop(pts, upf) || table.get(ci).copied().unwrap_or(false) || walls.get(ci).copied().unwrap_or(false) {
+            // Nor is the frame round the sheet or its view: a closed line round the whole plan.
+            if small_loop(pts, upf)
+                || frames(pts, &plan_box, upf)
+                || table.get(ci).copied().unwrap_or(false)
+                || walls.get(ci).copied().unwrap_or(false)
+            {
                 continue;
             }
             let segs: Vec<(Vec2, Vec2)> = pts
@@ -2774,7 +3006,18 @@ fn read_pipes_from_tags(
         })
         .collect();
 
-    (systems, runs, unmarked.marks)
+    // The plan's self-check (over a screened background): its pipe lies on its pipe pen, and is
+    // no longer than that pen draws; else it was read off the background, and nothing is built
+    // from it. (A plan with no dark pen over its screen is drawn all in its grey: no check.)
+    if over_screen && !dark.is_empty() {
+        let pen: Vec<Vec<Vec2>> = join_dashes(chains(&dark), &dash_pen, upf, &breaks, false).0.into_iter().map(|(pts, _)| pts).collect();
+        let check = PenCheck::of(&runs, &pen, upf);
+        if !check.kept {
+            return (Vec::new(), Vec::new(), unmarked.marks, Some(check));
+        }
+        return (systems, runs, unmarked.marks, Some(check));
+    }
+    (systems, runs, unmarked.marks, None)
 }
 
 /// Detect if the drawing is at paper scale (a PDF import) and return the effective
@@ -2819,7 +3062,7 @@ fn pipe_system_color(code: &str) -> i16 {
 
 fn run_read(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut sp, _) = current(s, "mep.read")?;
-    let only = str_param(p, "level").map(str::to_string);
+    let only = str_param(p, key::LEVEL).map(str::to_string);
     if let Some(l) = only.as_deref().filter(|l| sp.level(l).is_none()) {
         return Err(bad("mep.read", format!("there is no level named {l}")));
     }
@@ -2927,14 +3170,14 @@ fn item_json(r: &MepRun, sy: Option<&MepSystem>, sp: &BuildingSpec) -> Value {
     let level_elev = sp.level(&r.level).map_or(0.0, |l| l.elevation_ft);
     let mut v = json!({
         "id": r.id,
-        "system": r.system,
-        "level": r.level,
-        "kind": kind,
+        key::SYSTEM: r.system,
+        key::LEVEL: r.level,
+        key::KIND: kind,
         "segments": segments,
         "size_in": r.size_in,
         "bottoms_ft": r.bottoms_ft,
         "objects": &r.objects,
-        "confidence": confidence,
+        key::CONFIDENCE: confidence,
         "size_source": size_source,
         "height_source": height_source,
         "reviewed": r.reviewed,
@@ -2973,8 +3216,8 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
     // fix: Q6381), the documents' values in each run's corrections.
     let _ = super::mepedit::apply(&mut sp);
 
-    let only_level = str_param(p, "level").map(str::to_string);
-    let only_system = str_param(p, "system").map(str::to_string);
+    let only_level = str_param(p, key::LEVEL).map(str::to_string);
+    let only_system = str_param(p, key::SYSTEM).map(str::to_string);
     let guessed_only = bool_or(p, "guessed_only", false);
 
     // Collect matching runs as (system, level, id, index) for sorting.
@@ -3040,7 +3283,7 @@ fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     // Validate system name before mutating.
-    let new_system = str_param(p, "system").map(str::to_string);
+    let new_system = str_param(p, key::SYSTEM).map(str::to_string);
     if let Some(sys) = &new_system
         && !sp.mep.systems.iter().any(|s| s.name.eq_ignore_ascii_case(sys))
     {
@@ -5015,7 +5258,7 @@ pub(crate) fn run_clashes(s: &mut Session, p: &Value) -> Result<Value> {
                 None => format!("{} hangs {} below the ceiling", it.run.system, cadaddy_walk3d::inches(by)),
             };
             out.push(json!({
-                "kind": "below_ceiling", "systems": [it.run.system], "level": under.unwrap_or(&it.run.level),
+                key::KIND: "below_ceiling", "systems": [it.run.system], key::LEVEL: under.unwrap_or(&it.run.level),
                 "message": message,
                 "at": [r6(mid.x), r6(mid.y)], "by_in": r6(by), "handles": handles(it, mid),
             }));
@@ -5025,7 +5268,7 @@ pub(crate) fn run_clashes(s: &mut Session, p: &Value) -> Result<Value> {
             let structure = (above - SLAB_FT) * upf;
             if it.piece.z1 > structure + tol {
                 out.push(json!({
-                    "kind": "into_structure", "systems": [it.run.system], "level": it.run.level,
+                    key::KIND: "into_structure", "systems": [it.run.system], key::LEVEL: it.run.level,
                     "message": format!("{} reaches {} into the floor structure above", it.run.system, cadaddy_walk3d::inches((it.piece.z1 - structure) / upf * 12.0)),
                     "at": [r6(mid.x), r6(mid.y)], "by_in": r6((it.piece.z1 - structure) / upf * 12.0), "handles": handles(it, mid),
                 }));
@@ -5049,7 +5292,7 @@ pub(crate) fn run_clashes(s: &mut Session, p: &Value) -> Result<Value> {
             if dist + tol < clear {
                 let at = closest_mid(a.piece.a, a.piece.b, b.piece.a, b.piece.b);
                 out.push(json!({
-                    "kind": "crossing", "systems": [a.run.system, b.run.system], "level": a.run.level,
+                    key::KIND: "crossing", "systems": [a.run.system, b.run.system], key::LEVEL: a.run.level,
                     "message": format!("{} crosses {} ({} overlap in height)", a.run.system, b.run.system, cadaddy_walk3d::inches(zo / upf * 12.0)),
                     "at": [r6(at.x), r6(at.y)], "by_in": r6(zo / upf * 12.0),
                     "handles": handles(a, at).into_iter().chain(handles(b, at)).collect::<Vec<_>>(),
@@ -5080,7 +5323,7 @@ pub(crate) fn run_clashes(s: &mut Session, p: &Value) -> Result<Value> {
             let hits = (0..=20).any(|k| inside.contains(it.piece.a + (it.piece.b - it.piece.a) * (f64::from(k) / 20.0)));
             if hits && it.piece.z0 < *z1 && it.piece.z1 > *z0 {
                 out.push(json!({
-                    "kind": "column", "systems": [it.run.system], "level": it.run.level,
+                    key::KIND: "column", "systems": [it.run.system], key::LEVEL: it.run.level,
                     "message": format!("{} runs through a column", it.run.system),
                     "at": [r6(b.center().x), r6(b.center().y)], "by_in": 0.0,
                     "handles": handles(it, b.center()).into_iter().chain([h.hex()]).collect::<Vec<_>>(),
@@ -5094,7 +5337,7 @@ pub(crate) fn run_clashes(s: &mut Session, p: &Value) -> Result<Value> {
         let n = shaft.rects.len().max(1) as f64;
         let mid = shaft.rects.iter().fold([0.0, 0.0], |m, [a, b]| [m[0] + (a[0] + b[0]) / 2.0 / n, m[1] + (a[1] + b[1]) / 2.0 / n]);
         out.push(json!({
-            "kind": "hoistway", "systems": [r.system], "level": r.level,
+            key::KIND: "hoistway", "systems": [r.system], key::LEVEL: r.level,
             "message": format!("{} runs through the elevator hoistway ({})", r.system, shaft.name),
             "at": [r6(mid[0]), r6(mid[1])], "by_in": 0.0, "handles": run_handles(r, Vec2::new(mid[0], mid[1])),
         }));
@@ -5135,7 +5378,7 @@ pub(crate) fn run_clashes(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("same_trade").and_then(Value::as_bool).unwrap_or(true) {
         for o in super::verify::wall_overlaps(d) {
             out.push(json!({
-                "kind": "walls_overlap", "category": "same_trade", "systems": ["architecture"], "level": o.level,
+                key::KIND: "walls_overlap", "category": "same_trade", "systems": ["architecture"], key::LEVEL: o.level,
                 "message": format!("two walls overlap over {:.1} sq ft (model.issues kind walls_overlap)", o.area / (upf * upf)),
                 "at": [r6(o.at.x), r6(o.at.y)], "by_in": 0.0, "handles": o.handles.iter().map(|h| h.hex()).collect::<Vec<_>>(),
             }));
@@ -5178,8 +5421,8 @@ const TRIAGE_FIELDS: [&str; 5] = ["id", "status", "trade", "notes", "author"];
 /// involved (in any order) and the attached model's element for a reference clash, never the
 /// objects' handles (rebuilding the model or re-reading the prints gives them new ones).
 pub fn clash_match_key(c: &Value) -> String {
-    let kind = c.get("kind").and_then(Value::as_str).unwrap_or("");
-    let level = c.get("level").and_then(Value::as_str).or_else(|| c.pointer("/reference/level").and_then(Value::as_str)).unwrap_or("");
+    let kind = c.get(key::KIND).and_then(Value::as_str).unwrap_or("");
+    let level = c.get(key::LEVEL).and_then(Value::as_str).or_else(|| c.pointer("/reference/level").and_then(Value::as_str)).unwrap_or("");
     let mut systems: Vec<String> =
         c.get("systems").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_ascii_uppercase).collect();
     systems.sort();
@@ -6526,5 +6769,138 @@ mod printed_plan_tests {
         let runs = p.read(PlanTitle::default());
         let (ft, _) = feet(&runs, "G");
         assert!((ft - 40.0).abs() < 0.5, "the main only, {ft} ft: {runs:?}");
+    }
+
+    /// A 60% screen: the architecture printed in a mid grey under a black trade pen.
+    const SCREEN_60: Color = Color::True(Rgb(102, 102, 102));
+
+    /// Walls drawn by their two faces (6" apart) in `color`: `n` of them, 30' long, a few feet
+    /// apart below the plan's piping.
+    fn walls(p: &mut Plan, n: usize, color: Color) {
+        for k in 0..n {
+            let y = -300.0 - 60.0 * k as f64;
+            p.line((0.0, y), (360.0, y), "PDF-GEOMETRY", color).line((0.0, y + 6.0), (360.0, y + 6.0), "PDF-GEOMETRY", color);
+        }
+    }
+
+    /// Q6889: a plan over its architecture screened in a mid grey (60%, grey 102) is read off its
+    /// black pen: a wall's two grey faces by a tag are no pipe drawn double, however near the tag.
+    #[test]
+    fn a_plan_screened_in_a_mid_grey_is_read_off_its_black_pen_not_its_walls() {
+        let mut p = Plan::new();
+        walls(&mut p, 10, SCREEN_60);
+        p.line((0.0, 0.0), (480.0, 0.0), "PDF-GEOMETRY", BLACK).text((100.0, 2.0), "4\" SAN");
+        // A tag lettered between a grey wall's faces (a print's tags lie all over its background).
+        p.line((0.0, 240.0), (480.0, 240.0), "PDF-GEOMETRY", SCREEN_60)
+            .line((0.0, 246.0), (480.0, 246.0), "PDF-GEOMETRY", SCREEN_60)
+            .text((100.0, 241.0), "2\" CW");
+        let runs = p.read(PlanTitle::default());
+        assert!((feet(&runs, "SAN").0 - 40.0).abs() < 0.5, "{runs:?}");
+        assert!(feet(&runs, "CW").0 < 0.5, "no pipe on the grey wall: {runs:?}");
+        // A plan with no darker pen is drawn in its grey: its grey is its pen.
+        let mut q = Plan::new();
+        q.line((0.0, 0.0), (480.0, 0.0), "PDF-GEOMETRY", SCREEN_60).text((100.0, 2.0), "4\" SAN");
+        assert!(plan_screens(&q.ents.iter().collect::<Vec<_>>(), &Default::default()).is_empty());
+        assert!((feet(&q.read(PlanTitle::default()), "SAN").0 - 40.0).abs() < 0.5);
+    }
+
+    /// Q6889: a schedule ruled in the trade's heavy pen (on the walls' layer, as the import puts a
+    /// heavy line) is no wall drawn dark by its two faces: the plan is still its trade's pen over
+    /// its screened architecture, its heavy pipe read, the schedule's rules not.
+    #[test]
+    fn a_schedule_in_the_heavy_pen_never_makes_the_plan_walls_drawn_dark() {
+        let mut p = Plan::new();
+        p.screened_background();
+        walls(&mut p, 6, GREY);
+        p.line((0.0, 0.0), (480.0, 0.0), "A-WALL", BLACK).text((100.0, 2.0), "4\" SAN");
+        // The schedule: eight rows 26' long, 10" apart, closed at both ends.
+        let (x0, y0) = (1200.0, -400.0);
+        for k in 0..8 {
+            let y = y0 + 10.0 * k as f64;
+            p.line((x0, y), (x0 + 312.0, y), "A-WALL", BLACK);
+        }
+        p.line((x0, y0), (x0, y0 + 70.0), "A-WALL", BLACK).line((x0 + 312.0, y0), (x0 + 312.0, y0 + 70.0), "A-WALL", BLACK);
+        p.text((x0 + 200.0, y0 + 2.0), "4\"");
+        let runs = p.read(PlanTitle::default());
+        assert!((feet(&runs, "SAN").0 - 40.0).abs() < 0.5, "{runs:?}");
+        assert!(runs.iter().all(|r| r.points.iter().all(|q| q[0] < 1000.0)), "no run in the schedule: {runs:?}");
+    }
+
+    /// Q6889: the frame round a sheet (or its view) is no pipe, whatever tag lies by it.
+    #[test]
+    fn the_frame_round_the_plan_is_no_pipe() {
+        let mut p = Plan::new();
+        p.screened_background()
+            .closed(&[(-60.0, -1100.0), (900.0, -1100.0), (900.0, 300.0), (-60.0, 300.0)], "PDF-GEOMETRY")
+            .line((0.0, 0.0), (480.0, 0.0), "PDF-GEOMETRY", BLACK)
+            .text((100.0, 2.0), "4\" ST")
+            .text((600.0, 292.0), "4\" ST");
+        let runs = p.read(PlanTitle::default());
+        assert!((feet(&runs, "ST").0 - 40.0).abs() < 0.5, "the pipe only, not the frame: {runs:?}");
+    }
+
+    /// Q6889: a plan over its screened background whose tags sit by the grey (the walls and
+    /// hatching of a view whose own piping is a stub or two) fails its self-check: what was read
+    /// lies off its dark pen, and nothing is built from it.
+    #[test]
+    fn pipe_read_off_the_screened_background_is_never_built() {
+        let mut p = Plan::new();
+        p.screened_background();
+        // Single grey lines (a hatch, a wall's one face) with the tags beside them ...
+        for k in 0..4 {
+            let y = 100.0 + 80.0 * k as f64;
+            p.line((0.0, y), (480.0, y), "PDF-GEOMETRY", GREY).text((100.0 + 30.0 * k as f64, y + 2.0), "2\" V");
+        }
+        // ... and the plan's own dark pen: a riser's stub and a keynote's bubble far from them.
+        p.line((2000.0, 0.0), (2030.0, 0.0), "PDF-GEOMETRY", BLACK)
+            .closed(&[(2100.0, 0.0), (2112.0, 0.0), (2112.0, 12.0), (2100.0, 12.0)], "PDF-GEOMETRY");
+        let refs: Vec<&Arc<Entity>> = p.ents.iter().collect();
+        let notes = texts(&refs);
+        let sp = BuildingSpec {
+            units_per_foot: 12.0,
+            levels: vec![cadaddy_walk3d::Level {
+                name: "L1".into(),
+                elevation_ft: 0.0,
+                height_ft: 10.0,
+                ceiling_ft: 8.0,
+                region: None,
+                base: None,
+                attr: None,
+                sheet: None,
+            }],
+            ..BuildingSpec::default()
+        };
+        let (_, runs, _, check) = read_pipes_checked(&refs, &notes, &sp, 12.0, None, PlanTitle::default());
+        assert!(runs.is_empty(), "{runs:?}");
+        let check = check.unwrap_or_default();
+        assert!(!check.kept && check.read_ft > 100.0 && check.on_pen_ft < 1.0, "{check:?}");
+        assert!(check.line("P-1").contains("pipe read off the background"), "{}", check.line("P-1"));
+        // Its dark pen read: kept, and the line says so.
+        let mut q = Plan::new();
+        q.screened_background().line((0.0, 0.0), (480.0, 0.0), "PDF-GEOMETRY", BLACK).text((100.0, 2.0), "4\" SAN");
+        let refs: Vec<&Arc<Entity>> = q.ents.iter().collect();
+        let (_, runs, _, check) = read_pipes_checked(&refs, &texts(&refs), &sp, 12.0, None, PlanTitle::default());
+        let check = check.unwrap_or_default();
+        assert!(!runs.is_empty() && check.kept && (check.on_pen_ft - check.read_ft).abs() < 0.5, "{check:?}");
+    }
+
+    /// Q6889: the self-check's numbers: the share of the pipe on the pen within its reach, and the
+    /// pipe no longer than about the pen.
+    #[test]
+    fn the_self_check_weighs_the_pipe_on_its_pen_and_against_its_length() {
+        let run = |pts: &[[f64; 2]]| -> MepRun {
+            serde_json::from_value(serde_json::json!({"system": "SAN", "level": "L1", "points": pts, "size_in": [4.0, 0.0], "bottoms_ft": [0.0]}))
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let pen = vec![vec![Vec2::new(0.0, 0.0), Vec2::new(480.0, 0.0)]];
+        // On it, 3" off: all on the pen.
+        let on = PenCheck::of(&[run(&[[0.0, 3.0], [480.0, 3.0]])], &pen, 12.0);
+        assert!(on.kept && (on.on_pen_ft - 40.0).abs() < 0.5 && (on.pen_ft - 40.0).abs() < 1e-6, "{on:?}");
+        // A foot off: none of it.
+        let off = PenCheck::of(&[run(&[[0.0, 12.0], [480.0, 12.0]])], &pen, 12.0);
+        assert!(!off.kept && off.on_pen_ft < 0.5, "{off:?}");
+        // Twice the pen's length drawn over it: more than the pen draws.
+        let twice = PenCheck::of(&[run(&[[0.0, 0.0], [480.0, 0.0]]), run(&[[0.0, 2.0], [480.0, 2.0]])], &pen, 12.0);
+        assert!(!twice.kept && (twice.read_ft - 80.0).abs() < 0.5, "{twice:?}");
     }
 }

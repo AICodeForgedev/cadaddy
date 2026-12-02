@@ -15,6 +15,7 @@
 //! by hand (instance overrides, type edits) across re-runs.
 
 use crate::arch_reader::{Shapes, Txt, cell, contains, length_in, shapes, tables, upper};
+use crate::key;
 use crate::sheet_reader::{self, SheetMap};
 use crate::truth::Truth;
 use crate::units::{LEGEND_TITLE, OVERRIDES_TITLE};
@@ -489,7 +490,7 @@ fn type_json(t: &FoundUnitType) -> Value {
     let mut v = json!({
         "id": t.tag, "tag": t.tag, "name": t.name, "width_ft": round3(t.width_ft), "depth_ft": round3(t.depth_ft),
         "wet_wall_side": t.wet_wall_side, "hvac_sleeve_side": t.hvac_sleeve_side,
-        "items": t.items.iter().map(|i| json!({"category": i.category, "kind": i.kind, "tag": i.tag, "u": round3(i.uv[0]), "v": round3(i.uv[1])})).collect::<Vec<_>>(),
+        "items": t.items.iter().map(|i| json!({"category": i.category, key::KIND: i.kind, "tag": i.tag, "u": round3(i.uv[0]), "v": round3(i.uv[1])})).collect::<Vec<_>>(),
         "source": {"sheet": t.sheet}, "status": "read",
     });
     for c in ["devices", "terminals", "fixtures", "casework", "equipment"] {
@@ -521,7 +522,7 @@ pub fn set_field(ty: &mut Value, field: &str, value: Value) -> bool {
 }
 
 fn same_unit(a: &Value, level: &str, number: &str) -> bool {
-    a.get("level").and_then(Value::as_str) == Some(level) && a.get("number").and_then(Value::as_str) == Some(number)
+    a.get(key::LEVEL).and_then(Value::as_str) == Some(level) && a.get("number").and_then(Value::as_str) == Some(number)
 }
 
 /// The building spec's `unit_types` and `unit_instances` for what was read, merged with the
@@ -568,13 +569,13 @@ pub fn spec_patch(r: &UnitResult, stored: &Value) -> Value {
             .iter()
             .filter(|o| !manual.iter().any(|m| m.get("key").and_then(Value::as_str) == Some(&o.key)))
             .map(|o| {
-                json!({"key": o.key, "value": o.value, "kind": o.kind, "note": o.remark, "source": {"sheet": o.sheet, "table": OVERRIDES_TITLE}, "author": READER})
+                json!({"key": o.key, "value": o.value, key::KIND: o.kind, "note": o.remark, "source": {"sheet": o.sheet, "table": OVERRIDES_TITLE}, "author": READER})
             })
             .collect();
         overrides.extend(manual);
         units.push(json!({
-            "id": format!("u-{}-{}", u.level, u.number), "type": u.type_tag, "room": u.number, "number": u.number, "name": u.name,
-            "level": u.level, "hand": u.hand, "at_ft": [round3(u.at_ft[0]), round3(u.at_ft[1])],
+            "id": format!("u-{}-{}", u.level, u.number), "type": u.type_tag, key::ROOM: u.number, "number": u.number, "name": u.name,
+            key::LEVEL: u.level, "hand": u.hand, "at_ft": [round3(u.at_ft[0]), round3(u.at_ft[1])],
             "source": {"sheet": u.sheet}, "status": "read", "overrides": overrides,
         }));
     }
@@ -584,7 +585,7 @@ pub fn spec_patch(r: &UnitResult, stored: &Value) -> Value {
             .filter(|o| !read_by_reader(o))
             .filter(|o| {
                 let s = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-                !r.units.iter().any(|u| u.level == s("level") && u.number == s("number"))
+                !r.units.iter().any(|u| u.level == s(key::LEVEL) && u.number == s("number"))
             })
             .map(|o| (*o).clone()),
     );

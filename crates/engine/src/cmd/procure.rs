@@ -20,6 +20,7 @@
 //! its floor) − the longest lead time − the submittal review allowance while it isn't approved
 //! (`custom/procure.review_days`, default 14). Spares: `custom/spares.<category>` percent.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_doc::projrules::RuleDomain;
@@ -125,7 +126,7 @@ pub fn class_of(category: &str, item: &str) -> &'static str {
         "gear"
     } else if has("transformer") {
         "transformers"
-    } else if has("panel") && !has("cover") {
+    } else if has(key::PANEL) && !has("cover") {
         "panelboards"
     } else if has("disconnect") {
         "disconnects"
@@ -176,7 +177,7 @@ fn spec(cmd: &str, s: &Session) -> Result<BuildingSpec> {
 
 /// The BOM by level: (key, line JSON).
 fn bom(cmd: &str, s: &mut Session) -> Result<Vec<(String, Value)>> {
-    let b = s.execute("bim.bom", &json!({"group_by": "level"})).map_err(|e| bad(cmd, format!("the bill of materials: {e}")))?;
+    let b = s.execute("bim.bom", &json!({"group_by": key::LEVEL})).map_err(|e| bad(cmd, format!("the bill of materials: {e}")))?;
     Ok(b["lines"].as_array().cloned().unwrap_or_default().into_iter().map(|l| (key(&l), l)).collect())
 }
 
@@ -185,7 +186,7 @@ fn st(v: &Value, k: &str) -> String {
 }
 
 fn key(l: &Value) -> String {
-    format!("{}|{}|{}|{}|{}", st(l, "trade"), st(l, "category"), st(l, "item"), st(l, "size"), st(l, "level"))
+    format!("{}|{}|{}|{}|{}", st(l, "trade"), st(l, "category"), st(l, "item"), st(l, "size"), st(l, key::LEVEL))
 }
 
 /// What has to arrive together: the group a BOM line belongs to (lug kits with their gear,
@@ -247,7 +248,7 @@ fn need_day(d: &cadaddy_doc::Drawing, r: &Release) -> Option<i32> {
 
 fn run_release(s: &mut Session, p: &Value) -> Result<Value> {
     let name = str_param(p, "name").map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| bad("procure.release", "name required"))?.to_string();
-    let level = str_param(p, "level").map(str::trim).unwrap_or_default().to_string();
+    let level = str_param(p, key::LEVEL).map(str::trim).unwrap_or_default().to_string();
     let list = |k: &str| -> Vec<String> {
         p.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_ascii_lowercase).collect()).unwrap_or_default()
     };
@@ -286,11 +287,11 @@ fn run_release(s: &mut Session, p: &Value) -> Result<Value> {
     // A line a phase's task covers: on its floor (its level filter), and of its system or trade
     // where it names one (matched against the line's trade, category or item).
     let in_task = |t: &fourd::Task, l: &Value| {
-        t.filter.level.as_deref().is_none_or(|lv| fourd::wildcard(lv, &st(l, "level")))
+        t.filter.level.as_deref().is_none_or(|lv| fourd::wildcard(lv, &st(l, key::LEVEL)))
             && t.filter.system.as_deref().is_none_or(|sys| ["trade", "category", "item"].iter().any(|k| fourd::wildcard(sys, &st(l, k))))
     };
     let wanted = |l: &Value| {
-        (level.is_empty() || st(l, "level").eq_ignore_ascii_case(&level))
+        (level.is_empty() || st(l, key::LEVEL).eq_ignore_ascii_case(&level))
             && (trades.is_empty() || trades.contains(&st(l, "trade").to_ascii_lowercase()))
             && (cats.is_empty() || cats.contains(&st(l, "category").to_ascii_lowercase()))
             && (phase.is_none() || tasks.iter().any(|t| in_task(t, l)))
@@ -316,7 +317,7 @@ fn run_release(s: &mut Session, p: &Value) -> Result<Value> {
             item: st(l, "item"),
             size: st(l, "size"),
             unit,
-            level: st(l, "level"),
+            level: st(l, key::LEVEL),
             need: left,
             spares,
             status: "planned".into(),
@@ -414,7 +415,7 @@ fn line_json(d: &cadaddy_doc::Drawing, proc: &Procurement, r: &Release, l: &Rele
         flags.push(format!("short: {} of {} received", l.received, l.need + l.spares));
     }
     json!({
-        "key": l.key, "trade": l.trade, "category": l.category, "item": l.item, "size": l.size, "unit": l.unit, "level": l.level,
+        "key": l.key, "trade": l.trade, "category": l.category, "item": l.item, "size": l.size, "unit": l.unit, key::LEVEL: l.level,
         "need": l.need, "spares": l.spares, "qty": l.need + l.spares, "status": l.status, "received": l.received,
         "class": class, "lead_weeks": [lmin, lmax], "need_date": need.map(fourd::iso), "order_by": order_by.map(fourd::iso),
         "submittal": sub.map(|x| x.status.clone()), "flags": flags,
@@ -433,7 +434,7 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|r| {
             let ls: Vec<Value> = r.lines.iter().map(|l| line_json(d, &proc, r, l, t)).collect();
             let late = ls.iter().filter(|l| l["flags"].as_array().is_some_and(|f| f.iter().any(|x| x.as_str().is_some_and(|x| x.starts_with("late"))))).count();
-            json!({"id": r.id, "name": r.name, "level": r.level, "phase": r.phase, "need_by": r.need_by, "created": r.created, "lines": ls, "late": late, "unlinked": r.unlinked})
+            json!({"id": r.id, "name": r.name, key::LEVEL: r.level, "phase": r.phase, "need_by": r.need_by, "created": r.created, "lines": ls, "late": late, "unlinked": r.unlinked})
         })
         .collect();
     // What no release has taken yet; do the releases sum to the BOM?
@@ -448,7 +449,7 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
         .filter_map(|(k, l)| {
             let left = l["net"].as_f64().unwrap_or(0.0) - taken.get(k).copied().unwrap_or(0.0);
             (left > 1e-9).then(
-                || json!({"key": k, "item": st(l, "item"), "level": st(l, "level"), "unit": st(l, "unit"), "left": (left * 1000.0).round() / 1000.0}),
+                || json!({"key": k, "item": st(l, "item"), key::LEVEL: st(l, key::LEVEL), "unit": st(l, "unit"), "left": (left * 1000.0).round() / 1000.0}),
             )
         })
         .collect();
@@ -602,7 +603,7 @@ fn release_rows(s: &mut Session, p: &Value) -> Result<(Value, Vec<Vec<String>>)>
         rows.push(vec![
             st(l, "item"),
             st(l, "size"),
-            st(l, "level"),
+            st(l, key::LEVEL),
             st(l, "unit"),
             n("need"),
             n("spares"),

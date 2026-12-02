@@ -37,7 +37,6 @@ pub(super) struct Outline {
     pub edges: Vec<(Vec2, Vec2)>,
 }
 
-#[cfg(test)]
 impl Outline {
     /// The plate's area, sheet units squared.
     pub fn area(&self) -> f64 {
@@ -111,6 +110,35 @@ pub(super) fn building_open(walls: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, upf
 /// corridor open at its ends to the outside included (what may stand in it, not its slab).
 pub(super) fn building_whole(walls: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, upf: f64) -> Option<Outline> {
     building_with(walls, lo, hi, upf, true, &PlateHints::default()).0
+}
+
+/// A plate across a storey's open side is offered only when it is at least this many times the
+/// plate before it ([`open_side_plates`]).
+const OPEN_SIDE_GROWS: f64 = 1.05;
+
+/// The plates a storey's walls close round across a side the plan leaves open, for when their own
+/// plate ([`building_whole`]) is none or only a part of the building (Q6853: a storefront or a
+/// patio side with no wall drawn across it), the smallest first: the walls with each door,
+/// window and storefront pane shut across its opening (`shut`: glazing drawn across the open side
+/// closes it), then the outline the walls give round the open side, traced across a gap up to
+/// [`WIDE_CLOSE_FT`]'s and only when at most [`MAX_BRIDGED_SHARE`] of its boundary has no wall
+/// along it (an entry in a face, not a plan with a side missing). Each only when it is bigger
+/// than the plate before it ([`OPEN_SIDE_GROWS`]).
+pub(super) fn open_side_plates(walls: &[(Vec2, Vec2, f64)], shut: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, upf: f64) -> Vec<Outline> {
+    let mut last = building_whole(walls, lo, hi, upf).map_or(0.0, |o| o.area());
+    let all: Vec<(Vec2, Vec2, f64)> = walls.iter().chain(shut).copied().collect();
+    let mut out = Vec::new();
+    let shut_whole = if shut.is_empty() { None } else { building_whole(&all, lo, hi, upf) };
+    let mut tally = OpenTally::default();
+    let across = plate_with(&all, lo, hi, upf, false, true, &PlateHints::default(), &mut tally);
+    for o in [shut_whole, across].into_iter().flatten() {
+        let a = o.area();
+        if a.is_finite() && a > last * OPEN_SIDE_GROWS {
+            last = a;
+            out.push(o);
+        }
+    }
+    out
 }
 
 /// A group of joined wall pieces smaller than this share of the largest group (by its cells) is
@@ -1051,6 +1079,19 @@ fn rects_of(fill: &[bool], nx: usize, ny: usize, x_at: impl Fn(usize) -> f64, y_
 const DOOR_FT: f64 = 2.0;
 /// How far from its label a space's floor is looked for, feet (a label set against its wall).
 const LABEL_REACH_FT: f64 = 3.0;
+/// The narrowest door gap a room narrower than [`DOOR_FT`]'s closing is traced closing, feet
+/// ([`Floors::narrow_room`]): a closet's or a toilet stall's door.
+const NARROW_DOOR_FT: f64 = 2.0;
+/// The least floor of a room traced narrower than [`DOOR_FT`]'s closing, square feet: a closet's
+/// (walls shut it in on every side, so it is no symbol's or tag's box: [`ROOM_SF`]).
+const NARROW_ROOM_SF: f64 = 8.0;
+/// How far off a wall's face an outline's edge may run and still be along it, feet
+/// ([`Floors::share_on_walls`]).
+const ON_WALL_FT: f64 = 0.25;
+/// How often an outline's edge is sampled for [`Floors::share_on_walls`], feet.
+const ON_WALL_STEP_FT: f64 = 0.5;
+/// Most samples of one outline's edge ([`Floors::share_on_walls`]).
+const MAX_ON_WALL_SAMPLES: usize = 4_000;
 /// The widest corridor, feet: a wider space a label calls a corridor is traced whole.
 const CORRIDOR_FT: f64 = 14.0;
 /// How far a corridor's walls may step out along it, feet (a door's alcove does not widen it).
@@ -1236,6 +1277,210 @@ pub(super) fn spaces(
 /// or a tag's box, more a trace that got out through an opening wider than a door.
 const ROOM_SF: (f64, f64) = (16.0, 3_000.0);
 
+/// Why [`Floors::room_at`] traces no room for a label beyond the shell's extents.
+pub(crate) const OFF_THE_GRID: &str = "outside the shell";
+
+/// How far a room outside the building (a patio, a deck, a fenced yard) reaches from its label,
+/// feet: a trace that gets this far got out (no slab edge, railing or fence closes it), and a
+/// label farther than this from the building names none of its rooms.
+pub(crate) const EXTERIOR_REACH_FT: f64 = 80.0;
+/// The largest room outside the building traced, square feet: more is a trace that got out.
+const EXTERIOR_SF_MAX: f64 = 8_000.0;
+/// Most closed floors beside a room outside the building looked at for the one between it and the
+/// building's face ([`exterior_trace`]).
+const MAX_EXTERIOR_NEIGHBOURS: usize = 64;
+/// Most drawn lines a room outside the building takes in floor across ([`exterior_trace`]).
+const MAX_EXTERIOR_HOPS: usize = 6;
+
+/// What may bound a room outside the building ([`Floors::exterior_room_at`]): the plan's drawn
+/// edges (a slab edge, a railing, a fence, a dashed outline: ends, sheet units), and the plan's
+/// region (lo, hi: its view on the sheet): a trace reaching the region's edge got out.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExteriorEdges {
+    pub drawn: Vec<(Vec2, Vec2)>,
+    pub region: Option<(Vec2, Vec2)>,
+}
+
+/// [`Floors::exterior_room_at`]'s trace: a grid round the label [`EXTERIOR_REACH_FT`] each way,
+/// the walls, the edges and the shell's plate drawn in, gaps up to a door's width closed,
+/// flooded from the label.
+fn exterior_trace(
+    walls: &[(Vec2, Vec2, f64)],
+    shell: &[[Vec2; 2]],
+    upf: f64,
+    edges: &ExteriorEdges,
+    at: Vec2,
+    others: &[Vec2],
+) -> Result<Vec<[Vec2; 2]>, String> {
+    if shell.is_empty() || !(upf.is_finite() && upf > 0.0 && at.x.is_finite() && at.y.is_finite()) {
+        return Err("no shell to trace beside".into());
+    }
+    let reach = EXTERIOR_REACH_FT * upf;
+    let cell = (CELL_FT * upf).max((4.0 * reach * reach / MAX_CELLS).sqrt());
+    let n = (2.0 * reach / cell).ceil() as usize + 1;
+    if n as f64 * n as f64 > MAX_CELLS * 1.5 {
+        return Err("too big a plan".into());
+    }
+    let (nx, ny) = (n, n);
+    let origin = Vec2::new(at.x - reach, at.y - reach);
+    let far = Vec2::new(origin.x + n as f64 * cell, origin.y + n as f64 * cell);
+    let near = |a: Vec2, b: Vec2, t: f64| {
+        a.x.max(b.x) + t >= origin.x && a.x.min(b.x) - t <= far.x && a.y.max(b.y) + t >= origin.y && a.y.min(b.y) - t <= far.y
+    };
+    let mut segs: Vec<(Vec2, Vec2, f64)> = walls.iter().copied().filter(|(a, b, t)| near(*a, *b, *t)).collect();
+    segs.extend(edges.drawn.iter().filter(|(a, b)| near(*a, *b, 0.0)).map(|(a, b)| (*a, *b, 0.0)));
+    let drawn = raster(&segs, origin, cell, nx, ny).ok_or("too many lines round it")?;
+    let centre = |k: usize| Vec2::new(origin.x + ((k % nx) as f64 + 0.5) * cell, origin.y + ((k / nx) as f64 + 0.5) * cell);
+    let plate: Vec<bool> = (0..nx * ny)
+        .map(|k| {
+            let p = centre(k);
+            shell.iter().any(|[a, b]| p.x >= a.x && p.x <= b.x && p.y >= a.y && p.y <= b.y)
+        })
+        .collect();
+    let blocked: Vec<bool> = drawn.iter().zip(&plate).map(|(d, p)| *d || *p).collect();
+    let r = (DOOR_FT * upf / cell).ceil() as usize;
+    let grown = grow(&blocked, nx, ny, r);
+    let (i0, j0) = (((at.x - origin.x) / cell) as usize, ((at.y - origin.y) / cell) as usize);
+    let label_reach = (LABEL_REACH_FT * upf / cell).ceil() as usize;
+    let Some(start) = nearest(&blocked, &grown, nx, ny, j0 * nx + i0, label_reach) else {
+        return Err(format!("no floor within {LABEL_REACH_FT}' (lines closer than a door's width)"));
+    };
+    // The floor flooded from a cell: what it reached, and whether it got out (the grid's edge or
+    // off the plan; flooded on all the same, so a floor that got out is looked at once).
+    let flood = |from: usize| -> (Vec<bool>, bool) {
+        let mut floor = vec![false; nx * ny];
+        let mut out = false;
+        let mut queue = VecDeque::from([from]);
+        if let Some(f) = floor.get_mut(from) {
+            *f = true;
+        }
+        while let Some(k) = queue.pop_front() {
+            let (i, j) = (k % nx, k / nx);
+            let off_plan = edges.region.is_some_and(|(lo, hi)| {
+                let p = centre(k);
+                p.x < lo.x || p.y < lo.y || p.x > hi.x || p.y > hi.y
+            });
+            if i == 0 || j == 0 || i + 1 >= nx || j + 1 >= ny || off_plan {
+                out = true;
+                if i == 0 || j == 0 || i + 1 >= nx || j + 1 >= ny {
+                    continue;
+                }
+            }
+            for q in [k - 1, k + 1, k - nx, k + nx] {
+                if !grown.get(q).copied().unwrap_or(true)
+                    && let Some(f) = floor.get_mut(q)
+                    && !*f
+                {
+                    *f = true;
+                    queue.push_back(q);
+                }
+            }
+        }
+        (floor, out)
+    };
+    let (mine, out) = flood(start);
+    if out {
+        return Err(format!("got out: no slab edge, railing or fence closes it within {EXTERIOR_REACH_FT}' and the plan"));
+    }
+    // The floor it takes: its own, and the closed floors beside it across a drawn line (a patio
+    // plan's framing drawn over the slab: its bays' beams, a canopy's edge or post line; the slab
+    // runs on under them to its edge), floor by floor: never a floor that gets out (beyond the
+    // slab's edge), nor one nearer another room's label (`others`: on floor that doesn't get out).
+    let cells = |f: &[bool]| f.iter().filter(|x| **x).count();
+    let max_cells = (EXTERIOR_SF_MAX * upf * upf / (cell * cell)) as usize;
+    let mut seen = mine.clone();
+    let in_plate = |p: &Vec2| shell.iter().any(|[a, b]| p.x >= a.x && p.x <= b.x && p.y >= a.y && p.y <= b.y);
+    let mut rivals: Vec<Vec2> = Vec::new();
+    for o in others.iter().filter(|o| !in_plate(o)).take(MAX_EXTERIOR_NEIGHBOURS) {
+        if o.x < origin.x || o.y < origin.y || o.x >= far.x || o.y >= far.y {
+            continue;
+        }
+        let k = ((o.y - origin.y) / cell) as usize * nx + ((o.x - origin.x) / cell) as usize;
+        let Some(s) = nearest(&blocked, &grown, nx, ny, k, label_reach) else { continue };
+        if mine.get(s).copied().unwrap_or(true) {
+            continue;
+        }
+        // (A label on floor that gets out bounds nothing.)
+        if !flood(s).1 {
+            rivals.push(*o);
+        }
+    }
+    let middle = |f: &[bool]| {
+        let (mut sx, mut sy, mut n) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (k, _) in f.iter().enumerate().filter(|(_, x)| **x) {
+            let c = centre(k);
+            sx += c.x;
+            sy += c.y;
+            n += 1.0;
+        }
+        Vec2::new(sx / n.max(1.0), sy / n.max(1.0))
+    };
+    let mut flooded = mine.clone();
+    let mut frontier = vec![mine];
+    let mut looked = 0usize;
+    let mut joined = false;
+    for _ in 0..MAX_EXTERIOR_HOPS {
+        let mut next: Vec<Vec<bool>> = Vec::new();
+        for f in &frontier {
+            // (A line is kept a door's width from on both sides: across it, or a pair of lines
+            // drawn close, four of those.)
+            let across = grow(f, nx, ny, 4 * r);
+            for k in 0..nx * ny {
+                if !across.get(k).copied().unwrap_or(false) || grown.get(k).copied().unwrap_or(true) || seen.get(k).copied().unwrap_or(true) {
+                    continue;
+                }
+                looked += 1;
+                if looked > MAX_EXTERIOR_NEIGHBOURS {
+                    break;
+                }
+                let (other, out) = flood(k);
+                for (a, b) in seen.iter_mut().zip(&other) {
+                    *a |= *b;
+                }
+                let m = middle(&other);
+                let theirs = rivals.iter().any(|o| o.dist(m) <= at.dist(m));
+                if out || theirs || cells(&flooded) + cells(&other) > max_cells {
+                    continue;
+                }
+                for (a, b) in flooded.iter_mut().zip(&other) {
+                    *a |= *b;
+                }
+                joined = true;
+                next.push(other);
+            }
+        }
+        if next.is_empty() || looked > MAX_EXTERIOR_NEIGHBOURS {
+            break;
+        }
+        frontier = next;
+    }
+    // Back out to the edges' and the building's faces; outside a face of the building, it touches
+    // the plate.
+    let by_plate = grow(&plate, nx, ny, r + 2);
+    let mut floor: Vec<bool> = grow(&flooded, nx, ny, r).into_iter().zip(&blocked).map(|(f, b)| f && !*b).collect();
+    // Floors joined across lines: the lines (and a pair's strip) between them are the room's floor
+    // too, one piece; never another floor's (another room's, or beyond the slab's edge).
+    if joined {
+        let not: Vec<bool> = grow(&floor, nx, ny, 2 * r).into_iter().map(|x| !x).collect();
+        floor = grow(&not, nx, ny, 2 * r)
+            .into_iter()
+            .enumerate()
+            .map(|(k, x)| {
+                let theirs = seen.get(k).copied().unwrap_or(true) && !flooded.get(k).copied().unwrap_or(false);
+                !x && !plate.get(k).copied().unwrap_or(true) && !theirs
+            })
+            .collect();
+    }
+    if !floor.iter().zip(&by_plate).any(|(f, p)| *f && *p) {
+        return Err("touches no face of the building".into());
+    }
+    let area = floor.iter().filter(|f| **f).count() as f64 * cell * cell / (upf * upf);
+    if !(ROOM_SF.0..=EXTERIOR_SF_MAX).contains(&area) {
+        return Err(format!("traced {area:.0} sf, not {:.0}–{EXTERIOR_SF_MAX:.0} sf", ROOM_SF.0));
+    }
+    rects_of(&floor, nx, ny, |i| origin.x + i as f64 * cell, |j| origin.y + j as f64 * cell).ok_or_else(|| "too many pieces".to_string())
+}
+
 /// A storey's floor for tracing its rooms: its walls drawn in with their door gaps closed, the
 /// shell's outside and its circulation's floor taken. Each room is traced once, from the first
 /// label on it; another label on the same floor finds that room again.
@@ -1248,6 +1493,9 @@ pub(crate) struct Floors {
     /// A wall, outside the shell, or circulation.
     blocked: Vec<bool>,
     grown: Vec<bool>,
+    /// `blocked` grown by narrower closings (cells each side), made the first time a room
+    /// narrower than `grown`'s closing is traced ([`Floors::narrow_room`]).
+    narrow_grown: Vec<(usize, Vec<bool>)>,
     /// Open floor inside the shell that the outside reaches through a gap wider than a door
     /// with no door or window in it ([`exterior_of`]): a recessed entry, a canopy, a patio the
     /// shell's closing took in. No room's.
@@ -1257,6 +1505,8 @@ pub(crate) struct Floors {
     rooms: Vec<Vec<[Vec2; 2]>>,
     /// The walls it was drawn from (centreline ends, thickness): where their lines end.
     walls: Vec<(Vec2, Vec2, f64)>,
+    /// The building's shell (rectangles): what an exterior room stops at ([`Floors::exterior_room_at`]).
+    shell: Vec<[Vec2; 2]>,
 }
 
 impl Floors {
@@ -1322,7 +1572,62 @@ impl Floors {
             })
             .collect();
         let exterior = exterior_of(&outside, &keeps_out, &blocked, nx, ny, r);
-        Some(Floors { nx, ny, cell, origin, upf, blocked, grown, exterior, owner: vec![0; nx * ny], rooms: Vec::new(), walls: walls.to_vec() })
+        Some(Floors {
+            nx,
+            ny,
+            cell,
+            origin,
+            upf,
+            blocked,
+            grown,
+            narrow_grown: Vec::new(),
+            exterior,
+            owner: vec![0; nx * ny],
+            rooms: Vec::new(),
+            walls: walls.to_vec(),
+            shell: shell.to_vec(),
+        })
+    }
+
+    /// Whether `at` (a room label) stands off the building's shell, no farther from it than an
+    /// exterior room reaches ([`EXTERIOR_REACH_FT`]): a room outside the building (a patio, a
+    /// deck, a fenced yard), traced by [`Floors::exterior_room_at`].
+    pub(crate) fn outside_near(&self, at: Vec2) -> bool {
+        let reach = EXTERIOR_REACH_FT * self.upf;
+        let gap = |[a, b]: &[Vec2; 2]| {
+            let dx = (a.x - at.x).max(at.x - b.x).max(0.0);
+            let dy = (a.y - at.y).max(at.y - b.y).max(0.0);
+            dx.hypot(dy)
+        };
+        let d = self.shell.iter().map(gap).fold(f64::INFINITY, f64::min);
+        d.is_finite() && d > 0.0 && d <= reach
+    }
+
+    /// The shell's extents (lo, hi): none without one.
+    pub(crate) fn shell_extents(&self) -> Option<(Vec2, Vec2)> {
+        let lo = Vec2::new(
+            self.shell.iter().map(|r| r[0].x).fold(f64::INFINITY, f64::min),
+            self.shell.iter().map(|r| r[0].y).fold(f64::INFINITY, f64::min),
+        );
+        let hi = Vec2::new(
+            self.shell.iter().map(|r| r[1].x).fold(f64::NEG_INFINITY, f64::max),
+            self.shell.iter().map(|r| r[1].y).fold(f64::NEG_INFINITY, f64::max),
+        );
+        (lo.x.is_finite() && lo.y.is_finite() && hi.x.is_finite() && hi.y.is_finite()).then_some((lo, hi))
+    }
+
+    /// The room outside the building a label off its shell names (a patio, a deck, a fenced
+    /// yard, Q6855): the floor round `at` bounded by the building (its shell and walls) and the
+    /// plan's drawn edges (`edges.drawn`: a slab edge, a railing, a fence, the dashed outline
+    /// drawn round it), gaps up to a door's width closed ([`DOOR_FT`]); never by the plan's
+    /// border: a trace that reaches the plan's region's edge or gets [`EXTERIOR_REACH_FT`] from
+    /// its label got out, and is no room. Lines drawn over its slab (a patio plan's framing: bay
+    /// beams, a canopy's edge or post line) don't part it: the closed floors across them are its
+    /// own, unless nearer another room's label (`others`: other rooms' numbers and names on the
+    /// plan). It touches the building (the face it is outside of); it is a room's size
+    /// ([`ROOM_SF`]'s least, at most [`EXTERIOR_SF_MAX`]). Its rectangles.
+    pub(crate) fn exterior_room_at(&self, at: Vec2, edges: &ExteriorEdges, others: &[Vec2]) -> Result<Vec<[Vec2; 2]>, String> {
+        exterior_trace(&self.walls, &self.shell, self.upf, edges, at, others)
     }
 
     /// The room whose floor holds `at` (a room label): which one (traced in order) and its
@@ -1332,7 +1637,7 @@ impl Floors {
         let (nx, ny, cell) = (self.nx, self.ny, self.cell);
         let (i0, j0) = ((at.x - self.origin.x) / cell, (at.y - self.origin.y) / cell);
         if !(i0 >= 0.0 && j0 >= 0.0 && (i0 as usize) < nx && (j0 as usize) < ny) {
-            return Err("outside the shell".into());
+            return Err(OFF_THE_GRID.into());
         }
         let k0 = j0 as usize * nx + i0 as usize;
         if self.blocked.get(k0).copied().unwrap_or(true) {
@@ -1344,25 +1649,21 @@ impl Floors {
         }
         let r = (DOOR_FT * self.upf / cell).ceil() as usize;
         let reach = (LABEL_REACH_FT * self.upf / cell).ceil() as usize;
-        let Some(start) = nearest(&self.blocked, &self.grown, nx, ny, k0, reach) else {
-            return Err(format!("no floor within {LABEL_REACH_FT}' (walls closer than a door's width)"));
-        };
-        if let Some(n) = known(&self.owner, start) {
-            return Ok((n, &self.rooms[n]));
-        }
-        let mut floor = vec![false; nx * ny];
-        let mut queue = VecDeque::from([start]);
-        floor[start] = true;
-        while let Some(k) = queue.pop_front() {
-            let (i, j) = (k % nx, k / nx);
-            for (a, b) in [(i.wrapping_sub(1), j), (i + 1, j), (i, j.wrapping_sub(1)), (i, j + 1)] {
-                let q = b.wrapping_mul(nx).wrapping_add(a);
-                if a < nx && b < ny && !self.grown[q] && !floor[q] {
-                    floor[q] = true;
-                    queue.push_back(q);
+        let (floor, start, r, least_sf) = match nearest(&self.blocked, &self.grown, nx, ny, k0, reach) {
+            Some(start) => {
+                if let Some(n) = known(&self.owner, start) {
+                    return Ok((n, &self.rooms[n]));
                 }
+                (flood(&self.grown, nx, ny, start, |_| true), start, r, ROOM_SF.0)
             }
-        }
+            // A room narrower than the door gaps' closing leaves no floor (a single toilet, a
+            // closet, a storage room between thick walls): traced with the closing it has room
+            // for, when that trace stays shut in (Q6942).
+            None => self
+                .narrow_room(k0, r, reach)
+                .map(|(floor, start, r)| (floor, start, r, NARROW_ROOM_SF))
+                .ok_or_else(|| format!("no floor within {LABEL_REACH_FT}' (walls closer than a door's width)"))?,
+        };
         // Back out to the walls' faces; a cell another room already has stays its. The outside
         // the trace got into (through a door gap wider than it closes, onto a recessed entry or a
         // canopy the shell took in) is no room's: unless the label stands on it (a patio's own
@@ -1378,8 +1679,8 @@ impl Floors {
             })
             .collect();
         let area = floor.iter().filter(|f| **f).count() as f64 * cell * cell / (self.upf * self.upf);
-        if !(ROOM_SF.0..=ROOM_SF.1).contains(&area) {
-            return Err(format!("traced {area:.0} sf, not {:.0}–{:.0} sf", ROOM_SF.0, ROOM_SF.1));
+        if !(least_sf..=ROOM_SF.1).contains(&area) {
+            return Err(format!("traced {area:.0} sf, not {least_sf:.0}–{:.0} sf", ROOM_SF.1));
         }
         let (ox, oy) = (self.origin.x, self.origin.y);
         let rects = rects_of(&floor, nx, ny, |i| ox + i as f64 * cell, |j| oy + j as f64 * cell).ok_or("too many pieces")?;
@@ -1392,6 +1693,83 @@ impl Floors {
         }
         self.rooms.push(rects);
         Ok((n, &self.rooms[n]))
+    }
+
+    /// The floor of a room narrower than the door gaps' closing (`r` cells) round the label's
+    /// cell `k0`: traced again closing gaps down to [`NARROW_DOOR_FT`], narrower each time while
+    /// the floor stays shut in (its door closed at that width too): it reaches no floor the full
+    /// closing finds, no room traced already and none of the outside the shell lets in. The
+    /// narrowest such trace (the most of the room: a shelf or a counter read as a wall leaves the
+    /// wider closings a corner of it) of at least a closet's floor ([`NARROW_ROOM_SF`]: walls
+    /// shut it in on every side, so it is no tag's box); none when the first trace already gets
+    /// out. Its cells, its first cell and the closing (cells) it was traced
+    /// with.
+    fn narrow_room(&mut self, k0: usize, r: usize, reach: usize) -> Option<(Vec<bool>, usize, usize)> {
+        let (nx, ny) = (self.nx, self.ny);
+        let least = (NARROW_DOOR_FT / 2.0 * self.upf / self.cell).ceil() as usize;
+        let cell_sf = self.cell * self.cell / (self.upf * self.upf);
+        let mut best: Option<(Vec<bool>, usize, usize)> = None;
+        for narrow in (least.max(1)..r).rev() {
+            if !self.narrow_grown.iter().any(|(n, _)| *n == narrow) {
+                let g = grow(&self.blocked, nx, ny, narrow);
+                self.narrow_grown.push((narrow, g));
+            }
+            let Some((_, grown)) = self.narrow_grown.iter().find(|(n, _)| *n == narrow) else { continue };
+            let Some(start) = nearest(&self.blocked, grown, nx, ny, k0, reach) else { continue };
+            let mut shut = true;
+            let floor = flood(grown, nx, ny, start, |k| {
+                let open = !self.grown.get(k).copied().unwrap_or(true)
+                    || self.owner.get(k).is_some_and(|o| *o > 0)
+                    || self.exterior.get(k).copied().unwrap_or(false);
+                shut &= !open;
+                shut
+            });
+            if !shut {
+                break;
+            }
+            best = Some((floor, start, narrow));
+        }
+        let (floor, start, narrow) = best?;
+        let cells = grow(&floor, nx, ny, narrow)
+            .into_iter()
+            .enumerate()
+            .filter(|(k, f)| *f && !self.blocked.get(*k).copied().unwrap_or(true) && self.owner.get(*k) == Some(&0))
+            .count();
+        (cells as f64 * cell_sf >= NARROW_ROOM_SF).then_some((floor, start, narrow))
+    }
+
+    /// How much of `outline`'s edge (a closed polygon, sheet units) runs along the storey's walls:
+    /// within half a wall's thickness and [`ON_WALL_FT`] of its line, sampled every
+    /// [`ON_WALL_STEP_FT`]. A room's own walls are its edge; a counter's, a hood's or a tag's box
+    /// drawn round a label out on the floor runs along none of them. Zero for no edge.
+    pub(crate) fn share_on_walls(&self, outline: &[Vec2]) -> f64 {
+        let step = ON_WALL_STEP_FT * self.upf;
+        let tol = ON_WALL_FT * self.upf;
+        if outline.len() < 3 || step.is_nan() || step <= 0.0 {
+            return 0.0;
+        }
+        let on_wall = |p: Vec2| {
+            self.walls.iter().any(|&(a, b, t)| {
+                let d = b - a;
+                let len2 = d.x * d.x + d.y * d.y;
+                let u = if len2 > 1e-12 { ((p - a).dot(d) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                p.dist(a + d * u) <= t / 2.0 + tol
+            })
+        };
+        let (mut on, mut all) = (0usize, 0usize);
+        for (k, a) in outline.iter().enumerate() {
+            let Some(b) = outline.get((k + 1) % outline.len()) else { continue };
+            let n = ((a.dist(*b) / step).ceil() as usize).clamp(1, MAX_ON_WALL_SAMPLES);
+            for i in 0..n {
+                if all >= MAX_ON_WALL_SAMPLES {
+                    break;
+                }
+                let p = *a + (*b - *a) * ((i as f64 + 0.5) / n as f64);
+                all += 1;
+                on += usize::from(on_wall(p));
+            }
+        }
+        if all == 0 { 0.0 } else { on as f64 / all as f64 }
     }
 
     /// The floor no label traced, once every label is: each pocket of it (open floor between the
@@ -2294,6 +2672,32 @@ const MAX_MARKS: usize = 10_000;
 
 /// The cell nearest `k0` (within `reach` cells, through open cells) that is open once the gaps
 /// are closed (`grown` clear).
+/// The cells flooded from `start` over the cells `grown` leaves free, side to side; `go` is
+/// asked of each cell reached and the flood stops when it says no.
+fn flood(grown: &[bool], nx: usize, ny: usize, start: usize, mut go: impl FnMut(usize) -> bool) -> Vec<bool> {
+    let mut floor = vec![false; nx * ny];
+    let mut queue = VecDeque::from([start]);
+    if let Some(f) = floor.get_mut(start) {
+        *f = true;
+    }
+    while let Some(k) = queue.pop_front() {
+        if !go(k) {
+            break;
+        }
+        let (i, j) = (k % nx, k / nx);
+        for (a, b) in [(i.wrapping_sub(1), j), (i + 1, j), (i, j.wrapping_sub(1)), (i, j + 1)] {
+            let q = b.wrapping_mul(nx).wrapping_add(a);
+            if a < nx && b < ny && !grown.get(q).copied().unwrap_or(true) && floor.get(q) == Some(&false) {
+                if let Some(f) = floor.get_mut(q) {
+                    *f = true;
+                }
+                queue.push_back(q);
+            }
+        }
+    }
+    floor
+}
+
 fn nearest(blocked: &[bool], grown: &[bool], nx: usize, ny: usize, k0: usize, reach: usize) -> Option<usize> {
     let (i0, j0) = (k0 % nx, k0 / nx);
     let mut seen = std::collections::HashSet::from([k0]);
@@ -2592,6 +2996,40 @@ mod tests {
     }
 
     #[test]
+    fn a_storefront_side_with_no_wall_across_it_is_closed_round_the_whole_building() {
+        // Q6853: an 80' x 50' building whose south face is open for 30' (x 25-55', a storefront
+        // drawn with no wall across it), its back of house closed off by a partition 30' up with a
+        // door's gap in it. The walls' own plate is the back of house alone (80' x 20').
+        let mut walls = vec![wall((0.25, 0.25), (25.0, 0.25)), wall((55.0, 0.25), (79.75, 0.25))];
+        walls.extend([wall((79.75, 0.25), (79.75, 49.75)), wall((79.75, 49.75), (0.25, 49.75)), wall((0.25, 49.75), (0.25, 0.25))]);
+        walls.extend([wall((0.25, 30.0), (37.0, 30.0)), wall((40.0, 30.0), (79.75, 30.0))]);
+        let (lo, hi) = faces(&walls);
+        let own = building_whole(&walls, lo, hi, 12.0).expect("the back of house");
+        assert!((sf(&own) - 80.0 * 20.0).abs() < 0.05 * 80.0 * 20.0, "{} sf", sf(&own));
+        // Across the open side: the whole building, its strips beside the storefront included.
+        let plates = open_side_plates(&walls, &[], lo, hi, 12.0);
+        assert_eq!(plates.len(), 1, "{:?}", plates.iter().map(sf).collect::<Vec<_>>());
+        let want = 80.0 * 50.0;
+        assert!((sf(&plates[0]) - want).abs() < 0.03 * want, "{} sf, want {want}", sf(&plates[0]));
+        // A storefront drawn across the opening (its panes shut): the walls close round the whole
+        // building with them, the smaller plate first.
+        let glazing = [(Vec2::new(25.0 * 12.0, 3.0), Vec2::new(55.0 * 12.0, 3.0), 2.0)];
+        let plates = open_side_plates(&walls, &glazing, lo, hi, 12.0);
+        assert!(!plates.is_empty() && (sf(&plates[0]) - want).abs() < 0.03 * want, "{:?}", plates.iter().map(sf).collect::<Vec<_>>());
+        // A building whose walls close round it has none to offer.
+        let mut closed = walls.clone();
+        closed.push(wall((25.0, 0.25), (55.0, 0.25)));
+        assert!(open_side_plates(&closed, &[], lo, hi, 12.0).is_empty());
+        // A plan with its whole south side missing is no building across it.
+        let open: Vec<(Vec2, Vec2, f64)> = walls.iter().copied().skip(2).collect();
+        let (lo, hi) = faces(&open);
+        assert!(open_side_plates(&open, &[], lo, hi, 12.0).iter().all(|o| sf(o) < 0.5 * want), "a side missing is no building");
+        // Hostile input: nothing, NaN extents.
+        assert!(open_side_plates(&[], &[], lo, hi, 12.0).is_empty());
+        assert!(open_side_plates(&walls, &[], Vec2::new(f64::NAN, 0.0), hi, 12.0).is_empty());
+    }
+
+    #[test]
     fn the_whole_building_holds_its_corridor_open_at_both_ends() {
         // Two rows of rooms 200' × 30', a 6' corridor between them open at both ends.
         let mut walls = ring(&[(0.25, 0.25), (199.75, 0.25), (199.75, 29.75), (0.25, 29.75)]);
@@ -2868,6 +3306,34 @@ mod tests {
         let (b, _) = f.room_at(p(85.0, 10.0)).unwrap();
         assert_ne!(a, b);
         assert!(f.room_at(p(50.0, 23.0)).is_err());
+    }
+
+    #[test]
+    fn a_room_narrower_than_the_door_closing_is_traced_when_its_door_shuts_it_in() {
+        // A 40' × 20' storey: a dining room (0'–30'), a single toilet 4' on centres (30'–34',
+        // 3.5' clear, its 2.5' door onto the dining room) and an office (34'–40').
+        let mut w = ring(&[(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)]);
+        w.extend([wall((30.0, 0.0), (30.0, 8.0)), wall((30.0, 10.5), (30.0, 20.0)), wall((34.0, 0.0), (34.0, 20.0))]);
+        // A 3.5' alcove off the dining room, open to it across its whole width: no room of its own.
+        w.extend([wall((10.0, 20.0), (10.0, 14.0)), wall((13.5, 20.0), (13.5, 14.0))]);
+        let shell = vec![[Vec2::new(-3.0, -3.0), Vec2::new(40.0 * 12.0 + 3.0, 20.0 * 12.0 + 3.0)]];
+        let p = |x: f64, y: f64| Vec2::new(x * 12.0, y * 12.0);
+        let mut f = Floors::new(&w, &shell, 12.0, &[]).unwrap();
+        let (dining, _) = f.room_at(p(20.0, 5.0)).unwrap();
+        // The toilet: inside its walls (3.5' × 19.5'), its door shut, not the dining room.
+        let (toilet, rects) = f.room_at(p(32.0, 15.0)).unwrap();
+        assert_ne!(toilet, dining);
+        let want = 3.5 * 19.5;
+        assert!((sf_of(rects) - want).abs() < 0.15 * want, "toilet {} sf, want {want}", sf_of(rects));
+        let e = extents(rects);
+        assert!(e[0] > 29.5 && e[2] < 34.5, "toilet {e:?}");
+        assert_eq!(f.room_at(p(32.0, 5.0)).unwrap().0, toilet);
+        // The office beside it still traces at the full closing.
+        let (office, _) = f.room_at(p(37.0, 10.0)).unwrap();
+        assert!(office != toilet && office != dining);
+        // The alcove's label, deeper than a label's reach: its narrower trace runs out into the
+        // dining room, so it traces nothing (the dining room's floor holds it).
+        assert!(f.room_at(p(11.75, 19.0)).is_err());
     }
 
     #[test]
@@ -3320,6 +3786,78 @@ mod tests {
         let mut f = Floors::new(&walls, &shell, 12.0, &[]).unwrap();
         let area = sf_of(f.room_at(p(15.0, 10.0)).unwrap().1);
         assert!((area - 29.5 * 19.5).abs() < 10.0, "{area} sf");
+    }
+
+    /// A 40' × 30' building (its walls 6" thick, feet → inches) and east of it a patio 20' × 30'
+    /// outlined by a dashed line (9" dashes, 4½" gaps), a reference line run across it (no edge:
+    /// the caller leaves those out), the patio's label at its middle.
+    fn patio_plan() -> (Floors, Vec<(Vec2, Vec2)>, Vec2) {
+        let walls = ring(&[(0.25, 0.25), (39.75, 0.25), (39.75, 29.75), (0.25, 29.75)]);
+        let shell = [[Vec2::new(0.0, 0.0), Vec2::new(480.0, 360.0)]];
+        let f = Floors::new(&walls, &shell, 12.0, &[]).unwrap();
+        let mut dashes = Vec::new();
+        let mut dash = |a: Vec2, b: Vec2| {
+            let (len, u) = (a.dist(b), (b - a) * (1.0 / a.dist(b)));
+            let mut t = 0.0;
+            while t < len {
+                dashes.push((a + u * t, a + u * (t + 9.0).min(len)));
+                t += 13.5;
+            }
+        };
+        dash(Vec2::new(480.0, 0.0), Vec2::new(720.0, 0.0));
+        dash(Vec2::new(720.0, 0.0), Vec2::new(720.0, 360.0));
+        dash(Vec2::new(480.0, 360.0), Vec2::new(720.0, 360.0));
+        (f, dashes, Vec2::new(600.0, 180.0))
+    }
+
+    #[test]
+    fn a_patio_is_traced_to_its_dashed_outline_and_the_building_face() {
+        let (f, drawn, at) = patio_plan();
+        assert!(f.outside_near(at));
+        let rects = f.exterior_room_at(at, &ExteriorEdges { drawn, region: None }, &[]).unwrap();
+        let area: f64 = rects.iter().map(|[a, b]| (b.x - a.x) * (b.y - a.y)).sum::<f64>() / 144.0;
+        // 20' × 30': the building's face and the dashed outline bound it.
+        assert!((area - 600.0).abs() < 0.03 * 600.0, "{area} sf");
+        assert!(rects.iter().all(|[a, b]| a.x >= 480.0 - 1e-6 && b.x <= 720.0 + 3.0 && a.y >= -3.0 && b.y <= 363.0), "{rects:?}");
+    }
+
+    /// Two patios side by side off the building's face, a railing between them, and a canopy's post
+    /// line 7' out from the building across both (the labels beyond it): each patio's slab runs on
+    /// under the post line to the building, so its room is its half to the building's face, and the
+    /// floor across the railing is the other patio's (nearer its label). With no other label the
+    /// room is the whole outline.
+    #[test]
+    fn a_patio_takes_in_its_bays_across_framing_lines_to_the_building() {
+        let (f, mut drawn, _) = patio_plan();
+        drawn.push((Vec2::new(564.0, 0.0), Vec2::new(564.0, 360.0)));
+        drawn.push((Vec2::new(480.0, 180.0), Vec2::new(720.0, 180.0)));
+        let at = Vec2::new(640.0, 300.0);
+        let sf = |rects: &[[Vec2; 2]]| rects.iter().map(|[a, b]| (b.x - a.x) * (b.y - a.y)).sum::<f64>() / 144.0;
+        let rects = f.exterior_room_at(at, &ExteriorEdges { drawn: drawn.clone(), region: None }, &[Vec2::new(640.0, 60.0)]).unwrap();
+        // 20' × 15'.
+        assert!((sf(&rects) - 300.0).abs() < 0.05 * 300.0, "{} sf", sf(&rects));
+        assert!(rects.iter().any(|[a, _]| a.x < 490.0), "reaches the building's face: {rects:?}");
+        assert!(rects.iter().all(|[a, _]| a.y > 170.0), "the other patio's half is not taken: {rects:?}");
+        let rects = f.exterior_room_at(at, &ExteriorEdges { drawn, region: None }, &[]).unwrap();
+        assert!((sf(&rects) - 600.0).abs() < 0.05 * 600.0, "{} sf", sf(&rects));
+    }
+
+    #[test]
+    fn a_patio_no_line_closes_is_no_room_never_the_plan_border() {
+        let (f, drawn, at) = patio_plan();
+        // Its east side not drawn: the trace gets out, and stops there.
+        let open: Vec<(Vec2, Vec2)> = drawn.iter().copied().filter(|(a, b)| !(a.x == 720.0 && b.x == 720.0)).collect();
+        let why = f.exterior_room_at(at, &ExteriorEdges { drawn: open.clone(), region: None }, &[]).unwrap_err();
+        assert!(why.contains("got out"), "{why}");
+        // Nor does the plan's border close it: the region's edge 10' east is where it got out.
+        let region = Some((Vec2::new(-600.0, -600.0), Vec2::new(840.0, 960.0)));
+        let why = f.exterior_room_at(at, &ExteriorEdges { drawn: open, region }, &[]).unwrap_err();
+        assert!(why.contains("got out"), "{why}");
+        // Drawn all round, inside the region: traced.
+        assert!(f.exterior_room_at(at, &ExteriorEdges { drawn, region }, &[]).is_ok());
+        // A label far from the building names none of its rooms; one on its plate none outside.
+        assert!(!f.outside_near(Vec2::new(480.0 + 12.0 * EXTERIOR_REACH_FT + 120.0, 180.0)));
+        assert!(!f.outside_near(Vec2::new(240.0, 180.0)));
     }
 
     /// The plate's share of the rectangle `x0`–`x1`, `y0`–`y1` (feet): how much of it has floor.

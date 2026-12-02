@@ -36,6 +36,7 @@
 //! receptacles whose symbol lies inside a drawn fixture of such a family, so the build leaves
 //! them out (a circuit label inside a fixture's outline is not a receptacle symbol).
 
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
@@ -863,7 +864,7 @@ pub(crate) fn fit_fixtures(
     let todo: Vec<(usize, usize)> = devices
         .iter()
         .enumerate()
-        .filter(|(_, dv)| dv.kind == "plumbing fixture" && dv.at.iter().all(|v| v.is_finite()))
+        .filter(|(_, dv)| dv.kind == Kind::PlumbingFixtureWords && dv.at.iter().all(|v| v.is_finite()))
         .filter_map(|(i, dv)| Some((i, family_of(rules, fixtures.get(dv.tag.trim())?)?.0)))
         .take(MAX_FIXTURES)
         .collect();
@@ -1008,7 +1009,7 @@ pub(crate) fn receptacles_inside(fits: &[Fit], devices: &[ReadDevice], upf: f64,
     }
     let mut out = Vec::new();
     for (index, dv) in devices.iter().enumerate() {
-        if dv.kind != "receptacle" || !dv.at.iter().all(|v| v.is_finite()) {
+        if dv.kind != Kind::Receptacle || !dv.at.iter().all(|v| v.is_finite()) {
             continue;
         }
         let [x, y] = dv.at;

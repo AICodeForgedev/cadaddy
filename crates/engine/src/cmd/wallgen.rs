@@ -8,6 +8,7 @@
 //! file Walk mode does (`<drawing>.walk.json` beside the drawing) and, while associative, builds
 //! again whenever an object on a rules layer changes.
 
+use cadaddy_mepfix::key;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -31,7 +32,7 @@ mod swings;
 pub(crate) mod winframe;
 
 pub(crate) use heads::RoomCeiling;
-pub(crate) use outline::Floors;
+pub(crate) use outline::{EXTERIOR_REACH_FT, ExteriorEdges, Floors, OFF_THE_GRID};
 
 /// The extended data application that marks what WALLGEN made (part, level, source object).
 pub const APP: &str = "CADADDY_WALLGEN";
@@ -80,7 +81,7 @@ const MAX_PLAN_LIST: usize = 20_000;
 
 fn run_plan(s: &mut Session, p: &Value) -> Result<Value> {
     let (sp, _) = super::bspec::current(s, "wallgen.plan")?;
-    let name = p.get("level").and_then(Value::as_str).ok_or_else(|| bad("wallgen.plan", "`level` is required"))?;
+    let name = p.get(key::LEVEL).and_then(Value::as_str).ok_or_else(|| bad("wallgen.plan", "`level` is required"))?;
     let g = WallGen { rules: sp.to_rules(), auto: false, slab_ft: 0.0, layers: None, spec: Some(sp.clone()) };
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let level =
@@ -102,7 +103,7 @@ fn run_plan(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let total = walls.len();
     Ok(
-        json!({"level": level.name, "walls": walls.into_iter().take(limit).collect::<Vec<_>>(), "total": total, "truncated": total > limit, "notes": notes}),
+        json!({key::LEVEL: level.name, "walls": walls.into_iter().take(limit).collect::<Vec<_>>(), "total": total, "truncated": total > limit, "notes": notes}),
     )
 }
 
@@ -628,6 +629,16 @@ pub(crate) fn outdoor_room(name: &str) -> bool {
     cadaddy_mepfix::wordrules::words("levels.outdoor_room_words").iter().any(|w| words.iter().any(|x| x.eq_ignore_ascii_case(w)))
 }
 
+/// The tag key of an outdoor room's slab of its own (Q6879): `outdoor:<room>`.
+const OUTDOOR_SLAB: &str = "outdoor";
+
+/// The outdoor room a floor element is the slab of its own of (a patio's, a terrace's, Q6879):
+/// exterior flatwork beside the building, never part of the storey's floor slab (Q6943). None:
+/// not a floor, or the storey's own floor.
+pub(crate) fn outdoor_slab(e: &Entity) -> Option<&str> {
+    (made_as(e).as_deref() == Some("floor")).then(|| super::bimlook::made_tag(e, OUTDOOR_SLAB)).flatten()
+}
+
 /// A traced room a level's floor is under (Q6879): its level, outline (sheet units) and name,
 /// and whether it is outdoors ([`outdoor_room`]: a slab of its own).
 pub(crate) struct RoomFloor {
@@ -727,8 +738,8 @@ pub(crate) fn build_with_progress(
         s.event(
             "build.progress",
             json!({
-                "step": "level",
-                "level": level.name,
+                "step": key::LEVEL,
+                key::LEVEL: level.name,
                 "level_num": levels_done + 1,
                 "total_levels": total_levels,
                 "walls_so_far": total_walls,
@@ -985,7 +996,7 @@ pub(crate) fn build_with_progress(
                     "floor:slab".to_string(),
                     format!("thick_in:{}", (t / upf * 12.0 * 1000.0).round() / 1000.0),
                     "thick_from:default".to_string(),
-                    format!("outdoor:{name}"),
+                    format!("{OUTDOOR_SLAB}:{name}"),
                 ]
                 .into_iter()
                 .map(|value| RawTag { code: 1000, value }),
@@ -1027,7 +1038,7 @@ pub(crate) fn build_with_progress(
         .filter_map(|(si, pl)| {
             let level = scene.levels.get(*si)?;
             let windows = pl.leaves.iter().filter(|l| l.window).count();
-            Some(json!({"level": level.name, "walls": pl.walls.len(), "doors": pl.leaves.len() - windows, "windows": windows}))
+            Some(json!({key::LEVEL: level.name, "walls": pl.walls.len(), "doors": pl.leaves.len() - windows, "windows": windows}))
         })
         .collect();
     // The window types the schedule gives against the windows built (Q6911).
@@ -1066,6 +1077,8 @@ pub(crate) struct Storey {
     /// The lower-left corner of its closed loop of exterior walls, stray pieces outside it left
     /// out ([`outline::loop_corner`]): what the storeys are stacked by (Q6735).
     pub corner: Option<Vec2>,
+    /// Its walls' extents (their faces'): a label outside them is outside the building.
+    pub extents: [Vec2; 2],
     pub circulation: Vec<cadaddy_walk3d::Circulation>,
     /// The circulation labels of its plan not traced, and why.
     pub missed: Vec<String>,
@@ -1075,7 +1088,8 @@ pub(crate) struct Storey {
 /// plan as `model.build` plans them; the circulation traced from its labels on the plan
 /// ([`circulation_label`]), and a hoistway or stair traced on one storey traced again where it
 /// stands on the others (it runs through them: a storey whose plan doesn't label it still has
-/// it). The roof, and a storey whose walls don't close round the building, have none.
+/// it). The roof, and a storey whose walls don't close round the building even across a side the
+/// plan leaves open ([`open_side_shells`]), have none.
 pub(crate) fn shells(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec) -> Vec<Storey> {
     use cadaddy_walk3d::CirculationKind;
     let g = WallGen { rules: sp.to_rules(), auto: false, slab_ft: 0.0, layers: None, spec: Some(sp.clone()) };
@@ -1084,12 +1098,20 @@ pub(crate) fn shells(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec) -> Vec<Stor
     // Each storey: its walls, its shell and its circulation labels (kind, text, middle).
     let mut plans: Vec<(String, Vec<(Vec2, Vec2, f64)>, Vec<[Vec2; 2]>, Vec<(CirculationKind, String, Vec2)>)> = Vec::new();
     let mut corners: Vec<Option<Vec2>> = Vec::new();
+    let mut extents: Vec<[Vec2; 2]> = Vec::new();
     for level in g.rules.levels.iter().filter(|l| l.sheet.is_none() && !roof_level(&g.rules.levels, &l.name)) {
         let pl = plan_level(d, &g, level, upf, &mut notes);
         let Some((lo, hi)) = pl.footprint() else { continue };
         let walls: Vec<(Vec2, Vec2, f64)> = pl.walls.iter().map(|w| (w.a, w.b, w.thickness)).collect();
-        let Some(o) = outline::building_whole(&walls, lo, hi, upf) else { continue };
+        // Walls that close round the building only across a side the plan leaves open (Q6853: a
+        // storefront or a patio side with no wall across it): the plate across it.
+        let Some(o) = outline::building_whole(&walls, lo, hi, upf)
+            .or_else(|| outline::open_side_plates(&walls, &shut_leaves(&pl), lo, hi, upf).into_iter().next())
+        else {
+            continue;
+        };
         corners.push(outline::loop_corner(&walls, lo, hi, upf));
+        extents.push([lo, hi]);
         plans.push((level.name.clone(), walls, o.rects, circulation_labels(d, level)));
     }
     let trace = |walls: &[(Vec2, Vec2, f64)], shell: &[[Vec2; 2]], labels: &[(CirculationKind, String, Vec2)]| {
@@ -1127,9 +1149,40 @@ pub(crate) fn shells(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec) -> Vec<Stor
                 Err(why) => missed.push(format!("'{name}' at {:?}: {why}", [at.x.round(), at.y.round()])),
             }
         }
-        out.push(Storey { level: level.clone(), shell: shell.clone(), corner: corners.get(b).copied().flatten(), circulation, missed });
+        let extents = extents.get(b).copied().unwrap_or([Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY), Vec2::new(f64::INFINITY, f64::INFINITY)]);
+        out.push(Storey { level: level.clone(), shell: shell.clone(), corner: corners.get(b).copied().flatten(), extents, circulation, missed });
     }
     out
+}
+
+/// A level's door and window leaves shut across their openings (their frames' ends; else a
+/// door's leaf turned shut, a pane where it is): what closes a face the plan breaks for them.
+fn shut_leaves(pl: &PlanLevel) -> Vec<(Vec2, Vec2, f64)> {
+    pl.leaves
+        .iter()
+        .map(|l| {
+            let (a, b) = l.frame.or_else(|| l.along.map(|u| (l.a, l.a + u * l.a.dist(l.b)))).unwrap_or((l.a, l.b));
+            (a, b, l.thickness)
+        })
+        .collect()
+}
+
+/// The shells a level's walls close round across a side its plan leaves open, for when its own
+/// shell ([`shells`]) holds too few of its rooms (Q6853: the walls close round the back of the
+/// house, the storefront or patio side has no wall across it): its walls with the doors, windows
+/// and storefront panes shut across their openings, then the outline its walls give round the
+/// open side ([`outline::open_side_plates`]), the smallest first; each bigger than the one before.
+pub(crate) fn open_side_shells(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec, level: &str) -> Vec<Vec<[Vec2; 2]>> {
+    let g = WallGen { rules: sp.to_rules(), auto: false, slab_ft: 0.0, layers: None, spec: Some(sp.clone()) };
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let Some(lv) = g.rules.levels.iter().find(|l| l.sheet.is_none() && l.name.eq_ignore_ascii_case(level) && !roof_level(&g.rules.levels, &l.name))
+    else {
+        return Vec::new();
+    };
+    let pl = plan_level(d, &g, lv, upf, &mut Vec::new());
+    let Some((lo, hi)) = pl.footprint() else { return Vec::new() };
+    let walls: Vec<(Vec2, Vec2, f64)> = pl.walls.iter().map(|w| (w.a, w.b, w.thickness)).collect();
+    outline::open_side_plates(&walls, &shut_leaves(&pl), lo, hi, upf).into_iter().map(|o| o.rects).collect()
 }
 
 /// A storey's floor to trace its rooms on ([`Floors`]): its walls planned as `model.build` plans
@@ -1151,25 +1204,57 @@ pub(crate) fn room_floors(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec, level:
     let pl = plan_level(d, &g, lv, upf, &mut Vec::new());
     let (lo, hi) = pl.footprint()?;
     let walls: Vec<(Vec2, Vec2, f64)> = pl.walls.iter().map(|w| (w.a, w.b, w.thickness)).collect();
-    let shell = outline::building_whole(&walls, lo, hi, upf)?;
+    // Each door and window shut across its opening (its frame's ends; else a door's leaf turned
+    // shut, a pane where it is): the outside comes in through none of them.
+    let shut = shut_leaves(&pl);
+    let shell = floor_shell(sp, level, &walls, &shut, lo, hi, upf)?;
     let taken: Vec<[Vec2; 2]> = sp
         .circulation
         .iter()
         .filter(|c| c.level.eq_ignore_ascii_case(level))
         .flat_map(|c| c.rects.iter().map(|[a, b]| [Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1])]))
         .collect();
-    // Each door and window shut across its opening (its frame's ends; else a door's leaf turned
-    // shut, a pane where it is): the outside comes in through none of them.
-    let shut: Vec<(Vec2, Vec2, f64)> = pl
-        .leaves
-        .iter()
-        .map(|l| {
-            let (a, b) = l.frame.or_else(|| l.along.map(|u| (l.a, l.a + u * l.a.dist(l.b)))).unwrap_or((l.a, l.b));
-            (a, b, l.thickness)
-        })
-        .collect();
-    Floors::with_openings(&walls, &shell.rects, upf, &taken, &shut)
+    Floors::with_openings(&walls, &shell, upf, &taken, &shut)
 }
+
+/// The shell a level's rooms are traced in: the one the build trusted (`sp.shells`, the boxes
+/// added for the other buildings of the set left out). Its walls' own plate
+/// ([`outline::building_whole`]) unless that is none, or the trusted shell is bigger: then the
+/// plate across the plan's open side nearest the trusted shell's area ([`open_side_shells`],
+/// Q6853), so the rooms are traced in the shell the room share confirmed.
+fn floor_shell(
+    sp: &cadaddy_walk3d::BuildingSpec,
+    level: &str,
+    walls: &[(Vec2, Vec2, f64)],
+    shut: &[(Vec2, Vec2, f64)],
+    lo: Vec2,
+    hi: Vec2,
+    upf: f64,
+) -> Option<Vec<[Vec2; 2]>> {
+    let added: Vec<&[f64; 4]> = sp.buildings.added_shells.values().flatten().collect();
+    let kept: f64 = sp
+        .shells
+        .iter()
+        .filter(|(l, _)| l.eq_ignore_ascii_case(level))
+        .flat_map(|(_, r)| r.iter())
+        .filter(|r| !added.contains(r))
+        .map(|r| ((r[2] - r[0]) * (r[3] - r[1])).abs())
+        .filter(|a| a.is_finite())
+        .sum();
+    let own = outline::building_whole(walls, lo, hi, upf);
+    let own_area = own.as_ref().map_or(0.0, outline::Outline::area);
+    // No shell trusted (its circulation traced alone), or its walls' own: their plate, as before.
+    if kept <= 0.0 || (own.is_some() && kept <= own_area * OPEN_SIDE_KEPT) {
+        return own.map(|o| o.rects);
+    }
+    let mut plates: Vec<outline::Outline> = own.into_iter().collect();
+    plates.extend(outline::open_side_plates(walls, shut, lo, hi, upf));
+    plates.into_iter().min_by(|a, b| (a.area() - kept).abs().total_cmp(&(b.area() - kept).abs())).map(|o| o.rects)
+}
+
+/// A trusted shell this many times its walls' own plate is one traced across the plan's open side
+/// ([`floor_shell`]).
+const OPEN_SIDE_KEPT: f64 = 1.03;
 
 /// A level's walls as its plan reads them: centreline ends and thickness (sheet units). What a
 /// wall tag on the plan types.
@@ -1604,7 +1689,6 @@ const DIMENSION_FIGURE_OFF_IN: f64 = 18.0;
 /// it) are no edge.
 fn open_below_edges(d: &Drawing, level: &cadaddy_walk3d::Level, pl: &PlanLevel, upf: f64) -> Vec<(Vec2, Vec2)> {
     let Some((lo, hi)) = pl.footprint() else { return Vec::new() };
-    let k = upf / 12.0;
     // The walls' directions (half a degree apart at most).
     let mut dirs: Vec<Vec2> = Vec::new();
     for w in &pl.walls {
@@ -1655,7 +1739,230 @@ fn open_below_edges(d: &Drawing, level: &cadaddy_walk3d::Level, pl: &PlanLevel, 
         })
         .take(MAX_OPEN_BELOW_EDGES)
         .collect();
-    // A dimension string: a figure lettered over the line, within its span.
+    split_dimensions(lines, &figures, upf).1
+}
+
+/// The shortest run (its pieces joined) taken for the edge of a room outside the building, feet:
+/// a table's or a planter's side, a tag's box or a leader is none.
+const EXTERIOR_EDGE_MIN_FT: f64 = 4.0;
+/// The widest break joined in one run of an exterior room's edge, feet: a dashed line's gaps, a
+/// railing's posts.
+const EXTERIOR_RUN_GAP_FT: f64 = 1.0;
+/// How far off one line two pieces of a run may stand, inches (and off a grid line, a run on it).
+const EXTERIOR_RUN_OFF_IN: f64 = 1.0;
+/// How near a grid line's direction a run on it is, radians' sine.
+const EXTERIOR_GRID_PARALLEL: f64 = 0.01;
+/// The shortest piece of a line read for an exterior room's edge, inches (a dashed line's dash).
+const EXTERIOR_PIECE_MIN_IN: f64 = 1.0;
+
+/// The lines of a level's plan (inside its region and `lo`–`hi`) that may bound a room outside the
+/// building (Q6855: a patio's slab edge, a railing, a fence, the dashed outline drawn round it), on
+/// any layer: each straight run of collinear pieces joined (a dashed line's dashes, a rail between
+/// its posts, [`EXTERIOR_RUN_GAP_FT`]), [`EXTERIOR_EDGE_MIN_FT`] or longer. No edge: text,
+/// hatching, what a build made, the level's grid lines (and any run past the building's extents
+/// `shell` at both ends: a reference line across the plan), the dimension strings and their
+/// extension lines. With the level's region ([`outline::ExteriorEdges`]).
+pub(crate) fn exterior_edges(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec, level: &str, lo: Vec2, hi: Vec2, shell: (Vec2, Vec2)) -> ExteriorEdges {
+    let Some(lv) = sp.level(level) else { return ExteriorEdges::default() };
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let grid: Vec<(Vec2, Vec2)> = super::grids::level_grid_lines(d, sp, level).into_iter().map(|(_, a, b)| (a, b)).collect();
+    let drawn = exterior_runs(d, upf, (lo, hi), lv.region, &grid, shell);
+    let region = lv.region.map(|[x0, y0, x1, y1]| (Vec2::new(x0.min(x1), y0.min(y1)), Vec2::new(x0.max(x1), y0.max(y1))));
+    ExteriorEdges { drawn, region }
+}
+
+/// The edges another plan of a level draws round a room outside the building (Q6855: a partial
+/// site or patio plan on a sheet of its own, where the level's plan draws none), read as
+/// [`exterior_edges`] reads the level's plan, inside `lo`–`hi` of the sheet without its grid lines
+/// `grid`, and shifted onto the level's plan by `t` (the sheets are drawn in building units). `upf`
+/// and `shell` (the building's extents) are the level's plan's.
+pub(crate) fn exterior_view_edges(
+    d: &Drawing,
+    upf: f64,
+    (lo, hi): (Vec2, Vec2),
+    t: Vec2,
+    grid: &[(Vec2, Vec2)],
+    shell: (Vec2, Vec2),
+) -> Vec<(Vec2, Vec2)> {
+    if !(upf.is_finite() && upf > 0.0 && t.x.is_finite() && t.y.is_finite()) {
+        return Vec::new();
+    }
+    let shell_here = (shell.0 - t, shell.1 - t);
+    exterior_runs(d, upf, (lo, hi), None, grid, shell_here).into_iter().map(|(a, b)| (a + t, b + t)).collect()
+}
+
+/// [`exterior_edges`]'s runs: the lines inside `lo`–`hi` (and `region`, by their middles) at `upf`
+/// drawing units a foot, without the grid lines `grid`, the runs past `shell` at both ends, and the
+/// dimension strings with their extension lines.
+fn exterior_runs(
+    d: &Drawing,
+    upf: f64,
+    (lo, hi): (Vec2, Vec2),
+    region: Option<[f64; 4]>,
+    grid: &[(Vec2, Vec2)],
+    shell: (Vec2, Vec2),
+) -> Vec<(Vec2, Vec2)> {
+    let k = upf / 12.0;
+    let in_box = |b: &cadaddy_geom::Bounds2| !b.is_empty() && b.max.x >= lo.x && b.min.x <= hi.x && b.max.y >= lo.y && b.min.y <= hi.y;
+    let ents: Vec<&Arc<Entity>> = d
+        .model
+        .iter()
+        .filter(|e| made_as(e).is_none() && super::rooms3d::room_of(&e.common).is_none())
+        .filter(|e| {
+            let b = cadaddy_doc::entity_bounds(d, e, 0);
+            let c = b.center();
+            in_box(&b) && region.is_none_or(|[x0, y0, x1, y1]| c.x >= x0.min(x1) && c.x <= x0.max(x1) && c.y >= y0.min(y1) && c.y <= y0.max(y1))
+        })
+        .take(MAX_OBJECTS)
+        .collect();
+    // Each dimension's figure: where, and the way its text runs (a figure letters the line it runs
+    // along, not one it stands beside).
+    let figures: Vec<(Vec2, f64)> = ents
+        .iter()
+        .filter(|e| is_dimension_figure(e))
+        .filter_map(|e| {
+            let rotation = match &e.kind {
+                EntityKind::Text(t) => t.rotation,
+                EntityKind::MText(t) => t.rotation,
+                _ => return None,
+            };
+            let b = cadaddy_doc::entity_bounds(d, e, 0);
+            (!b.is_empty() && rotation.is_finite()).then(|| (b.center(), rotation))
+        })
+        .take(MAX_OPEN_BELOW_EDGES)
+        .collect();
+    let pieces: Vec<(Vec2, Vec2)> = super::perceive::geometry::segments(&ents)
+        .into_iter()
+        .map(|sg| (sg.a, sg.b))
+        .filter(|(a, b)| a.dist(*b) >= EXTERIOR_PIECE_MIN_IN * k)
+        .take(MAX_OPEN_BELOW_EDGES)
+        .collect();
+    // Dimension strings piece by piece (their extension lines cross one near its end).
+    let (dims, rest) = split_dimension_pieces(pieces, &figures, upf);
+    let on_grid = |(a, b): &(Vec2, Vec2)| {
+        let u = (*b - *a) * (1.0 / a.dist(*b));
+        grid.iter().any(|(c, e)| {
+            let len = c.dist(*e);
+            len > 1e-9 && {
+                let v = (*e - *c) * (1.0 / len);
+                u.cross(v).abs() <= EXTERIOR_GRID_PARALLEL && v.cross(a.mid(*b) - *c).abs() <= EXTERIOR_RUN_OFF_IN * k
+            }
+        })
+    };
+    // Past the building's extents at both ends, along its own direction.
+    let corners = [shell.0, Vec2::new(shell.1.x, shell.0.y), shell.1, Vec2::new(shell.0.x, shell.1.y)];
+    let pad = DOOR_PAD_FT * upf;
+    let across = |(a, b): &(Vec2, Vec2)| {
+        let u = (*b - *a) * (1.0 / a.dist(*b));
+        let (s0, s1) = corners.iter().map(|c| c.dot(u)).fold((f64::INFINITY, f64::NEG_INFINITY), |(x, y), s| (x.min(s), y.max(s)));
+        let (t0, t1) = (a.dot(u).min(b.dot(u)), a.dot(u).max(b.dot(u)));
+        t0 < s0 - pad && t1 > s1 + pad
+    };
+    let drawn: Vec<(Vec2, Vec2)> = collinear_runs(&rest, EXTERIOR_RUN_GAP_FT * upf, EXTERIOR_RUN_OFF_IN * k)
+        .into_iter()
+        .filter(|l| l.0.dist(l.1) >= EXTERIOR_EDGE_MIN_FT * upf && !on_grid(l) && !across(l))
+        .collect();
+    split_extension_lines(drawn, &dims, upf).0
+}
+
+/// How far past the building's extents a reference line runs at both ends to be one, feet.
+const DOOR_PAD_FT: f64 = 2.0;
+/// Most runs a level's lines are joined into.
+const MAX_RUNS: usize = 200_000;
+
+/// The lines (ends) joined into straight runs: pieces in one direction (half a degree) on one line
+/// (`off` apart at most) whose breaks are no wider than `gap` (a dashed line's dashes, a rail
+/// between its posts): each run's ends.
+fn collinear_runs(lines: &[(Vec2, Vec2)], gap: f64, off: f64) -> Vec<(Vec2, Vec2)> {
+    use std::f64::consts::PI;
+    if !(off.is_finite() && off > 0.0 && gap.is_finite() && gap >= 0.0) {
+        return Vec::new();
+    }
+    let mut lines_of: HashMap<(i64, i64), Vec<(f64, f64, f64)>> = HashMap::new();
+    for (a, b) in lines.iter().take(MAX_RUNS) {
+        let v = *b - *a;
+        if !(v.len() > 1e-9 && v.len().is_finite()) {
+            continue;
+        }
+        let bucket = ((v.y.atan2(v.x).rem_euclid(PI).to_degrees() * 2.0).round() as i64).rem_euclid(360);
+        let ang = (bucket as f64 / 2.0).to_radians();
+        let u = Vec2::new(ang.cos(), ang.sin());
+        let o = u.perp().dot(a.mid(*b));
+        let (s0, s1) = (a.dot(u).min(b.dot(u)), a.dot(u).max(b.dot(u)));
+        lines_of.entry((bucket, (o / off).round() as i64)).or_default().push((s0, s1, o));
+    }
+    let mut out = Vec::new();
+    for ((bucket, _), mut pieces) in lines_of {
+        let ang = (bucket as f64 / 2.0).to_radians();
+        let u = Vec2::new(ang.cos(), ang.sin());
+        pieces.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut run: Option<(f64, f64, f64)> = None;
+        for (s0, s1, o) in pieces {
+            run = match run {
+                Some((r0, r1, ro)) if s0 <= r1 + gap => Some((r0, r1.max(s1), ro)),
+                Some((r0, r1, ro)) => {
+                    out.push((u * r0 + u.perp() * ro, u * r1 + u.perp() * ro));
+                    Some((s0, s1, o))
+                }
+                None => Some((s0, s1, o)),
+            };
+        }
+        if let Some((r0, r1, ro)) = run {
+            out.push((u * r0 + u.perp() * ro, u * r1 + u.perp() * ro));
+        }
+    }
+    out
+}
+
+/// How near a line's direction a dimension's figure runs to letter it, sine of the angle.
+const FIGURE_PARALLEL: f64 = 0.1;
+
+/// The pieces of lines that are dimension strings (a dimension's figure lettered over the piece,
+/// within its span, its text running along it: `figures` are (where, rotation)) apart from the
+/// rest: (dimension strings, the rest).
+fn split_dimension_pieces(lines: Vec<(Vec2, Vec2)>, figures: &[(Vec2, f64)], upf: f64) -> (Vec<(Vec2, Vec2)>, Vec<(Vec2, Vec2)>) {
+    let off = DIMENSION_FIGURE_OFF_IN * upf / 12.0;
+    lines.into_iter().partition(|(a, b)| {
+        let len = a.dist(*b);
+        let u = (*b - *a) * (1.0 / len);
+        figures.iter().any(|(f, rot)| {
+            let along = (*f - *a).dot(u);
+            along >= 0.0 && along <= len && u.cross(*f - *a).abs() <= off && u.cross(Vec2::new(rot.cos(), rot.sin())).abs() <= FIGURE_PARALLEL
+        })
+    })
+}
+
+/// `lines` apart from the extension lines of the dimension strings `dims` (a line across a string
+/// near one of its ends, [`OPEN_EDGE_MIN_FT`], ending just past it): (the rest, the extension
+/// lines).
+fn split_extension_lines(lines: Vec<(Vec2, Vec2)>, dims: &[(Vec2, Vec2)], upf: f64) -> (Vec<(Vec2, Vec2)>, Vec<(Vec2, Vec2)>) {
+    let reach = OPEN_EDGE_MIN_FT * upf;
+    let slack = EXTERIOR_RUN_OFF_IN * upf / 12.0;
+    lines.into_iter().partition(|(a, b)| {
+        !dims.iter().any(|(c, e)| {
+            let (u, v) = (*b - *a, *e - *c);
+            let den = u.cross(v);
+            if den.abs() <= 1e-9 * u.len() * v.len() {
+                return false;
+            }
+            let t = (*c - *a).cross(v) / den;
+            let s = (*c - *a).cross(u) / den;
+            let at = *c + v * s;
+            // (Meeting the string at its very end counts: its tick is on the extension line.)
+            let (tt, ts) = (slack / u.len(), slack / v.len());
+            (-tt..=1.0 + tt).contains(&t)
+                && (-ts..=1.0 + ts).contains(&s)
+                && (at.dist(*c) <= reach || at.dist(*e) <= reach)
+                && (at.dist(*a) <= reach || at.dist(*b) <= reach)
+        })
+    })
+}
+
+/// The lines (ends) that are dimension strings (a dimension's figure lettered over the line,
+/// within its span) apart from the rest, less the dimension strings' extension lines (across a
+/// string near one of its ends, ending just past it): (dimension strings, the rest).
+fn split_dimensions(lines: Vec<(Vec2, Vec2)>, figures: &[Vec2], upf: f64) -> (Vec<(Vec2, Vec2)>, Vec<(Vec2, Vec2)>) {
+    let k = upf / 12.0;
     let off = DIMENSION_FIGURE_OFF_IN * k;
     let lettered = |(a, b): &(Vec2, Vec2)| {
         let len = a.dist(*b);
@@ -1667,7 +1974,7 @@ fn open_below_edges(d: &Drawing, level: &cadaddy_walk3d::Level, pl: &PlanLevel, 
     };
     let (dims, rest): (Vec<(Vec2, Vec2)>, Vec<(Vec2, Vec2)>) = lines.into_iter().partition(|l| lettered(l));
     if dims.is_empty() {
-        return rest;
+        return (dims, rest);
     }
     // Its extension lines: across a dimension string near one of its ends, ending just past it.
     let reach = OPEN_EDGE_MIN_FT * upf;
@@ -1689,7 +1996,8 @@ fn open_below_edges(d: &Drawing, level: &cadaddy_walk3d::Level, pl: &PlanLevel, 
                 && (at.dist(*a) <= reach || at.dist(*b) <= reach)
         })
     };
-    rest.into_iter().filter(|l| !crosses(l)).collect()
+    let rest = rest.into_iter().filter(|l| !crosses(l)).collect();
+    (dims, rest)
 }
 
 /// Whether `name` is the roof of a building with storeys under it (`Roof`, `MAIN ROOF`, `LOW
@@ -3155,14 +3463,7 @@ fn join_wall_pieces(walls: &mut Vec<PlanWall>, jambs: &[Vec2], k: f64) -> usize 
     walls.retain(|_| !it.next().copied().unwrap_or(false));
     joined
 }
-
-/// Distance from `p` to the segment `a`–`b`.
-fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let d = b - a;
-    let l2 = d.dot(d);
-    let t = if l2 > 1e-18 { ((p - a).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    p.dist(a + d * t)
-}
+use crate::cmd::helpers::seg_dist;
 
 /// A stretch of a door's gap beside its door shorter than this (inches) is left as it is (the
 /// frame and the gap's jamb a hair apart).
@@ -4979,23 +5280,71 @@ fn plan_level_with(
     // onto the plan (Q6730), as a door's is.
     // A tag the schedules read is a window's only in the set's window tag symbol, when the
     // schedule draws its marks in one (Q6910).
+    // A tag another plan of the level prints (Q6930) types the opening the plan draws by it; its
+    // symbol is looked for where it is printed, on its own sheet.
     let tag_symbol = g.spec.as_ref().and_then(|sp| sp.schedule.window_tag.clone());
+    // A build before the sheets are registered (the job's first): registered by their tags here,
+    // as the identity pass registers them after it.
+    let registered_now = g
+        .spec
+        .as_ref()
+        .filter(|sp| {
+            sp.sheets.iter().all(|l| l.registration.is_none())
+                && sp.schedule.rows.iter().any(|r| r.kind == cadaddy_walk3d::FamilyKind::Window)
+                && !sp.schedule.tags.is_empty()
+        })
+        .and_then(|sp| super::identity::registered_now(d, sp, upf));
+    let level_tags: Vec<doortags::TagPoint> = match &registered_now {
+        Some(sp) => doortags::level_tag_points_by(sp, level, cadaddy_walk3d::FamilyKind::Window, true),
+        None => g.spec.iter().flat_map(|sp| doortags::level_tag_points(sp, level, cadaddy_walk3d::FamilyKind::Window)).collect(),
+    };
     let symbol_shapes = tag_symbol.as_ref().map(|_| super::windowtypes::TagShapes::of(d, &ents));
-    let window_tags: Vec<WindowTag> = g
+    // Each other plan's tag outlines and the symbol it draws window marks in: the schedule's,
+    // else the one the plan itself draws only window marks in (Q6930: its keynotes, section
+    // bubbles and door numbers stand in others).
+    let window_marks: Vec<String> = g
         .spec
         .iter()
-        .flat_map(|sp| doortags::level_tag_points(sp, level, cadaddy_walk3d::FamilyKind::Window))
-        .map(|(at, tag)| (at, tag.mark.clone()))
-        .filter(|(at, mark)| {
-            window_mark_by_prefix(mark)
+        .flat_map(|sp| sp.schedule.rows.iter().filter(|r| r.kind == cadaddy_walk3d::FamilyKind::Window).map(|r| r.mark.trim().to_ascii_uppercase()))
+        .collect();
+    let mut other_sheets: Vec<([f64; 4], super::windowtypes::TagShapes, Option<String>)> = Vec::new();
+    for rect in level_tags.iter().filter(|t| t.types_only).filter_map(|t| t.printed_on) {
+        if other_sheets.iter().any(|(r, ..)| *r == rect) || other_sheets.len() >= MAX_OTHER_PLANS {
+            continue;
+        }
+        let on: Vec<&Arc<Entity>> = d
+            .model
+            .iter()
+            .filter(|e| {
+                let c = cadaddy_doc::entity_bounds(d, e, 0).center();
+                c.x >= rect[0].min(rect[2]) && c.x <= rect[0].max(rect[2]) && c.y >= rect[1].min(rect[3]) && c.y <= rect[1].max(rect[3])
+            })
+            .take(MAX_OBJECTS)
+            .collect();
+        let symbol = tag_symbol.clone().or_else(|| super::windowtypes::plan_window_symbol(d, &on, &|t| window_marks.iter().any(|m| m == t)));
+        other_sheets.push((rect, super::windowtypes::TagShapes::of(d, &on), symbol));
+    }
+    let window_tags: Vec<WindowTag> = level_tags
+        .iter()
+        .filter(|t| {
+            // Another plan's mark is a window's only in the symbol it draws window marks in: a
+            // finish plan's wall code (W-1) or a keynote is another of its marks.
+            if t.types_only {
+                let printed = Vec2::new(t.tag.at[0], t.tag.at[1]);
+                return other_sheets.iter().find(|(r, ..)| Some(*r) == t.printed_on).is_some_and(|(_, shapes, symbol)| {
+                    symbol.as_deref().is_some_and(|sym| shapes.in_symbol(printed, 0.0, &t.tag.mark, sym, MAX_TAG_RADIUS_IN * k))
+                });
+            }
+            window_mark_by_prefix(&t.tag.mark)
                 || tag_symbol
                     .as_deref()
-                    .is_none_or(|sym| symbol_shapes.as_ref().is_some_and(|s| s.in_symbol(*at, 0.0, mark, sym, MAX_TAG_RADIUS_IN * k)))
+                    .is_none_or(|sym| symbol_shapes.as_ref().is_some_and(|s| s.in_symbol(t.at, 0.0, &t.tag.mark, sym, MAX_TAG_RADIUS_IN * k)))
         })
-        .chain(window_marks_drawn(d, g.spec.as_ref(), &ents))
-        .filter(|(p, _)| p.is_finite())
+        .map(|t| (t.at, t.tag.mark.clone(), t.types_only))
+        .chain(window_marks_drawn(d, g.spec.as_ref(), &ents).into_iter().map(|(at, mark)| (at, mark, false)))
+        .filter(|(p, ..)| p.is_finite())
         .take(MAX_WINDOW_TAGS)
-        .map(|(at, mark)| WindowTag { at, width: row_width(&mark), mark: mark.to_ascii_uppercase() })
+        .map(|(at, mark, types_only)| WindowTag { at, width: row_width(&mark), mark: mark.to_ascii_uppercase(), types_only })
         .fold(Vec::new(), |mut acc: Vec<WindowTag>, t| {
             // One tag read twice (its text and its symbol block's attribute, Q6910) is one tag.
             if !acc.iter().any(|o| o.mark == t.mark && o.at.dist(t.at) <= SAME_TAG_IN * k) {
@@ -5039,7 +5388,7 @@ fn plan_level_with(
     for n in &crossing_out {
         let Some(gap) = gaps.get_mut(*n) else { continue };
         let (_, g0, g1, t, _, in_air) = gap;
-        let tagged = window_tags.iter().any(|tag| tag_in_gap(tag.at, *g0, *g1, TAG_REACH_IN * k));
+        let tagged = window_tags.iter().any(|tag| !tag.types_only && tag_in_gap(tag.at, *g0, *g1, TAG_REACH_IN * k));
         if tagged || glazed(&glaze_segs, *g0, *g1, *t, k) {
             *in_air = false;
             crossing_gaps.retain(|c| !same_gap(*c, (*g0, *g1), k));
@@ -5064,7 +5413,12 @@ fn plan_level_with(
             same_gap((*a, *b), (g0, g1), k).then(|| (tag.mark.clone(), f.width))
         })
     };
-    let gap_tagged = |g0: Vec2, g1: Vec2| gap_fit(g0, g1).is_some();
+    // A gap is a window by a tag the plan prints by it; another plan's tag only types it.
+    let gap_tagged = |g0: Vec2, g1: Vec2| {
+        window_tags.iter().zip(&fits.per_tag).any(|(tag, f)| {
+            !tag.types_only && f.as_ref().and_then(|f| outside_gaps.get(f.gap)).is_some_and(|(a, b, _)| same_gap((*a, *b), (g0, g1), k))
+        })
+    };
     // The outside openings the plan draws or tags a window in: a window drawn or tagged once
     // stands for the openings of its width in the level's outside walls (a typical window), of
     // its type and width (the opening's width, glazing; gap width, mark, window width).
@@ -5072,9 +5426,10 @@ fn plan_level_with(
         .iter()
         .filter_map(|(g0, g1, t)| {
             let gw = g0.dist(*g1);
+            let glazing = || glazed(&glaze_segs, *g0, *g1, *t, k);
             match gap_fit(*g0, *g1) {
-                Some((mark, w)) => Some((gw, Some(mark), w)),
-                None => glazed(&glaze_segs, *g0, *g1, *t, k).then_some((gw, None, gw)),
+                Some((mark, w)) if gap_tagged(*g0, *g1) || glazing() => Some((gw, Some(mark), w)),
+                _ => glazing().then_some((gw, None, gw)),
             }
         })
         .take(64)
@@ -5318,13 +5673,15 @@ fn plan_level_with(
                 // width, else the scheduled type of its width (Q6711); glazing alone gives none.
                 // A window unit drawn in the span (Q6911) is the window: its own width, where it
                 // stands in the opening.
-                let unit = if matches!(by, WindowBy::Drawn) && gap_fit(g0, g1).is_none() { unit_in(a, b, t) } else { None };
+                // (Tagged on another plan of the level only, Q6930: the unit is where it stands.)
+                let unit = if matches!(by, WindowBy::Drawn) && (gap_fit(g0, g1).is_none() || !gap_tagged(g0, g1)) { unit_in(a, b, t) } else { None };
                 // Of the types scheduled at one width, one no window of the level has yet before
                 // any repeats (Q6911): each scheduled type is a window at least once.
                 let built = |m: &str| pl.leaves.iter().filter(|l| l.window && l.mark.as_deref() == Some(m)).count();
                 let (mark, width, basis) = match by {
                     WindowBy::Drawn => match (gap_fit(g0, g1), unit) {
-                        (Some((m, w)), _) => (Some(m), w, WindowBasis::Tag),
+                        (Some((m, _)), Some((u0, u1))) => (Some(m), u1 - u0, WindowBasis::Tag),
+                        (Some((m, w)), None) => (Some(m), w, WindowBasis::Tag),
                         (None, unit) => {
                             let w = unit.map_or(s1 - s0, |(u0, u1)| u1 - u0);
                             match type_of_width_spread(&types, w, k, &built) {
@@ -5556,6 +5913,7 @@ fn plan_level_with(
         most_common_width(&ws, MARK_WIDTH_TOL_IN * k)
     };
     let mut no_host: Vec<(String, Vec2, &'static str)> = Vec::new();
+    let mut other_plan_unused = 0usize;
     let mut open_ends = 0usize;
     let (mut in_drawn_openings, mut inside_windows) = (0usize, 0usize);
     for (tag, f) in window_tags.iter().zip(&fits.per_tag) {
@@ -5563,7 +5921,11 @@ fn plan_level_with(
             continue;
         }
         let near = |l: &Leaf| l.window && seg_dist(tag.at, l.a, l.b) <= reach;
-        if pl.leaves.iter().any(|l| near(l) && l.mark.as_deref() == Some(tag.mark.as_str())) {
+        // A window of its mark by it: the tag is its basis, over the type its width gave (Q6930).
+        if let Some(l) = pl.leaves.iter_mut().find(|l| near(l) && l.mark.as_deref() == Some(tag.mark.as_str())) {
+            if l.basis == Some(WindowBasis::GlazingType) {
+                l.basis = Some(WindowBasis::Tag);
+            }
             continue;
         }
         let untyped = pl
@@ -5588,6 +5950,11 @@ fn plan_level_with(
         if let Some(l) = untyped.and_then(|i| pl.leaves.get_mut(i)) {
             l.mark = Some(tag.mark.clone());
             l.basis = Some(WindowBasis::Tag);
+            continue;
+        }
+        // Printed on another plan of the level (Q6930): no window the plan draws by it to type.
+        if tag.types_only {
+            other_plan_unused += 1;
             continue;
         }
         let on_outside = |p: Vec2, nrm: Vec2, t: f64| outside(p, nrm, t, &pl.walls);
@@ -5791,6 +6158,12 @@ fn plan_level_with(
             "{}: {} window tags with no window built (no opening, no outside wall to hold them).",
             level.name,
             pl.window_tally.no_host.len()
+        ));
+    }
+    if other_plan_unused > 0 {
+        notes.push(format!(
+            "{}: {other_plan_unused} window marks printed on another plan of the level by no window this plan draws: nothing built at them (another plan's mark only types the window drawn by it).",
+            level.name
         ));
     }
     let doors = doors.saturating_sub(one_door_per_opening(&mut pl.leaves, 6.0 * k, &mut same));
@@ -6106,6 +6479,8 @@ enum WindowBy {
 /// A window tag's outline is at most this many inches across its middle on the plan's scale
 /// (a tag read with no lettering height of its own, Q6910).
 const MAX_TAG_RADIUS_IN: f64 = 36.0;
+/// Other plans of a level whose window tags are looked at, at most (hostile specs).
+const MAX_OTHER_PLANS: usize = 16;
 
 /// A window mark read again within this many inches of the plan of itself is the same tag.
 const SAME_TAG_IN: f64 = 6.0;
@@ -6147,7 +6522,11 @@ fn window_marks_drawn(d: &Drawing, spec: Option<&cadaddy_walk3d::BuildingSpec>, 
         _ => None,
     });
     let one_letter = |t: &str| t.chars().count() == 1;
-    let texts: Vec<(Vec2, String, f64)> = super::perceive::texts(ents)
+    // (not the OCR's readings kept for review: a lone `1` misread off a hatch is no window's
+    // mark, Q6881)
+    let drawn: Vec<&Arc<Entity>> =
+        ents.iter().filter(|e| !e.common.layer.eq_ignore_ascii_case(cadaddy_io::pdf_read::OCR_REVIEW_LAYER)).copied().collect();
+    let texts: Vec<(Vec2, String, f64)> = super::perceive::texts(&drawn)
         .into_iter()
         .map(|(_, text, at, h)| (at, text.trim().to_string(), h))
         .filter(|(_, text, _)| is_window_mark(text, &schedule_marks))
@@ -7088,7 +7467,7 @@ impl WindowTally {
     /// The report row for `level` (positions in sheet units).
     pub(crate) fn to_json(&self, level: &str) -> Value {
         json!({
-            "level": level,
+            key::LEVEL: level,
             "tagged": self.tagged,
             "built": self.built,
             "untyped": self.untyped,
@@ -7121,6 +7500,9 @@ struct WindowTag {
     at: Vec2,
     mark: String,
     width: Option<f64>,
+    /// Printed on another plan of the level ([`doortags::TagPoint::types_only`]): it types the
+    /// window the plan draws by it, never makes one.
+    types_only: bool,
 }
 
 /// Whether two gaps are one (the same ends, either way round).
@@ -8257,6 +8639,27 @@ fn room_names(ents: &[&Arc<Entity>]) -> Vec<Vec2> {
 
 /// Two dimension strings side by side stand at least this far apart, inches.
 const DIMENSION_STRINGS_APART_IN: f64 = 10.0;
+/// A wall along a dimension line beside it runs parallel to it: their directions' cross product
+/// at most this (about 1°).
+const STRING_WALL_PARALLEL: f64 = 0.02;
+/// The wall a dimension line runs beside is at least this thick, inches (a partition's studs and
+/// boards; thinner pairs are the string's own linework: its figure's box, a tick).
+const STRING_WALL_MIN_IN: f64 = 2.0;
+/// A wall's face on a dimension string's line: this far off it at most, inches.
+const STRING_LINE_TOL_IN: f64 = 0.75;
+/// A wall kept beside a dimension string runs on from a wall read outside the string's band
+/// across at most this, inches (the wall drawn in pieces, cut where another meets or crosses it).
+const STRING_WALL_JOIN_IN: f64 = 8.0;
+/// Two pieces of one wall are as thick within this, inches, or within [`STRING_WALL_SAME_SHARE`].
+const STRING_WALL_SAME_IN: f64 = 1.0;
+/// Two pieces of one wall are as thick within this share of the thicker.
+const STRING_WALL_SAME_SHARE: f64 = 0.25;
+/// A wall a kept piece's end stands on runs across it: their directions' cross product at least
+/// this (30°).
+const STRING_WALL_ACROSS: f64 = 0.5;
+/// Pieces beside dimension strings weighed for a partition, at most (hostile drawings: each is
+/// weighed against each).
+const MAX_STRING_WALL_PIECES: usize = 2_000;
 
 /// A text that is a figure in feet (`12'-6"`, `38'-8 3/8"`, `3'`): a dimension's.
 fn is_dimension_figure(e: &Entity) -> bool {
@@ -8288,19 +8691,150 @@ fn drop_dimension_strings(found: &mut Vec<super::perceive::geometry::Pair>, figu
     // Two strings stand at least this far apart: closer, a figure between the lines is one
     // lettered across a wall.
     let is_string = |p: &super::perceive::geometry::Pair| p.thickness >= DIMENSION_STRINGS_APART_IN * k && figures.iter().any(|f| between(p, *f));
-    let strings: Vec<(Vec2, Vec2, f64)> = found.iter().filter(|p| is_string(p)).map(|p| (p.c0, p.c1, p.thickness)).collect();
+    let strings: Vec<&super::perceive::geometry::Pair> = found.iter().filter(|p| is_string(p)).collect();
     if strings.is_empty() {
         return 0;
     }
-    let before = found.len();
+    // A dimension line run beside a wall pairs with the wall's face, its figure between them: that
+    // pair is no wall, but the wall whose face it took stays (Q6900: a partition's run beside a
+    // dimension string was dropped with it, and the two rooms either side traced as one). The
+    // wall: a pair as thick as one ([`STRING_WALL_MIN_IN`] up to two strings' spacing), no figure
+    // between its own lines (not the box round the figure), along the string, a face of it on one
+    // of the string's lines (the wall drawn in pieces: each piece's).
+    let face_of_string = |q: &super::perceive::geometry::Pair| {
+        let lq = q.c0.dist(q.c1);
+        if is_string(q)
+            || !(lq.is_finite() && lq > 0.0)
+            || q.thickness < STRING_WALL_MIN_IN * k
+            || q.thickness >= DIMENSION_STRINGS_APART_IN * k
+            || figures.iter().any(|f| between(q, *f))
+        {
+            return false;
+        }
+        let uq = (q.c1 - q.c0) * (1.0 / lq);
+        let tol = STRING_LINE_TOL_IN * k;
+        strings.iter().any(|p| {
+            let len = p.c0.dist(p.c1);
+            if !(len.is_finite() && len > 0.0) || ((p.c1 - p.c0) * (1.0 / len)).cross(uq).abs() > STRING_WALL_PARALLEL {
+                return false;
+            }
+            // Across the string (from its middle line): its two lines, and the wall's.
+            let u = (p.c1 - p.c0) * (1.0 / len);
+            let off = (q.c0.mid(q.c1) - p.c0).cross(u);
+            let lines = [-p.thickness / 2.0, p.thickness / 2.0];
+            p.faces.iter().any(|f| q.faces.contains(f))
+                || lines.iter().any(|l| (off - q.thickness / 2.0 - l).abs() <= tol || (off + q.thickness / 2.0 - l).abs() <= tol)
+        })
+    };
+    let strings: Vec<(Vec2, Vec2, f64)> = strings.iter().map(|p| (p.c0, p.c1, p.thickness)).collect();
     let side = |p: Vec2, q: Vec2, r: Vec2| (q - p).cross(r - p);
+    let reaches = |p: &super::perceive::geometry::Pair| {
+        strings.iter().any(|&(a, b, t)| {
+            // Reaching the string: an end within its width, or crossing it.
+            let crosses = side(a, b, p.c0) * side(a, b, p.c1) < 0.0 && side(p.c0, p.c1, a) * side(p.c0, p.c1, b) < 0.0;
+            crosses || seg_dist(p.c0, a, b) <= t / 2.0 || seg_dist(p.c1, a, b) <= t / 2.0
+        })
+    };
+    // The face-of-a-string pair is kept only where it is a partition really drawn (Q6932: kept
+    // alone it added walls no plan draws: a string's line paired with a lining or the edge of a
+    // counter). It runs on from a wall read outside the strings' band (the same wall's line, about
+    // as thick, the two ends at most a crossing wall apart; or from another such kept piece), or
+    // both its ends stand on walls read outside the band.
+    let solid: Vec<&super::perceive::geometry::Pair> = found.iter().filter(|p| !is_string(p) && !reaches(p)).collect();
+    let tol = STRING_LINE_TOL_IN * k;
+    let axis = |p: &super::perceive::geometry::Pair| {
+        let l = p.c0.dist(p.c1);
+        (l.is_finite() && l > 0.0).then(|| ((p.c1 - p.c0) * (1.0 / l), l))
+    };
+    let continues = |q: &super::perceive::geometry::Pair, r: &super::perceive::geometry::Pair| {
+        let (Some((uq, lq)), Some((ur, _))) = (axis(q), axis(r)) else { return false };
+        if ur.cross(uq).abs() > STRING_WALL_PARALLEL
+            || (r.thickness - q.thickness).abs() > (STRING_WALL_SAME_IN * k).max(STRING_WALL_SAME_SHARE * q.thickness)
+        {
+            return false;
+        }
+        let off = (r.c0.mid(r.c1) - q.c0).cross(uq).abs();
+        let (s0, s1) = {
+            let (a, b) = ((r.c0 - q.c0).dot(uq), (r.c1 - q.c0).dot(uq));
+            (a.min(b), a.max(b))
+        };
+        let apart = if s1 < 0.0 {
+            -s1
+        } else if s0 > lq {
+            s0 - lq
+        } else {
+            0.0
+        };
+        off <= tol + (r.thickness - q.thickness).abs() / 2.0 && apart <= STRING_WALL_JOIN_IN * k
+    };
+    let on_wall = |q: &super::perceive::geometry::Pair, end: Vec2| {
+        let Some((uq, _)) = axis(q) else { return false };
+        solid.iter().any(|r| {
+            axis(r).is_some_and(|(ur, _)| ur.cross(uq).abs() > STRING_WALL_ACROSS)
+                && seg_dist(end, r.c0, r.c1) <= (r.thickness + q.thickness) / 2.0 + tol
+        })
+    };
+    // The pieces beside a string, run by run: a run is the pieces of one wall end to end (the
+    // wall drawn in pieces; its stretches outside the band may pair with the string's line too).
+    let candidates: Vec<usize> = (0..found.len()).filter(|&i| found.get(i).is_some_and(face_of_string)).take(MAX_STRING_WALL_PIECES).collect();
+    let mut run_of: Vec<usize> = (0..candidates.len()).collect();
+    fn root(run_of: &mut [usize], mut i: usize) -> usize {
+        while let Some(&p) = run_of.get(i) {
+            if p == i {
+                break;
+            }
+            let up = run_of.get(p).copied().unwrap_or(p);
+            if let Some(r) = run_of.get_mut(i) {
+                *r = up;
+            }
+            i = p;
+        }
+        i
+    }
+    for x in 0..candidates.len() {
+        for y in x + 1..candidates.len() {
+            let (Some(q), Some(r)) = (candidates.get(x).and_then(|&i| found.get(i)), candidates.get(y).and_then(|&i| found.get(i))) else {
+                continue;
+            };
+            if continues(q, r) || continues(r, q) {
+                let (a, b) = (root(&mut run_of, x), root(&mut run_of, y));
+                if let Some(v) = run_of.get_mut(a) {
+                    *v = b;
+                }
+            }
+        }
+    }
+    let mut runs: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for x in 0..candidates.len() {
+        let r = root(&mut run_of, x);
+        if let Some(&i) = candidates.get(x) {
+            runs.entry(r).or_default().push(i);
+        }
+    }
+    let mut kept = vec![false; found.len()];
+    for members in runs.values() {
+        let pieces: Vec<&super::perceive::geometry::Pair> = members.iter().filter_map(|&i| found.get(i)).collect();
+        let Some(longest) = pieces.iter().copied().max_by(|a, b| a.c0.dist(a.c1).total_cmp(&b.c0.dist(b.c1))) else { continue };
+        let Some((u, _)) = axis(longest) else { continue };
+        // The run's two far ends, along the longest piece's line.
+        let ends = pieces.iter().flat_map(|p| [p.c0, p.c1]);
+        let lo = ends.clone().min_by(|a, b| (*a - longest.c0).dot(u).total_cmp(&(*b - longest.c0).dot(u)));
+        let hi = ends.max_by(|a, b| (*a - longest.c0).dot(u).total_cmp(&(*b - longest.c0).dot(u)));
+        let held = pieces.iter().any(|q| solid.iter().any(|r| continues(q, r)))
+            || lo.zip(hi).is_some_and(|(lo, hi)| on_wall(longest, lo) && on_wall(longest, hi));
+        if held {
+            for &i in members {
+                if let Some(k) = kept.get_mut(i) {
+                    *k = true;
+                }
+            }
+        }
+    }
+    let before = found.len();
+    let mut spared = kept.iter();
     found.retain(|p| {
-        !is_string(p)
-            && !strings.iter().any(|&(a, b, t)| {
-                // Reaching the string: an end within its width, or crossing it.
-                let crosses = side(a, b, p.c0) * side(a, b, p.c1) < 0.0 && side(p.c0, p.c1, a) * side(p.c0, p.c1, b) < 0.0;
-                crosses || seg_dist(p.c0, a, b) <= t / 2.0 || seg_dist(p.c1, a, b) <= t / 2.0
-            })
+        let spare = spared.next().copied().unwrap_or(false);
+        !is_string(p) && (spare || !reaches(p))
     });
     before - found.len()
 }
@@ -8724,8 +9258,9 @@ pub(crate) fn drop_stair_treads(
 
 /// Keep the building on a plan drawn in `region` (sheet units, `upf` per foot). The building is
 /// the walls that touch one another (within 4'), in clusters of at least a tenth of the largest's
-/// length, found among the walls shorter than 40% of the region (a grid line or the border runs
-/// the sheet's length). Every wall reaching more than 2' (and its thickness) out of those
+/// length (its walls', at most its extents' perimeter: the partitions inside it add none), found
+/// among the walls shorter than 40% of the region (a grid line or the border runs the sheet's
+/// length). Every wall reaching more than 2' (and its thickness) out of those
 /// clusters' extents goes: grid lines out to their bubbles, dimension strings and match lines
 /// beside the building, the border and the title block. A stack of walls side by side all
 /// running one way (rows of a table, stripes: no corner) is no building either. A cluster drawn at a larger scale (its
@@ -8789,7 +9324,27 @@ fn keep_building(walls: &mut Vec<PlanWall>, region: [f64; 4], upf: f64, shell: &
         let r = roots.get(k).copied().unwrap_or(k);
         *length.entry(r).or_insert(0.0) += walls.get(i).map_or(0.0, |w| w.a.dist(w.b));
     }
-    let largest = length.values().copied().fold(0.0, f64::max);
+    // The largest cluster's size is its walls' length, at most the perimeter of its extents: the
+    // partitions inside a building make it no bigger an outline, so they raise no bar for the
+    // pieces of its outside walls standing apart across an opening (Q6939: drawn partitions found
+    // beside a dimension string dropped the building's west wall, the shell short 217 sf).
+    let largest = {
+        let (mut top, mut len) = (None, 0.0);
+        for (r, l) in &length {
+            if *l > len {
+                (top, len) = (Some(*r), *l);
+            }
+        }
+        let mut b = cadaddy_geom::Bounds2::EMPTY;
+        for (k, &i) in short.iter().enumerate() {
+            if top.is_some_and(|t| roots.get(k) == Some(&t))
+                && let Some(w) = walls.get(i)
+            {
+                b = b.union(&cadaddy_geom::Bounds2::from_points([w.a, w.b]));
+            }
+        }
+        if b.is_empty() { len } else { len.min(2.0 * (b.width() + b.height())) }
+    };
     if largest <= 0.0 {
         return;
     }
@@ -9303,6 +9858,9 @@ mod tests {
     }
 
     fn line_pair(a: [f64; 2], b: [f64; 2], thickness: f64) -> crate::cmd::perceive::geometry::Pair {
+        // Each pair its own two lines, as a reading gives them (Q6900 looks at the lines pairs share).
+        static FACES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let f = FACES.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
         let (c0, c1) = (Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]));
         crate::cmd::perceive::geometry::Pair {
             layer: "0".into(),
@@ -9311,7 +9869,7 @@ mod tests {
             thickness,
             length: c0.dist(c1),
             confidence: 1.0,
-            faces: [0, 1],
+            faces: [f, f + 1],
             weights: [0, 0],
         }
     }
@@ -9331,6 +9889,38 @@ mod tests {
         assert_eq!(dropped, 2);
         assert_eq!(found.len(), 2);
         assert!(found.iter().all(|p| p.thickness == 8.0 && p.c1.y <= 400.0), "the two walls stay");
+    }
+
+    /// Q6932: beside a dimension string only a partition really drawn is kept: one that runs on
+    /// from a wall read outside the string's band (here in pieces, the stretches outside the band
+    /// pairing with the string's line too). A lining 3½" off the exterior wall's inside face with
+    /// a string beside it (a furring strip, a counter's edge) runs on from no wall as thick and
+    /// stands on none at its ends: no wall.
+    #[test]
+    fn beside_a_dimension_string_only_a_drawn_partition_is_kept() {
+        let mut found = vec![
+            // The exterior walls, south and north (faces y 0/8 and 232/240).
+            line_pair([0.0, 4.0], [360.0, 4.0], 8.0),
+            line_pair([0.0, 236.0], [360.0, 236.0], 8.0),
+            // A lining (faces y 8 and 11.5) and the string beside it (its line at y 22, its figure
+            // between).
+            line_pair([100.0, 9.75], [140.0, 9.75], 3.5),
+            line_pair([100.0, 16.75], [140.0, 16.75], 10.5),
+            // The string's line paired with the wall's inside face as well: the lining between.
+            line_pair([100.0, 15.0], [140.0, 15.0], 14.0),
+            // An 8" partition (faces x 176/184) in three pieces; a string beside the middle one
+            // (its line at x 196), and the string's line paired with the far face too.
+            line_pair([180.0, 8.0], [180.0, 60.0], 8.0),
+            line_pair([180.0, 60.0], [180.0, 120.0], 8.0),
+            line_pair([180.0, 120.0], [180.0, 232.0], 8.0),
+            line_pair([190.0, 60.0], [190.0, 120.0], 12.0),
+            line_pair([186.0, 60.0], [186.0, 120.0], 20.0),
+        ];
+        drop_dimension_strings(&mut found, &[Vec2::new(120.0, 17.0), Vec2::new(190.0, 80.0)], 1.0);
+        let listed: Vec<String> = found.iter().map(|p| format!("{:?}-{:?} {}", p.c0, p.c1, p.thickness)).collect();
+        assert!(!found.iter().any(|p| p.thickness == 3.5), "the lining: {listed:?}");
+        assert_eq!(found.iter().filter(|p| p.thickness == 8.0 && p.c0.x == 180.0).count(), 3, "the partition whole: {listed:?}");
+        assert_eq!(found.len(), 5, "{listed:?}");
     }
 
     #[test]
@@ -9973,6 +10563,18 @@ mod tests {
         setup: &dyn Fn(&mut Drawing),
         spec: Option<cadaddy_walk3d::BuildingSpec>,
     ) -> (PlanLevel, Vec<String>) {
+        plan_room_in(None, south, north, extra, setup, spec)
+    }
+
+    /// [`plan_room_with`] on a level whose plan is the `region` of the sheets (inches).
+    fn plan_room_in(
+        region: Option<[f64; 4]>,
+        south: &[(f64, f64)],
+        north: &[(f64, f64)],
+        extra: Vec<(&str, EntityKind)>,
+        setup: &dyn Fn(&mut Drawing),
+        spec: Option<cadaddy_walk3d::BuildingSpec>,
+    ) -> (PlanLevel, Vec<String>) {
         let mut d = Drawing::new_imperial();
         setup(&mut d);
         let mut push = |d: &mut Drawing, layer: &str, kind: EntityKind| {
@@ -10010,7 +10612,8 @@ mod tests {
             "layers": [{"layer": "A-WALL", "kind": "wall"}]
         }))
         .unwrap();
-        let level = rules.levels[0].clone();
+        let mut level = rules.levels[0].clone();
+        level.region = region;
         let g = WallGen { rules, auto: false, slab_ft: 0.0, layers: None, spec };
         let mut notes = Vec::new();
         let pl = plan_level(&d, &g, &level, 12.0, &mut notes);
@@ -10345,6 +10948,79 @@ mod tests {
         assert_eq!(built, ["1", "2", "5", "1"]);
         assert_eq!(type_of_width_spread(&types, 95.0, 1.0, &|_| 0).as_deref(), Some("FX-9"));
         assert_eq!(type_of_width_spread(&types, 70.0, 1.0, &|_| 0), None);
+    }
+
+    /// Q6930: the level's plan is read off one sheet (a dimension plan), its window tags printed on
+    /// another of its plans (the reference floor plan): each tag is put onto the plan through the
+    /// two sheets' registrations and types the window drawn by it (two 4' types, each tag printed
+    /// by another opening than the width spread gives it), never by width. The plan draws its
+    /// window marks in diamonds: a keynote's circled number printed nearer an opening is no tag,
+    /// nor are numbers in no symbol the plan draws window marks in.
+    /// Before, the tags never reached the plan and the openings were typed in schedule order.
+    #[test]
+    fn window_tags_printed_on_another_plan_of_the_level_type_its_openings() {
+        let mut sp = window_spec(&[("1", 48.0, ""), ("2", 48.0, "")]);
+        // The plan sheet P-2 put onto the reference P-1 1000" to its right.
+        sp.sheets = vec![
+            serde_json::from_value(json!({
+                "number": "P-1", "level": "L1", "discipline": "A", "rect": [800.0, -200.0, 1_500.0, 300.0],
+                "registration": {"reference": "P-1", "method": "reference", "a": 1.0, "b": 0.0, "tx": 0.0, "ty": 0.0, "matched": 0},
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "number": "P-2", "level": "L1", "discipline": "A", "rect": [-200.0, -200.0, 500.0, 300.0],
+                "registration": {"reference": "P-1", "method": "tags", "a": 1.0, "b": 0.0, "tx": 1_000.0, "ty": 0.0, "matched": 4},
+            }))
+            .unwrap(),
+        ];
+        let mark = |mark: &str, at: [f64; 2]| cadaddy_walk3d::OpeningTag { mark: mark.into(), at, ..Default::default() };
+        // On P-1: "1" by the west opening and "2" by the east one, each in a diamond; a keynote's
+        // circled 1 (with its 7) nearer the east opening.
+        let (west, east) = (1_072.0, 1_168.0);
+        sp.schedule.tags = vec![mark("1", [west, -24.0]), mark("2", [east, -24.0]), mark("1", [east - 4.0, -10.0])];
+        let diamond = |c: (f64, f64)| {
+            let v = |x: f64, y: f64| cadaddy_geom::PolyVertex { p: Vec2::new(c.0 + x, c.1 + y), ..Default::default() };
+            EntityKind::LwPolyline(cadaddy_doc::LwPolyline {
+                vertices: vec![v(6.0, 0.0), v(0.0, 6.0), v(-6.0, 0.0), v(0.0, -6.0)],
+                closed: true,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            })
+        };
+        let circle = |c: (f64, f64)| EntityKind::Circle(cadaddy_doc::Circle { center: Vec3::new(c.0, c.1, 0.0), radius: 5.0 });
+        // Lettering 4" high: its middle 1.4" right of and 2" over its insertion.
+        let text_in = |at: (f64, f64), value: &str| text_ft(((at.0 - 1.4) / 12.0, (at.1 - 2.0) / 12.0), value);
+        let mut ents = vec![
+            ("A-ANNO", diamond((west, -24.0))),
+            ("A-ANNO", text_in((west, -24.0), "1")),
+            ("A-ANNO", diamond((east, -24.0))),
+            ("A-ANNO", text_in((east, -24.0), "2")),
+            ("A-ANNO", circle((east - 4.0, -10.0))),
+            ("A-ANNO", text_in((east - 4.0, -10.0), "1")),
+            ("A-ANNO", circle((east + 8.0, -10.0))),
+            ("A-ANNO", text_in((east + 8.0, -10.0), "7")),
+        ];
+        // The openings drawn on P-2, glazed: 4'-8' and 12'-16' of the south wall.
+        for (g0, g1) in [(4.0, 8.0), (12.0, 16.0)] {
+            ents.push(("A-GLAZ", line_ft((g0, 0.2), (g1, 0.2))));
+            ents.push(("A-GLAZ", line_ft((g0, 0.3), (g1, 0.3))));
+        }
+        let region = Some([-60.0, -60.0, 300.0, 180.0]);
+        let (pl, notes) = plan_room_in(region, &[(4.0, 8.0), (12.0, 16.0)], &[], ents.clone(), &|_| {}, Some(sp.clone()));
+        let got = window_spans_x(&pl);
+        assert_eq!(got, [(48.0, 96.0, Some("1".into()), Some("tag")), (144.0, 192.0, Some("2".into()), Some("tag"))], "{notes:?}");
+        // Another discipline's plan prints the same numbers (its keynotes): they type nothing.
+        let mut other = sp.clone();
+        if let Some(l) = other.sheets.first_mut() {
+            l.discipline = Some("E".into());
+        }
+        let (pl, notes) = plan_room_in(region, &[(4.0, 8.0), (12.0, 16.0)], &[], ents.clone(), &|_| {}, Some(other));
+        assert_eq!(window_spans_x(&pl).iter().map(|w| w.3).collect::<Vec<_>>(), [Some("glazing_type"); 2], "{notes:?}");
+        // Its marks in no symbol it draws window marks in (a finish plan's codes): no tags either.
+        let bare: Vec<(&str, EntityKind)> = ents.into_iter().filter(|(_, e)| matches!(e, EntityKind::Text(_) | EntityKind::Line(_))).collect();
+        let (pl, notes) = plan_room_in(region, &[(4.0, 8.0), (12.0, 16.0)], &[], bare, &|_| {}, Some(sp));
+        assert_eq!(window_spans_x(&pl).iter().map(|w| w.3).collect::<Vec<_>>(), [Some("glazing_type"); 2], "{notes:?}");
     }
 
     /// Q6711: a storefront type with no sill stands on the floor and is its height tall (its head
@@ -11674,6 +12350,31 @@ mod tests {
         }
     }
 
+    /// Q6881: an OCR reading the PDF import kept for review is no window's mark; the same mark on
+    /// a drawing layer is one.
+    #[test]
+    fn an_ocr_reading_kept_for_review_is_no_window_mark() {
+        let mut d = Drawing::default();
+        for (layer, x) in [("TEXT", 10.0), (cadaddy_io::pdf_read::OCR_REVIEW_LAYER, 50.0)] {
+            let t = cadaddy_doc::Text {
+                insert: Vec3::new(x, 10.0, 0.0),
+                align_pt: None,
+                height: 3.0,
+                value: "W5".into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: cadaddy_doc::HAlign::default(),
+                valign: cadaddy_doc::VAlign::default(),
+            };
+            d.add(&cadaddy_doc::Space::Model, Common { layer: layer.into(), ..Common::default() }, EntityKind::Text(t)).ok();
+        }
+        let ents: Vec<&Arc<Entity>> = d.model.iter().collect();
+        let marks: Vec<(f64, String)> = window_marks_drawn(&d, None, &ents).into_iter().map(|(at, m)| (at.x, m)).collect();
+        assert_eq!(marks, [(10.0, "W5".to_string())]);
+    }
+
     #[test]
     fn window_marks_are_a_window_prefix_and_a_number_or_a_schedule_rows_mark() {
         for m in ["W5", "w2", "W-3", "W.4", "W12A", "WIN5", "WDW 6".replace(' ', "").as_str(), " W7 "] {
@@ -11696,7 +12397,7 @@ mod tests {
             (Vec2::new(200.0, 0.0), Vec2::new(272.0, 0.0), 6.0),
             (Vec2::new(400.0, 0.0), Vec2::new(508.0, 0.0), 6.0),
         ];
-        let tag = |x: f64, mark: &str, width: Option<f64>| WindowTag { at: Vec2::new(x, -30.0), mark: mark.into(), width };
+        let tag = |x: f64, mark: &str, width: Option<f64>| WindowTag { at: Vec2::new(x, -30.0), mark: mark.into(), width, types_only: false };
         let fit = |gap: usize, width: f64| Some(TagFit { gap, width });
         // W5 by each 72" gap, and one by the 108" gap: W5 is the 72" window, and the wider gap
         // holds a 72" W5 in its middle (Q6311: the plan's opening wider than its window).
@@ -11715,7 +12416,7 @@ mod tests {
         let f = window_tag_fits(&[tag(420.0, "W7", Some(108.0)), tag(430.0, "W5", Some(72.0))], &gaps, k);
         assert_eq!(f.per_tag, vec![fit(2, 108.0), None]);
         // Out of reach of every gap: none, and no width read for its mark.
-        let far = window_tag_fits(&[WindowTag { at: Vec2::new(36.0, -200.0), mark: "W5".into(), width: None }], &gaps, k);
+        let far = window_tag_fits(&[WindowTag { at: Vec2::new(36.0, -200.0), mark: "W5".into(), width: None, types_only: false }], &gaps, k);
         assert_eq!((far.width_of("W5"), far.per_tag), (None, vec![None]));
         assert!(window_tag_fits(&tags, &[], k).per_tag.iter().all(Option::is_none));
     }
@@ -12247,6 +12948,48 @@ mod tests {
         assert_eq!((n, found.len()), (0, before));
     }
 
+    /// Q6939: a piece of the building's outside wall standing apart from the rest across
+    /// openings wider than the walls' link (a 15' west wall between storefront gaps) stays
+    /// however many partitions the rest holds: they add nothing to the building's outline, so
+    /// they raise no bar for it. A short piece far off still goes.
+    #[test]
+    fn an_outside_wall_piece_apart_stays_however_many_partitions_inside() {
+        let w = |a: (f64, f64), b: (f64, f64)| PlanWall {
+            a: Vec2::new(a.0, a.1),
+            b: Vec2::new(b.0, b.1),
+            thickness: 6.0,
+            top: 0.0,
+            source: Handle(0),
+            cuts: Vec::new(),
+            extra: Vec::new(),
+            wall_type: None,
+            fixed_top: false,
+            head: None,
+            basis: None,
+            edit: None,
+            faces: [0, 0],
+            fit: None,
+        };
+        // A 50' x 20' building (inches), its west 10' open but for a 15' piece of wall.
+        let mut walls = vec![w((120.0, 0.0), (600.0, 0.0)), w((120.0, 240.0), (600.0, 240.0)), w((600.0, 0.0), (600.0, 240.0))];
+        let west = w((0.0, 30.0), (0.0, 210.0));
+        walls.push(west.clone());
+        let stray = w((1500.0, 1500.0), (1600.0, 1500.0));
+        walls.push(stray.clone());
+        for partitions in [0u32, 6] {
+            let mut plan = walls.clone();
+            for i in 0..partitions {
+                let x = 180.0 + 60.0 * f64::from(i);
+                plan.push(w((x, 0.0), (x, 240.0)));
+            }
+            keep_building(&mut plan, [-500.0, -500.0, 2000.0, 2000.0], 12.0, &[]);
+            let has = |p: &PlanWall| plan.iter().any(|x| x.a == p.a && x.b == p.b);
+            assert!(has(&west), "{partitions} partitions: the west wall stays: {:?}", plan.iter().map(|x| (x.a, x.b)).collect::<Vec<_>>());
+            assert!(!has(&stray), "{partitions} partitions: the stray goes");
+            assert_eq!(plan.len(), 4 + partitions as usize, "{partitions} partitions");
+        }
+    }
+
     #[test]
     fn a_stack_of_rows_beside_the_plan_is_no_building_but_a_side_alone_stays() {
         let w = |a: (f64, f64), b: (f64, f64)| PlanWall {
@@ -12747,6 +13490,53 @@ mod tests {
         assert!(walls.len() > 4 || walls.iter().any(|w| w.thickness > 9.0), "{}", q6713_listed(&walls));
     }
 
+    /// Q6900: the walls planned on the room split by an 8" partition (x 176-184), its faces drawn
+    /// in three pieces (cut at y 60 and 120 by what meets them), with a dimension string inside
+    /// the east room 12" off the partition along the middle piece (no ticks the dimension-line
+    /// pass knows), its figure lettered between the line and the partition.
+    fn planned_with_a_string_beside_a_partition(dimension: bool) -> Vec<PlanWall> {
+        planned_room_with(&|add| {
+            for x in [176.0, 184.0] {
+                for (y0, y1) in [(8.0, 60.0), (60.0, 120.0), (120.0, 232.0)] {
+                    add(q6713_line((x, y0), (x, y1)));
+                }
+            }
+            if dimension {
+                add(q6713_line((196.0, 60.0), (196.0, 120.0)));
+                add(EntityKind::Text(cadaddy_doc::Text {
+                    insert: Vec3::new(190.0, 80.0, 0.0),
+                    align_pt: None,
+                    height: 4.0,
+                    value: "5'-0\"".into(),
+                    rotation: std::f64::consts::FRAC_PI_2,
+                    width_factor: 1.0,
+                    oblique: 0.0,
+                    style: "Standard".into(),
+                    halign: Default::default(),
+                    valign: Default::default(),
+                }));
+            }
+        })
+    }
+
+    #[test]
+    fn a_dimension_string_beside_a_partition_leaves_the_partition_whole() {
+        // The partition runs wall to wall without the string; with it, still: its middle piece
+        // (the stretch beside the string) is no "two strings side by side" (Q6900: the stretch
+        // was dropped, the gap built as an opening and the two rooms traced as one).
+        let covers = |walls: &[PlanWall], y: f64| {
+            walls.iter().any(|w| {
+                (w.a.x - 180.0).abs() < 2.0 && (w.b.x - 180.0).abs() < 2.0 && w.a.y.min(w.b.y) <= y && w.a.y.max(w.b.y) >= y && w.thickness < 10.0
+            })
+        };
+        let plain = planned_with_a_string_beside_a_partition(false);
+        assert!([30.0, 90.0, 200.0].iter().all(|y| covers(&plain, *y)), "{}", q6713_listed(&plain));
+        let walls = planned_with_a_string_beside_a_partition(true);
+        assert!([30.0, 90.0, 200.0].iter().all(|y| covers(&walls, *y)), "the partition beside the string: {}", q6713_listed(&walls));
+        // The string's line and the partition's face are no wall of their own either.
+        assert!(!walls.iter().any(|w| w.a.x.min(w.b.x) > 185.0 && w.a.x.max(w.b.x) < 200.0), "{}", q6713_listed(&walls));
+    }
+
     #[test]
     fn a_toilet_partition_and_the_leaf_beside_it_are_no_wall() {
         // A partition panel (two lines 1" apart, 5' from the north wall's inside face) with its
@@ -12861,5 +13651,33 @@ mod tests {
         squat.push(pair([13, 14], 105.0, 2.0));
         assert_eq!(drop_ladders(&mut squat, 1.0), 5);
         assert_eq!(squat.len(), 4);
+    }
+
+    /// Q6855: a dimension's figure letters the line its text runs along, not a line it stands
+    /// beside: a building face's extension line with a short dimension's figure lettered 10"
+    /// from it is no dimension string (it is the extension line the patio's trace drops).
+    #[test]
+    fn a_figure_letters_the_line_it_runs_along_not_one_beside_it() {
+        let figure = (Vec2::new(100.0, 6.0), 0.0);
+        let string = (Vec2::new(60.0, 0.0), Vec2::new(140.0, 0.0));
+        let beside = (Vec2::new(110.0, -40.0), Vec2::new(110.0, 300.0));
+        let (dims, rest) = split_dimension_pieces(vec![string, beside], &[figure], 12.0);
+        assert_eq!(dims, vec![string]);
+        assert_eq!(rest, vec![beside]);
+        // Turned to run up the line, the figure letters it.
+        let (dims, _) = split_dimension_pieces(vec![beside], &[(Vec2::new(104.0, 100.0), std::f64::consts::FRAC_PI_2)], 12.0);
+        assert_eq!(dims, vec![beside]);
+    }
+
+    /// Q6855: a dashed line's dashes, and a rail's pieces between its posts, are one run.
+    #[test]
+    fn collinear_pieces_join_into_one_run() {
+        let dashes: Vec<(Vec2, Vec2)> = (0..10).map(|k| (Vec2::new(13.5 * k as f64, 50.0), Vec2::new(13.5 * k as f64 + 9.0, 50.0))).collect();
+        let runs = collinear_runs(&dashes, 12.0, 1.0);
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert!((runs[0].0.dist(runs[0].1) - (13.5 * 9.0 + 9.0)).abs() < 1e-6, "{runs:?}");
+        // A gap wider than the break joined: two runs.
+        let apart = vec![(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)), (Vec2::new(30.0, 0.0), Vec2::new(40.0, 0.0))];
+        assert_eq!(collinear_runs(&apart, 12.0, 1.0).len(), 2);
     }
 }

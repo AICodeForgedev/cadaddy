@@ -13,6 +13,7 @@
 //! conflicts — the rebuilt object wins and the edit is listed. The rebuilt objects of changed plan
 //! objects are selected, so the 3D view shows what changed, and the result reports it all.
 
+use cadaddy_mepfix::key;
 use std::collections::{HashMap, HashSet};
 
 use cadaddy_doc::{Drawing, Entity, EntityKind, Handle};
@@ -622,7 +623,7 @@ pub(crate) fn twin_key(e: &Entity) -> Option<TagKey> {
     tests::TWIN_KEYS.with(|n| n.set(n.get() + 1));
     let (part, level, mut source) = tag_key(e)?;
     if !source.contains('#') {
-        let id = super::bimlook::made_tag(e, "devid").or_else(|| super::bimlook::made_name(e)).filter(|i| !i.is_empty());
+        let id = super::bimlook::made_tag(e, key::DEVID).or_else(|| super::bimlook::made_name(e)).filter(|i| !i.is_empty());
         if let Some(id) = id {
             source = format!("{source}#{id}");
         }
@@ -811,7 +812,7 @@ fn keep_handles(d: &mut Drawing, mut handles_of: HashMap<TagKey, std::collection
 }
 
 fn item_json(i: &PlanItem) -> Value {
-    json!({ "kind": i.kind, "handle": i.handle.hex(), "layer": i.layer, "name": i.name, "at": [i.at.x, i.at.y] })
+    json!({ key::KIND: i.kind, "handle": i.handle.hex(), "layer": i.layer, "name": i.name, "at": [i.at.x, i.at.y] })
 }
 
 /// How to revise: match plan objects by handle (the plan the model was built from) or not

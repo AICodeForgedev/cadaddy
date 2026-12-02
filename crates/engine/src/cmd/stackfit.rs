@@ -10,6 +10,7 @@
 //! How a note is read, which stacks it names and how near a fitting must be to be a stack's are
 //! rules data (`stackfit.json`), never a job's values.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_walk3d::BuildingSpec;
@@ -255,7 +256,7 @@ fn is_fitting(t: &ElementTag, f: &FittingRule, row_words: &BTreeMap<String, Stri
         return true;
     }
     let words =
-        format!("{} {} {} {}", field(t, "device_type"), field(t, "description"), field(t, "tag"), row_words.get(&mark).map_or("", String::as_str))
+        format!("{} {} {} {}", field(t, key::DEVICE_TYPE), field(t, "description"), field(t, "tag"), row_words.get(&mark).map_or("", String::as_str))
             .to_ascii_uppercase();
     any_term(&words, &f.words)
 }
@@ -435,9 +436,9 @@ pub(crate) fn fit_stacks(
                 // The plan's fitting stays where it is drawn (its face); the note gives its height.
                 if let Some(t) = sp.tags.get_mut(i) {
                     t.set("stack", base.name.clone(), "rule");
-                    if let Some(h) = note.height_in.filter(|_| !t.fields.contains_key("mount_height_in")) {
-                        t.set("mount_height_in", format!("{h}"), "note");
-                        t.set("mount_height_note", format!("{}: {}", note.sheet, note.text), "note");
+                    if let Some(h) = note.height_in.filter(|_| !t.fields.contains_key(key::MOUNT_HEIGHT_IN)) {
+                        t.set(key::MOUNT_HEIGHT_IN, format!("{h}"), "note");
+                        t.set(key::MOUNT_HEIGHT_NOTE, format!("{}: {}", note.sheet, note.text), "note");
                         refined += 1;
                     }
                 }
@@ -466,7 +467,7 @@ pub(crate) fn fit_stacks(
             }
             let mut t = ElementTag { id, kind: "plumbing_fixture".into(), level: base.level.clone(), at_ft, ..Default::default() };
             t.set("type", mark.clone(), "note");
-            t.set("device_type", format!("plumbing fixture {mark}"), "note");
+            t.set(key::DEVICE_TYPE, format!("plumbing fixture {mark}"), "note");
             t.set("description", f.description.clone(), "note");
             t.set("stack", base.name.clone(), "rule");
             t.set("status", super::waterfill::DERIVED, "rule");
@@ -474,8 +475,8 @@ pub(crate) fn fit_stacks(
             t.set("sheet", note.sheet.clone(), "note");
             t.set(MADE_BY, note.sheet.clone(), "rule");
             if let Some(h) = note.height_in {
-                t.set("mount_height_in", format!("{h}"), "note");
-                t.set("mount_height_note", format!("{}: {}", note.sheet, note.text), "note");
+                t.set(key::MOUNT_HEIGHT_IN, format!("{h}"), "note");
+                t.set(key::MOUNT_HEIGHT_NOTE, format!("{}: {}", note.sheet, note.text), "note");
             }
             if added_listed.len() < MAX_LISTED {
                 added_listed.push(format!("{mark} at the {} ({face})", base.name));

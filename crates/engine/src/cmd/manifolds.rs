@@ -19,6 +19,7 @@
 use super::schedequip::plan_texts;
 use cadaddy_doc::{Drawing, EntityKind};
 use cadaddy_geom::Vec2;
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{MepEquipment, MepRun};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
@@ -801,7 +802,7 @@ pub(crate) fn equipment(mut bars: Vec<Bar>, runs: &mut [MepRun], level: &str, sh
         sources.insert("depth".into(), r.body_basis.clone());
         sources.insert("height".into(), r.height_basis.clone());
         sources.insert(
-            "system".into(),
+            key::SYSTEM.into(),
             if b.system_basis.is_empty() { "not read: no tag, feeding pipe or manifold beside it names it".into() } else { b.system_basis.clone() },
         );
         out.push(MepEquipment {

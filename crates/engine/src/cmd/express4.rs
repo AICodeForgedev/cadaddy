@@ -13,6 +13,7 @@
 //! points. VPSYNC lines viewports up with a master viewport (same scale, model space continuing
 //! across). DIMREASSOC brings back dimensions' measured text.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Handle, Insert};
@@ -654,7 +655,7 @@ fn run_redir(s: &mut Session, p: &Value) -> Result<Value> {
     let kinds = kinds_param("redir", p)?.unwrap_or_else(|| s.settings.redirmode.clone());
     let on = |k: &str| kinds.iter().any(|x| x == k);
     let mut changed: Vec<Value> = Vec::new();
-    let mut note = |kind: &str, name: &str, old: &str, new: &str| changed.push(json!({ "kind": kind, "name": name, "from": old, "to": new }));
+    let mut note = |kind: &str, name: &str, old: &str, new: &str| changed.push(json!({ key::KIND: kind, "name": name, "from": old, "to": new }));
     let d = s.doc_mut()?;
     if on("styles") {
         for st in d.text_styles.iter_mut() {
@@ -776,7 +777,7 @@ impl Interactive for RedirmodeM {
 // ---------- LSP / LSPSURF ----------
 
 fn run_lsp(s: &mut Session, p: &Value) -> Result<Value> {
-    let kind = str_param(p, "kind").map(|k| k.trim().to_ascii_lowercase()).unwrap_or_else(|| "all".into());
+    let kind = str_param(p, key::KIND).map(|k| k.trim().to_ascii_lowercase()).unwrap_or_else(|| "all".into());
     if !matches!(kind.as_str(), "all" | "commands" | "functions" | "variables") {
         return Err(bad("lsp", "`kind` is all, commands, functions or variables"));
     }
@@ -850,7 +851,7 @@ impl Interactive for LspM {
             Input::Enter => "all",
             _ => return Ok(Step::Continue),
         };
-        let r = run_lsp(s, &json!({ "kind": kind }))?;
+        let r = run_lsp(s, &json!({ key::KIND: kind }))?;
         if let Some(m) = r.get("message").and_then(Value::as_str) {
             s.echo(m.to_string());
         }

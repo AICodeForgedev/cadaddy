@@ -20,6 +20,7 @@
 //! Only the boxes the command could have changed are looked at (the boxes of the devices it
 //! changed, made or erased, and the boxes it changed itself): the cost follows the change.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -61,7 +62,7 @@ fn named_box(ps: &Props) -> Option<Handle> {
 /// The devices a box lists: its gang's (`devices`), else its own (`box_of`).
 fn listed(ps: &Props) -> Vec<Handle> {
     let list = handles(&text(ps, "devices"));
-    if list.is_empty() { handles(&text(ps, "box_of")) } else { list }
+    if list.is_empty() { handles(&text(ps, key::BOX_OF)) } else { list }
 }
 
 /// A label's sort key: its text with each run of digits as a number (`LP1-3` before `LP1-10`).
@@ -102,14 +103,14 @@ fn joined(labels: impl IntoIterator<Item = String>) -> (String, usize) {
 /// A device's circuit: its own, else the circuit most of what it controls is on (a switch's
 /// leg, as the build reads it).
 fn circuit_of(d: &Drawing, ps: &Props) -> String {
-    let own = text(ps, "circuit");
+    let own = text(ps, key::CIRCUIT);
     if !own.trim().is_empty() {
         return own.trim().to_string();
     }
     let controls = super::super::conduitroute::controls_of(ps);
     let circuits: HashMap<Handle, String> = controls
         .iter()
-        .filter_map(|h| Some((*h, text(&props::read(&d.model.get(*h)?.common.xdata), "circuit"))))
+        .filter_map(|h| Some((*h, text(&props::read(&d.model.get(*h)?.common.xdata), key::CIRCUIT))))
         .filter(|(_, c)| !c.trim().is_empty())
         .collect();
     super::super::conduitroute::controlled_circuit(&controls, &circuits).unwrap_or_default()
@@ -133,7 +134,7 @@ fn retag(ps: &mut Props, key: &str, value: &str, why: &str) -> bool {
 fn tags_of(d: &Drawing, members: &[Handle]) -> (String, String, usize) {
     let stores: Vec<Props> = members.iter().filter_map(|h| d.model.get(*h)).map(|e| props::read(&e.common.xdata)).collect();
     let (circuit, n) = joined(stores.iter().map(|p| circuit_of(d, p)));
-    let (panel, _) = joined(stores.iter().map(|p| text(p, "panel")));
+    let (panel, _) = joined(stores.iter().map(|p| text(p, key::PANEL)));
     (circuit, panel, n)
 }
 
@@ -143,9 +144,9 @@ fn derive(d: &Drawing, bh: Handle, be: &Entity, members: &[Handle], out: &mut Ve
     let mut ps = before.clone();
     // Its list follows the devices that name it.
     if listed(&ps) != members {
-        let main = handles(&text(&ps, "box_of")).first().copied().filter(|h| members.contains(h)).or_else(|| members.first().copied());
+        let main = handles(&text(&ps, key::BOX_OF)).first().copied().filter(|h| members.contains(h)).or_else(|| members.first().copied());
         if let Some(m) = main {
-            ps.set("box_of", Prop::new(m.hex(), Source::computed()));
+            ps.set(key::BOX_OF, Prop::new(m.hex(), Source::computed()));
         }
         if members.len() > 1 {
             ps.set("devices", Prop::new(hexes(members), Source::computed()).with_note(&format!("the devices that name it: {RULE}")));
@@ -155,9 +156,9 @@ fn derive(d: &Drawing, bh: Handle, be: &Entity, members: &[Handle], out: &mut Ve
     }
     let (circuit, panel, n) = tags_of(d, members);
     let why = "the circuits of the devices in it";
-    retag(&mut ps, "circuit", &circuit, why);
+    retag(&mut ps, key::CIRCUIT, &circuit, why);
     retag(&mut ps, "circuits", if n > 1 { &circuit } else { "" }, why);
-    retag(&mut ps, "panel", &panel, "the panels of the devices in it");
+    retag(&mut ps, key::PANEL, &panel, "the panels of the devices in it");
     let changed = ps != before;
     // Its rings: the pieces it connects to that are rings (and name it).
     for rh in super::connects_of(be) {

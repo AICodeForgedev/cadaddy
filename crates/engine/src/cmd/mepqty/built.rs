@@ -17,6 +17,7 @@
 
 use cadaddy_doc::{Drawing, Entity, EntityKind, Mesh};
 use cadaddy_geom::Vec3;
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::MepKind;
 
 /// Faces of one body looked at, at most (hostile drawings).
@@ -190,7 +191,7 @@ fn piece(e: &Entity, upf: f64) -> Option<Piece> {
         return None;
     }
     let part = made_tag(e, "part").unwrap_or_default().to_ascii_lowercase();
-    let kind = kind_of(made_tag(e, "kind").unwrap_or_default())?;
+    let kind = kind_of(made_tag(e, key::KIND).unwrap_or_default())?;
     let size_in = made_tag(e, "size").and_then(size_of).unwrap_or([0.0, 0.0]);
     let (length_ft, hung) = match (part.as_str(), &e.kind) {
         ("segment", EntityKind::Mesh(m)) => {
@@ -224,10 +225,10 @@ fn piece(e: &Entity, upf: f64) -> Option<Piece> {
         _ => return None,
     };
     let made = super::super::provenance::of_element(e).map(|(m, _)| m).filter(|m| !m.is_drawn()).map(|m| m.as_str().to_string());
-    let id = made_tag(e, "mepid").unwrap_or_default();
+    let id = made_tag(e, key::MEPID).unwrap_or_default();
     Some(Piece {
         level: super::super::bspec::made_level(e).unwrap_or_default(),
-        system: made_tag(e, "system").unwrap_or_default().to_string(),
+        system: made_tag(e, key::SYSTEM).unwrap_or_default().to_string(),
         kind,
         size_in,
         made,

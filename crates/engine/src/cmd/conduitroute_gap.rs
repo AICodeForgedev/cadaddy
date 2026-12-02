@@ -20,6 +20,7 @@
 //!   joined to the nearest panel with a spare, marked not drawn and priced apart, with a review
 //!   item and an RFI line.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_geom::Vec2;
@@ -201,7 +202,7 @@ pub(crate) fn resolve_label(
                 t.level,
                 if sheet.is_empty() { String::new() } else { format!(", sheet {sheet}") }
             ),
-            conductors: t.fields.get("conductors").map(|f| f.value.clone()).filter(|c| !c.trim().is_empty()),
+            conductors: t.fields.get(key::CONDUCTORS).map(|f| f.value.clone()).filter(|c| !c.trim().is_empty()),
             other_tag: Some(t.id.clone()),
         });
     }
@@ -225,15 +226,15 @@ pub(crate) fn resolved_tag(label: &str, level: &str, room: Option<&str>, at_ft: 
     };
     let mut t = ElementTag { id, kind: "circuit".into(), level: level.to_string(), at_ft, ..ElementTag::default() };
     let panel = super::super::printcond::parse_circuit(label).map(|(p, _)| p).unwrap_or_default();
-    t.set("circuit", label.trim(), "plan");
-    t.set("panel", panel, r.by);
+    t.set(key::CIRCUIT, label.trim(), "plan");
+    t.set(key::PANEL, panel, r.by);
     if let Some(rm) = room {
-        t.set("room", rm, "computed");
+        t.set(key::ROOM, rm, "computed");
     }
     t.set("devices", devices.to_string(), "computed");
     match &r.conductors {
-        Some(c) => t.set("conductors", c.clone(), r.by),
-        None => t.set("conductors", super::super::printcond::DEFAULT_CONDUCTORS, "default"),
+        Some(c) => t.set(key::CONDUCTORS, c.clone(), r.by),
+        None => t.set(key::CONDUCTORS, super::super::printcond::DEFAULT_CONDUCTORS, "default"),
     }
     t.set(RESOLVED, r.source.clone(), r.by);
     t
@@ -476,7 +477,7 @@ pub(crate) fn proposed_row(device: &str, kind: &str, level: &str, room: &str, pa
         None => "no spare listed: a new breaker".to_string(),
     };
     json!({
-        "device": device, "kind": kind, "level": level, "room": room, "panel": panel, "breaker": breaker,
+        "device": device, key::KIND: kind, key::LEVEL: level, key::ROOM: room, key::PANEL: panel, "breaker": breaker,
         "estimated_ft": super::r1(est_ft), "at": [super::r2(at.x), super::r2(at.y)], "drawn": false, "priced": "apart (not in the takeoff)",
         "review": format!("the {kind} in {} on {level} has no circuit on the prints: proposed on panel {panel} ({breaker}), not drawn", if room.is_empty() { "no room" } else { room }),
         "rfi": format!("Confirm the circuit for the {kind} {}on {level}: proposed panel {panel}, {breaker}.", if room.is_empty() { String::new() } else { format!("in room {room} ") }),

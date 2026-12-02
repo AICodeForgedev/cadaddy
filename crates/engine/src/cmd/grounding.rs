@@ -22,6 +22,7 @@
 //! Project rules: `custom/ground_connection` (`exothermic`, `compression` or `mechanical`),
 //! `custom/ground_test_wells` (`yes`/`no`), `custom/ground_makeup_ft` (per conductor end).
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_doc::Drawing;
@@ -203,7 +204,7 @@ fn run_entries(s: &mut Session, _p: &Value) -> Result<Value> {
     let sp = spec("grounding.entries", s)?;
     let e = entries(&sp);
     Ok(
-        json!({"entries": e.iter().map(|x| json!({"tag": x.tag, "kind": x.kind, "level": x.level, "at": x.at, "z_ft": x.z_ft, "accessible": x.accessible, "why": x.why})).collect::<Vec<_>>()}),
+        json!({"entries": e.iter().map(|x| json!({"tag": x.tag, key::KIND: x.kind, key::LEVEL: x.level, "at": x.at, "z_ft": x.z_ft, "accessible": x.accessible, "why": x.why})).collect::<Vec<_>>()}),
     )
 }
 
@@ -512,7 +513,7 @@ fn run_alternative(s: &mut Session, p: &Value) -> Result<Value> {
     if g.electrodes.iter().any(|e| e.alternative_of.eq_ignore_ascii_case(tag)) {
         return Err(bad("grounding.alternative", format!("{tag}'s alternative is already modelled")));
     }
-    let kind = str_param(p, "kind").unwrap_or("rods").trim().to_ascii_lowercase();
+    let kind = str_param(p, key::KIND).unwrap_or("rods").trim().to_ascii_lowercase();
     let level_el = sp.level(&missed.level).map_or(0.0, |l| l.elevation_ft);
     let alt = match kind.as_str() {
         "rods" => Electrode {
@@ -545,7 +546,7 @@ fn run_alternative(s: &mut Session, p: &Value) -> Result<Value> {
         },
         other => return Err(bad("grounding.alternative", format!("kind is rods or ring, not {}", other.chars().take(20).collect::<String>()))),
     };
-    let out = json!({"tag": alt.tag, "kind": alt.kind, "alternative_of": alt.alternative_of});
+    let out = json!({"tag": alt.tag, key::KIND: alt.kind, "alternative_of": alt.alternative_of});
     g.electrodes.push(alt);
     sp.mep.grounding = Some(g);
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();

@@ -15,6 +15,7 @@
 
 use cadaddy_doc::{Drawing, Entity, EntityKind, Handle};
 use cadaddy_geom::Vec2;
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{FamilyKind, OpeningTag, ScheduleRow};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -819,9 +820,13 @@ pub(crate) fn tags(d: &Drawing, ents: &[&Arc<Entity>], skip: &[Handle]) -> Vec<(
             stacked || beside
         })
     };
+    // The OCR's readings kept for review (a lone letter misread off a hatch or a corner) are a
+    // person's to check, never an opening's or a device's tag (Q6881).
+    let review: std::collections::HashSet<Handle> =
+        ents.iter().filter(|e| e.common.layer.eq_ignore_ascii_case(cadaddy_io::pdf_read::OCR_REVIEW_LAYER)).map(|e| e.handle).collect();
     let mut out = Vec::new();
     for (h, t, at, ht) in all.iter().cloned() {
-        if skip.contains(&h) || !short(&t) {
+        if skip.contains(&h) || review.contains(&h) || !short(&t) {
             continue;
         }
         if (shapes.iter().any(|(c, r)| c.dist(at) <= r + ht) || in_pieced(at, t.trim(), ht)) && !under_a_name(at, t.trim(), ht) {
@@ -909,7 +914,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let rows_without_tag: Vec<Value> = rows
         .iter()
         .filter(|r| !tag_list.iter().any(|(m, _, _)| m.eq_ignore_ascii_case(r.mark.trim())))
-        .map(|r| json!({"kind": if r.kind == FamilyKind::Door { "door" } else { "window" }, "mark": r.mark}))
+        .map(|r| json!({key::KIND: if r.kind == FamilyKind::Door { "door" } else { "window" }, "mark": r.mark}))
         .collect();
     // Schedule rows with a TYPE that has no matching spec family.
     let types_without_family: Vec<Value> = rows
@@ -919,12 +924,12 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             if sp.family_by_type(r.kind, ty).is_some() {
                 return None;
             }
-            Some(json!({"kind": if r.kind == FamilyKind::Door { "door" } else { "window" }, "mark": &r.mark, "type": ty}))
+            Some(json!({key::KIND: if r.kind == FamilyKind::Door { "door" } else { "window" }, "mark": &r.mark, "type": ty}))
         })
         .collect();
     let schedules: Vec<Value> = found
         .iter()
-        .map(|f| json!({"kind": if f.kind == FamilyKind::Door { "door" } else { "window" }, "title": f.title, "from": f.from, "rows": serde_json::to_value(&f.rows).unwrap_or(Value::Null)}))
+        .map(|f| json!({key::KIND: if f.kind == FamilyKind::Door { "door" } else { "window" }, "title": f.title, "from": f.from, "rows": serde_json::to_value(&f.rows).unwrap_or(Value::Null)}))
         .collect();
     let apply = bool_or(p, "apply", false);
     if apply {
@@ -1023,7 +1028,7 @@ pub(crate) fn read_back(v: &Value) -> Option<cadaddy_walk3d::Schedule> {
         .get("schedules")?
         .as_array()?
         .iter()
-        .filter(|f| f.get("kind").and_then(Value::as_str) == Some("window"))
+        .filter(|f| f.get(key::KIND).and_then(Value::as_str) == Some("window"))
         .find_map(|f| f.get("tag_symbol").and_then(Value::as_str).map(str::to_string));
     Some(cadaddy_walk3d::Schedule { rows, tags, window_tag })
 }

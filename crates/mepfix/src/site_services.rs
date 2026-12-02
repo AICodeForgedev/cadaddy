@@ -10,6 +10,7 @@
 //! to the end nearest the building, which is where it enters. Each service keeps the sheet and
 //! the box it was read from, and a confidence.
 
+use crate::key;
 use serde_json::{Value, json};
 
 use crate::layout::{SITE_LAYER, UNDERGROUND_LAYER};
@@ -187,15 +188,15 @@ pub fn spec_patch(services: &[ReadService], level: &str, to_plan: &dyn Fn(&str, 
             *n += 1;
             let is_unknown = s.kind == "unknown";
             let mut v = json!({
-                "kind": s.kind,
+                key::KIND: s.kind,
                 "tag": format!("SVC-{}{}", s.kind.to_ascii_uppercase(), if *n > 1 { format!("-{n}") } else { String::new() }),
-                "level": level,
+                key::LEVEL: level,
                 "from": route.first(),
                 "route": route,
                 "shown": !is_unknown,
                 "source": s.sheet,
                 "found_in": s.found_in,
-                "confidence": (s.confidence * 100.0).round() / 100.0,
+                key::CONFIDENCE: (s.confidence * 100.0).round() / 100.0,
             });
             if s.enters && !is_unknown {
                 v["at"] = json!(route.last());

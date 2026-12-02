@@ -62,7 +62,7 @@ fn lights_on_the_architects_ceiling_plan_and_not_on_the_electrical_plan_are_flag
     let added: Vec<_> = devices.iter().skip(before).collect();
     assert_eq!(added.len(), 2, "{added:?}");
     for dv in &added {
-        assert!(dv.made == "inferred" && dv.circuit.is_empty() && dv.kind == "luminaire" && dv.sheet == "A-601" && dv.tag == "A", "{dv:?}");
+        assert!(dv.made == "inferred" && dv.circuit.is_empty() && dv.kind == "luminaire".into() && dv.sheet == "A-601" && dv.tag == "A", "{dv:?}");
         assert!(dv.at[0] > 200.0 && dv.at[0] < 296.0 && dv.at[1] > 500.0 && dv.at[1] < 596.0, "{dv:?}");
         let note = |k: &str| dv.notes.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
         assert_eq!(note("confidence"), "unsure");

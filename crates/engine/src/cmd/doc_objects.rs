@@ -10,6 +10,7 @@
 //! markers, and, for a class no plan marks, its count from the note that names it (each one
 //! proposed, its location not drawn).
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_geom::Vec2;
@@ -893,7 +894,7 @@ impl How {
     pub(crate) fn label(self) -> &'static str {
         match self {
             How::Tag => "tag",
-            How::Keynote => "keynote",
+            How::Keynote => key::KEYNOTE,
             How::Note => "note",
             How::Rooms => "note_rooms",
             How::Host => "note_host",

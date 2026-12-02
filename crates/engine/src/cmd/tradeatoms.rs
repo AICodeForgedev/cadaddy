@@ -44,6 +44,7 @@
 //! The pieces live on their own layers (`3D-Atoms-<Trade>`), created off: they sit inside their
 //! walls and slabs, and the shell stays the view until a person turns a trade's layer on.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::props::{self, Prop, Props, Source, SourceKind};
@@ -68,6 +69,7 @@ pub(crate) mod headers;
 pub(crate) use floors::{clip_box, floor_top, roof_spans};
 pub(crate) use layout::sawn;
 mod layout;
+pub(crate) mod mountblock;
 mod openings;
 mod rooms;
 mod scope;
@@ -492,6 +494,8 @@ pub(crate) struct Batch {
     /// What the layouts checked, for the report (`wallTops`: the walls' framing under the floor
     /// and roof framing, Q6768).
     pub checks: BTreeMap<String, Value>,
+    /// The walls the stud layout framed, for the blocking behind what hangs on them (Q6937).
+    framed: Vec<walls::FramedWall>,
 }
 
 impl Batch {
@@ -677,7 +681,7 @@ pub(crate) fn emit(d: &mut Drawing, batch: &Batch) -> Emitted {
         let text = cn.iter().map(|h| h.hex()).collect::<Vec<_>>().join(",");
         let _ = d.modify_entity(h, |e| {
             let mut ps = props::read(&e.common.xdata);
-            ps.set("connects", Prop::new(text, Source::computed()));
+            ps.set(key::CONNECTS, Prop::new(text, Source::computed()));
             e.common.xdata = props::write(&e.common.xdata, &ps).into();
         });
     }
@@ -711,12 +715,12 @@ fn piece_props(p: &Piece) -> Props {
         ps.set("qty", Prop::new(num_text(p.qty), c()));
     }
     if !p.room.is_empty() {
-        ps.set("room", Prop::new(p.room.clone(), c()));
+        ps.set(key::ROOM, Prop::new(p.room.clone(), c()));
     }
     if let Some(h) = p.host {
         let mut host = Prop::new(h.hex(), c());
         host.note = Some("the element it is part of".into());
-        ps.set("host", host);
+        ps.set(key::HOST, host);
     }
     if let Some(doc) = p.source.doc.as_deref() {
         ps.set("source_rule", Prop::new(doc, p.source.clone()));
@@ -789,7 +793,7 @@ pub(crate) fn drop_hosted(d: &mut Drawing, gone: &[Handle]) -> usize {
         .model
         .iter()
         .filter(|e| is_trade_piece(e))
-        .filter(|e| props::read(&e.common.xdata).get("host").is_some_and(|h| gone.contains(h.text().trim())))
+        .filter(|e| props::read(&e.common.xdata).get(key::HOST).is_some_and(|h| gone.contains(h.text().trim())))
         .map(|e| e.handle)
         .take(MAX_ELEMENTS)
         .collect();
@@ -882,6 +886,11 @@ fn lay_focused(d: &mut Drawing, sp: &BuildingSpec, rules: &Rules, only: Option<&
     if want("finishes") || want("drywall") || want("specialties") || want("framing") {
         rooms::lay_out(d, sp, rules, &ctx, &mut batch, &want);
     }
+    // Blocking behind what hangs on the framed walls (Q6937): the accessories, casework and rails
+    // just laid (else the model's), the devices and the stairs' handrails.
+    if want("framing") {
+        mountblock::lay_out(d, sp, rules, &ctx, &mut batch, &want);
+    }
     // The floor/ceiling and roof/ceiling assemblies' own layers over the ceilings (Q6779), after
     // the framing they hang from and the ceilings' boards.
     if floors && (want("framing") || want("drywall") || want("insulation")) {
@@ -902,7 +911,7 @@ fn lay_focused(d: &mut Drawing, sp: &BuildingSpec, rules: &Rules, only: Option<&
 
 /// The property keys a wall's type is set by, first wins: its form's `type` field and that
 /// field's aliases (forms/architectural.json).
-const WALL_TYPE_KEYS: [&str; 3] = ["type", "wall_type", "type_mark"];
+const WALL_TYPE_KEYS: [&str; 3] = ["type", "wall_type", key::TYPE_MARK];
 
 /// A wall's type now: the one set on it as a property (a person's or an agent's retype, kept as
 /// an override through rebuilds), else the one it was built as (its `type:` build tag). Its
@@ -954,7 +963,7 @@ fn stale_walls(d: &Drawing, only: Option<&BTreeSet<Handle>>) -> BTreeMap<Handle,
             continue;
         }
         let ps = props::read(&e.common.xdata);
-        let Some(h) = ps.get("host").and_then(|p| by_hex.get(p.text().trim()).copied()) else { continue };
+        let Some(h) = ps.get(key::HOST).and_then(|p| by_hex.get(p.text().trim()).copied()) else { continue };
         if let Some(t) = ps.get("wall_type").filter(|p| p.has_value()) {
             laid.entry(h).or_default().insert(t.text().trim().to_ascii_lowercase());
         }
@@ -1024,12 +1033,31 @@ fn mesh_centre(m: &Mesh) -> Option<Vec3> {
 /// edited or placed by hand stays where the new type has the same piece (same trade, kind, item
 /// and face: the new layout's nearest one is left out for it) and takes the new type's name; one
 /// the new type doesn't have goes with the old type. What it did.
+///
+/// Only the old type's pieces are replaced (Q6925): the pieces another source laid on those walls
+/// (the shear wall schedule's sheathing, stud packs, hold-downs and nailing, what a rule or
+/// another trade's layout put there) and the ones a person placed stay, keeping their handles,
+/// links and host ([`other_sources`]). The walls framed as one with a retyped wall (its pieces in
+/// line beside it, [`framed_beside`]) have their type's pieces laid again too: the joint's
+/// framing is the two pieces' together.
 pub(crate) fn relay_walls(d: &mut Drawing, sp: &BuildingSpec, walls: &BTreeMap<Handle, String>) -> Value {
     let started = web_time::Instant::now();
     let rules = Rules::of(d, sp);
     let (batch, _) = lay(d, sp, &rules, None);
-    let hosts: HashMap<String, Handle> = walls.keys().map(|h| (h.hex(), *h)).collect();
-    let r = replace_on(d, &batch, &hosts, None, true, upf_of(sp) / 12.0);
+    let upf = upf_of(sp);
+    let retyped: BTreeSet<Handle> = walls.keys().copied().collect();
+    let beside = framed_beside(d, &retyped, rules.num("framing.retype_line_gap_ft", 8.0).clamp(0.0, 40.0) * upf);
+    let hosts: HashMap<String, Handle> = retyped.iter().chain(beside.iter()).map(|h| (h.hex(), *h)).collect();
+    let host_set: std::collections::HashSet<Handle> = hosts.values().copied().collect();
+    let other = other_sources(d, &batch, &hosts, rules.num("framing.retype_match_in", 6.0).clamp(0.0, 48.0) * upf / 12.0);
+    let of_piece = |i: usize, p: &Piece| p.host.filter(|h| host_set.contains(h)).filter(|_| !other.matched.contains(&i));
+    let of_element = |e: &cadaddy_doc::Entity, ps: &Props| {
+        if super::overrides::hand_made(e) || !element_by_type(e, ps) {
+            return None;
+        }
+        ps.get(key::HOST).and_then(|p| hosts.get(p.text().trim()).copied())
+    };
+    let r = replace_owned(d, &batch, &of_piece, &of_element, true, upf / 12.0);
     // A kept piece is the new type's now.
     for (h, i) in &r.kept {
         let Some(p) = batch.pieces.get(*i) else { continue };
@@ -1052,6 +1080,7 @@ pub(crate) fn relay_walls(d: &mut Drawing, sp: &BuildingSpec, walls: &BTreeMap<H
     let types: BTreeSet<&str> = walls.values().map(String::as_str).collect();
     json!({
         "walls": walls.len(),
+        "wallsBeside": beside.len(),
         "types": types,
         "removed": r.gone,
         "laid": laid,
@@ -1061,8 +1090,176 @@ pub(crate) fn relay_walls(d: &mut Drawing, sp: &BuildingSpec, walls: &BTreeMap<H
         "cutRoundKept": r.cut,
         "personEditsCarried": r.carried,
         "byTrade": r.emitted.by_trade,
+        "otherSources": other.json(),
         "ms": (started.elapsed().as_secs_f64() * 1000.0).round(),
     })
+}
+
+/// The trades whose pieces on a wall follow its type's faces and rating though they carry no
+/// `wall_type` (laid by their own passes over the type's layers): re-laid with the type's.
+const FOLLOW_TYPE_TRADES: [&str; 2] = ["finishes", "firestopping"];
+
+/// Whether a layout's piece is its wall type's: laid for the type (it carries `wall_type`), or of a
+/// trade that follows the type's faces ([`FOLLOW_TYPE_TRADES`]).
+fn piece_by_type(p: &Piece) -> bool {
+    p.extra.iter().any(|(k, v, _)| *k == "wall_type" && !v.trim().is_empty()) || FOLLOW_TYPE_TRADES.iter().any(|t| trade_eq(t, p.trade))
+}
+
+/// [`piece_by_type`] for a model's piece, by its properties.
+fn element_by_type(e: &cadaddy_doc::Entity, ps: &Props) -> bool {
+    ps.get("wall_type").is_some_and(|p| p.has_value() && !p.text().trim().is_empty())
+        || trade_of(e).is_some_and(|t| FOLLOW_TYPE_TRADES.iter().any(|x| trade_eq(x, &t)))
+}
+
+/// Most kept pieces a re-lay's report lists by handle.
+const MAX_LISTED: usize = 50;
+
+/// What a type re-lay did with the pieces on its walls that are no type's ([`other_sources`]).
+#[derive(Default)]
+struct OtherSources {
+    /// The new layout's pieces a kept piece stands for (not laid again).
+    matched: std::collections::HashSet<usize>,
+    /// Pieces another source laid, kept; of them, moved to their like new piece's place (the
+    /// type's faces moved), and the ones the new layout lays none of (reported).
+    kept: usize,
+    followed: usize,
+    unmatched: Vec<Handle>,
+    /// Pieces a person placed, kept as they are.
+    hand_placed: usize,
+    /// The new layout's pieces of other sources no kept piece stands for: laid.
+    new: usize,
+}
+
+impl OtherSources {
+    fn json(&self) -> Value {
+        let mut v = json!({
+            "kept": self.kept,
+            "movedWithType": self.followed,
+            "handPlacedKept": self.hand_placed,
+            "laidNew": self.new,
+            "conflicts": self.unmatched.len(),
+        });
+        if !self.unmatched.is_empty() {
+            v["conflictHandles"] = json!(self.unmatched.iter().take(MAX_LISTED).map(|h| h.hex()).collect::<Vec<_>>());
+            v["conflictWhy"] = json!(
+                "kept, not removed: pieces another source laid on the retyped walls (a schedule, a rule, another trade) that the new type's layout lays no like piece of there (the new type covers that face itself, or the source no longer places them); check them against the new type"
+            );
+        }
+        v
+    }
+}
+
+/// The pieces on `hosts` no wall type laid (Q6925): the shear wall schedule's, another rule's or
+/// trade's, a person's. Each stays: one a person placed as it is; one a layout laid stands for its
+/// like piece of the new layout (same trade, kind and item on its host, the nearest within `tol`,
+/// sheet units, of its box), moved to that piece's place unless a person edited it, and one with
+/// no like piece is kept and reported. The new layout's like pieces are not laid again.
+fn other_sources(d: &mut Drawing, batch: &Batch, hosts: &HashMap<String, Handle>, tol: f64) -> OtherSources {
+    let mut out = OtherSources::default();
+    let host_set: std::collections::HashSet<Handle> = hosts.values().copied().collect();
+    // The new layout's pieces of other sources by host and item.
+    let mut cands: HashMap<(Handle, (String, String, String)), Vec<(usize, Option<standin::Box3>)>> = HashMap::new();
+    let mut total_new = 0usize;
+    for (i, p) in batch.pieces.iter().enumerate() {
+        let Some(h) = p.host.filter(|h| host_set.contains(h)) else { continue };
+        if piece_by_type(p) {
+            continue;
+        }
+        total_new += 1;
+        cands.entry((h, standin::item_of(&key_of_piece(p)))).or_default().push((i, standin::piece_box(p)));
+    }
+    // Each kept piece's candidates, nearest pairs first, one to one.
+    let mut pairs: Vec<(f64, Handle, usize, bool)> = Vec::new();
+    let mut kept: Vec<Handle> = Vec::new();
+    for e in d.model.iter().filter(|e| is_trade_piece(e)).take(MAX_ELEMENTS) {
+        let ps = props::read(&e.common.xdata);
+        if ps.get(key::HOST).and_then(|p| hosts.get(p.text().trim())).is_none() {
+            continue;
+        }
+        if super::overrides::hand_made(e) {
+            out.hand_placed += 1;
+            continue;
+        }
+        if element_by_type(e, &ps) {
+            continue;
+        }
+        let Some(host) = ps.get(key::HOST).and_then(|p| hosts.get(p.text().trim()).copied()) else { continue };
+        kept.push(e.handle);
+        let k = standin::kept(e, &ps, host);
+        let edited = super::overrides::hand_edited(e);
+        for (i, b) in cands.get(&(host, standin::item_of(&k.key))).into_iter().flatten() {
+            let g = standin::box_gap(&(k.lo, k.hi), b);
+            if g <= tol && pairs.len() < MAX_ELEMENTS {
+                pairs.push((g, e.handle, *i, edited));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut taken: std::collections::HashSet<Handle> = std::collections::HashSet::new();
+    let mut moves: Vec<(Handle, usize)> = Vec::new();
+    for (g, h, i, edited) in pairs {
+        if taken.contains(&h) || out.matched.contains(&i) {
+            continue;
+        }
+        taken.insert(h);
+        out.matched.insert(i);
+        if !edited && g > 1e-6 {
+            moves.push((h, i));
+        }
+    }
+    for (h, i) in moves {
+        let Some(p) = batch.pieces.get(i) else { continue };
+        let m = body(p);
+        if m.faces.is_empty() {
+            continue;
+        }
+        if d.modify_entity(h, |e| e.kind = EntityKind::Mesh(m)).is_ok() {
+            out.followed += 1;
+        }
+    }
+    out.kept = kept.len();
+    out.unmatched = kept.into_iter().filter(|h| !taken.contains(h)).collect();
+    out.new = total_new.saturating_sub(out.matched.len());
+    out
+}
+
+/// The walls framed as one with any of `walls` (Q6925): on its level, parallel and on its line
+/// (within their half thicknesses), their ends within `gap` of its (a tee's or an opening's gap);
+/// not `walls` themselves.
+fn framed_beside(d: &Drawing, walls: &BTreeSet<Handle>, gap: f64) -> BTreeSet<Handle> {
+    let mut out = BTreeSet::new();
+    if walls.is_empty() {
+        return out;
+    }
+    let all: Vec<self::walls::Wall> = d
+        .model
+        .iter()
+        .filter(|e| super::wallgen::made_as(e).as_deref() == Some("wall"))
+        .filter_map(|e| self::walls::read_wall(e))
+        .take(MAX_ELEMENTS)
+        .collect();
+    let mut by_level: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, w) in all.iter().enumerate() {
+        by_level.entry(w.level.to_ascii_uppercase()).or_default().push(i);
+    }
+    for w in all.iter().filter(|w| walls.contains(&w.handle)) {
+        for o in by_level.get(&w.level.to_ascii_uppercase()).into_iter().flatten().filter_map(|j| all.get(*j)) {
+            if walls.contains(&o.handle) || out.contains(&o.handle) {
+                continue;
+            }
+            let parallel = (o.u.x * w.u.y - o.u.y * w.u.x).abs() < 0.03;
+            let on = ((o.o - w.o).dot(w.n)).abs() <= (w.t + o.t) / 2.0;
+            if !(parallel && on) {
+                continue;
+            }
+            let [p, q] = o.ends();
+            let (sa, sb) = ((p - w.o).dot(w.u), (q - w.o).dot(w.u));
+            if sa.min(sb) <= w.s1 + gap && sa.max(sb) >= w.s0 - gap {
+                out.insert(o.handle);
+            }
+        }
+    }
+    out
 }
 
 /// What [`replace_on`] did.
@@ -1091,12 +1288,12 @@ struct Replaced {
 /// the index follows.
 fn replace_on(d: &mut Drawing, batch: &Batch, hosts: &HashMap<String, Handle>, trade: Option<&str>, reindex: bool, inch: f64) -> Replaced {
     let host_set: std::collections::HashSet<Handle> = hosts.values().copied().collect();
-    let of_piece = |p: &Piece| p.host.filter(|h| host_set.contains(h) && trade.is_none_or(|t| p.trade == t));
+    let of_piece = |_: usize, p: &Piece| p.host.filter(|h| host_set.contains(h) && trade.is_none_or(|t| p.trade == t));
     let of_element = |e: &cadaddy_doc::Entity, ps: &Props| {
         if trade.is_some_and(|t| trade_of(e).as_deref() != Some(t)) {
             return None;
         }
-        ps.get("host").and_then(|p| hosts.get(p.text().trim()).copied())
+        ps.get(key::HOST).and_then(|p| hosts.get(p.text().trim()).copied())
     };
     replace_owned(d, batch, &of_piece, &of_element, reindex, inch)
 }
@@ -1107,12 +1304,12 @@ fn replace_on(d: &mut Drawing, batch: &Batch, hosts: &HashMap<String, Handle>, t
 fn replace_owned(
     d: &mut Drawing,
     batch: &Batch,
-    of_piece: &dyn Fn(&Piece) -> Option<Handle>,
+    of_piece: &dyn Fn(usize, &Piece) -> Option<Handle>,
     of_element: &dyn Fn(&cadaddy_doc::Entity, &Props) -> Option<Handle>,
     reindex: bool,
     inch: f64,
 ) -> Replaced {
-    let mine: Vec<usize> = (0..batch.pieces.len()).filter(|i| batch.pieces.get(*i).is_some_and(|p| of_piece(p).is_some())).collect();
+    let mine: Vec<usize> = (0..batch.pieces.len()).filter(|i| batch.pieces.get(*i).is_some_and(|p| of_piece(*i, p).is_some())).collect();
     let mut gone: Vec<Handle> = Vec::new();
     let mut keep: Vec<standin::Kept> = Vec::new();
     // Pieces laid by a layout whose properties a person set (a quantity corrected, a note): they
@@ -1136,7 +1333,7 @@ fn replace_owned(
     if !keep.is_empty() || !edited.is_empty() {
         for i in &mine {
             let Some(p) = batch.pieces.get(*i) else { continue };
-            let Some(h) = of_piece(p) else { continue };
+            let Some(h) = of_piece(*i, p) else { continue };
             by_key.entry((h, standin::item_of(&key_of_piece(p)))).or_default().push((*i, p, standin::piece_box(p)));
         }
     }
@@ -1204,7 +1401,7 @@ fn replace_owned(
     let mut take: Vec<(usize, Option<Piece>)> = Vec::new();
     for i in mine {
         let Some(p) = batch.pieces.get(i) else { continue };
-        let near: &[usize] = match of_piece(p) {
+        let near: &[usize] = match of_piece(i, p) {
             Some(h) if !round.is_empty() => round.get(&(h, standin::item_of(&key_of_piece(p)))).map(Vec::as_slice).unwrap_or(&[]),
             _ => &[],
         };
@@ -1314,6 +1511,16 @@ pub(crate) fn follow_wall_types(s: &mut Session, cmd: &str, only: Option<&BTreeS
     let d = s.doc_mut().ok()?;
     let out = relay_walls(d, &sp, &stale);
     s.echo(format!("Re-laid the layer pieces of {} retyped wall(s) from their type: {} removed, {} laid.", stale.len(), out["removed"], out["laid"]));
+    // What other sources laid on them stays; the ones the new type's layout meets are said (Q6925).
+    let other = &out["otherSources"];
+    if other["kept"].as_u64().unwrap_or(0) > 0 {
+        let conflicts = other["conflicts"].as_u64().unwrap_or(0);
+        let mut line = format!("Kept {} piece(s) other sources laid on them (a schedule, a rule, another trade)", other["kept"]);
+        if conflicts > 0 {
+            line.push_str(&format!("; {conflicts} the new type's layout lays no like piece of, kept for review: {}", other["conflictHandles"]));
+        }
+        s.echo(format!("{line}."));
+    }
     Some(out)
 }
 
@@ -1634,7 +1841,7 @@ impl Ctx {
             .take(MAX_ELEMENTS)
             .filter_map(|u| {
                 let t = |k: &str| u.get(k).and_then(Value::as_str).map(|v| v.trim().to_ascii_lowercase());
-                Some((t("level")?, t("number").filter(|n| !n.is_empty())?))
+                Some((t(key::LEVEL)?, t("number").filter(|n| !n.is_empty())?))
             })
             .collect();
         for e in d.model.iter().filter(|e| super::wallgen::made_as(e).is_some()).take(MAX_ELEMENTS) {
@@ -1700,7 +1907,7 @@ impl Ctx {
                     let kind = if part == "casework" {
                         "casework".to_string()
                     } else {
-                        ps.get("kind").map(Prop::text).unwrap_or_default().replace(' ', "_").to_ascii_lowercase()
+                        ps.get(key::KIND).map(Prop::text).unwrap_or_default().replace(' ', "_").to_ascii_lowercase()
                     };
                     let c = Vec3::new((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0);
                     devices.push((level, kind, c, e.handle));
@@ -1838,10 +2045,10 @@ pub(crate) fn by_the_piece(r: &Rules, kind: &str) -> bool {
 
 fn run_report(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "bim.atoms.report";
-    let level = str_param(p, "level").map(str::to_string);
+    let level = str_param(p, key::LEVEL).map(str::to_string);
     let trade = str_param(p, "trade").map(str::to_string);
-    let by_item = match str_param(p, "group_by").unwrap_or("kind") {
-        "kind" => false,
+    let by_item = match str_param(p, "group_by").unwrap_or(key::KIND) {
+        key::KIND => false,
         "item" => true,
         other => return Err(bad(CMD, format!("`group_by` must be kind or item, not `{other}`"))),
     };
@@ -1870,13 +2077,13 @@ fn run_report(s: &mut Session, p: &Value) -> Result<Value> {
             let mut ts: Vec<(&String, &BTreeMap<(String, String), super::mepatoms::Tally>)> = trades.iter().collect();
             ts.sort_by_key(|(t, _)| order(t));
             json!({
-                "level": lv,
+                key::LEVEL: lv,
                 "trades": ts.iter().map(|(t, rows)| {
                     let mut tj = json!({
                         "trade": t,
                         "rows": rows.iter().take(400).map(|((kind, item), tally)| {
                             let mut r = super::mepatoms::tally_json(tally);
-                            r["kind"] = json!(kind);
+                            r[key::KIND] = json!(kind);
                             if by_item {
                                 r["item"] = json!(item);
                             }
@@ -1921,9 +2128,9 @@ fn run_report(s: &mut Session, p: &Value) -> Result<Value> {
     // How fast the index answers.
     let mut answer_ms = serde_json::Map::new();
     for (name, q) in [
-        ("studs", json!({"trade": "framing", "kind": "stud"})),
-        ("drywall sheets by type", json!({"trade": "drywall", "kind": "sheet", "group_by": "type"})),
-        ("concrete by level", json!({"trade": "concrete", "kind": "pour", "group_by": "level"})),
+        ("studs", json!({"trade": "framing", key::KIND: "stud"})),
+        ("drywall sheets by type", json!({"trade": "drywall", key::KIND: "sheet", "group_by": "type"})),
+        ("concrete by level", json!({"trade": "concrete", key::KIND: "pour", "group_by": key::LEVEL})),
         ("everything by trade", json!({"group_by": "trade"})),
     ] {
         let t0 = web_time::Instant::now();
