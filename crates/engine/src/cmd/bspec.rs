@@ -4021,26 +4021,36 @@ pub(crate) fn stack_offsets(d: &Drawing, sp: &BuildingSpec) -> Vec<(String, Vec2
     let Some(lowest) = here.first() else { return Vec::new() };
     let Some(origin) = level_anchor(d, lowest) else { return Vec::new() };
     // Each level's move: its plan's corner onto the lowest's. A roof plan (no walls of its own)
-    // is centred over the walls of the storey under it, wherever that went: a roof edge runs a
-    // slab's overhang past the walls, so the corners don't match.
+    // goes over the walls of the storey under it, wherever that went: by its outline laid on
+    // theirs (Q6940: what both plans draw), else its built roof centred over them (a roof edge
+    // runs a slab's overhang past the walls, so the corners don't match).
     let mut offsets: Vec<(&str, Vec2)> = vec![(lowest.name.as_str(), Vec2::ZERO)];
     for level in here.iter().skip(1) {
-        let roof = (level.base.is_none() && wallgen::roof_level(&sp.levels, &level.name))
+        let roof_level = level.base.is_none() && wallgen::roof_level(&sp.levels, &level.name);
+        let roof = roof_level
             .then(|| super::exterior::built_bounds(d, &level.name, &["roof", "parapet", super::exterior::ROOF_WALL]))
             .filter(|b| !b.is_empty());
-        let under = roof.and_then(|r| {
-            offsets.iter().rev().find_map(|(n, off)| {
-                let w = super::exterior::built_bounds(d, n, &["wall"]);
-                (!w.is_empty()).then(|| w.center() + *off - r.center())
+        // The storey under it (the nearest with walls) and that storey's own move.
+        let storey = roof_level
+            .then(|| {
+                offsets
+                    .iter()
+                    .rev()
+                    .find_map(|(n, off)| Some((*n, *off, Some(super::exterior::built_bounds(d, n, &["wall"])).filter(|w| !w.is_empty())?)))
             })
-        });
+            .flatten();
+        let under = roof.zip(storey).map(|(r, (_, off, w))| w.center() + off - r.center());
         let off = match under {
-            Some(off) => off,
-            None => {
-                let Some(at) = level_anchor(d, level) else { continue };
-                origin - at
-            }
+            Some(off) => Some(off),
+            None => level_anchor(d, level).map(|at| origin - at),
         };
+        // The roof plan's own drawing laid on the storey's walls (it never moves: the roof level's
+        // built objects stacked already have carried part of the move).
+        let fitted = storey.and_then(|(n, storey_off, _)| {
+            let done = stacked_level(d, &level.name);
+            super::roofstack::roof_on_storey(d, sp, &level.name, n, off.map(|o| o + done - storey_off)).map(|f| f.off + storey_off - done)
+        });
+        let Some(off) = fitted.or(off) else { continue };
         offsets.push((level.name.as_str(), off));
     }
     offsets.into_iter().map(|(n, o)| (n.to_string(), o)).collect()
@@ -4073,6 +4083,21 @@ fn parse_stacked(v: &str) -> Option<Vec2> {
     let (a, b) = v.split_once(',')?;
     let p = Vec2::new(a.trim().parse().ok()?, b.trim().parse().ok()?);
     p.is_finite().then_some(p)
+}
+
+/// How far `model.build` moved level `level`'s roof (its roof, parapet or roof walls, else any
+/// object of the level) to stack it: zero before the build stacks.
+fn stacked_level(d: &Drawing, level: &str) -> Vec2 {
+    let mine = |e: &&Arc<Entity>| made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(level));
+    let roof = |e: &&Arc<Entity>| {
+        wallgen::made_as(e).is_some_and(|p| ["roof", "parapet", super::exterior::ROOF_WALL].iter().any(|r| p.eq_ignore_ascii_case(r)))
+    };
+    d.model
+        .iter()
+        .filter(mine)
+        .find(roof)
+        .or_else(|| d.model.iter().filter(mine).find(|e| stacked_by(e) != Vec2::ZERO))
+        .map_or(Vec2::ZERO, |e| stacked_by(e))
 }
 
 /// How far `model.build` moved a built object to stack its level (zero for one it didn't).
