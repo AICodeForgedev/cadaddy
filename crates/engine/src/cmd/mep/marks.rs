@@ -747,6 +747,9 @@ pub(super) struct Stripped {
     pub marks: Marks,
     /// Where each label's own leader points (by its index in the lettering), when it has one.
     pub tips: Vec<Option<Vec2>>,
+    /// The boxes of the rings round lettering ([`rings`]): a fixture tag's pill, a box round a
+    /// drain's mark and size.
+    pub rings: Vec<[Vec2; 2]>,
 }
 
 /// The plan's linework (`linework`) without its marks (see the module), what was taken out, and
@@ -757,7 +760,7 @@ pub(super) fn strip(linework: &[&Arc<Entity>], lettering: &[([Vec2; 2], f64, usi
     let mut marks = Marks::default();
     let mut tips: Vec<Option<Vec2>> = vec![None; lettering.len()];
     if !(upf.is_finite() && upf > 0.0) {
-        return Stripped { linework: linework.iter().map(|e| Arc::clone(e)).collect(), marks, tips };
+        return Stripped { linework: linework.iter().map(|e| Arc::clone(e)).collect(), marks, tips, rings: Vec::new() };
     }
     let chord = CURVE_CHORD_FT * upf;
     let mut paths: Vec<Option<Path>> = Vec::with_capacity(linework.len());
@@ -1009,7 +1012,7 @@ pub(super) fn strip(linework: &[&Arc<Entity>], lettering: &[([Vec2; 2], f64, usi
             out.push(Arc::new(piece));
         }
     }
-    Stripped { linework: out, marks, tips }
+    Stripped { linework: out, marks, tips, rings: boxes.iter().map(|(b, _)| *b).collect() }
 }
 
 #[cfg(test)]

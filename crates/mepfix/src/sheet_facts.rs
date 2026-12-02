@@ -186,6 +186,34 @@ pub fn designator_letters(number: &str) -> String {
     number.trim().chars().take_while(char::is_ascii_uppercase).collect()
 }
 
+/// Whether a sheet title names the combined trades (`sheets.combined_mep_title_words`: `MEP ROOF
+/// PLAN`, `MECHANICAL & PLUMBING PLAN`), each designation matched as whole words (`MEP`, not a
+/// word's start).
+pub fn title_names_combined_trades(title: &str) -> bool {
+    let words: Vec<String> = title
+        .to_ascii_uppercase()
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '/' || ch == '&' || ch == '.'))
+        .filter(|w| !w.is_empty())
+        .take(MAX_TITLE_WORDS)
+        .map(str::to_string)
+        .collect();
+    let spaced = format!(" {} ", words.join(" "));
+    crate::wordrules::words("sheets.combined_mep_title_words").iter().any(|w| spaced.contains(&format!(" {w} ")))
+}
+
+/// Words of a sheet title looked at (a guard against hostile text).
+const MAX_TITLE_WORDS: usize = 64;
+
+/// Whether a sheet is a combined mechanical and plumbing sheet (Q6947): its number's letters
+/// name both trades (`sheets.combined_mech_plumbing_codes`: `ME-4`, `MP-101`) or its title does
+/// ([`title_names_combined_trades`]). Such a plan draws ductwork and piping on one sheet, so both
+/// trades' readers read it.
+pub fn combined_mech_plumbing(number: &str, title: &str) -> bool {
+    let letters = designator_letters(number);
+    (!letters.is_empty() && crate::wordrules::words("sheets.combined_mech_plumbing_codes").contains(&letters.as_str()))
+        || title_names_combined_trades(title)
+}
+
 /// Whether a sheet number's letters are a discipline designator a set numbers its sheets by (rule
 /// data `sheets.number_prefixes`: the national CAD standard's designators and the two-letter ones
 /// sets use). Other letters (`RTU-1`, `EF-12`, `WH-1`) are an equipment or schedule tag in the

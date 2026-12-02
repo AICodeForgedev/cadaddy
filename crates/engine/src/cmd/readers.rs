@@ -53,8 +53,7 @@ fn read_print_set(s: &mut Session, trade: MepKind, level: Option<&str>, apply: b
         level.is_none_or(|l| super::printmep::level_name(&r.level).eq_ignore_ascii_case(l) || r.level.eq_ignore_ascii_case(l))
     };
     let (read, source, in_drawing) = if let Some(job) = job {
-        let refs: Vec<super::printmep::SheetRef> =
-            super::guided::job_sheet_refs(&job).into_iter().filter(|r| r.trade() != Some(trade) || keep(r)).collect();
+        let refs: Vec<super::printmep::SheetRef> = super::guided::job_sheet_refs(&job).into_iter().filter(|r| !r.reads(trade) || keep(r)).collect();
         let upf = super::bspec::current(s, "print-set read")
             .map_or(12.0, |(sp, stored)| if stored && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 });
         // (The pipe plans with the line types the set's plumbing legend letters, Q6872.)

@@ -1789,6 +1789,9 @@ const MAX_FACE_SEGS: usize = 4_000;
 const LEADER_ON_FT: f64 = 0.25;
 /// A chain ending this near (inches) where it started is closed.
 const LOOP_CLOSE_IN: f64 = 1.0;
+/// A size lettered this many of its heights from a tag symbol's base point and marks (its
+/// visible attributes) is the symbol's: a drain's tag drawn as a block, its mark over its size.
+const SYMBOL_SIZE_REACH_H: f64 = 1.5;
 /// A size printed alone is at most this many words (`2" BELOW GRADE`): more is a note.
 const SIZE_LABEL_MAX_WORDS: usize = 4;
 /// The words after a size that say what else it can be named by (`2" CIRCUIT VENT`): at most
@@ -2455,6 +2458,54 @@ fn read_pipes_checked(
         }
     }
     let unmarked = marks::strip(&linework, &ringed, upf);
+    // A size boxed with another label (a drain's tag: its mark over its size, `C` over `4"`) is
+    // that tag's, never a pipe's (Q6947: a roof plan's drain tags sized the gas beside them). Its
+    // box is a ring round the lettering, or a tag symbol the import made a block of: its base
+    // point and its marks (visible attributes) beside the size.
+    let symbols: Vec<[Vec2; 2]> = ents
+        .iter()
+        .filter_map(|e| {
+            let EntityKind::Insert(ins) = &e.kind else { return None };
+            let marks: Vec<Vec2> = ins
+                .attribs
+                .iter()
+                .filter(|a| !a.invisible && !a.text.value.trim().is_empty() && parse_size_label(&a.text.value).is_none())
+                .take(4)
+                .map(|a| a.text.justify_point())
+                .collect();
+            (!marks.is_empty()).then(|| {
+                let at = ins.insert.xy();
+                marks.iter().fold([at, at], |[lo, hi], p| [Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y))])
+            })
+        })
+        .filter(|[lo, hi]| lo.is_finite() && hi.is_finite())
+        .take(MAX_OUTLINE_POINTS)
+        .collect();
+    if !size_tags.is_empty() && !(unmarked.rings.is_empty() && symbols.is_empty()) {
+        let mid = |k: usize| ringed.get(k).map(|([a, b], ..)| (*a + *b) * 0.5);
+        let inside = |p: Vec2, [lo, hi]: &[Vec2; 2], r: f64| p.x >= lo.x - r && p.x <= hi.x + r && p.y >= lo.y - r && p.y <= hi.y + r;
+        let tag_size = |k: usize| {
+            let Some((c, h)) = mid(k).zip(ringed.get(k).map(|l| l.1)) else { return false };
+            let ring = unmarked
+                .rings
+                .iter()
+                .filter(|b| inside(c, b, 0.0))
+                .any(|b| (0..ringed.len()).any(|j| j != k && mid(j).is_some_and(|q| inside(q, b, 0.0))));
+            ring || symbols.iter().any(|b| inside(c, b, SYMBOL_SIZE_REACH_H * h))
+        };
+        let keep: Vec<bool> = size_tags.iter().map(|t| !tag_size(t.note)).collect();
+        if keep.iter().any(|k| !k) {
+            let (tags, lettering): (Vec<PipeTag>, Vec<(f64, usize)>) = std::mem::take(&mut size_tags)
+                .into_iter()
+                .zip(std::mem::take(&mut size_lettering))
+                .zip(&keep)
+                .filter(|(_, k)| **k)
+                .map(|(pair, _)| pair)
+                .unzip();
+            size_tags = tags;
+            size_lettering = lettering;
+        }
+    }
     // A tag whose own leader ends on no arrowhead (a dot, a symbol on the pipe) names the pipe it
     // points at.
     for t in pipe_tags.iter_mut().chain(size_tags.iter_mut()) {
@@ -6715,6 +6766,83 @@ mod printed_plan_tests {
         let runs = p.read(PlanTitle::default());
         let (ft, _) = feet(&runs, "CW");
         assert!((ft - 40.0).abs() < 0.5, "the pipe only, {ft} ft: {runs:?}");
+    }
+
+    /// Q6947: a roof drain's tag (its mark over its size in a box, a slash across it) beside a gas
+    /// line: the size is the drain's, never the gas's; the box drawn as lines, or the tag a symbol
+    /// (a block) the import made, its mark an attribute.
+    #[test]
+    fn a_size_boxed_with_a_mark_is_the_tags_not_a_pipes() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Tag {
+            Alone,
+            Box,
+            Symbol,
+        }
+        let plan = |tag: Tag| {
+            let mut p = Plan::new();
+            p.screened_background()
+                .line((0.0, 0.0), (480.0, 0.0), "PDF-GEOMETRY", BLACK)
+                .text((40.0, 2.0), "1\" G")
+                .text((300.0, 2.0), "1\" G")
+                .line((0.0, 200.0), (480.0, 200.0), "PDF-GEOMETRY", BLACK)
+                .text((114.0, 207.0), "4\"");
+            match tag {
+                Tag::Alone => {}
+                Tag::Box => {
+                    p.closed(&[(102.0, 204.0), (128.0, 204.0), (128.0, 234.0), (102.0, 234.0)], "PDF-GEOMETRY")
+                        .line((102.0, 204.0), (128.0, 234.0), "PDF-GEOMETRY", BLACK)
+                        .text((106.0, 220.0), "C");
+                }
+                Tag::Symbol => {
+                    let mark = cadaddy_doc::Attrib {
+                        tag: "MARK".into(),
+                        text: Text {
+                            insert: Vec3::new(106.0, 220.0, 0.0),
+                            align_pt: None,
+                            height: 6.0,
+                            value: "C".into(),
+                            rotation: 0.0,
+                            width_factor: 1.0,
+                            oblique: 0.0,
+                            style: "Standard".into(),
+                            halign: HAlign::Left,
+                            valign: VAlign::Baseline,
+                        },
+                        invisible: false,
+                        constant: false,
+                        prompt: String::new(),
+                        props: cadaddy_doc::AttribProps::default(),
+                        multiline: None,
+                        modes: cadaddy_doc::AttribModes::default(),
+                    };
+                    let ins = cadaddy_doc::Insert {
+                        block: "PDF-SYM-1".into(),
+                        insert: Vec3::new(115.0, 210.0, 0.0),
+                        scale: Vec3::new(1.0, 1.0, 1.0),
+                        rotation: 0.0,
+                        attribs: vec![mark],
+                        cols: 1,
+                        rows: 1,
+                        col_spacing: 0.0,
+                        row_spacing: 0.0,
+                        clip: None,
+                    };
+                    p.put(EntityKind::Insert(ins), "PDF-GEOMETRY", BLACK);
+                }
+            }
+            p.read(PlanTitle::default())
+        };
+        // The same size lettered alone on the line sizes it (the reading the rule leaves alone).
+        let (_, sizes) = feet(&plan(Tag::Alone), "G");
+        assert!(sizes.contains(&4.0), "{sizes:?}");
+        for tag in [Tag::Box, Tag::Symbol] {
+            let runs = plan(tag);
+            let (ft, sizes) = feet(&runs, "G");
+            assert!(!sizes.contains(&4.0), "the drain's size sized no gas: {sizes:?} {runs:?}");
+            assert!(ft >= 40.0 - 0.5, "the tagged gas is still read, {ft} ft: {runs:?}");
+            assert!(sizes.contains(&1.0), "{sizes:?}");
+        }
     }
 
     /// A pipe's label away from its pipe with a leader slanting to a dot on it: the leader is no

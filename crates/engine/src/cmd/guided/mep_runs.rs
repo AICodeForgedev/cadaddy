@@ -8,7 +8,7 @@ use cadaddy_mepfix::key;
 /// [`crate::cmd::linelegend`]): read off its plumbing sheets, the plans in the job's drawing and the
 /// others read again from their files. None for a set with no plumbing plan.
 pub(crate) fn plumbing_line_legend(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> crate::cmd::linelegend::LineLegend {
-    if !job_sheet_refs(job).iter().any(|r| r.trade() == Some(cadaddy_walk3d::MepKind::Pipe)) {
+    if !job_sheet_refs(job).iter().any(|r| r.reads(cadaddy_walk3d::MepKind::Pipe)) {
         return crate::cmd::linelegend::LineLegend::default();
     }
     let legend = crate::cmd::linelegend::read_pages(&discipline_pages(d, job, "P"));
@@ -216,8 +216,18 @@ pub(super) fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result
         );
     }
 
-    // Each plan that read nothing: a question with the sheet.
-    for r in read.sheets.iter().filter(|r| r.runs == 0).take(MAX_QUESTIONS_PER_STAGE) {
+    // Each plan that read nothing: a question with the sheet. A combined plan read for both
+    // trades (Q6947) is one plan: no question when it read either trade (an MEP roof plan's gas
+    // and no duct), one when it read neither.
+    let read_some = |r: &super::printmep::SheetRead| read.sheets.iter().any(|o| o.sheet == r.sheet && o.level == r.level && o.runs > 0);
+    let mut asked: Vec<(&str, &str)> = Vec::new();
+    let empty = read.sheets.iter().filter(|r| r.runs == 0 && !read_some(r)).filter(|r| {
+        let key = (r.sheet.as_str(), r.level.as_str());
+        let first = !asked.contains(&key);
+        asked.push(key);
+        first
+    });
+    for r in empty.take(MAX_QUESTIONS_PER_STAGE) {
         let qid = job.next_qid(StageName::MepRead);
         let q = Question {
             id: qid,
