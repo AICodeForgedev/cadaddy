@@ -701,7 +701,12 @@ fn read_sheet_with(
             t.open_drawing(sub.clone(), &sh.number, None);
             // A combined MEP sheet classified mechanical (`ME7`): all its sized piping.
             let combined = sh.combined();
-            match super::mep::read_with(&t, &spec, None, super::mep::PlanTitle { legend: legend.clone(), line_types: line_types.to_vec(), ..super::mep::PlanTitle::default() }) {
+            match super::mep::read_with(
+                &t,
+                &spec,
+                None,
+                super::mep::PlanTitle { legend: legend.clone(), line_types: line_types.to_vec(), ..super::mep::PlanTitle::default() },
+            ) {
                 Ok((systems, runs)) => {
                     // Its gas and condensate piping (Q6891): kept where no plumbing plan of the
                     // level draws that service ([`read_sheets`]).

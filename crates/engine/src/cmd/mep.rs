@@ -706,7 +706,7 @@ fn join_dashes(
         out.push(line);
         // Dashed: dashes of a pattern, not a solid line broken at a fitting or two, nor where
         // other lines cross it (pieces of every length).
-        dashed.push(linetypes::classify(&pieces, &gaps, &dotted, DASHED_MIN_PIECES, dash_max));
+        dashed.push(linetypes::classify(&pieces, &gaps, &dotted, DASHED_MIN_PIECES, linetypes::rules().min_periods, dash_max));
     }
     // (A loop can't form; anything left is kept as it was.)
     for c in slots.into_iter().flatten() {
@@ -2991,8 +2991,10 @@ fn read_pipes_checked(
                     Some(_) => tag_index.is_none(),
                     None => tag_index.and_then(|k| pipe_tags.get(k)).is_some_and(|t| chain_dist(t.line, ci) > label_reach),
                 };
-            // (A dashed line takes only a tag lettered on it: its own letters name it.)
-            if loose && patterns.get(ci).is_some_and(linetypes::Pattern::patterned) {
+            // (A dashed line takes only a tag lettered on it: its own letters name it. Short
+            // pieces on average, as a dashed line's are: a long-dash line with a few short pieces
+            // is still its pen's, Q6953.)
+            if loose && patterns.get(ci).is_some_and(|p| p.short_pieces(DASH_MAX_FT * upf)) {
                 continue;
             }
             if pass == 0 && loose {
@@ -3003,8 +3005,11 @@ fn read_pipes_checked(
             // Its own tag's size (a branch is not the size of the main whose tag it took).
             let tag_size = own_tag.and_then(|t| t.size_in);
             // A drainage line printed smaller than any drain is the other service its pen draws
-            // (a condensate, an indirect waste), kept beside what was read (Q6872).
-            let drain_fix = tag_size.and_then(|z| least_drain_fix(sys_code, z));
+            // (a condensate, an indirect waste), kept beside what was read (Q6872). Not below a
+            // floor (its plan's title or its tag says so): no condensate runs there, and the
+            // size check after the read types it by its line type, else as water (Q6953).
+            let below_floor = title.below_floor || own_tag.is_some_and(|t| linetypes::below_floor_title(std::slice::from_ref(&t.text)));
+            let drain_fix = tag_size.filter(|_| !below_floor).and_then(|z| least_drain_fix(sys_code, z));
             let sys_code = drain_fix.as_ref().map_or(sys_code, |(code, _)| *code);
             systems_seen.insert(sys_code, true);
 

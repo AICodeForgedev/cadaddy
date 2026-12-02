@@ -20,6 +20,8 @@ const MAX_PIECES: usize = 20_000;
 const MAX_ROWS: usize = 400;
 /// Segments a legend read looks at, at most.
 const MAX_SEGMENTS: usize = 400_000;
+/// Groups of one length a line's pieces are tried as its dots by, at most.
+const MAX_GROUPS: usize = 12;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -108,6 +110,11 @@ pub(crate) struct Rules {
     pub cluster_ratio: f64,
     /// A dash-dot line's long dash may be this many times a dashed line's longest dash.
     pub long_dash_max: f64,
+    /// Most short pieces (dots) a dash-dot kind draws between two long dashes.
+    pub max_shorts: usize,
+    /// A plan's line is read period by period ([`classify`]) when at least this many of its
+    /// periods are clean (a legend's sample: one is enough).
+    pub min_periods: usize,
     /// A piping legend lists at least this many services.
     pub min_codes: usize,
     /// A legend row matches a line better than the next row by at least this (log ratio).
@@ -171,6 +178,22 @@ impl Pattern {
     pub(crate) fn patterned(&self) -> bool {
         self.kind != Kind::Solid
     }
+    /// Drawn in a pattern of short pieces: its pieces (a period's long dash and its dots) no
+    /// longer than `dash_max` on average, as a dashed line's are (a line type known only by its
+    /// name: whenever patterned).
+    pub(crate) fn short_pieces(&self, dash_max: f64) -> bool {
+        match self.kind {
+            Kind::Solid => false,
+            Kind::Dashed => true,
+            Kind::DashDot | Kind::DashDotDot => {
+                if self.dash <= 0.0 || self.ratio <= 0.0 {
+                    return true;
+                }
+                let n = f64::from(self.shorts);
+                (self.dash + n * self.dash / self.ratio) / (n + 1.0) <= dash_max
+            }
+        }
+    }
     /// Dashed by its line type's name (`DASHED`, `HIDDEN`): not measured.
     pub(crate) fn dashed_by_name() -> Pattern {
         Pattern { kind: Kind::Dashed, shorts: 0, dash: 0.0, ratio: 0.0 }
@@ -217,9 +240,11 @@ fn mode(v: &[usize]) -> Option<(usize, f64)> {
 /// may be up to [`Rules::long_dash_max`] times it). Dash-dot: short pieces of one length, the
 /// same number of them between each two long dashes (the long ones may run together where a
 /// fitting joins them). Dashed: pieces of one length (a few run together where a line crosses
-/// it). A line of fewer than `min_pieces`, or whose pieces are of no pattern (a solid line broken
-/// where others cross it), is solid.
-pub(crate) fn classify(pieces: &[f64], gaps: &[f64], dots: &[usize], min_pieces: usize, dash_max: f64) -> Pattern {
+/// it). Else, period by period ([`periods`]: pieces of neither length, a fitting's stub or a
+/// tick, left out), when `min_periods` of its periods are clean. A line of fewer than
+/// `min_pieces`, or whose pieces are of no pattern (a solid line broken where others cross it), is
+/// solid.
+pub(crate) fn classify(pieces: &[f64], gaps: &[f64], dots: &[usize], min_pieces: usize, min_periods: usize, dash_max: f64) -> Pattern {
     let r = rules();
     let solid = Pattern::default();
     let n = pieces.len().min(MAX_PIECES);
@@ -279,8 +304,62 @@ pub(crate) fn classify(pieces: &[f64], gaps: &[f64], dots: &[usize], min_pieces:
             }
         }
     }
+    // Period by period: a stray piece (a tick, a fitting's stub) splits no pattern.
+    if let Some(p) = periods(&seq, min_periods, long_max) {
+        return p;
+    }
     // Else dashed as a print's dashes are: short on average.
     dashes(&seq, gap, dash_max)
+}
+
+/// A dash-dot kind read period by period (Q6953): its dots are the largest group of pieces of
+/// one length (within [`Rules::tight_ratio`]) at most a [`Rules::split_ratio`]th of its longest;
+/// its long dashes the pieces at least that ratio over the dots. Between each two long dashes the
+/// dots are counted; a period with a piece of neither length in it (a tick, a fitting's stub, a
+/// dash cut short where a line crosses) is no clean period and is left out. At least
+/// `min_periods` clean periods (or one, of two dots or more), of one count of dots in
+/// [`Rules::dotted_gap_share`] of them, at most [`Rules::max_shorts`]; the long dash no longer
+/// than `long_max`.
+fn periods(seq: &[f64], min_periods: usize, long_max: f64) -> Option<Pattern> {
+    let r = rules();
+    let longest = seq.iter().copied().fold(0.0f64, f64::max);
+    let mut short: Vec<f64> = seq.iter().copied().filter(|l| l.is_finite() && *l > 0.0 && *l * r.split_ratio <= longest).collect();
+    short.sort_by(f64::total_cmp);
+    // The groups of one length among them, each tried as the dots: the one with the most clean
+    // periods (then the most dots) is.
+    let mut groups: Vec<(f64, f64)> = Vec::new();
+    for l in short.iter().copied() {
+        match groups.last_mut() {
+            Some((lo, hi)) if l <= *lo * r.tight_ratio => *hi = l,
+            _ => groups.push((l, l)),
+        }
+    }
+    let read = |(lo, hi): (f64, f64)| {
+        let (mut runs, mut longs, mut dots): (Vec<usize>, Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut k, mut clean, mut seen_long) = (0usize, true, false);
+        for l in seq.iter().copied() {
+            if l >= lo && l <= hi {
+                k += 1;
+                dots.push(l);
+            } else if l >= hi * r.split_ratio {
+                if seen_long && clean && k > 0 {
+                    runs.push(k);
+                }
+                longs.push(l);
+                (seen_long, clean, k) = (true, true, 0);
+            } else {
+                clean = false;
+            }
+        }
+        (runs, longs, dots)
+    };
+    let (runs, mut longs, mut dots) = groups.into_iter().take(MAX_GROUPS).map(read).max_by_key(|(runs, _, dots)| (runs.len(), dots.len()))?;
+    let (per, share) = mode(&runs)?;
+    let dash = median(&mut longs);
+    // (One clean period of two dots or more is no break's chance pieces: enough on its own.)
+    let enough = runs.len() >= min_periods.max(1) || (per >= 2 && !runs.is_empty());
+    (enough && share >= r.dotted_gap_share && per <= r.max_shorts && dash <= long_max)
+        .then(|| Pattern::dotted(per, dash, dash / median(&mut dots).max(1e-12)))
 }
 
 /// Dashes (`pieces`), `gap` apart: dashed when they are no longer than `dash_max` on average
@@ -522,7 +601,7 @@ pub(crate) fn read_legend(ents: &[&Arc<Entity>], notes: &[(Handle, String, Vec2,
                 last = Some(p.x1);
             }
             // (A legend's sample: any dash is short beside the sample.)
-            let pattern = classify(&lens, &gaps, &dots, 3, f64::INFINITY);
+            let pattern = classify(&lens, &gaps, &dots, 3, 1, f64::INFINITY);
             // Letters printed in the sample's line.
             let letters = notes
                 .iter()
@@ -609,7 +688,8 @@ fn family_of(code: &str) -> Option<&'static Family> {
 /// names one; the nearest by its dash's ratio, then its weight. Where rows are left that the
 /// line can't tell apart: by the sizes lettered on the pen's lines (`sizes`, inches: all small
 /// is water, all large drainage), else the family's usual one. None when the legend lists no
-/// such line. With the reason, naming the alternatives.
+/// such line, and for a solid pen on a plan whose titles name no family. With the reason,
+/// naming the alternatives.
 pub(crate) fn legend_system(
     legend: &[LegendLine],
     p: Pattern,
@@ -618,6 +698,12 @@ pub(crate) fn legend_system(
     sizes: &[f64],
 ) -> Option<(&'static str, String)> {
     let r = rules();
+    // A solid pen is how most plans draw most services: the legend's unlettered solid row types
+    // one only on a plan of that row's family (its titles name it), never by elimination of the
+    // patterned rows.
+    if p.kind == Kind::Solid && family.is_none() {
+        return None;
+    }
     let dotted = |k: Kind| matches!(k, Kind::DashDot | Kind::DashDotDot);
     // (Of a dash-dot kind, the same number of short pieces between its long dashes.)
     let same = |q: &Pattern| if dotted(q.kind) && dotted(p.kind) { q.shorts == p.shorts } else { q.kind == p.kind };
@@ -717,14 +803,14 @@ mod tests {
     }
 
     fn kind_of(p: &[f64]) -> (Kind, u8) {
-        let c = classify(p, &vec![2.2; p.len().saturating_sub(1)], &[], 3, 24.0);
+        let c = classify(p, &vec![2.2; p.len().saturating_sub(1)], &[], 3, 2, 24.0);
         (c.kind, c.shorts)
     }
 
     #[test]
     fn a_lines_pieces_say_its_type() {
         let (p, g) = line_of(&[4.4], 2.2, 20);
-        let d = classify(&p, &g, &[], 3, 24.0);
+        let d = classify(&p, &g, &[], 3, 2, 24.0);
         assert_eq!((d.kind, d.shorts), (Kind::Dashed, 0));
         assert!((d.dash - 4.4).abs() < 1e-9 && (d.ratio - 2.0).abs() < 1e-9, "{d:?}");
         let (p, _) = line_of(&[13.5, 2.2], 2.2, 12);
@@ -745,11 +831,11 @@ mod tests {
         assert_eq!(kind_of(&[0.47, 0.02, 0.02, 0.02, 0.47]), (Kind::DashDotDot, 3));
         // Dots (zero-length marks) in the gaps of dashes of one length.
         let (p, g) = line_of(&[13.5], 6.0, 10);
-        assert_eq!(classify(&p, &g, &vec![1; g.len()], 3, 24.0).kind, Kind::DashDot);
-        assert_eq!(classify(&p, &g, &vec![2; g.len()], 3, 24.0).shorts, 2);
+        assert_eq!(classify(&p, &g, &vec![1; g.len()], 3, 2, 24.0).kind, Kind::DashDot);
+        assert_eq!(classify(&p, &g, &vec![2; g.len()], 3, 2, 24.0).shorts, 2);
         // A solid line broken in pieces of every length where other lines cross it.
         let p = [30.7, 46.0, 11.0, 35.2, 26.5, 41.0, 22.9];
-        assert_eq!(classify(&p, &[4.9; 6], &[], 3, 24.0).kind, Kind::Solid);
+        assert_eq!(classify(&p, &[4.9; 6], &[], 3, 2, 24.0).kind, Kind::Solid);
         // Dashes with a few run together (a crossing line covers a gap): still dashed.
         let mut p = vec![4.4; 30];
         p[7] = 8.8;
@@ -795,6 +881,51 @@ mod tests {
         assert_eq!(legend_code("FLOOR DRAIN"), None);
     }
 
+    #[test]
+    fn a_solid_legend_row_types_only_its_own_familys_plan() {
+        // A legend whose services but one are dotted, the one unlettered solid row gas (Q6953).
+        let legend = [
+            row("CW", Kind::DashDot, 1, 27.0),
+            row("HW", Kind::DashDotDot, 2, 27.0),
+            row("HWR", Kind::DashDotDot, 3, 27.0),
+            row("V", Kind::Dashed, 0, 2.0),
+            row("G", Kind::Solid, 0, 0.0),
+        ];
+        let fam = |n: &str| rules().families.iter().find(|f| f.name == n);
+        let solid = Pattern::default();
+        // A plumbing plan titled for no one service, or for another: its solid pens stay untyped.
+        assert_eq!(legend_system(&legend, solid, None, None, &[0.75, 1.0]), None);
+        assert_eq!(legend_system(&legend, solid, None, fam("water"), &[0.75]), None);
+        assert_eq!(legend_system(&legend, solid, None, fam("drainage"), &[3.0]), None);
+        // A gas plan's: the gas row.
+        assert_eq!(legend_system(&legend, solid, None, fam("gas"), &[1.0]).map(|x| x.0), Some("G"));
+        // Its dotted lines are still typed by their own rows on any plan.
+        assert_eq!(legend_system(&legend, pat(Kind::DashDotDot, 3, 26.0, 26.0), None, None, &[]).map(|x| x.0), Some("HWR"));
+    }
+
+    #[test]
+    fn a_line_is_read_period_by_period_past_its_stray_pieces() {
+        // A three-dot line with a tick at its end and a fitting's stub: the tick splits no pattern
+        // (Q6953; it read as dashed, its dots taken for the dashes).
+        let p = [0.04, 29.6, 1.5, 1.5, 1.5, 36.0, 1.5, 1.5, 1.5, 31.7, 9.4];
+        assert_eq!(kind_of(&p), (Kind::DashDotDot, 3));
+        // One clean period of two dots, its other dashes cut by bends and stubs.
+        let p = [3.8, 5.3, 45.9, 13.6, 38.0, 1.5, 1.5, 38.0, 23.7];
+        assert_eq!(kind_of(&p), (Kind::DashDotDot, 2));
+        // One dot in one period, between stray pieces: no pattern to go by.
+        assert_ne!(kind_of(&[2.8, 43.0, 1.5, 38.2, 11.2]).0, Kind::DashDot);
+        // A legend's sample one period long is that period; a solid one with a break is solid.
+        assert_eq!(classify(&[0.41, 0.06, 0.40], &[0.06; 2], &[], 3, 1, f64::INFINITY).kind, Kind::DashDot);
+        let two = classify(&[0.34, 0.06, 0.06, 0.34], &[0.06; 3], &[], 3, 1, f64::INFINITY);
+        assert_eq!((two.kind, two.shorts), (Kind::DashDotDot, 2));
+        let three = classify(&[0.28, 0.06, 0.06, 0.06, 0.28], &[0.06; 4], &[], 3, 1, f64::INFINITY);
+        assert_eq!((three.kind, three.shorts), (Kind::DashDotDot, 3));
+        assert_eq!(classify(&[0.5, 0.5], &[0.1], &[], 3, 1, f64::INFINITY).kind, Kind::Solid);
+        // A sample starting part way through a period, over two periods: still its dots.
+        let s = classify(&[0.06, 0.34, 0.06, 0.06, 0.34, 0.06, 0.06, 0.2], &[0.06; 7], &[], 3, 1, f64::INFINITY);
+        assert_eq!((s.kind, s.shorts), (Kind::DashDotDot, 2));
+    }
+
     fn row(code: &'static str, kind: Kind, shorts: u8, ratio: f64) -> LegendLine {
         LegendLine { code, name: code.into(), pattern: pat(kind, shorts, 10.0, ratio), weight: None, lettered: false, letters: String::new() }
     }
@@ -817,9 +948,10 @@ mod tests {
         // Solid on a water plan is the cold water; on a waste plan the sanitary.
         assert_eq!(legend_system(&legend, Pattern::default(), None, water, &[]).map(|x| x.0), Some("CW"));
         assert_eq!(legend_system(&legend, Pattern::default(), None, drain, &[]).map(|x| x.0), Some("SAN"));
-        // No title: by the sizes on it, else the usual one, naming the other.
-        assert_eq!(legend_system(&legend, Pattern::default(), None, None, &[0.75, 1.0]).map(|x| x.0), Some("CW"));
-        assert_eq!(legend_system(&legend, Pattern::default(), None, None, &[4.0]).map(|x| x.0), Some("SAN"));
+        // A plan whose titles name no family: its solid pens are typed by no legend row, sized
+        // or not (Q6953: most plans draw most services solid; never by elimination).
+        assert_eq!(legend_system(&legend, Pattern::default(), None, None, &[0.75, 1.0]), None);
+        assert_eq!(legend_system(&legend, Pattern::default(), None, None, &[4.0]), None);
         // Two dashed rows: the nearer by the dash over its gap.
         let short = pat(Kind::Dashed, 0, 4.0, 1.1);
         let long = pat(Kind::Dashed, 0, 12.0, 4.5);

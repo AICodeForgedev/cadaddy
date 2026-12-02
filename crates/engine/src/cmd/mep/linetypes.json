@@ -6,6 +6,8 @@
   "dotted_gap_share": 0.6,
   "cluster_ratio": 1.5,
   "long_dash_max": 3.0,
+  "max_shorts": 4,
+  "min_periods": 2,
   "min_codes": 2,
   "match_margin": 0.25,
   "legend": {
