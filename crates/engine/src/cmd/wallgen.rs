@@ -6522,7 +6522,11 @@ fn window_marks_drawn(d: &Drawing, spec: Option<&cadaddy_walk3d::BuildingSpec>, 
         _ => None,
     });
     let one_letter = |t: &str| t.chars().count() == 1;
-    let texts: Vec<(Vec2, String, f64)> = super::perceive::texts(ents)
+    // (not the OCR's readings kept for review: a lone `1` misread off a hatch is no window's
+    // mark, Q6881)
+    let drawn: Vec<&Arc<Entity>> =
+        ents.iter().filter(|e| !e.common.layer.eq_ignore_ascii_case(cadaddy_io::pdf_read::OCR_REVIEW_LAYER)).copied().collect();
+    let texts: Vec<(Vec2, String, f64)> = super::perceive::texts(&drawn)
         .into_iter()
         .map(|(_, text, at, h)| (at, text.trim().to_string(), h))
         .filter(|(_, text, _)| is_window_mark(text, &schedule_marks))
@@ -12316,6 +12320,31 @@ mod tests {
                 wall_lines(&pl)
             );
         }
+    }
+
+    /// Q6881: an OCR reading the PDF import kept for review is no window's mark; the same mark on
+    /// a drawing layer is one.
+    #[test]
+    fn an_ocr_reading_kept_for_review_is_no_window_mark() {
+        let mut d = Drawing::default();
+        for (layer, x) in [("TEXT", 10.0), (cadaddy_io::pdf_read::OCR_REVIEW_LAYER, 50.0)] {
+            let t = cadaddy_doc::Text {
+                insert: Vec3::new(x, 10.0, 0.0),
+                align_pt: None,
+                height: 3.0,
+                value: "W5".into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: cadaddy_doc::HAlign::default(),
+                valign: cadaddy_doc::VAlign::default(),
+            };
+            d.add(&cadaddy_doc::Space::Model, Common { layer: layer.into(), ..Common::default() }, EntityKind::Text(t)).ok();
+        }
+        let ents: Vec<&Arc<Entity>> = d.model.iter().collect();
+        let marks: Vec<(f64, String)> = window_marks_drawn(&d, None, &ents).into_iter().map(|(at, m)| (at.x, m)).collect();
+        assert_eq!(marks, [(10.0, "W5".to_string())]);
     }
 
     #[test]

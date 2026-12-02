@@ -288,7 +288,9 @@ pub(super) fn census_sheets_read<'a>(
                     v.push((tag, at, e.handle, tag_at));
                 }
             }
-            cadaddy_doc::EntityKind::Text(t) => {
+            // (not the OCR's readings kept for review: a lone letter misread off a hatch or a
+            // corner is a person's to check, never a device's mark, Q6881)
+            cadaddy_doc::EntityKind::Text(t) if !e.common.layer.eq_ignore_ascii_case(cadaddy_io::pdf_read::OCR_REVIEW_LAYER) => {
                 if let Some(v) = texts.get_mut(g)
                     && v.len() < MAX_SHEET_TEXTS
                     && t.height.is_finite()

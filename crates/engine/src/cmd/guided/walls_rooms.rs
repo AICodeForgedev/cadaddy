@@ -128,10 +128,16 @@ pub(super) fn names_its_rooms(title: &str) -> bool {
 
 /// The room type a view's title names (its words, [`type_words`]), when the view is that type's
 /// (a typical room's plan, elevation, ceiling plan): not one naming its own rooms
-/// ([`names_its_rooms`]).
+/// ([`names_its_rooms`]), nor a plan naming its side of the site and not saying it is typical
+/// (`S.RESTROOM ELECT PLAN`: the south restroom building's own plan, every room of it, never a
+/// plan standing for every restroom, Q6952). An elevation's side is its wall's (`TWIN SUITE -
+/// EAST WALL`), no side of the site.
 pub(super) fn view_room_type(title: &str, types: &BTreeSet<BTreeSet<String>>, vocabulary: &BTreeSet<String>) -> Option<BTreeSet<String>> {
     let words = type_words(title, Some(vocabulary));
-    (!words.is_empty() && types.contains(&words) && !names_its_rooms(title)).then_some(words)
+    let up = title.to_ascii_uppercase();
+    let elevation = up.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| ["WALL", "WALLS", "ELEVATION", "ELEVATIONS", "ELEV"].contains(&w));
+    let own_side = !typical_title(title) && !elevation && cadaddy_mepfix::buildings::side_named_in(title).is_some();
+    (!words.is_empty() && types.contains(&words) && !names_its_rooms(title) && !own_side).then_some(words)
 }
 
 /// The rooms a view's title (upper case) names: the rooms its numbers are
