@@ -498,15 +498,21 @@ fn plan_title(sub: &Drawing) -> super::mep::PlanTitle {
 
 /// The regions of a sheet's riser and isometric diagrams (titled with no scale line,
 /// [`cadaddy_mepfix::sheet_facts::diagram_titles`], or titled over a NOT TO SCALE line and named
-/// a diagram by `sheets.diagram_view_words`): their lengths mean nothing, so they are never a
-/// source of runs (Q6896).
+/// a diagram by `sheets.diagram_view_words`, no plan): their lengths mean nothing, so they are
+/// never a source of runs (Q6896). A view whose title names an isometric or a diagram
+/// (`sheets.diagram_not_plan_words`) is one over any scale line (`SCALE: NONE`, or a scale
+/// printed under an isometric of the piping the plan draws already) and though its title says
+/// PLAN as well (Q6945: three `... ISOMETRIC PLAN` views over `SCALE: NONE` were read as 1,500 ft
+/// of pipe on their floor).
 pub(crate) fn diagram_regions(sub: &Drawing) -> Vec<[f64; 4]> {
     use cadaddy_mepfix::sheet_facts;
     let texts = sheet_facts::texts(sub);
     let words = cadaddy_mepfix::wordrules::words("sheets.diagram_view_words");
+    let over_plan = cadaddy_mepfix::wordrules::words("sheets.diagram_not_plan_words");
+    let names = |t: &str, w: &[&str]| cadaddy_mepfix::sheet_reader::title_names(t, w);
     let scaled = sheet_facts::view_titles(sub, &texts)
         .into_iter()
-        .filter(|v| v.not_to_scale && cadaddy_mepfix::sheet_reader::title_names(&v.title, words) && !sheet_facts::names_a_plan(&v.title));
+        .filter(|v| names(&v.title, words) && ((v.not_to_scale && !sheet_facts::names_a_plan(&v.title)) || names(&v.title, over_plan)));
     scaled
         .chain(sheet_facts::diagram_titles(sub, &texts))
         .filter_map(|v| v.region)
@@ -1621,6 +1627,81 @@ mod tests {
         assert_eq!(got.len(), 1, "{got:?}");
         let g = got[0];
         assert!(g[0] <= 300.0 && g[2] >= 700.0 && g[1] <= 200.0 && g[3] >= 480.0 && g[3] < 650.0, "{g:?}");
+    }
+
+    /// Q6945: isometrics titled `... ISOMETRIC PLAN` over `SCALE: NONE` (and one over a printed
+    /// scale) are diagram regions of the sheet, never a plan laid on its floor; the plan beside
+    /// them titled over its scale is none.
+    #[test]
+    fn an_isometric_plan_over_scale_none_is_a_diagram_region() {
+        use cadaddy_geom::Vec3;
+        let mut d = Drawing::default();
+        let add = |d: &mut Drawing, kind: cadaddy_doc::EntityKind| {
+            let _ = d.add(&Space::Model, cadaddy_doc::Common { layer: "0".into(), ..Default::default() }, kind);
+        };
+        let line = |d: &mut Drawing, a: [f64; 2], b: [f64; 2]| {
+            add(d, cadaddy_doc::EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a[0], a[1], 0.0), b: Vec3::new(b[0], b[1], 0.0) }));
+        };
+        let grid = |d: &mut Drawing, x0: f64, y0: f64, w: f64, h: f64| {
+            let mut x = x0;
+            while x <= x0 + w {
+                line(d, [x, y0], [x, y0 + h]);
+                x += 40.0;
+            }
+            let mut y = y0;
+            while y <= y0 + h {
+                line(d, [x0, y], [x0 + w, y]);
+                y += 40.0;
+            }
+        };
+        let text = |d: &mut Drawing, s: &str, x: f64, y: f64, h: f64| {
+            add(
+                d,
+                cadaddy_doc::EntityKind::Text(cadaddy_doc::Text {
+                    insert: Vec3::new(x, y, 0.0),
+                    align_pt: None,
+                    height: h,
+                    value: s.into(),
+                    rotation: 0.0,
+                    width_factor: 1.0,
+                    oblique: 0.0,
+                    style: "Standard".into(),
+                    halign: cadaddy_doc::HAlign::Left,
+                    valign: cadaddy_doc::VAlign::Baseline,
+                }),
+            );
+        };
+        line(&mut d, [0.0, 0.0], [2016.0, 0.0]);
+        line(&mut d, [2016.0, 1440.0], [0.0, 1440.0]);
+        grid(&mut d, 300.0, 700.0, 1200.0, 600.0);
+        text(&mut d, "WASTE AND VENT FLOOR PLAN", 300.0, 660.0, 7.4);
+        text(&mut d, "SCALE: 1/4\" = 1'-0\"", 300.0, 650.0, 4.6);
+        grid(&mut d, 300.0, 200.0, 400.0, 280.0);
+        text(&mut d, "SANITARY ISOMETRIC PLAN", 300.0, 160.0, 7.4);
+        text(&mut d, "SCALE: NONE", 300.0, 150.0, 4.6);
+        grid(&mut d, 1000.0, 200.0, 400.0, 280.0);
+        text(&mut d, "DOMESTIC WATER ISOMETRIC", 1000.0, 160.0, 7.4);
+        text(&mut d, "SCALE: 1/4\" = 1'-0\"", 1000.0, 150.0, 4.6);
+        // A riser room's enlarged plan at its scale stays a plan's.
+        grid(&mut d, 1600.0, 200.0, 280.0, 280.0);
+        text(&mut d, "ENLARGED WATER RISER ROOM PLAN", 1600.0, 160.0, 7.4);
+        text(&mut d, "SCALE: 1/2\" = 1'-0\"", 1600.0, 150.0, 4.6);
+        for k in 0..6 {
+            text(&mut d, "GENERAL NOTE TEXT", 1700.0, 1300.0 - 10.0 * k as f64, 4.6);
+        }
+        let got = diagram_regions(&d);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got.iter().all(|g| g[2] < 1600.0), "{got:?}");
+        assert!(got.iter().any(|g| g[0] <= 300.0 && g[2] >= 700.0 && g[2] < 1000.0 && g[1] <= 200.0 && g[3] >= 480.0 && g[3] < 650.0), "{got:?}");
+        assert!(got.iter().any(|g| g[0] <= 1000.0 && g[0] > 700.0 && g[2] >= 1400.0 && g[3] < 650.0), "{got:?}");
+        // The plan's pipe is kept; a run drawn on an isometric is left out.
+        let (kept, left) = runs_off_diagrams(
+            vec![run("P1", "1", vec![[400.0, 800.0], [800.0, 800.0]]), run("P1", "1", vec![[350.0, 300.0], [650.0, 300.0]])],
+            &got,
+            12.0,
+        );
+        assert_eq!(kept.len(), 1);
+        assert!((left - 25.0).abs() < 1e-9, "{left}");
     }
 
     fn pipe_system() -> MepSystem {
