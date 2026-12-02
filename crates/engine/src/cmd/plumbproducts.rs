@@ -31,6 +31,7 @@
 //! A fixture whose level's water lines are proposed (copied from another level, not drawn) has
 //! its water connections marked derived (`water_provenance`), never design-issued.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::props::{self, Prop, Props, Source, SourceKind};
@@ -1040,8 +1041,8 @@ fn fixtures(d: &Drawing, rows: &[ScheduledFixture]) -> Vec<Fixture> {
     for e in d.model.iter().filter(|e| super::bimlook::made_tags(e).is_some()) {
         let store = props::read(&e.common.xdata);
         let text = |k: &str| store.get(k).filter(|p| p.has_value()).map(Prop::text).unwrap_or_default();
-        let tag = text("type_mark");
-        let plumbing = text("kind") == "plumbing_fixture";
+        let tag = text(key::TYPE_MARK);
+        let plumbing = text(key::KIND) == "plumbing_fixture";
         if !(plumbing || (!tag.is_empty() && known.contains(&tag_key(&tag)))) {
             continue;
         }
@@ -1115,9 +1116,9 @@ pub(crate) fn apply(s: &mut Session, docs: &Docs, reqs: &[Requirement]) -> crate
         let water: BTreeSet<String> = r.water_systems.iter().map(|x| x.to_ascii_uppercase()).collect();
         d.model
             .iter()
-            .filter(|e| super::bimlook::made_tag(e, "kind") == Some("pipe"))
+            .filter(|e| super::bimlook::made_tag(e, key::KIND) == Some("pipe"))
             .filter(|e| super::bimlook::made_tag(e, "status").is_some_and(|v| v.eq_ignore_ascii_case(super::waterfill::DERIVED)))
-            .filter(|e| super::bimlook::made_tag(e, "system").is_some_and(|v| water.contains(&v.to_ascii_uppercase())))
+            .filter(|e| super::bimlook::made_tag(e, key::SYSTEM).is_some_and(|v| water.contains(&v.to_ascii_uppercase())))
             .filter_map(|e| super::bspec::made_level(e))
             .take(MAX_ELEMENTS)
             .collect()
@@ -1144,7 +1145,7 @@ pub(crate) fn apply(s: &mut Session, docs: &Docs, reqs: &[Requirement]) -> crate
         let sub = (!f.tag.is_empty()).then(|| chosen(&docs.submittals, &f.tag)).flatten();
         let approved = sub.filter(|(_, it)| it.status != Status::SentBack);
         let name = row.map(|x| format!("{} {}", x.fixture, x.description)).unwrap_or_else(|| {
-            ["fixture", "type", "device_type", "description"].iter().filter_map(|k| st.get(k).map(Prop::text)).collect::<Vec<_>>().join(" ")
+            ["fixture", "type", key::DEVICE_TYPE, "description"].iter().filter_map(|k| st.get(k).map(Prop::text)).collect::<Vec<_>>().join(" ")
         });
         let kind = kind_by(&r, &row.map(|x| x.fixture.clone()).unwrap_or_default()).or_else(|| kind_by(&r, &name));
         let req = kind.as_deref().and_then(|k| reqs.iter().find(|q| q.kind == k));
@@ -1829,7 +1830,7 @@ pub(crate) fn apply(s: &mut Session, docs: &Docs, reqs: &[Requirement]) -> crate
         "sized_by_cut_sheet": sized.len(),
         "unit_shells": {"aprons": shells.len(), "with_walls": surrounds.len()},
         "bodies_resized": resized,
-        "powered_list": powered.iter().take(MAX_LISTED).map(|(h, tag, level, _, basis, _, how)| json!({"handle": h.hex(), "tag": tag, "level": level, "how": how, "basis": clean(basis)})).collect::<Vec<_>>(),
+        "powered_list": powered.iter().take(MAX_LISTED).map(|(h, tag, level, _, basis, _, how)| json!({"handle": h.hex(), "tag": tag, key::LEVEL: level, "how": how, "basis": clean(basis)})).collect::<Vec<_>>(),
         "elements_by_tag": by_tag.iter().map(|(t, hs)| (t.clone(), hs.len())).collect::<BTreeMap<_, _>>(),
         "connection_boxes": boxes,
         "connections_by": by_basis,

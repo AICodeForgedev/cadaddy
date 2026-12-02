@@ -27,6 +27,7 @@
 //! check is measured: what it looked at and what it could not compare is said, never a quiet
 //! zero. Every scan is capped; nothing here panics.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -371,7 +372,7 @@ pub(crate) struct SpaceRoom {
 /// spec's rooms that carry a level and no built room has; a built room's missing name and ceiling
 /// come from the spec's room of its number.
 pub(crate) fn model_rooms(d: &Drawing, sp: &BuildingSpec) -> Vec<SpaceRoom> {
-    let m = super::propuse::Model::of(d, |k| k.eq_ignore_ascii_case("room"));
+    let m = super::propuse::Model::of(d, |k| k.eq_ignore_ascii_case(key::ROOM));
     let spec_room = |n: &str| sp.rooms.iter().find(|r| r.number.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(n)));
     let mut out: Vec<SpaceRoom> = Vec::new();
     for el in m.els.iter().take(MAX_ROOMS) {

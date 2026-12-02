@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::{Result, Session};
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -52,15 +53,15 @@ pub fn set_lv_data(s: &mut Session, data: Value) -> Result<()> {
 }
 
 fn run_devices(s: &mut Session, p: &Value) -> Result<Value> {
-    let system = p.get("system").and_then(Value::as_str).unwrap_or("all");
-    let level = p.get("level").and_then(Value::as_str);
+    let system = p.get(key::SYSTEM).and_then(Value::as_str).unwrap_or("all");
+    let level = p.get(key::LEVEL).and_then(Value::as_str);
     let (page, size) = page_params(p);
     let data = lv_data(s);
     let mut items = Vec::new();
     if system == "all" || system == "fire_alarm" {
         for d in data.get("fa_devices").and_then(Value::as_array).unwrap_or(&Vec::new()) {
             if let Some(lf) = level
-                && d.get("level").and_then(Value::as_str) != Some(lf)
+                && d.get(key::LEVEL).and_then(Value::as_str) != Some(lf)
             {
                 continue;
             }
@@ -73,7 +74,7 @@ fn run_devices(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             if let Some(lf) = level
-                && d.get("level").and_then(Value::as_str) != Some(lf)
+                && d.get(key::LEVEL).and_then(Value::as_str) != Some(lf)
             {
                 continue;
             }
@@ -84,15 +85,15 @@ fn run_devices(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn run_sleeves(s: &mut Session, p: &Value) -> Result<Value> {
-    let level = p.get("level").and_then(Value::as_str);
-    let system = p.get("system").and_then(Value::as_str);
+    let level = p.get(key::LEVEL).and_then(Value::as_str);
+    let system = p.get(key::SYSTEM).and_then(Value::as_str);
     let (page, size) = page_params(p);
     let data = lv_data(s);
     let empty = Vec::new();
     let mut items = Vec::new();
     for sl in data.get("sleeves").and_then(Value::as_array).unwrap_or(&empty) {
         if let Some(lf) = level
-            && sl.get("level").and_then(Value::as_str) != Some(lf)
+            && sl.get(key::LEVEL).and_then(Value::as_str) != Some(lf)
         {
             continue;
         }
@@ -114,19 +115,19 @@ fn run_bom(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn run_connections(s: &mut Session, p: &Value) -> Result<Value> {
-    let level = p.get("level").and_then(Value::as_str);
-    let kind = p.get("kind").and_then(Value::as_str);
+    let level = p.get(key::LEVEL).and_then(Value::as_str);
+    let kind = p.get(key::KIND).and_then(Value::as_str);
     let (page, size) = page_params(p);
     let data = lv_data(s);
     let mut items = Vec::new();
     for ec in data.get("connections").and_then(Value::as_array).unwrap_or(&Vec::new()) {
         if let Some(lf) = level
-            && ec.get("level").and_then(Value::as_str) != Some(lf)
+            && ec.get(key::LEVEL).and_then(Value::as_str) != Some(lf)
         {
             continue;
         }
         if let Some(kf) = kind
-            && ec.get("kind").and_then(Value::as_str) != Some(kf)
+            && ec.get(key::KIND).and_then(Value::as_str) != Some(kf)
         {
             continue;
         }

@@ -11,6 +11,7 @@
 //! the field runs it, marked inferred with its basis, so it never passes for engineer-drawn. An
 //! appliance this pass can't vent (no outside wall in reach and no roof above it) is reported.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 
 use cadaddy_walk3d::{BuildingSpec, Made, MepEquipment, MepKind, MepRun, MepSystem, RunCorrection};
@@ -230,7 +231,7 @@ pub(crate) fn mechanical_plan_runs(systems: &[MepSystem], runs: Vec<MepRun>) -> 
     for mut run in runs.into_iter().take(MAX_RUNS) {
         if r.mechanical_plan_vent_systems.iter().any(|v| v.eq_ignore_ascii_case(&run.system)) {
             run.corrections.push(RunCorrection {
-                key: "system".into(),
+                key: key::SYSTEM.into(),
                 design: run.system.clone(),
                 corrected: r.vent.system.clone(),
                 reason: "a vent drawn on a mechanical plan is an appliance's flue".into(),
@@ -285,7 +286,7 @@ fn box_dist(p: P, lo: P, hi: P) -> f64 {
 }
 
 /// The storey's footprint: its shell boxes (`[x0, y0, x1, y1]`), else the box round its walls.
-fn footprint(sp: &BuildingSpec, level: &str) -> Vec<[f64; 4]> {
+pub(crate) fn footprint(sp: &BuildingSpec, level: &str) -> Vec<[f64; 4]> {
     let ok = |b: &[f64; 4]| b.iter().all(|v| v.is_finite()) && b[2] > b[0] && b[3] > b[1];
     if let Some(boxes) = sp.shells.iter().find(|(k, _)| k.trim().eq_ignore_ascii_case(level.trim())).map(|(_, v)| v) {
         let b: Vec<[f64; 4]> = boxes.iter().filter(|b| ok(b)).take(10_000).copied().collect();
@@ -311,7 +312,7 @@ fn footprint(sp: &BuildingSpec, level: &str) -> Vec<[f64; 4]> {
 /// The nearest point of the footprint's outside face to `p` within `reach` (plan units), and
 /// its outward direction: a point on a box's edge whose outward ray meets no box (an edge inside
 /// the footprint, or facing a wing of the building across a court, is no outside face).
-fn nearest_outside(boxes: &[[f64; 4]], p: P, reach: f64, step: f64) -> Option<(P, P)> {
+pub(crate) fn nearest_outside(boxes: &[[f64; 4]], p: P, reach: f64, step: f64) -> Option<(P, P)> {
     let clear = |c: P, n: P| -> bool {
         let eps = step * 0.05;
         let o = add(c, mul(n, eps));
@@ -442,7 +443,7 @@ fn termination(
     };
     e.sources.insert("by".into(), MARK.into());
     e.sources.insert("position".into(), format!("{}: {basis}", made.as_str()));
-    e.sources.insert("serves".into(), app.tag.clone());
+    e.sources.insert(key::SERVES.into(), app.tag.clone());
     if !made.is_drawn() {
         e.sources.insert("made".into(), made.as_str().into());
         e.sources.insert("basis".into(), basis.to_string());
@@ -548,7 +549,7 @@ pub(crate) fn vent_appliances(sp: &mut BuildingSpec) -> Value {
             joined.push((ri, e.tag.clone()));
             if r.mechanical_plan_vent_systems.iter().any(|v| v.eq_ignore_ascii_case(&run.system)) {
                 run.corrections.push(RunCorrection {
-                    key: "system".into(),
+                    key: key::SYSTEM.into(),
                     design: run.system.clone(),
                     corrected: r.vent.system.clone(),
                     reason: format!("a vent run that ends at the fuel-burning appliance {} is its flue, not the sanitary vent", e.tag),
@@ -815,7 +816,7 @@ pub(crate) fn vent_appliances(sp: &mut BuildingSpec) -> Value {
         k += 1;
         let from_mech_vent = run.made.is_drawn()
             && run.system == r.vent.system
-            && run.corrections.iter().any(|c| c.key == "system" && c.rule == r.mechanical_plan_basis);
+            && run.corrections.iter().any(|c| c.key == key::SYSTEM && c.rule == r.mechanical_plan_basis);
         let keep = !from_mech_vent || joined.iter().any(|(j, _)| *j == i);
         if !keep {
             dropped += 1;

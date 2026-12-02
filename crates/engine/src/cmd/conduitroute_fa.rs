@@ -21,6 +21,7 @@
 //!   it leaves to the one it reaches (and the raceway the documents call for below a height), so
 //!   `bim.chain` walks device → circuit → power supply → panel and the takeoff counts the cable.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
@@ -327,7 +328,7 @@ pub(crate) fn element_role(e: &Entity) -> Option<Role> {
     let q = MepEquipment {
         tag: made_tag(e, "tag").unwrap_or_default().to_string(),
         kind: part.split_once(':').map(|(_, k)| k).unwrap_or_default().to_string(),
-        title: [get("TITLE"), get("type"), get("kind"), made_name(e).unwrap_or_default().to_string()].join(" ").trim().to_string(),
+        title: [get("TITLE"), get("type"), get(key::KIND), made_name(e).unwrap_or_default().to_string()].join(" ").trim().to_string(),
         properties,
         ..MepEquipment::default()
     };
@@ -383,10 +384,10 @@ pub(crate) fn devices(d: &Drawing, sp: &BuildingSpec) -> Vec<FaDevice> {
             break;
         }
         let ps = props::read(&e.common.xdata);
-        if ps.get("misplaced").is_some() {
+        if ps.get(key::MISPLACED).is_some() {
             continue;
         }
-        let tag = super::super::bimlook::made_tag(e, "devid").and_then(|id| by_id.get(id).copied());
+        let tag = super::super::bimlook::made_tag(e, key::DEVID).and_then(|id| by_id.get(id).copied());
         let g = |k: &str| {
             ps.get(k)
                 .map(Prop::text)
@@ -396,8 +397,8 @@ pub(crate) fn devices(d: &Drawing, sp: &BuildingSpec) -> Vec<FaDevice> {
                 .trim()
                 .to_string()
         };
-        let kind = Some(g("kind")).filter(|k| !k.is_empty()).or_else(|| tag.map(|t| t.kind.clone())).unwrap_or_default();
-        let device_type = g("device_type");
+        let kind = Some(g(key::KIND)).filter(|k| !k.is_empty()).or_else(|| tag.map(|t| t.kind.clone())).unwrap_or_default();
+        let device_type = g(key::DEVICE_TYPE);
         let words = format!(
             "{} {} {device_type} {} {} {} {}",
             kind.replace('_', " "),
@@ -405,7 +406,7 @@ pub(crate) fn devices(d: &Drawing, sp: &BuildingSpec) -> Vec<FaDevice> {
             g("description"),
             g("legend"),
             g("fixture"),
-            g("kind_source")
+            g(key::KIND_SOURCE)
         );
         let documented = !g("fa_kind").is_empty() || !g("nac_circuit").is_empty() || !g("slc_circuit").is_empty();
         let fa =
@@ -824,7 +825,7 @@ pub(crate) fn place_equipment(d: &mut Drawing, sp: &mut BuildingSpec) -> Value {
         .into_iter()
         .flatten()
         .take(MAX_DEVICES)
-        .map(|u| (text(u, "level").to_ascii_lowercase(), text(u, "number").to_ascii_uppercase()))
+        .map(|u| (text(u, key::LEVEL).to_ascii_lowercase(), text(u, "number").to_ascii_uppercase()))
         .filter(|(_, n)| !n.is_empty())
         .collect();
     let any_level: BTreeSet<&str> = instances.iter().filter(|(l, _)| l.is_empty()).map(|(_, n)| n.as_str()).collect();
@@ -913,7 +914,7 @@ pub(crate) fn place_equipment(d: &mut Drawing, sp: &mut BuildingSpec) -> Value {
                 panel = Some((tag, lowest.clone(), eq_centre(&e)));
                 placed.push(e);
             }
-            None => not_placed.push(json!({"what": "control panel", "level": lowest, "why": "no room of the storey holds it"})),
+            None => not_placed.push(json!({"what": "control panel", key::LEVEL: lowest, "why": "no room of the storey holds it"})),
         }
     }
     // -- The NAC power supplies each storey's load needs. --
@@ -957,10 +958,10 @@ pub(crate) fn place_equipment(d: &mut Drawing, sp: &mut BuildingSpec) -> Value {
             }
             if got < add {
                 not_placed
-                    .push(json!({"what": "power supply", "level": level, "wanted": add, "placed": got, "why": "no room of the storey holds it"}));
+                    .push(json!({"what": "power supply", key::LEVEL: level, "wanted": add, "placed": got, "why": "no room of the storey holds it"}));
             }
         }
-        by_level.push(json!({"level": level, "appliances": appliances, "amps": r2(load), "documented": have, "by_hand": by_hand, "needed": need, "placed": got}));
+        by_level.push(json!({key::LEVEL: level, "appliances": appliances, "amps": r2(load), "documented": have, "by_hand": by_hand, "needed": need, "placed": got}));
     }
     // -- Into the spec (the drawing's too) and built. --
     let new_tags: Vec<String> = placed.iter().map(|e| e.tag.clone()).collect();
@@ -976,13 +977,13 @@ pub(crate) fn place_equipment(d: &mut Drawing, sp: &mut BuildingSpec) -> Value {
     let built = super::super::scope::build_panels(d, sp, &new_tags, &rooms);
     json!({
         "devices": devs.len(),
-        "control_panel": panel.as_ref().map(|(t, l, _)| json!({"tag": t, "level": l})),
-        "placed": placed.iter().map(|e| json!({"tag": e.tag, "kind": e.kind, "level": e.level, "why": e.sources.get("position")})).collect::<Vec<_>>(),
+        "control_panel": panel.as_ref().map(|(t, l, _)| json!({"tag": t, key::LEVEL: l})),
+        "placed": placed.iter().map(|e| json!({"tag": e.tag, key::KIND: e.kind, key::LEVEL: e.level, "why": e.sources.get("position")})).collect::<Vec<_>>(),
         "built": built,
         "not_placed": not_placed,
         "by_level": by_level,
         // Placed or moved by hand: kept as they stand (Q6722).
-        "by_hand": hand.iter().take(200).map(|u| json!({"handle": u.handle.hex(), "tag": u.tag, "level": u.level, "role": format!("{:?}", u.role).to_ascii_lowercase()})).collect::<Vec<_>>(),
+        "by_hand": hand.iter().take(200).map(|u| json!({"handle": u.handle.hex(), "tag": u.tag, key::LEVEL: u.level, "role": format!("{:?}", u.role).to_ascii_lowercase()})).collect::<Vec<_>>(),
         "source": fr.power_supply.source,
     })
 }
@@ -1181,7 +1182,7 @@ pub(super) fn route(cx: &Ctx) -> Out {
             for l in sp.levels.iter().filter(|l| l.sheet.is_none() && l.elevation_ft > z_lo + 1e-6 && l.elevation_ft <= z_hi).take(64) {
                 if pens.len() < MAX_ROWS {
                     pens.push(json!({
-                        "floor": l.name, "rating": "not given", "level": a.level, "circuit": "fire alarm riser", "at": [r2(ra.x), r2(ra.y)],
+                        "floor": l.name, "rating": "not given", key::LEVEL: a.level, key::CIRCUIT: "fire alarm riser", "at": [r2(ra.x), r2(ra.y)],
                         "firestop": format!("{} for fire alarm cable through the {} floor", rl.firestop.item, l.name), "source": fr.riser_source,
                     }));
                 }
@@ -1512,8 +1513,8 @@ pub(super) fn route(cx: &Ctx) -> Out {
             ..ElementTag::default()
         };
         let src_kind = if c.order == "addresses" { "submittal" } else { "rule" };
-        t.set("circuit", c.name.clone(), src_kind);
-        t.set("system", c.system, "rule");
+        t.set(key::CIRCUIT, c.name.clone(), src_kind);
+        t.set(key::SYSTEM, c.system, "rule");
         t.set("role", c.role, "rule");
         t.set("source", c.source.tag.clone(), "rule");
         t.set("source_handle", c.source.handle.hex(), "computed");
@@ -1560,7 +1561,7 @@ pub(super) fn route(cx: &Ctx) -> Out {
         out.tags.push(t);
         if rows.len() < MAX_ROWS {
             rows.push(json!({
-                "circuit": c.name, "system": c.system, "role": c.role, "source": c.source.tag, "level": c.source.level,
+                key::CIRCUIT: c.name, key::SYSTEM: c.system, "role": c.role, "source": c.source.tag, key::LEVEL: c.source.level,
                 "devices": c.members.len(), "legs": c.legs.len(), "ft": r1(ft), "amps": if c.role == "nac" { json!(r2(c.amps)) } else { Value::Null },
                 "drop_v": if c.role == "nac" { json!(r2(fr.drop(c.amps, ft, c.cable.awg.max(1)))) } else { Value::Null },
                 "cable": format!("{} {}", c.cable.ty, c.cable.size), "class": if c.class_a { "A" } else { "B" }, "order": c.order,
@@ -1581,22 +1582,22 @@ pub(super) fn route(cx: &Ctx) -> Out {
         .iter()
         .filter(|x| !wired.contains(&x.handle))
         .take(MAX_ROWS)
-        .map(|x| json!({"device": x.handle.hex(), "level": x.level, "kind": x.fa_kind}))
+        .map(|x| json!({"device": x.handle.hex(), key::LEVEL: x.level, key::KIND: x.fa_kind}))
         .collect();
     let per_source: Vec<Value> = sources
         .iter()
         .map(|s| {
             let cs: Vec<&Circuit> = circuits.iter().filter(|c| c.role == "nac" && c.source.handle == s.handle).collect();
             let outputs = if s.handle == facp.handle { fr.control_panel.nac_circuits } else { fr.power_supply.nac_circuits };
-            json!({"source": s.tag, "level": s.level, "nacs": cs.len(), "outputs": outputs, "amps": r2(cs.iter().map(|c| c.amps).sum()), "over_outputs": cs.len() > outputs})
+            json!({"source": s.tag, key::LEVEL: s.level, "nacs": cs.len(), "outputs": outputs, "amps": r2(cs.iter().map(|c| c.amps).sum()), "over_outputs": cs.len() > outputs})
         })
         .collect();
     out.report = json!({
         "devices": fa_devs.len(),
         "notification": appliances.len(),
         "initiating": fa_devs.iter().filter(|x| x.role == Role::Initiating).count() + modules.len(),
-        "control_panel": {"tag": facp.tag, "level": facp.level, "handle": facp.handle.hex()},
-        "power_supplies": supplies.iter().map(|s| json!({"tag": s.tag, "level": s.level})).collect::<Vec<_>>(),
+        "control_panel": {"tag": facp.tag, key::LEVEL: facp.level, "handle": facp.handle.hex()},
+        "power_supplies": supplies.iter().map(|s| json!({"tag": s.tag, key::LEVEL: s.level})).collect::<Vec<_>>(),
         "annunciators": annunciators.len(),
         "modules": modules.len(),
         "circuits": circuits.len(),

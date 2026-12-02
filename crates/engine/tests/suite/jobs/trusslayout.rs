@@ -23,11 +23,11 @@ fn rect(s: &mut Session, a: [f64; 2], b: [f64; 2]) {
 }
 
 /// The roof plan's region and the roof's corner on it (12 units a foot).
-const ROOF_PLAN: [f64; 4] = [1700.0, -300.0, 3500.0, 1100.0];
+pub(crate) const ROOF_PLAN: [f64; 4] = [1700.0, -300.0, 3500.0, 1100.0];
 const ROOF_AT: [f64; 2] = [2000.0, 0.0];
 
 /// The layout as read (page inches): its plan page's trusses and grid bubbles, and the designs.
-fn layout() -> Value {
+pub(crate) fn layout() -> Value {
     let s = 1.0 / 8.0;
     let p = |x: f64, y: f64| [2.0 + x * s, 2.0 + y * s];
     let mut trusses = Vec::new();
@@ -68,6 +68,11 @@ fn layout() -> Value {
 /// roof plan beside it: the roof's edge and the grid (bubbles below and left, lines across). The
 /// roof's framing as given (`layout`: the truss layout read, none: the notes' spacing alone).
 fn building(layout: Option<Value>) -> Session {
+    building_with(layout, None)
+}
+
+/// The same with a parapet of `parapet_ft` round the roof (Q6917).
+pub(crate) fn building_with(layout: Option<Value>, parapet_ft: Option<f64>) -> Session {
     let mut s = Session::new();
     layer(&mut s, "A-WALL");
     rect(&mut s, [0.0, 0.0], [1200.0, 720.0]);
@@ -104,7 +109,7 @@ fn building(layout: Option<Value>) -> Session {
                 {"name": "Roof", "elevation_ft": 10.0 + 25.5 / 12.0, "height_ft": 4, "ceiling_ft": 4, "region": ROOF_PLAN}
             ],
             "layers": [{"layer": "A-WALL", "role": "wall"}],
-            "exterior": {"framing": [framing]}
+            "exterior": {"framing": [framing], "parapets": parapet_ft.map_or_else(Vec::new, |h| vec![json!({"level": "Roof", "height_ft": h})])}
         }}),
     )
     .unwrap();

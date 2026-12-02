@@ -11,6 +11,7 @@
 //! flanges), anything through a header or a beam, and equipment standing in a member are
 //! conflicts. Every verdict carries the rule it was judged by and the rule's source.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -96,7 +97,9 @@ pub(crate) fn no_holes(e: &El) -> bool {
 /// The MEP elements the framing is tested against: every MEP trade's, except a device or a box
 /// set in a wall as its trade sets it there (fixed to the stud beside it; `hosted` tests them too).
 pub(crate) fn crosses(e: &El, hosted: bool) -> bool {
+    // A hanger, clamp or strap is fastened to the structure, not through it (Q6868).
     matches!(e.trade, "mechanical" | "plumbing" | "electrical" | "fire" | "lowvoltage")
+        && e.category != "support"
         && (hosted || !(e.in_wall || e.category == "device" || e.category == "breaker"))
 }
 
@@ -125,7 +128,7 @@ pub(crate) struct Member {
 
 impl Member {
     pub(crate) fn json(&self) -> Value {
-        let mut v = json!({"kind": self.piece, "type": self.ty, "item": self.item});
+        let mut v = json!({key::KIND: self.piece, "type": self.ty, "item": self.item});
         if !self.wall_type.is_empty() {
             v["wall_type"] = json!(self.wall_type);
         }

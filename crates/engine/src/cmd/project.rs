@@ -25,6 +25,7 @@
 //! - `project.standards.import {from, keys?}`: copy standards from another project;
 //! - `project.import_manifest {path}`: import a folder + `manifest.json` (docs/project-manifest.md).
 
+use cadaddy_mepfix::key;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -269,7 +270,7 @@ fn drawing_json(d: &ProjectDrawing) -> Value {
         "title": d.title,
         "discipline": d.discipline,
         "status": d.status,
-        "kind": d.kind,
+        key::KIND: d.kind,
         "revision": d.revision,
         "date": d.date,
         "reviewStatus": d.review_status,
@@ -574,7 +575,7 @@ fn run_drawings(s: &mut Session, p: &Value) -> Result<Value> {
     let ps = require_project(s)?;
     let discipline = str_param(p, "discipline");
     let status = str_param(p, "status");
-    let kind = str_param(p, "kind");
+    let kind = str_param(p, key::KIND);
 
     let filtered: Vec<Value> = ps
         .manifest
@@ -679,7 +680,7 @@ fn run_add(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "project.add";
     let path = str_param(p, "path").ok_or_else(|| bad(cmd, "`path` is required"))?;
     let discipline = str_param(p, "discipline").unwrap_or("");
-    let kind = str_param(p, "kind").unwrap_or("drawing");
+    let kind = str_param(p, key::KIND).unwrap_or("drawing");
     let title = str_param(p, "title").unwrap_or_else(|| path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("Untitled"));
 
     let ps = require_project_mut(s)?;
@@ -993,7 +994,7 @@ fn validate_manifest_data(data: &[u8]) -> Vec<String> {
     match v.get("source") {
         None | Some(Value::Null) => {}
         Some(Value::Object(src)) => {
-            match src.get("kind").and_then(Value::as_str) {
+            match src.get(key::KIND).and_then(Value::as_str) {
                 None => errors.push(format!("`source.kind` is required: one of {}", super::docsource::kinds().join(", "))),
                 Some(k) if super::docsource::canonical_kind(k).is_none() => {
                     errors.push(format!("`source.kind` `{}` is not one of {}", cut(k), super::docsource::kinds().join(", ")))
@@ -1055,7 +1056,7 @@ fn validate_manifest_data(data: &[u8]) -> Vec<String> {
         {
             errors.push(format!("files[{i}].pulled `{}` is not a date and time (2026-11-13T09:30:00Z)", cut(t)));
         }
-        for key in ["title", "discipline", "revision", "date", "kind", "status", "sourceId", "source_id", "pulled"] {
+        for key in ["title", "discipline", "revision", "date", key::KIND, "status", "sourceId", "source_id", "pulled"] {
             match f.get(key) {
                 None | Some(Value::Null) => {}
                 Some(Value::String(t)) if t.len() > MAX_FIELD => errors.push(format!("files[{i}].{key} is longer than {MAX_FIELD} bytes")),
@@ -1063,8 +1064,8 @@ fn validate_manifest_data(data: &[u8]) -> Vec<String> {
                 Some(_) => errors.push(format!("files[{i}].{key} must be a string")),
             }
         }
-        let kind = f.get("kind").and_then(Value::as_str).unwrap_or("drawing");
-        if f.get("kind").is_some_and(Value::is_string) && !MANIFEST_KINDS.contains(&kind) {
+        let kind = f.get(key::KIND).and_then(Value::as_str).unwrap_or("drawing");
+        if f.get(key::KIND).is_some_and(Value::is_string) && !MANIFEST_KINDS.contains(&kind) {
             errors.push(format!("files[{i}].kind `{}` is not recognized", cut(kind)));
         }
         if let Some(status) = f.get("status").and_then(Value::as_str)
@@ -1206,7 +1207,7 @@ fn import_parsed(ps: &mut ProjectState, v: &Value, source_dir: &str) -> Result<V
             }
         };
 
-        let kind = f.get("kind").and_then(Value::as_str).unwrap_or("drawing").to_string();
+        let kind = f.get(key::KIND).and_then(Value::as_str).unwrap_or("drawing").to_string();
         let review_status = f.get("status").and_then(Value::as_str).and_then(|st| canonical_status(&kind, st)).unwrap_or("").to_string();
         let title = f.get("title").and_then(Value::as_str).map_or_else(|| base_name(file_path, "Untitled"), str::to_string);
         let mut links = BTreeMap::new();
@@ -1254,7 +1255,7 @@ fn import_parsed(ps: &mut ProjectState, v: &Value, source_dir: &str) -> Result<V
                 fields.push("discipline");
             }
             if existing.kind != fresh.kind {
-                fields.push("kind");
+                fields.push(key::KIND);
             }
             if f.get("title").is_some() && existing.title != fresh.title {
                 fields.push("title");

@@ -25,6 +25,7 @@
 //! Every value comes from the documents or from `sitework.json` (rules data, each with its
 //! source); every object made carries its provenance (drawn, derived, inferred) and its basis.
 
+use cadaddy_mepfix::key;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
@@ -137,6 +138,109 @@ pub(crate) struct BuildingLight {
     pub source: String,
 }
 
+/// A box mark's letters and the box they name (`J` a junction box, `PB` a pull box).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct BoxMark {
+    pub mark: String,
+    pub kind: String,
+}
+
+/// A box kind's size where no document gives one, and how it is mounted.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct BoxSize {
+    pub kind: String,
+    pub size_in: [f64; 2],
+    pub height_in: f64,
+    pub mounting: String,
+    pub source: String,
+}
+
+/// The site boxes a plan marks (`J`, `PB`, `HH`, Q6901): each at the one small symbol its mark
+/// sits in or touches, its size by its note or its kind's default.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Boxes {
+    pub marks: Vec<BoxMark>,
+    pub marks_source: String,
+    /// How far from its mark its symbol may be, in text heights.
+    pub touch_h: f64,
+    /// Its symbol's least size: in, and in text heights (the larger rules).
+    pub symbol_min_in: f64,
+    pub symbol_min_h: f64,
+    /// Its symbol's largest size: ft, and in text heights (the larger rules).
+    pub symbol_max_ft: f64,
+    pub symbol_max_h: f64,
+    pub symbol_source: String,
+    /// How far from its symbol a key note's number marker ties it, in text heights.
+    pub keynote_reach_h: f64,
+    /// How far from its symbol an equipment label ties it, in text heights.
+    pub tie_reach_h: f64,
+    pub tie_source: String,
+    pub sizes: Vec<BoxSize>,
+    /// The largest box a note may size, ft (a vault).
+    pub noted_max_ft: f64,
+    pub size_source: String,
+}
+
+impl Boxes {
+    /// The box kind a mark names (`J` → `junction_box`).
+    pub(crate) fn kind_of(&self, mark: &str) -> Option<&str> {
+        self.marks.iter().find(|m| m.mark.eq_ignore_ascii_case(mark)).map(|m| m.kind.as_str())
+    }
+    /// A box kind's default size (`pull_box`).
+    pub(crate) fn size_of(&self, kind: &str) -> Option<&BoxSize> {
+        self.sizes.iter().find(|s| s.kind == kind)
+    }
+}
+
+/// The box size (in) a label or note prints: `17"X30"`, `17" x 30"`, `4'X4'`, `2'-0" X 3'-0"`;
+/// the first two sides of the first such size, each over 2 in and up to `max_in`.
+pub(crate) fn noted_box_in(text: &str, max_in: f64) -> Option<[f64; 2]> {
+    let up = foot_marks(text).to_ascii_uppercase();
+    // `17" X 30"` read as one token.
+    let joined = up.replace(" X ", "X").replace(" X", "X").replace("X ", "X");
+    let side = |v: &str| -> Option<f64> {
+        let v = v.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '.')).trim_end_matches('.');
+        if let Some((ft, rest)) = v.split_once('\'') {
+            let ft: f64 = ft.parse().ok()?;
+            let inch = rest.trim_start_matches('-').trim_end_matches('"');
+            let inch: f64 = if inch.is_empty() { 0.0 } else { inch.parse().ok()? };
+            Some(ft * 12.0 + inch)
+        } else {
+            v.strip_suffix('"')?.parse().ok()
+        }
+    };
+    joined.split_whitespace().take(400).find_map(|tok| {
+        let parts: Vec<&str> = tok.split('X').collect();
+        if !(2..=3).contains(&parts.len()) {
+            return None;
+        }
+        let a = side(parts.first()?)?;
+        let b = side(parts.get(1)?)?;
+        [a, b].iter().all(|v| v.is_finite() && *v > 2.0 && *v <= max_in).then_some([a, b])
+    })
+}
+
+/// A site plan laid by the luminaires it draws on the building (`building_lights_fit`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct BuildingLightsFit {
+    /// Building-mounted luminaires the sheet must draw to be laid by them.
+    pub min_lights: usize,
+    pub on_wall_ft: f64,
+    /// Their share within `on_wall_ft` of the model's walls for the fit to be sure.
+    pub min_share: f64,
+    /// The model's walls sampled every this many feet.
+    pub sample_ft: f64,
+    /// The search's steps, coarse to fine, ft.
+    pub step_ft: Vec<f64>,
+    /// Two luminaires put on the building are never closer than this unless drawn so, ft.
+    pub spacing_ft: f64,
+    pub source: String,
+}
+
 /// The rules data (`sitework.json`).
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -176,6 +280,7 @@ pub(crate) struct Rules {
     pub building_mount_source: String,
     pub mount_codes: MountCodes,
     pub building_light: BuildingLight,
+    pub building_lights_fit: BuildingLightsFit,
     pub building_only_words: Vec<String>,
     pub building_only_source: String,
     pub tag_heads_source: String,
@@ -185,6 +290,10 @@ pub(crate) struct Rules {
     pub tag_size_source: String,
     pub head_spread_source: String,
     pub photometric_view_words: Vec<String>,
+    /// A photometric plan's luminaire within this of a lighting plan's of its mark (or of any, where
+    /// it prints no mark) is that fixture (Q6888).
+    pub photometric_same_fixture_ft: f64,
+    pub photometric_copy_source: String,
     pub views_source: String,
     pub pole_clear_ft: f64,
     pub pole_clear_source: String,
@@ -211,7 +320,7 @@ pub(crate) struct Rules {
     pub legend_row_chars: usize,
     pub legend_source: String,
     pub ground_words: Vec<String>,
-    pub box_marks: Vec<String>,
+    pub boxes: Boxes,
     pub site_light_words: Vec<String>,
     pub site_type_words: Vec<String>,
     pub site_type_source: String,
@@ -720,6 +829,30 @@ pub(crate) struct Equip {
     pub height_in: f64,
     /// The circuit tags printed by it (`LP-11`).
     pub circuits: Vec<String>,
+    /// The box size (in) its label or key note prints (`17"X30"`).
+    pub noted_in: Option<[f64; 2]>,
+    /// Where its kind and size were told (a box's key note, the label it is tied to).
+    pub told_by: Option<String>,
+    /// What a box serves: the equipment label or key note it is tied to (a sign's junction box).
+    pub serves: Option<String>,
+}
+
+/// What the box marks on a sheet came to (Q6901): one box per drawn symbol, the rest counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BoxMarks {
+    /// Box marks read (`J`, `PB`, `HH` standing alone on the plan).
+    pub read: usize,
+    /// Boxes built, one per drawn symbol.
+    pub built: usize,
+    /// Marks whose only outline by them is no box symbol's size (a dot, a landscape island, a
+    /// curb) or a hatch's piece: not built.
+    pub refused: usize,
+    /// Marks with no closed shape by them: not built.
+    pub bare: usize,
+    /// Marks in a legend's or schedule's row: no box.
+    pub legend: usize,
+    /// Marks at a symbol another mark already built.
+    pub same_symbol: usize,
 }
 
 /// A conduit note and where its lines are.
@@ -763,6 +896,8 @@ pub(crate) struct SiteRead {
     /// A photometric plan's view beside the site plan on its sheet (`views_source`): a pole of
     /// its within `same_pole_ft` of one of its type already built is that pole.
     pub photometric_view: bool,
+    /// What its box marks came to.
+    pub boxes: BoxMarks,
 }
 
 pub(crate) fn bbox_of(pts: &[[f64; 2]]) -> [f64; 4] {
@@ -1001,6 +1136,57 @@ fn in_area(area: &[f64; 4], p: [f64; 2]) -> bool {
 /// Whether a sheet or view title names a photometric plan (`photometric_view_words`).
 pub(crate) fn photometric_title(title: &str) -> bool {
     has_any(&title.to_ascii_uppercase(), &rules().photometric_view_words)
+}
+
+/// One luminaire placed on its level's plan, for [`photometric_copies`]: its mark, its level (as
+/// the caller keys levels: one key a level), where it is (drawing units) and whether it was read
+/// off a photometric plan.
+#[derive(Debug, Clone)]
+pub(crate) struct PlacedLight<'a> {
+    pub mark: &'a str,
+    pub level: &'a str,
+    pub at: [f64; 2],
+    pub photometric: bool,
+}
+
+/// The photometric plans' luminaires that are copies of the lighting plans' (Q6888), by index,
+/// each with why: a photometric plan is the lighting designer's reference copy for the light
+/// calculation, so it adds only a luminaire no lighting plan of the building covers. One is a
+/// copy when a lighting plan's luminaire of its mark is within `photometric_same_fixture_ft` of
+/// it (of any mark, where it prints none), or when it lies inside its level's walls (`inside`)
+/// on a level a lighting plan places luminaires on. A level no lighting plan covers keeps its
+/// photometric luminaires; so does one outside the walls with no lighting plan's copy by it
+/// (a site wall pack only the photometric plan draws). `upf`: drawing units a foot.
+pub(crate) fn photometric_copies(lights: &[PlacedLight<'_>], inside: &dyn Fn(&str, [f64; 2]) -> bool, upf: f64) -> Vec<(usize, String)> {
+    let reach = rules().photometric_same_fixture_ft.max(0.0) * if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
+    let key = |m: &str| mark_key(m);
+    let plan: Vec<&PlacedLight<'_>> = lights.iter().filter(|l| !l.photometric).collect();
+    let mut out = Vec::new();
+    for (i, p) in lights.iter().enumerate().filter(|(_, l)| l.photometric) {
+        let mine: Vec<&&PlacedLight<'_>> = plan.iter().filter(|l| l.level == p.level).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let pk = key(p.mark);
+        let dist = |l: &PlacedLight<'_>| ((l.at[0] - p.at[0]).powi(2) + (l.at[1] - p.at[1]).powi(2)).sqrt();
+        let near = mine
+            .iter()
+            .filter(|l| pk.is_empty() || key(l.mark) == pk)
+            .map(|l| (dist(l), l.mark))
+            .filter(|(d, _)| d.is_finite() && *d <= reach)
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((d, mark)) = near {
+            let u = if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
+            out.push((i, format!("a photometric plan's copy of the lighting plan's {mark} {:.1} ft from it: the same fixture, built once", d / u)));
+        } else if inside(p.level, p.at) {
+            out.push((
+                i,
+                "a photometric plan's copy inside the building, which its level's lighting plan covers: built from the lighting plan only"
+                    .to_string(),
+            ));
+        }
+    }
+    out
 }
 
 pub(crate) fn site_views(page: &Drawing, area: [f64; 4], lum_types: &BTreeSet<String>) -> Vec<([f64; 4], bool)> {
@@ -1354,38 +1540,80 @@ pub(crate) fn read(sheet: &str, page: &Drawing, area: [f64; 4], lum_types: &BTre
         }
     }
     out.lights = one_pole_heads(std::mem::take(&mut out.lights), r.head_spread_ft * upf, r.max_heads);
-    // The boxes in grade their marks name (`J`, `PB`), at the symbol by each.
-    let pull_box = r.equipment.iter().find(|k| k.kind == "pull_box");
+    // The boxes their marks name (`J`, `PB`, `HH`, Q6901): each at the one small closed shape its
+    // mark sits in or touches, never a cluster of the linework round it; its kind and size told
+    // by its key note or the label it is tied to after the labels are read.
+    // The sheet's key note lists: their notes are no labels at a symbol (a note naming a handhole
+    // is told to the box its number marks).
+    let key_lists = super::keynotes::any_lists(&all);
+    let in_list = |t: &TextItem| key_lists.iter().any(|l| in_area(&l.area, [t.at.x, t.at.y]));
+    let bx = &r.boxes;
+    let mut legend_rows: BTreeSet<usize> = BTreeSet::new();
+    let (box_min, box_max) = ((bx.symbol_min_in / 12.0 * upf).max(bx.symbol_min_h * h), (bx.symbol_max_ft * upf).max(bx.symbol_max_h * h));
     for t in &texts {
         let mark = t.value.trim().to_ascii_uppercase();
-        if out.equipment.len() >= MAX_ITEMS || !r.box_marks.contains(&mark) {
+        let Some(kind) = bx.kind_of(&mark) else { continue };
+        if out.equipment.len() >= MAX_ITEMS {
+            break;
+        }
+        out.boxes.read += 1;
+        if in_list(t) || legend_row(&texts, t, r.legend_row_chars) {
+            out.boxes.legend += 1;
+            // Its row's description (`JUNCTION BOX`) is no label at a symbol either.
+            let tb = text_box(t);
+            legend_rows.extend(
+                texts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| (o.at.y - t.at.y).abs() < 0.5 * t.height && o.at.x > tb[2] - 0.1 * t.height && o.at.x - tb[2] < 6.0 * t.height)
+                    .map(|(j, _)| j),
+            );
             continue;
         }
         let tb = text_box(t);
-        if let Some((bb, members)) = cluster_near(&shapes, &used, &tb, reach, join, symbol_max, &big)
-            && let Some(symbol) = members.first().copied()
-        {
-            used.extend(members);
-            if labelled_existing(&texts, &union(bb, tb), 3.0 * h) {
-                out.existing += 1;
-                continue;
+        let mid = centre(&tb);
+        let touch = bx.touch_h * h;
+        // The closed shapes it sits in or touches, the one holding it first, then the nearest.
+        let mut by: Vec<(&Shape, bool, f64)> =
+            shapes.iter().map(|s| (s, gap(&s.bbox(), mid) <= 0.0, box_gap(&tb, &s.bbox()))).filter(|(_, _, g)| *g <= touch).collect();
+        by.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.total_cmp(&b.2)).then(a.0.size().total_cmp(&b.0.size())));
+        let fits = |s: &Shape| s.size() >= box_min && s.size() <= box_max && !big(s);
+        let Some(&(sym, ..)) = by.iter().find(|(s, ..)| fits(s)) else {
+            if by.is_empty() {
+                out.boxes.bare += 1;
+            } else {
+                out.boxes.refused += 1;
             }
-            out.equipment.push(Equip {
-                kind: "pull_box".into(),
-                label: mark,
-                bbox: bb,
-                symbol,
-                utility: false,
-                height_in: pull_box.map_or(24.0, |k| k.height_in),
-                circuits: Vec::new(),
-            });
+            continue;
+        };
+        if used.contains(&sym.handle) {
+            out.boxes.same_symbol += 1;
+            continue;
         }
+        used.insert(sym.handle);
+        let bb = sym.bbox();
+        if labelled_existing(&texts, &union(bb, tb), 3.0 * h) {
+            out.existing += 1;
+            continue;
+        }
+        out.equipment.push(Equip {
+            kind: kind.to_string(),
+            label: mark,
+            bbox: bb,
+            symbol: sym.handle,
+            utility: false,
+            height_in: bx.size_of(kind).map_or(24.0, |k| k.height_in),
+            circuits: Vec::new(),
+            noted_in: None,
+            told_by: None,
+            serves: None,
+        });
     }
     // The site equipment its labels name, at the symbol by each.
     let equip_words: BTreeSet<&str> = r.equipment.iter().flat_map(|k| k.words.iter().flat_map(|w| words_of(w))).collect();
-    let mut labelled: BTreeSet<usize> = BTreeSet::new();
+    let mut labelled: BTreeSet<usize> = legend_rows;
     for (i, t) in texts.iter().enumerate() {
-        if out.equipment.len() >= MAX_ITEMS || labelled.contains(&i) {
+        if out.equipment.len() >= MAX_ITEMS || labelled.contains(&i) || in_list(t) {
             continue;
         }
         // A line with a word of an equipment's name (`MONUMENT` over `SIGN`): its label read.
@@ -1404,6 +1632,9 @@ pub(crate) fn read(sheet: &str, page: &Drawing, area: [f64; 4], lum_types: &BTre
         let Some(kind) = r.equipment.iter().find(|k| has_any(&label_up, &k.words)) else { continue };
         let lb = lines.iter().filter_map(|j| texts.get(*j)).map(|x| text_box(x)).fold(text_box(t), union);
         let max_ft = if kind.max_ft > 0.0 { kind.max_ft.min(r.equipment_max_ft) } else { r.equipment_max_ft };
+        // A box its label sizes (`4'X6' VAULT`) may be drawn as large.
+        let noted_in = bx.size_of(&kind.kind).and_then(|_| noted_box_in(&label_up, bx.noted_max_ft * 12.0));
+        let max_ft = noted_in.map_or(max_ft, |n| max_ft.max(n[0].max(n[1]) / 12.0 * 1.25));
         let fits = |s: &&Shape| {
             let size = s.size();
             size >= r.equipment_min_ft * upf && size <= max_ft * upf && !big(s) && !used.contains(&s.handle)
@@ -1444,11 +1675,60 @@ pub(crate) fn read(sheet: &str, page: &Drawing, area: [f64; 4], lum_types: &BTre
                     utility: has_any(&label_up, &r.utility_words),
                     height_in: kind.height_in,
                     circuits: Vec::new(),
+                    told_by: noted_in.map(|_| format!("its label \"{}\"", label.chars().take(r.label_max_chars).collect::<String>())),
+                    noted_in,
+                    serves: None,
                 });
             }
             None => out.unplaced_labels.push(label),
         }
     }
+    // Each marked box told by its key note's marker by it (the note's kind and size) and tied to
+    // the equipment labelled beside it (a sign's junction box), Q6901.
+    let pull_kind = r.equipment.iter().find(|k| k.kind == "pull_box");
+    let marked: Vec<usize> = (0..out.equipment.len()).filter(|k| out.equipment.get(*k).is_some_and(|q| bx.kind_of(&q.label).is_some())).collect();
+    for k in marked {
+        let Some(bb) = out.equipment.get(k).map(|q| q.bbox) else { continue };
+        let note = key_lists
+            .iter()
+            .flat_map(|l| {
+                texts.iter().filter(move |t| !in_area(&l.area, [t.at.x, t.at.y])).filter_map(move |t| {
+                    let n = l.notes.iter().find(|n| n.number == t.value.trim())?;
+                    let ok = t.height >= 0.6 * l.number_h && t.height <= 1.6 * l.number_h;
+                    ok.then(|| (n, box_gap(&text_box(t), &bb)))
+                })
+            })
+            .filter(|(_, g)| *g <= bx.keynote_reach_h * h)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(n, _)| n.clone());
+        let device = out
+            .equipment
+            .iter()
+            .filter(|o| bx.size_of(&o.kind).is_none())
+            .map(|o| (o, box_gap(&o.bbox, &bb)))
+            .filter(|(_, g)| *g <= bx.tie_reach_h * h)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(o, _)| o.label.clone());
+        let Some(q) = out.equipment.get_mut(k) else { continue };
+        if let Some(n) = note {
+            let up = n.text.to_ascii_uppercase();
+            let cite = format!("key note {}: {}", n.number, n.text.chars().take(r.label_max_chars).collect::<String>());
+            if pull_kind.is_some_and(|pk| has_any(&up, &pk.words)) {
+                q.kind = "pull_box".into();
+                q.height_in = bx.size_of("pull_box").map_or(q.height_in, |s| s.height_in);
+            } else if q.kind == "junction_box" {
+                q.serves = Some(cite.clone());
+            }
+            q.noted_in = noted_box_in(&up, bx.noted_max_ft * 12.0);
+            q.told_by = Some(cite);
+        }
+        if q.kind == "junction_box"
+            && let Some(d) = device
+        {
+            q.serves = Some(d);
+        }
+    }
+    out.boxes.built = out.equipment.iter().filter(|q| bx.kind_of(&q.label).is_some()).count();
     // The panel circuit tags: a column of them (a sign's three circuits) or a line of several is
     // one group. A group by a piece of site equipment (a sign, a box) gives it its circuits (side
     // by side by boxes side by side, each its own); one by a symbol no type mark names marks that
@@ -1768,6 +2048,20 @@ pub(crate) fn read_laid(
             Err(why) => Fit { why: format!("{}; not laid by the civil sheets' site lines: {why}", fit.why), ..fit },
         }
     };
+    // Its outline not on the model's walls: laid by the luminaires it draws on the building
+    // (by the building's walls on its linework round them, else by those luminaires).
+    let fit = if fit.fitted() || !sheet_real {
+        fit
+    } else {
+        let texts: Vec<TextItem> = cadaddy_mepfix::sheet_facts::texts_with_tags(page)
+            .into_iter()
+            .filter(|t| {
+                t.at.x >= area[0].min(area[2]) && t.at.x <= area[0].max(area[2]) && t.at.y >= area[1].min(area[3]) && t.at.y <= area[1].max(area[3])
+            })
+            .take(MAX_TEXTS)
+            .collect();
+        by_building_lights(&out, &texts, sp, slab, sheet_real, fit)
+    };
     let laid = Some(fit.reg.scale()).filter(|s| fit.fitted() && positive(s)).map(|s| model_upf / s);
     let tolerance = rules().register.scale_tolerance;
     out.feet = if full_size {
@@ -2006,6 +2300,190 @@ pub(crate) fn register(read: &SiteRead, sp: &BuildingSpec, slab: &str, sheet_rea
         )
     };
     Fit { reg: SheetRegistration { method: method.into(), ..reg }, method, why, outline, sheet_outline: poly.clone(), site: None }
+}
+
+/// How a sheet laid by its building-mounted luminaires is named (`Fit::method`).
+pub(crate) const BY_LIGHTS: &str = "building luminaires";
+/// The same, its luminaires too few on the model's walls to be sure.
+pub(crate) const BY_LIGHTS_UNSURE: &str = "building luminaires, unsure";
+
+/// The spots of the luminaires a site plan draws that their schedule rows mount on the building
+/// (each head's, sheet units).
+pub(crate) fn mounted_spots(read: &SiteRead, sp: &BuildingSpec) -> Vec<[f64; 2]> {
+    read.lights
+        .iter()
+        .filter(|l| !l.existing && !l.mark.is_empty() && mounting(sp, &l.mark).row_building)
+        .flat_map(|l| if l.heads_at.is_empty() { vec![l.at] } else { l.heads_at.clone() })
+        .filter(|p| p.iter().all(|v| v.is_finite()))
+        .take(MAX_ITEMS)
+        .collect()
+}
+
+/// The model's wall faces of the slab level, sampled (the footprint's edges where no walls are
+/// known).
+fn wall_points(sp: &BuildingSpec, slab: &str, step: f64, upf: f64) -> Vec<[f64; 2]> {
+    let Some(fp) = super::ugplan::slab_box(sp, slab) else { return Vec::new() };
+    super::civilsvc::wall_samples(sp, slab, fp, step.max(0.1 * upf), 0.1 * upf).into_iter().map(|(p, _)| p).collect()
+}
+
+/// The share of `pts` within `tol` of `walls`, and their mean distance (each capped at 4 `tol`).
+fn on_walls(pts: &[[f64; 2]], walls: &[[f64; 2]], tol: f64) -> (f64, f64) {
+    if pts.is_empty() || walls.is_empty() {
+        return (0.0, f64::INFINITY);
+    }
+    let d: Vec<f64> = pts.iter().map(|p| walls.iter().map(|w| dist(*w, *p)).fold(f64::INFINITY, f64::min)).collect();
+    let n = d.len() as f64;
+    (d.iter().filter(|x| **x <= tol).count() as f64 / n, d.iter().map(|x| x.min(4.0 * tol)).sum::<f64>() / n)
+}
+
+/// A site plan at its printed scale whose building outline is not on the model's walls, laid by
+/// the luminaires it draws on the building instead: by the building's walls on its linework round
+/// them, else by those luminaires on the model's walls (`building_lights_fit`). The fit that puts
+/// more of them on the walls is taken; `prior` stays when neither puts more there than it does.
+pub(crate) fn by_building_lights(read: &SiteRead, texts: &[TextItem], sp: &BuildingSpec, slab: &str, sheet_real: bool, prior: Fit) -> Fit {
+    let br = &rules().building_lights_fit;
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let spots = mounted_spots(read, sp);
+    if !sheet_real || spots.len() < br.min_lights.max(2) {
+        return prior;
+    }
+    let walls = wall_points(sp, slab, br.sample_ft.max(0.25) * upf, upf);
+    let tol = br.on_wall_ft.max(0.5) * upf;
+    let share_of = |f: &Fit| {
+        let pts: Vec<[f64; 2]> = spots.iter().map(|p| f.to_model(*p)).collect();
+        on_walls(&pts, &walls, tol)
+    };
+    let centre_at = centre(&bbox_of(&spots));
+    let anchor = [(centre_at, format!("the {} luminaire(s) its schedule mounts on the building", spots.len()))];
+    let mut best = (share_of(&prior), prior);
+    let better = |a: (f64, f64), b: (f64, f64)| a.0 > b.0 + 1e-9 || ((a.0 - b.0).abs() <= 1e-9 && a.1 < b.1 - 0.1 * upf);
+    if let Some(f) = super::civilsvc::register_by_linework_at(read, texts, sp, slab, sheet_real, &anchor) {
+        let sc = share_of(&f);
+        if better(sc, best.0) {
+            best = (sc, f);
+        }
+    }
+    // The luminaires' own fit over the walls' on the linework only when it puts more of them on
+    // the walls.
+    let by_linework = best.1.method == "building linework";
+    if let Some(f) = register_by_lights(&spots, read, sp, slab, &walls, &best.1) {
+        let sc = share_of(&f);
+        if if by_linework { sc.0 > best.0.0 + 1e-9 } else { better(sc, best.0) } {
+            best = (sc, f);
+        }
+    }
+    best.1
+}
+
+/// The sheet laid by its building-mounted luminaires `spots` (sheet units, at its printed scale):
+/// turned square to the model's walls by the sheet's lines round them, at the place where most of
+/// them land on the model's walls.
+fn register_by_lights(spots: &[[f64; 2]], read: &SiteRead, sp: &BuildingSpec, slab: &str, walls: &[[f64; 2]], prior: &Fit) -> Option<Fit> {
+    let br = &rules().building_lights_fit;
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let fp = super::ugplan::slab_box(sp, slab)?;
+    if walls.len() < 8 || spots.len() < 2 {
+        return None;
+    }
+    let every = walls.len().div_ceil(800).max(1);
+    let walls: Vec<[f64; 2]> = walls.iter().step_by(every).copied().collect();
+    let tol = br.on_wall_ft.max(0.5) * upf;
+    let fc = centre(&fp);
+    let sc = centre(&bbox_of(spots));
+    let reach = (fp[2] - fp[0]).abs().max((fp[3] - fp[1]).abs());
+    // The sheet's lines' direction round the luminaires, and the model's walls'.
+    let near: Vec<([f64; 2], [f64; 2])> =
+        read.segs.iter().chain(&read.edges).filter(|g| dist(g.a, sc) <= reach || dist(g.b, sc) <= reach).take(100_000).map(|g| (g.a, g.b)).collect();
+    let sheet_angle = if near.is_empty() { 0.0 } else { super::civilsvc::main_angle(near.iter()) };
+    let model_angle = {
+        let edges: Vec<([f64; 2], [f64; 2])> = super::civilsvc::wall_samples(sp, slab, fp, br.sample_ft.max(0.25) * upf, 0.1 * upf)
+            .into_iter()
+            .take(20_000)
+            .map(|(p, d)| (p, [p[0] + d[0], p[1] + d[1]]))
+            .collect();
+        if edges.is_empty() { 0.0 } else { super::civilsvc::main_angle(edges.iter()) }
+    };
+    let mut turns: Vec<f64> = (0..4)
+        .map(|k| {
+            let mut phi = model_angle - sheet_angle + f64::from(k) * std::f64::consts::FRAC_PI_2;
+            while phi > std::f64::consts::PI {
+                phi -= 2.0 * std::f64::consts::PI;
+            }
+            while phi <= -std::f64::consts::PI {
+                phi += 2.0 * std::f64::consts::PI;
+            }
+            phi
+        })
+        .collect();
+    // The least turn first: a symmetric set of luminaires keeps it.
+    turns.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
+    let place = |phi: f64, t: [f64; 2]| -> Vec<[f64; 2]> {
+        let (c, s) = (phi.cos(), phi.sin());
+        spots
+            .iter()
+            .map(|p| {
+                let (dx, dy) = (p[0] - sc[0], p[1] - sc[1]);
+                [fc[0] + t[0] + c * dx - s * dy, fc[1] + t[1] + s * dx + c * dy]
+            })
+            .collect()
+    };
+    let better = |a: (f64, f64), b: (f64, f64)| a.0 > b.0 + 1e-9 || ((a.0 - b.0).abs() <= 1e-9 && a.1 < b.1 - 1e-9);
+    let mut best: Option<((f64, f64), f64, [f64; 2])> = None;
+    for phi in turns {
+        let mut here = (on_walls(&place(phi, [0.0, 0.0]), &walls, tol), [0.0, 0.0]);
+        let mut span = reach / 2.0;
+        for step in br.step_ft.iter().map(|f| f.max(0.05) * upf) {
+            let n = ((span / step).ceil() as i64).clamp(1, 60);
+            let c0 = here.1;
+            for i in -n..=n {
+                for j in -n..=n {
+                    let t = [c0[0] + i as f64 * step, c0[1] + j as f64 * step];
+                    let v = on_walls(&place(phi, t), &walls, tol);
+                    if better(v, here.0) {
+                        here = (v, t);
+                    }
+                }
+            }
+            span = 2.0 * step;
+        }
+        // Another turn only when it puts more of them on the walls, or as many clearly nearer.
+        let wins = best.as_ref().is_none_or(|(b, _, _)| here.0.0 > b.0 + 1e-9 || ((here.0.0 - b.0).abs() <= 1e-9 && here.0.1 < b.1 - 0.25 * upf));
+        if wins {
+            best = Some((here.0, phi, here.1));
+        }
+    }
+    let ((share, mean), phi, t) = best?;
+    let (a, b) = (phi.cos(), phi.sin());
+    // p ↦ R(φ)(p − sc) + fc + t.
+    let reg = SheetRegistration {
+        reference: prior.reg.reference.clone(),
+        method: String::new(),
+        a,
+        b,
+        tx: fc[0] + t[0] - (a * sc[0] - b * sc[1]),
+        ty: fc[1] + t[1] - (b * sc[0] + a * sc[1]),
+        matched: spots.len(),
+        residual: mean.is_finite().then_some(mean),
+    };
+    let outline: Vec<[f64; 2]> = vec![[fp[0], fp[1]], [fp[2], fp[1]], [fp[2], fp[3]], [fp[0], fp[3]]];
+    let sheet_outline: Vec<[f64; 2]> = outline.iter().filter_map(|p| reg.to_sheet(*p)).collect();
+    if sheet_outline.len() != 4 {
+        return None;
+    }
+    let sure = share + 1e-9 >= br.min_share;
+    let method = if sure { BY_LIGHTS } else { BY_LIGHTS_UNSURE };
+    let why = format!(
+        "laid on {slab} by the {} luminaire(s) its schedule mounts on the building, at its printed scale: {:.0}% of them within {} ft of the model's walls ({:.1} ft off on average), turned {:.1} deg{} ({}); its drawn outline put it elsewhere ({})",
+        spots.len(),
+        share * 100.0,
+        ft(br.on_wall_ft),
+        mean / upf,
+        phi.to_degrees(),
+        if sure { "" } else { ": too few on the walls to be sure, verify where the site work stands" },
+        br.source,
+        prior.method
+    );
+    Some(Fit { reg: SheetRegistration { method: method.into(), ..reg }, method, why, outline, sheet_outline, site: None })
 }
 
 // ---------------- the drawn lines ----------------
@@ -2380,6 +2858,58 @@ fn stub(slab: &str, sheet: &str, at: [f64; 2], size: f64, top_ft: f64, made: Mad
 }
 
 /// Everything one site sheet builds on the slab level `slab`: `fit` lays it onto the model.
+/// The wall point nearest `drawn` that `ok` takes (the nearest when none does).
+fn free_spot(walls: &[[f64; 2]], drawn: [f64; 2], ok: &dyn Fn([f64; 2]) -> bool) -> [f64; 2] {
+    let mut order: Vec<(f64, [f64; 2])> = walls.iter().map(|w| (dist(*w, drawn), *w)).collect();
+    order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    order.iter().take(20_000).find(|(_, w)| ok(*w)).or(order.first()).map_or(drawn, |(_, w)| *w)
+}
+
+/// What a site luminaire's documents say of its mounting: its pole light (by its label), its
+/// type's schedule row (by its mark, else its pole light's luminaire type) and whether they put it
+/// on a pole or on the building.
+pub(crate) struct Mounting<'a> {
+    pub pl: Option<&'a cadaddy_walk3d::PoleLightType>,
+    pub row: Option<&'a cadaddy_walk3d::FixtureType>,
+    /// The row's words, upper case (description, installation, notes, model).
+    pub words: String,
+    pub row_cite: String,
+    pub install_up: String,
+    /// The row's mounting code (`PL`; `WS`, `CS`): what its mounting column says by it.
+    pub coded: Option<bool>,
+    pub row_pole: bool,
+    pub pl_building: bool,
+    /// A wall pack or a canopy light: the building's, never a pole's.
+    pub row_building: bool,
+}
+
+pub(crate) fn mounting<'a>(sp: &'a BuildingSpec, mark: &str) -> Mounting<'a> {
+    let r = rules();
+    let pl = pole_light(sp, mark);
+    let row = {
+        let ty = mark_key(&super::lightsched::type_of(mark));
+        let fixture = pl.map(|p| mark_key(&p.fixture)).unwrap_or_default();
+        sp.mep
+            .fixture_schedule
+            .iter()
+            .find(|x| !ty.is_empty() && mark_key(&x.tag) == ty)
+            .or_else(|| sp.mep.fixture_schedule.iter().find(|x| !fixture.is_empty() && mark_key(&x.tag) == fixture))
+    };
+    let words = row.map(|x| format!("{} {} {} {}", x.description, x.installation, x.notes, x.model).to_ascii_uppercase()).unwrap_or_default();
+    let row_cite = row.map(|x| format!("{} type {}", x.source, x.tag)).unwrap_or_else(|| format!("type {mark}"));
+    let pl_building = pl.is_some_and(|p| mounts_on_building(&p.pole));
+    let install_up = row.map(|x| x.installation.to_ascii_uppercase()).unwrap_or_default();
+    let coded = mount_code(&install_up);
+    let row_pole = (pl.is_some() && !pl_building) || coded == Some(true) || pole_height_ft(&words).is_some() || has_any(&words, &r.pole.words);
+    let row_building = pl_building
+        || (!row_pole
+            && (coded == Some(false)
+                || has_any(&words, &r.building_mount_words)
+                || words_of(&words).iter().any(|w| r.building_only_words.iter().any(|x| x == w))
+                || words_of(&install_up).iter().any(|w| r.building_mount_installs.iter().any(|x| x == w))));
+    Mounting { pl, row, words, row_cite, install_up, coded, row_pole, pl_building, row_building }
+}
+
 pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, seq: &mut Seq) -> Built {
     let r = rules();
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
@@ -2415,6 +2945,13 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
     // heads and the first's aim (radians).
     let mut multi: Vec<(usize, usize, [f64; 2], f64, f64)> = Vec::new();
     let mut mounted: Vec<String> = Vec::new();
+    // The luminaires put on the building here (where, and where drawn), its walls' faces, and
+    // whether the sheet is laid on the building well enough to place them by it.
+    let mut taken: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    let walls = wall_points(sp, slab, 0.5 * upf, upf);
+    let spacing = r.building_lights_fit.spacing_ft.max(0.0) * upf;
+    let sure = fit.fitted() || fit.method == "building linework" || fit.method == BY_LIGHTS;
+    let mut unsure = 0usize;
     out.existing = read.existing;
     for (i, l) in read.lights.iter().enumerate() {
         let m = to_model(l.at);
@@ -2453,7 +2990,7 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
             sources.insert(MARK.to_string(), sheet.to_string());
             sources.insert("position".into(), format!("drawn: {placed_by}"));
             sources.insert("height".into(), format!("rule: {}", r.equipment_source));
-            sources.insert("circuit".into(), format!("drawn: the circuit tag by its symbol on {sheet}"));
+            sources.insert(key::CIRCUIT.into(), format!("drawn: the circuit tag by its symbol on {sheet}"));
             if let Some(x) = light_equip.get_mut(i) {
                 *x = Some(out.equipment.len());
             }
@@ -2504,18 +3041,7 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
         let l = &Light { mark: mark.clone(), ..l.clone() };
         // Its pole light by its label (an arrangement, a mounting height: Q6787), and its type's
         // schedule row (by its mark, else its pole light's luminaire type).
-        let pl = pole_light(sp, &l.mark);
-        let row = {
-            let ty = mark_key(&super::lightsched::type_of(&l.mark));
-            let fixture = pl.map(|p| mark_key(&p.fixture)).unwrap_or_default();
-            sp.mep
-                .fixture_schedule
-                .iter()
-                .find(|x| !ty.is_empty() && mark_key(&x.tag) == ty)
-                .or_else(|| sp.mep.fixture_schedule.iter().find(|x| !fixture.is_empty() && mark_key(&x.tag) == fixture))
-        };
-        let words = row.map(|x| format!("{} {} {} {}", x.description, x.installation, x.notes, x.model).to_ascii_uppercase()).unwrap_or_default();
-        let row_cite = row.map(|x| format!("{} type {}", x.source, x.tag)).unwrap_or_else(|| format!("type {}", l.mark));
+        let Mounting { pl, row, words, row_cite, install_up, coded, row_pole, pl_building, row_building } = mounting(sp, &l.mark);
         let at_ft = [m[0] / upf, m[1] / upf];
         let mut e = ElementTag {
             id: format!("device:{slab}:{:.1},{:.1}", at_ft[0], at_ft[1]),
@@ -2529,19 +3055,19 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
             e.set("type_basis", mark_from.clone(), "schedule");
         }
         e.set(
-            "device_type",
+            key::DEVICE_TYPE,
             if l.mark.is_empty() { "luminaire (site, type not marked)".to_string() } else { format!("luminaire {}", l.mark) },
             "schedule",
         );
-        e.set("device_kind", "luminaire", "schedule");
-        e.set("ifc_class", "IfcLightFixture", "schedule");
+        e.set(key::DEVICE_KIND, "luminaire", "schedule");
+        e.set(key::IFC_CLASS, "IfcLightFixture", "schedule");
         e.set("sheet", sheet, "plan");
         e.set("symbol", l.symbol.map(|s| s.hex()).unwrap_or_default(), "plan");
         e.set(MARK, format!("drawn on {placed_by}"), "plan");
         if has_any(&words, &r.ground_words) {
             e.set("mount", "floor", "schedule");
-            e.set("mount_height_in", "0", "schedule");
-            e.set("mount_height_note", format!("at grade: {row_cite} ({})", words.trim().chars().take(80).collect::<String>()), "schedule");
+            e.set(key::MOUNT_HEIGHT_IN, "0", "schedule");
+            e.set(key::MOUNT_HEIGHT_NOTE, format!("at grade: {row_cite} ({})", words.trim().chars().take(80).collect::<String>()), "schedule");
             if let Some(x) = light_ids.get_mut(i) {
                 *x = Some(out.tags.len());
             }
@@ -2549,18 +3075,7 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
             continue;
         }
         // A pole only where the schedule names one, or a light no row mounts stands clear of the
-        // building in the lot: a wall pack or a canopy light is the building's.
-        let pl_building = pl.is_some_and(|p| mounts_on_building(&p.pole));
-        let install_up = row.map(|x| x.installation.to_ascii_uppercase()).unwrap_or_default();
-        // The row's mounting code (`PL`; `WS`, `CS`): what its mounting column says by it.
-        let coded = mount_code(&install_up);
-        let row_pole = (pl.is_some() && !pl_building) || coded == Some(true) || pole_height_ft(&words).is_some() || has_any(&words, &r.pole.words);
-        let row_building = pl_building
-            || (!row_pole
-                && (coded == Some(false)
-                    || has_any(&words, &r.building_mount_words)
-                    || words_of(&words).iter().any(|w| r.building_only_words.iter().any(|x| x == w))
-                    || words_of(&install_up).iter().any(|w| r.building_mount_installs.iter().any(|x| x == w))));
+        // building in the lot: a wall pack or a canopy light is the building's ([`mounting`]).
         let clear_ft = if building.len() >= 3 { nearest_on(&building, m).map_or(f64::INFINITY, |q| dist(q, m) / upf) } else { f64::INFINITY };
         if drawn_on || row_building || (!row_pole && clear_ft < r.pole_clear_ft) {
             out.lights_on_building += 1;
@@ -2598,26 +3113,45 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
                 let spots: Vec<[f64; 2]> = if l.heads_at.is_empty() { vec![l.at] } else { l.heads_at.clone() };
                 for at in spots.into_iter().take(r.max_heads.max(1)) {
                     let drawn = to_model(at);
-                    let Some(q) = (if drawn_on { Some(drawn) } else { nearest_on(&building, drawn) }) else { continue };
+                    // A wall light on the exterior wall face nearest where it is drawn; under the
+                    // canopy where it is drawn on the building, else on its outline's nearest point.
+                    // Never two on one spot the plan draws apart (`building_lights_fit`).
+                    let apart = |q: [f64; 2]| taken.iter().all(|(t, td)| dist(*t, q) >= spacing || dist(*td, drawn) < spacing);
+                    let (q, on_face) = if on_wall && !walls.is_empty() {
+                        (free_spot(&walls, drawn, &apart), true)
+                    } else {
+                        match if drawn_on { Some(drawn) } else { nearest_on(&building, drawn) } {
+                            Some(q) if apart(q) || walls.is_empty() => (q, false),
+                            Some(_) => (free_spot(&walls, drawn, &apart), true),
+                            None => continue,
+                        }
+                    };
+                    taken.push((q, drawn));
                     let q_ft = [q[0] / upf, q[1] / upf];
                     let mut b = ElementTag { id: format!("device:{slab}:{:.1},{:.1}", q_ft[0], q_ft[1]), at_ft: q_ft, ..e.clone() };
                     if let (true, Some(m), Some(p)) = (on_wall, pl_height, pl) {
                         b.set("mount", "wall", "schedule");
-                        b.set("mount_height_in", ft(m * 12.0), "schedule");
-                        b.set("mount_height_note", format!("schedule: {} ft above grade, {} {} ({})", ft(m), p.source, p.label, p.pole), "schedule");
+                        b.set(key::MOUNT_HEIGHT_IN, ft(m * 12.0), "schedule");
+                        b.set(
+                            key::MOUNT_HEIGHT_NOTE,
+                            format!("schedule: {} ft above grade, {} {} ({})", ft(m), p.source, p.label, p.pole),
+                            "schedule",
+                        );
                     } else if on_wall {
                         b.set("mount", "wall", "rule");
-                        b.set("mount_height_in", ft(r.building_light.wall_height_in), "rule");
-                        b.set("mount_height_note", format!("rule: {}", r.building_light.height_source), "rule");
+                        b.set(key::MOUNT_HEIGHT_IN, ft(r.building_light.wall_height_in), "rule");
+                        b.set(key::MOUNT_HEIGHT_NOTE, format!("rule: {}", r.building_light.height_source), "rule");
                     } else {
                         b.set("mount", "ceiling", "schedule");
-                        b.set("mount_height_note", format!("under the building's canopy or soffit: its height the canopy's ({row_cite})"), "rule");
+                        b.set(key::MOUNT_HEIGHT_NOTE, format!("under the building's canopy or soffit: its height the canopy's ({row_cite})"), "rule");
                     }
                     b.set(
                         "position_basis",
                         format!(
                             "derived: drawn on {placed_by} {} ({})",
-                            if drawn_on {
+                            if on_face {
+                                format!("{} ft from the building's exterior wall face, put on it at the nearest free point", ft(dist(drawn, q) / upf))
+                            } else if drawn_on {
                                 "on the building, where it is drawn".to_string()
                             } else {
                                 format!("{} ft from the building, put on its outline at the nearest point", ft(dist(drawn, q) / upf))
@@ -2626,6 +3160,18 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
                         ),
                         "rule",
                     );
+                    if !sure {
+                        b.set(
+                            "position_unsure",
+                            format!(
+                                "where on the building is it? {sheet} is not laid on the building ({}): put on the wall nearest the side it is drawn on, unsure",
+                                fit.method
+                            ),
+                            "rule",
+                        );
+                        b.issues.push("position_unsure".into());
+                        unsure += 1;
+                    }
                     out.tags.push(b);
                     out.lights_built_on_building += 1;
                 }
@@ -2715,8 +3261,8 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
         }
         let height_src = ["schedule", "plan"].into_iter().find(|w| height_from.starts_with(w)).unwrap_or("rule");
         e.set("mount", "pole", "schedule");
-        e.set("mount_height_in", ft(top_in), height_src);
-        e.set("mount_height_note", format!("on its {} ft pole ({height_from}) on its base {} in above grade", ft(pole_ft), ft(base[3])), "rule");
+        e.set(key::MOUNT_HEIGHT_IN, ft(top_in), height_src);
+        e.set(key::MOUNT_HEIGHT_NOTE, format!("on its {} ft pole ({height_from}) on its base {} in above grade", ft(pole_ft), ft(base[3])), "rule");
         e.set("above_grade_in", ft(top_in), height_src);
         e.set("grade", r.grade_unread.clone(), "rule");
         seq.poles += 1;
@@ -2820,6 +3366,12 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
         multi.push((out.tags.len(), heads, m, spread.to_radians(), away));
         out.tags.push(e);
     }
+    if unsure > 0 {
+        out.findings.push(format!(
+            "{sheet}: {unsure} luminaire(s) on the building put on the wall nearest the side each is drawn on, unsure: the sheet is not laid on the building ({}; where on the building is each?)",
+            fit.method
+        ));
+    }
     if !mounted.is_empty() {
         out.findings.push(format!(
             "{sheet}: {} luminaire(s) on the building, not on poles ({} built on it here: types no building plan places), else left to the building's plans: {} ({})",
@@ -2872,12 +3424,41 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
                 format!("SITE-{}-{}", q.kind.to_ascii_uppercase().replace('_', "-"), seq.equipment)
             };
         let in_grade = q.kind == "pull_box";
+        // A box (Q6901): where its symbol is drawn, its size its note's or its kind's default,
+        // never the extent of what is drawn round it.
+        let box_size = r.boxes.size_of(&q.kind);
+        let (mb, size_from) = match box_size {
+            Some(bs) => {
+                let [w, d] = q.noted_in.unwrap_or(bs.size_in);
+                let (hw, hd) = (w / 24.0 * upf, d / 24.0 * upf);
+                let from = match (&q.noted_in, &q.told_by) {
+                    (Some(_), Some(by)) => format!("noted: {by} ({})", r.boxes.size_source),
+                    _ => format!("rule: {}", bs.source),
+                };
+                ([mc[0] - hw, mc[1] - hd, mc[0] + hw, mc[1] + hd], from)
+            }
+            None => (mb, format!("drawn: its symbol on {sheet}")),
+        };
         let mut props = BTreeMap::new();
         props.insert("NAME".into(), q.label.clone());
         props.insert("PROVENANCE".into(), "drawn".into());
         props.insert("TRADE".into(), "electrical".into());
-        props.insert("BASIS".into(), format!("drawn on {placed_by}; its height the kind's usual: {}", r.equipment_source));
-        props.insert("MOUNTING".into(), if in_grade { "in grade".into() } else { "on a concrete pad".into() });
+        let basis = match (box_size, &q.told_by) {
+            (Some(_), Some(by)) => format!("drawn on {placed_by} (its mark at its symbol); told by {by}; {}", r.boxes.tie_source),
+            (Some(_), None) => format!("drawn on {placed_by} (its mark at its symbol); {}", r.boxes.marks_source),
+            _ => format!("drawn on {placed_by}; its height the kind's usual: {}", r.equipment_source),
+        };
+        props.insert("BASIS".into(), basis);
+        let mounting = match (box_size, &q.serves) {
+            (Some(bs), Some(on)) if !in_grade => format!("{} ({on})", bs.mounting),
+            (Some(bs), _) => bs.mounting.clone(),
+            _ if in_grade => "in grade".into(),
+            _ => "on a concrete pad".into(),
+        };
+        props.insert("MOUNTING".into(), mounting);
+        if let Some(on) = &q.serves {
+            props.insert("SERVES".into(), on.chars().take(r.label_max_chars).collect());
+        }
         if q.utility {
             props.insert("FURNISHED BY".into(), super::utilityxfmr::rules().furnished_by.clone());
         }
@@ -2885,7 +3466,7 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
         sources.insert(super::utilityxfmr::SITE_SOURCE.to_string(), "outside the building".to_string());
         sources.insert(MARK.to_string(), sheet.to_string());
         sources.insert("position".into(), format!("drawn: {placed_by}"));
-        sources.insert("size".into(), format!("drawn: its symbol on {sheet}"));
+        sources.insert("size".into(), size_from);
         sources.insert("symbol".into(), q.symbol.hex());
         sources.insert("height".into(), format!("rule: {}", r.equipment_source));
         let height_ft = q.height_in / 12.0;
@@ -2903,7 +3484,7 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
             confidence: 0.7,
             ..MepEquipment::default()
         });
-        if !in_grade {
+        if !in_grade && box_size.is_none() {
             let x = super::utilityxfmr::rules();
             out.pads.push(PadDecision {
                 equipment: tag.clone(),
@@ -3213,7 +3794,7 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
         if let Some(Some(ix)) = light_ids.get(i)
             && let Some(e) = out.tags.get_mut(*ix)
         {
-            e.set("circuit", label.clone(), "plan");
+            e.set(key::CIRCUIT, label.clone(), "plan");
         }
         if let Some(Some(ix)) = light_equip.get(i)
             && let Some(e) = out.equipment.get_mut(*ix)
@@ -3273,7 +3854,7 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
             } else {
                 format!("drawn: the circuit tags by its symbol on {sheet}")
             };
-            e.sources.insert("circuit".into(), from);
+            e.sources.insert(key::CIRCUIT.into(), from);
         }
         equip_circuits.push((qi, found));
     }
@@ -3553,7 +4134,7 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
     let arm = r.head_arm_ft.max(0.0) * upf;
     for (ix, k, m, spread, away) in multi {
         let Some(first) = out.tags.get(ix).cloned() else { continue };
-        let circuit = first.fields.get("circuit").map(|f| f.value.clone());
+        let circuit = first.fields.get(key::CIRCUIT).map(|f| f.value.clone());
         for j in 0..k {
             let a = away + spread * j as f64;
             let aim = a.to_degrees().rem_euclid(360.0);
@@ -4674,7 +5255,7 @@ mod tests {
         pline(&mut d, "E-SITE", &square([11_600.0, 3_250.0], 12.0), true);
         text(&mut d, "SP-13", 11_640.0, 3_245.0, h);
         pline(&mut d, "E-SITE", &square([10_500.0, 3_200.0], 12.0), true);
-        text(&mut d, "J", 10_520.0, 3_195.0, h);
+        text(&mut d, "PB", 10_520.0, 3_195.0, h);
         pline(&mut d, "E-POWR", &square([11_400.0, 2_200.0], 50.0), true);
         text(&mut d, "UTILITY CO. PAD MOUNTED", 11_480.0, 2_210.0, h);
         text(&mut d, "TRANSFORMER.", 11_480.0, 2_180.0, h);
@@ -4906,7 +5487,7 @@ mod tests {
         // Two boxes in grade, a line of two tags over them.
         for x in [11_000.0, 11_080.0] {
             pline(&mut d, "E-SITE", &square([x, 2_800.0], 12.0), true);
-            text(&mut d, "J", x - 4.0, 2_780.0, h);
+            text(&mut d, "PB", x - 4.0, 2_780.0, h);
         }
         text(&mut d, "SP-17,19 SP-21,23", 10_975.0, 2_830.0, h);
         // A transformer pad far from its label, its leader reaching it.
@@ -5157,6 +5738,130 @@ mod tests {
         assert_eq!(c1, [("wall".to_string(), "216".to_string())]);
     }
 
+    /// fix-site-wall-lights-stacked-one-spot: a site plan at its printed scale drawing no outline
+    /// of its building, and a closed box elsewhere on the sheet
+    /// about the footprint's size. Its wall lights ring the building: 3 south, 2 east, 2 north,
+    /// 1 west, and a canopy light north; one pole light in the lot.
+    fn stray_outline_sheet() -> (Drawing, [f64; 4], BuildingSpec) {
+        let mut d = Drawing::default();
+        let h = 18.0;
+        // The box elsewhere (a detail's frame): 1100 x 520, nearly the footprint's area.
+        pline(&mut d, "0", &[[30_000.0, 9_000.0], [31_100.0, 9_000.0], [31_100.0, 9_520.0], [30_000.0, 9_520.0]], true);
+        // The building stands at [20000, 5000] to [20960, 5600]; none of its walls is drawn.
+        let lamp = |d: &mut Drawing, c: [f64; 2], half: f64, mark: &str| {
+            pline(d, "E-SITE", &square(c, half), true);
+            text(d, mark, c[0] + half + 15.0, c[1] - 10.0, h);
+        };
+        for c in [
+            [20_200.0, 4_988.0],
+            [20_500.0, 4_988.0],
+            [20_800.0, 4_988.0],
+            [20_972.0, 5_150.0],
+            [20_972.0, 5_450.0],
+            [20_300.0, 5_612.0],
+            [20_700.0, 5_612.0],
+            [19_988.0, 5_300.0],
+        ] {
+            lamp(&mut d, c, 10.0, "W1");
+        }
+        lamp(&mut d, [20_480.0, 5_700.0], 10.0, "C1");
+        lamp(&mut d, [21_600.0, 4_400.0], 25.0, "SL1");
+        let area = [19_000.0, 4_000.0, 32_000.0, 10_000.0];
+        let mut sp = spec_with_slab();
+        for (tag, install, words) in [("W1", "WS", "LED WALL PACK"), ("C1", "CS", "LED CANOPY DOWNLIGHT")] {
+            sp.mep.fixture_schedule.push(cadaddy_walk3d::FixtureType {
+                tag: tag.into(),
+                description: words.into(),
+                installation: install.into(),
+                source: "E-601 LIGHT FIXTURE SCHEDULE".into(),
+                ..cadaddy_walk3d::FixtureType::default()
+            });
+        }
+        (d, area, sp)
+    }
+
+    /// The building's wall face nearest `p` in the spec's walls (80 x 50 ft: 100..1060 x
+    /// 100..700, 6 in thick), and its side.
+    fn face_side(p: [f64; 2]) -> (f64, char) {
+        [(p[1] - 100.0).abs(), (p[0] - 1_060.0).abs(), (p[1] - 700.0).abs(), (p[0] - 100.0).abs()]
+            .into_iter()
+            .zip(['S', 'E', 'N', 'W'])
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap_or((f64::INFINITY, '?'))
+    }
+
+    #[test]
+    fn building_lights_off_a_stray_outline_lay_the_sheet_and_land_apart_on_their_walls() {
+        let (d, area, sp) = stray_outline_sheet();
+        let types: BTreeSet<String> = sp.mep.fixture_schedule.iter().map(|f| f.tag.clone()).collect();
+        let real = super::super::guided::SheetScale { scale: 120.0, source: "scale note 1\" = 10'-0\"".into(), ..paper_size() };
+        // The box elsewhere alone would place it by its centre.
+        let read_only = read("E-101", &d, area, &types, 12.0);
+        assert_eq!(register(&read_only, &sp, "Level 1", true).method, "outline centre");
+        let (read, fit) = read_laid("E-101", &d, area, &types, &sp, "Level 1", Some(&real), &[]);
+        assert_eq!(fit.method, BY_LIGHTS, "{}", fit.why);
+        let built = plan(&sp, &read, &fit, "Level 1", &mut Seq::default());
+        let of = |mark: &str| -> Vec<[f64; 2]> {
+            built
+                .tags
+                .iter()
+                .filter(|t| t.fields.get("type").is_some_and(|f| f.value == mark))
+                .map(|t| [t.at_ft[0] * 12.0, t.at_ft[1] * 12.0])
+                .collect()
+        };
+        let walls = of("W1");
+        assert_eq!(walls.len(), 8, "{:#?}", built.tags);
+        // Each on its wall's face, on the side the plan draws it, at its own place along it.
+        let mut sides: BTreeMap<char, usize> = BTreeMap::new();
+        for p in &walls {
+            let (off, side) = face_side(*p);
+            assert!(off <= 6.0, "{p:?} is {off} in off its wall");
+            *sides.entry(side).or_default() += 1;
+        }
+        assert_eq!(sides, [('E', 2), ('N', 2), ('S', 3), ('W', 1)].into_iter().collect());
+        // Where each is drawn, on the face it is drawn by (the sheet's building at [20000, 5000]
+        // is the model's at [100, 100]).
+        for want in
+            [[300.0, 100.0], [600.0, 100.0], [900.0, 100.0], [1_060.0, 250.0], [1_060.0, 550.0], [400.0, 700.0], [800.0, 700.0], [100.0, 400.0]]
+        {
+            assert!(walls.iter().any(|q| dist(*q, want) <= 18.0), "none at {want:?}: {walls:?}");
+        }
+        let all: Vec<[f64; 2]> = walls.iter().copied().chain(of("C1")).collect();
+        for (i, a) in all.iter().enumerate() {
+            for b in all.iter().skip(i + 1) {
+                assert!(dist(*a, *b) >= 24.0, "{a:?} and {b:?} on one spot");
+            }
+        }
+        // The canopy light under the canopy north of the building; the pole in the lot.
+        assert!(of("C1").first().is_some_and(|p| p[1] >= 700.0 && p[1] <= 820.0), "{:?}", of("C1"));
+        assert_eq!(built.equipment.iter().filter(|e| e.kind == "pole").count(), 1);
+        assert!(built.tags.iter().all(|t| !t.fields.contains_key("position_unsure")));
+    }
+
+    #[test]
+    fn building_lights_on_a_sheet_not_laid_are_never_stacked_and_are_asked() {
+        let (d, area, sp) = stray_outline_sheet();
+        let types: BTreeSet<String> = sp.mep.fixture_schedule.iter().map(|f| f.tag.clone()).collect();
+        let read = read("E-101", &d, area, &types, 12.0);
+        // Laid by the box elsewhere: every light lands off one side of the building.
+        let fit = register(&read, &sp, "Level 1", true);
+        assert_eq!(fit.method, "outline centre", "{}", fit.why);
+        let built = plan(&sp, &read, &fit, "Level 1", &mut Seq::default());
+        let on: Vec<&ElementTag> = built.tags.iter().filter(|t| t.fields.get("type").is_some_and(|f| f.value == "W1" || f.value == "C1")).collect();
+        assert_eq!(on.len(), 9);
+        let at: Vec<[f64; 2]> = on.iter().map(|t| [t.at_ft[0] * 12.0, t.at_ft[1] * 12.0]).collect();
+        for (i, a) in at.iter().enumerate() {
+            for b in at.iter().skip(i + 1) {
+                assert!(dist(*a, *b) >= 24.0, "{a:?} and {b:?} on one spot");
+            }
+        }
+        for t in &on {
+            assert!(t.issues.iter().any(|x| x == "position_unsure"), "{t:#?}");
+            assert!(t.fields.get("position_unsure").is_some_and(|f| f.value.starts_with("where on the building")), "{t:#?}");
+        }
+        assert!(built.findings.iter().any(|f| f.contains("9 luminaire(s) on the building") && f.contains("unsure")), "{:?}", built.findings);
+    }
+
     /// fix-site-poles-followup: a count before the mark is the pole's heads (`(2)Q`); a height after
     /// it is the heads' mounting height (`Q @ 25'`), the pole that less its base; heads tagged one
     /// by one round one pole (a photometric plan's) are that one pole's.
@@ -5289,6 +5994,95 @@ mod tests {
         let fit = register(&read, &sp, "Level 1", true);
         let built = plan(&sp, &read, &fit, "Level 1", &mut Seq::default());
         assert_eq!(built.equipment.iter().filter(|e| e.kind == "pull_box").count(), 1);
+    }
+
+    /// Q6901: a site plan's box marks build a box only at the one small symbol each mark sits in
+    /// or touches. A circled `J` against a sign's pad, and one in a hexagon beside a key note's
+    /// marker and a curb's pieces, were read as the cluster of everything drawn round them (boxes
+    /// 10 ft across, the sign's own pad taken); a stray letter in a landscape island and one on a
+    /// dot-sized square were pull boxes 8 by 10 ft and 3 in. Now: the sign's and the detector's
+    /// junction boxes at grade on them, the key note's handhole in grade at its noted size, every
+    /// box its note's or its kind's size (none over 3 ft), the rest counted, not built.
+    #[test]
+    fn box_marks_build_one_box_at_their_own_symbol_sized_by_note_or_rule() {
+        let mut d = Drawing::default();
+        let h = 18.0;
+        pline(&mut d, "-BASEC-BUILD", &[[10_000.0, 2_000.0], [10_960.0, 2_000.0], [10_960.0, 2_600.0], [10_000.0, 2_600.0]], true);
+        let ring = |c: [f64; 2], r: f64, n: u32| -> Vec<[f64; 2]> {
+            (0..n).map(|k| f64::from(k) * std::f64::consts::TAU / f64::from(n)).map(|a| [c[0] + r * a.cos(), c[1] + r * a.sin()]).collect()
+        };
+        // A sign's pad with its label, a circled J against it.
+        pline(&mut d, "0", &square([11_600.0, 3_000.0], 40.0), true);
+        text(&mut d, "MONUMENT SIGN", 11_660.0, 2_990.0, h);
+        pline(&mut d, "0", &ring([11_535.0, 3_000.0], 14.0, 16), true);
+        text(&mut d, "J", 11_530.0, 2_992.0, h);
+        // A detector's J in a circle, its key note's hexagon against it and curb pieces round both.
+        pline(&mut d, "0", &ring([10_500.0, 3_300.0], 14.0, 16), true);
+        text(&mut d, "J", 10_495.0, 3_292.0, h);
+        pline(&mut d, "0", &ring([10_535.0, 3_300.0], 18.0, 6), true);
+        text(&mut d, "2", 10_530.0, 3_292.0, h);
+        for k in 0..4 {
+            let x = 10_420.0 + 60.0 * f64::from(k);
+            pline(&mut d, "0", &[[x, 3_330.0], [x + 50.0, 3_330.0], [x + 50.0, 3_336.0], [x, 3_336.0]], true);
+        }
+        // A J the key note calls a handhole, its size printed in the note.
+        pline(&mut d, "0", &square([12_300.0, 3_600.0], 12.0), true);
+        text(&mut d, "J", 12_295.0, 3_592.0, h);
+        pline(&mut d, "0", &ring([12_340.0, 3_600.0], 18.0, 6), true);
+        text(&mut d, "3", 12_335.0, 3_592.0, h);
+        // A landscape island with a stray letter OCR read in it; a dot-sized square by another.
+        pline(&mut d, "0", &[[12_800.0, 2_200.0], [12_896.0, 2_200.0], [12_896.0, 2_320.0], [12_800.0, 2_320.0]], true);
+        text(&mut d, "J", 12_840.0, 2_250.0, h);
+        pline(&mut d, "0", &square([13_200.0, 2_500.0], 1.5), true);
+        text(&mut d, "J", 13_202.0, 2_496.0, h);
+        // A J with nothing drawn by it, and the legend's row.
+        text(&mut d, "J", 9_400.0, 4_600.0, h);
+        pline(&mut d, "0", &ring([9_410.0, 1_300.0], 14.0, 16), true);
+        text(&mut d, "J", 9_405.0, 1_292.0, h);
+        text(&mut d, "JUNCTION BOX AT GRADE", 9_440.0, 1_292.0, h);
+        // The key notes.
+        text(&mut d, "KEYNOTES:", 13_300.0, 4_800.0, h);
+        text(&mut d, "1. MARQUEE SIGN, SEE ELEVATIONS.", 13_300.0, 4_760.0, h);
+        text(&mut d, "2. DRIVE-THRU VEHICLE DETECTOR LOOP.", 13_300.0, 4_730.0, h);
+        text(&mut d, "3. 24\"X36\" HANDHOLE IN GRADE.", 13_300.0, 4_700.0, h);
+        let read = read("E-001", &d, [9_000.0, 1_000.0, 14_000.0, 5_000.0], &BTreeSet::new(), 12.0);
+        let of = |k: &str| read.equipment.iter().filter(|q| q.kind == k).collect::<Vec<_>>();
+        assert_eq!(of("pull_box").len(), 1, "{:?}", read.equipment);
+        assert_eq!(of("junction_box").len(), 2, "{:?}", read.equipment);
+        assert_eq!(of("sign").len(), 1, "the sign keeps its pad: {:?} {:?}", read.equipment, read.unplaced_labels);
+        assert!(of("pull_box").iter().all(|q| q.noted_in == Some([24.0, 36.0])), "{:?}", of("pull_box"));
+        let serves: Vec<Option<String>> = of("junction_box").iter().map(|q| q.serves.clone()).collect();
+        assert!(serves.iter().any(|s| s.as_deref() == Some("MONUMENT SIGN")), "{serves:?}");
+        assert!(serves.iter().any(|s| s.as_deref().is_some_and(|v| v.starts_with("key note 2: DRIVE-THRU"))), "{serves:?}");
+        assert_eq!(read.boxes, BoxMarks { read: 7, built: 3, refused: 2, bare: 1, legend: 1, same_symbol: 0 }, "{:?}", read.boxes);
+
+        let sp = spec_with_slab();
+        let fit = register(&read, &sp, "Level 1", true);
+        let built = plan(&sp, &read, &fit, "Level 1", &mut Seq::default());
+        let boxes: Vec<&MepEquipment> = built.equipment.iter().filter(|e| e.kind == "pull_box" || e.kind == "junction_box").collect();
+        assert_eq!(boxes.len(), 3, "{boxes:?}");
+        // None over 3 ft; each sized by its note or its kind's default, never by what is drawn round it.
+        let side = |e: &MepEquipment| (e.max[0] - e.min[0]).abs().max((e.max[1] - e.min[1]).abs()) / sp.units_per_foot;
+        assert!(boxes.iter().all(|e| side(e) <= 3.0), "{boxes:?}");
+        let pb = boxes.iter().find(|e| e.kind == "pull_box");
+        assert!(pb.is_some_and(|e| e.bottom_ft < 0.0 && (side(e) - 3.0).abs() < 1e-6), "{pb:?}");
+        assert!(pb.is_some_and(|e| e.sources.get("size").is_some_and(|v| v.starts_with("noted: key note 3"))), "{pb:?}");
+        for e in boxes.iter().filter(|e| e.kind == "junction_box") {
+            assert!(e.bottom_ft == 0.0 && (side(e) - 0.5).abs() < 1e-6, "{e:?}");
+            assert!(e.sources.get("size").is_some_and(|v| v.starts_with("rule: trade practice")), "{e:?}");
+            assert!(e.properties.get("MOUNTING").is_some_and(|m| m.starts_with("at grade on the device")), "{e:?}");
+            assert!(!built.pads.iter().any(|p| p.equipment == e.tag), "a junction box stands on no pad: {:?}", built.pads);
+        }
+    }
+
+    #[test]
+    fn a_box_size_is_read_from_its_note() {
+        assert_eq!(noted_box_in("PROVIDE 17\"X30\" HANDHOLE", 144.0), Some([17.0, 30.0]));
+        assert_eq!(noted_box_in("17\" x 30\" x 18\" PULL BOX", 144.0), Some([17.0, 30.0]));
+        assert_eq!(noted_box_in("4'X6' VAULT", 144.0), Some([48.0, 72.0]));
+        assert_eq!(noted_box_in("2'-0\" X 3'-0\" BOX", 144.0), Some([24.0, 36.0]));
+        assert_eq!(noted_box_in("24X36 BOX", 144.0), None);
+        assert_eq!(noted_box_in("20'X30' PAD", 144.0), None);
     }
 
     /// Q6786: a civil grading plan at 1" = 20' beside the trade's site plan: the building's

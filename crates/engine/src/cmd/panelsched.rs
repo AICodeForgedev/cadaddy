@@ -5,6 +5,7 @@
 //! (`GF - GROUND FAULT INTERRUPTER`) says what they are. The guided job keeps them in
 //! `mep.panel_schedules`; `bim.props.fill` puts each device's breaker and its type on it.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_mepfix::sheet_facts::TextItem;
@@ -545,7 +546,13 @@ fn keep_better(out: &mut Vec<PanelSchedule>, p: PanelSchedule) {
 
 /// One sheet's schedules: those its titles name, and those whose name it doesn't print.
 fn read_sheet(texts: &[TextItem], sheet: &str, page: usize) -> (Vec<PanelSchedule>, Vec<Unnamed>) {
-    let words = header_words(texts);
+    let mut words = header_words(texts);
+    // (Q6895) a name in a captioned cell is a title; a circuit-number column printed with no
+    // heading is given its heading
+    let titles = designation_titles(&words);
+    let headings = unheaded_circuit_columns(&words);
+    words.extend(titles);
+    words.extend(headings);
     let flat: Vec<&TextItem> =
         words.iter().filter(|t| t.rotation.abs() < 0.05 && t.height > 0.0 && t.at.x.is_finite() && t.at.y.is_finite()).collect();
     // The legend: the `CODE - MEANING` lines under a `LEGEND:` label (a circuit's own description,
@@ -910,7 +917,8 @@ fn read_ckt(
     } else if bkr_amps {
         [named("BKR"), named("A")].concat()
     } else {
-        [named("BRKR"), named("BREAKER"), named("A")].concat()
+        // (`CB`: the circuit breaker's column, its cells `20A-1P`)
+        [named("BRKR"), named("BREAKER"), named("CB"), named("A")].concat()
     };
     // The poles: `P` / `POLES`; with none, a `#` that is not over the circuit numbers (`BRKR | #`).
     let pole_heads = [named("P"), named("POLE"), named("POLES")].concat();
@@ -1057,7 +1065,7 @@ fn read_ckt(
             }
             // A number belongs to the nearest of the circuit number, amps and poles columns
             // (a text's height is its capitals': a few of them reach the next column).
-            let numeric = number(v.trim_end_matches('A')).is_some() || numberish(v) || decimal(v);
+            let numeric = number(v.trim_end_matches('A')).is_some() || numberish(v) || decimal(v) || breaker_cell(v).is_some();
             if numeric {
                 // Another column is one none of these is (a column's header words, `LOAD` over
                 // `(VA)`, stand a little apart).
@@ -1075,6 +1083,15 @@ fn read_ckt(
                     .filter(|(d, _)| *d <= COLUMN_REACH * row_h)
                     .min_by(|a, b| a.0.total_cmp(&b.0));
                 match best {
+                    // a breaker printed with its poles (`20A-1P`)
+                    Some((_, 1)) if c.amps.is_empty() && breaker_cell(v).is_some() => {
+                        if let Some((a, p)) = breaker_cell(v) {
+                            c.amps = a;
+                            if c.poles.is_empty() {
+                                c.poles = p;
+                            }
+                        }
+                    }
                     Some((_, 0)) if c.number.is_empty() && number(v).is_some() => c.number = v.to_string(),
                     Some((_, 1)) if c.amps.is_empty() && number(v.trim_end_matches('A')).is_some() => c.amps = v.trim_end_matches('A').to_string(),
                     Some((_, 2)) if c.poles.is_empty() && number(v).is_some() => c.poles = v.to_string(),
@@ -1099,6 +1116,13 @@ fn read_ckt(
             } else if let Some(cs) = codes(v).filter(|_| side.kind.is_some_and(|k| (x - k).abs() <= 2.0 * row_h)) {
                 // A type code in the breaker's own column.
                 c.codes.extend(cs);
+            } else if letters(v)
+                && v.chars().count() == 1
+                && side.description.is_some_and(|d| (x - d).abs() > COLUMN_REACH * row_h)
+                && side.left != (x < side.num)
+            {
+                // A lone letter away from the description's column, between it and the breaker:
+                // a code column's (a load's kind, `*`), no word of the description (Q6895).
             } else if letters(v) {
                 // Under the description's header (nearer it than the circuit's number).
                 let under_desc = side.description.is_some_and(|d| (x - d).abs() <= COLUMN_REACH * row_h && (x - d).abs() < (x - side.num).abs());
@@ -1448,6 +1472,153 @@ fn name_under_label(flat: &[&TextItem], l: &TextItem) -> Option<TextItem> {
     }
     let joined = TextItem { value: format!("{} {}", l.value.trim(), bare), ..l.clone() };
     title_panel(&joined.value).is_some().then_some(joined)
+}
+
+/// A name cell's caption lies this many of its heights from the name, at most.
+const DESIGNATION_REACH: f64 = 4.0;
+/// A captioned name's table header (under the schedule's header facts) lies this many of the
+/// caption's heights under it, at most.
+const DESIGNATION_TABLE_REACH: f64 = 60.0;
+
+/// A schedule whose panel's name is printed in a cell of its own, captioned under or over it
+/// without a colon (`LP3` over `PANELBOARD DESIGNATION`, `schedules.panel_designation_captions`):
+/// the schedule's title, `PANEL <name> SCHEDULE`, at the name, as tall as it must be to reach the
+/// table's header line under the header facts that stand between them (Q6895).
+fn designation_titles(words: &[TextItem]) -> Vec<TextItem> {
+    let captions = cadaddy_mepfix::wordrules::words("schedules.panel_designation_captions");
+    let flat = |t: &&TextItem| t.rotation.abs() < 0.05 && t.height > 0.0 && t.at.x.is_finite() && t.at.y.is_finite();
+    let mut out = Vec::new();
+    for c in words.iter().filter(flat) {
+        let caption = c.value.trim();
+        if caption.ends_with(':') || !captions.contains(&caption.to_ascii_uppercase().as_str()) {
+            continue;
+        }
+        let h = c.height;
+        let width = caption.chars().count() as f64 * HEADER_CHAR_WIDTH * h;
+        let Some(name) = words
+            .iter()
+            .filter(flat)
+            .filter(|t| {
+                let dy = (t.at.y - c.at.y).abs();
+                dy > 0.4 * h
+                    && dy <= DESIGNATION_REACH * h
+                    && t.at.x >= c.at.x - 2.0 * h
+                    && t.at.x <= c.at.x + width + 2.0 * h
+                    && panel_tag(t.value.trim())
+            })
+            .min_by(|a, b| (a.at.y - c.at.y).abs().total_cmp(&(b.at.y - c.at.y).abs()))
+        else {
+            continue;
+        };
+        let top = name.at.y.max(c.at.y);
+        let header = words
+            .iter()
+            .filter(flat)
+            .filter(|t| {
+                t.value.to_ascii_uppercase().contains("DESCRIPTION")
+                    && t.at.y < c.at.y.min(name.at.y)
+                    && t.at.y > top - DESIGNATION_TABLE_REACH * h
+                    && (t.at.x - c.at.x).abs() < 80.0 * h
+            })
+            .map(|t| t.at.y)
+            .max_by(f64::total_cmp);
+        let own = name.height.max(h);
+        let height = header.map_or(own, |y| own.max((top - y) / (HEADER_REACH - 2.0)));
+        out.push(TextItem { value: format!("PANEL {} SCHEDULE", name.value.trim()), at: name.at, height, rotation: 0.0 });
+        if out.len() >= MAX_SCHEDULES {
+            break;
+        }
+    }
+    out
+}
+
+/// A circuit heading this many heights from a number column heads it (a heading cut short to
+/// fit its narrow column stands well left of the numbers under it).
+const HEADED_REACH: f64 = 5.0;
+/// Fewest numbers that make a column of circuit numbers.
+const MIN_NUMBER_COLUMN: usize = 3;
+/// Most rows under a header looked at for an unheaded number column, in the header's heights.
+const NUMBER_COLUMN_REACH: f64 = 80.0;
+
+/// The circuit-number columns a schedule prints with no heading over them (a blank cell at
+/// the end of its header line, Q6895): a column of whole numbers under a header line that has a
+/// `DESCRIPTION` heading, odd or even all (one side's circuits) and rising down the table, with
+/// nothing heading it. A `CKT` heading for each, on the header line over it.
+fn unheaded_circuit_columns(words: &[TextItem]) -> Vec<TextItem> {
+    let headings = cadaddy_mepfix::wordrules::words("schedules.panel_circuit_headings");
+    let flat: Vec<&TextItem> =
+        words.iter().filter(|t| t.rotation.abs() < 0.05 && t.height > 0.0 && t.at.x.is_finite() && t.at.y.is_finite()).collect();
+    // the header lines: each DESCRIPTION heading's line, once
+    let mut lines: Vec<(f64, f64)> = Vec::new();
+    for t in flat.iter().filter(|t| t.value.to_ascii_uppercase().contains("DESCRIPTION")) {
+        if !lines.iter().any(|(y, h)| (y - t.at.y).abs() <= 0.6 * h.max(t.height)) {
+            lines.push((t.at.y, t.height));
+        }
+        if lines.len() >= MAX_SCHEDULES {
+            break;
+        }
+    }
+    let mut out: Vec<TextItem> = Vec::new();
+    // a circuit heading, whole or cut short (`C...`; `NO... C...`: two cut short in one text)
+    let heading = |v: &str| {
+        let u = v.trim().to_ascii_uppercase();
+        headings.contains(&u.as_str())
+            || u.split_whitespace().any(|w| headings.contains(&w) || cut_short(w).is_some_and(|stem| headings.iter().any(|h| h.starts_with(stem))))
+    };
+    for (y, h) in lines {
+        // only a panel schedule's header line (a breaker's heading on it) that heads none of its
+        // circuit columns: another table's, or one that heads some of them, is left as it is
+        let on_line: Vec<&&TextItem> = flat.iter().filter(|t| (t.at.y - y).abs() <= 0.6 * h.max(t.height)).collect();
+        let breaker = on_line.iter().any(|t| {
+            let u = t.value.trim().to_ascii_uppercase();
+            u.split_whitespace().any(|w| AMP_HEADS.contains(&w) || w == "CB")
+        });
+        if !breaker || on_line.iter().any(|t| heading(&t.value)) {
+            continue;
+        }
+        let nums: Vec<(&TextItem, u32)> = flat
+            .iter()
+            .filter(|t| t.at.y < y - 0.5 * h && t.at.y > y - NUMBER_COLUMN_REACH * h)
+            .filter_map(|t| number(&t.value).and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=999).contains(n)).map(|n| (*t, n)))
+            .collect();
+        // columns: numbers whose x lie within a height of each other
+        let mut cols: Vec<Vec<(&TextItem, u32)>> = Vec::new();
+        for (t, n) in nums {
+            match cols.iter_mut().find(|c| c.first().is_some_and(|(f, _)| (f.at.x - t.at.x).abs() <= h)) {
+                Some(c) => c.push((t, n)),
+                None => cols.push(vec![(t, n)]),
+            }
+        }
+        for mut col in cols {
+            if col.len() < MIN_NUMBER_COLUMN {
+                continue;
+            }
+            col.sort_by(|a, b| b.0.at.y.total_cmp(&a.0.at.y));
+            let odd = col.iter().filter(|(_, n)| n % 2 == 1).count();
+            let parity = odd * 10 >= col.len() * 8 || (col.len() - odd) * 10 >= col.len() * 8;
+            let rising = col.windows(2).filter(|w| matches!(w, [a, b] if b.1 > a.1)).count();
+            if !parity || rising * 10 < (col.len() - 1) * 7 {
+                continue;
+            }
+            let x = col.iter().map(|(t, _)| t.at.x).fold(f64::INFINITY, f64::min);
+            // nothing heads it already: a circuit heading near it
+            let headed = on_line.iter().any(|t| (t.at.x - x).abs() <= HEADED_REACH * h && heading(&t.value));
+            if !headed && out.len() < MAX_SCHEDULES * 2 {
+                out.push(TextItem { value: "CKT".into(), at: cadaddy_geom::Vec2::new(x, y), height: h, rotation: 0.0 });
+            }
+        }
+    }
+    out
+}
+
+/// A breaker cell printed with its poles, `20A-1P`, `30A/2P`, `20 A 3P`: (amps, poles).
+fn breaker_cell(v: &str) -> Option<(String, String)> {
+    let u = v.trim().to_ascii_uppercase();
+    let (a, p) = u.split_once(['-', '/', ' '])?;
+    let amps = a.trim().trim_end_matches('A').trim();
+    let poles = p.trim().trim_end_matches('P').trim();
+    (p.trim().ends_with('P') && number(amps).is_some() && poles.len() == 1 && poles.chars().all(|c| ('1'..='4').contains(&c)))
+        .then(|| (amps.to_string(), poles.to_string()))
 }
 
 /// A text that only labels a schedule's panel, its tag in the next cell: `PANEL:`, `PANEL NAME:`.
@@ -1985,7 +2156,7 @@ fn run(s: &mut crate::Session, p: &serde_json::Value) -> crate::Result<serde_jso
     use cadaddy_doc::props;
     use serde_json::{Value, json};
     let (sp, stored) = super::bspec::current(s, CMD)?;
-    let want = super::str_param(p, "panel").map(|t| t.trim().to_ascii_uppercase());
+    let want = super::str_param(p, key::PANEL).map(|t| t.trim().to_ascii_uppercase());
     let schedules: Vec<&PanelSchedule> =
         sp.mep.panel_schedules.iter().filter(|x| want.as_ref().is_none_or(|w| x.panel.eq_ignore_ascii_case(w))).collect();
     if !stored || sp.mep.panel_schedules.is_empty() {
@@ -2003,7 +2174,7 @@ fn run(s: &mut crate::Session, p: &serde_json::Value) -> crate::Result<serde_jso
         }
         let st = props::read(&e.common.xdata);
         let text = |k: &str| st.get(k).filter(|v| v.has_value()).map(|v| v.text().trim().to_string()).unwrap_or_default();
-        let (panel, circuit) = (text("panel").to_ascii_uppercase(), text("circuit"));
+        let (panel, circuit) = (text(key::PANEL).to_ascii_uppercase(), text(key::CIRCUIT));
         if panel.is_empty() || circuit.is_empty() {
             continue;
         }
@@ -2011,8 +2182,8 @@ fn run(s: &mut crate::Session, p: &serde_json::Value) -> crate::Result<serde_jso
         let kind = super::elemprops::reported_kind(e, base);
         let slot = on.entry((panel, n)).or_default();
         slot.0 += 1;
-        slot.1.insert(text("room"));
-        *slot.2.entry(kind).or_default() += 1;
+        slot.1.insert(text(key::ROOM));
+        *slot.2.entry(kind.into()).or_default() += 1;
     }
     let mut panels = Vec::new();
     let mut csv =
@@ -2047,7 +2218,7 @@ fn run(s: &mut crate::Session, p: &serde_json::Value) -> crate::Result<serde_jso
             ));
         }
         panels.push(json!({
-            "panel": sch.panel, "typical_of": sch.typical_of, "sheet": sch.source, "header": sch.header, "circuits": circuits,
+            key::PANEL: sch.panel, "typical_of": sch.typical_of, "sheet": sch.source, "header": sch.header, "circuits": circuits,
             "totals": {
                 "circuits": sch.circuits.len(),
                 "spaces": sch.circuits.iter().filter(|c| desc(c, "SPACE")).count(),
@@ -2065,7 +2236,7 @@ fn run(s: &mut crate::Session, p: &serde_json::Value) -> crate::Result<serde_jso
         out["csv"] = json!(path);
     }
     if let Some(pl) = p.get("place").filter(|v| !v.is_null()) {
-        let tag = pl.get("panel").and_then(Value::as_str).ok_or_else(|| super::bad(CMD, "`place` needs `panel`"))?;
+        let tag = pl.get(key::PANEL).and_then(Value::as_str).ok_or_else(|| super::bad(CMD, "`place` needs `panel`"))?;
         let at = pl.get("at").cloned().ok_or_else(|| super::bad(CMD, "`place` needs `at`: [x, y]"))?;
         let sch = sp
             .mep
@@ -2100,7 +2271,7 @@ fn run(s: &mut crate::Session, p: &serde_json::Value) -> crate::Result<serde_jso
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use cadaddy_geom::Vec2;
 
@@ -3829,5 +4000,120 @@ mod tests {
             job.first().map(|p| p.circuits.iter().map(|c| (c.number.clone(), c.protection.clone())).collect()).unwrap_or_default();
         let one = |k: &str| vec![k.to_string()];
         assert_eq!(got, [("1".into(), one("AF")), ("2".into(), one("AF")), ("3".into(), one("GF"))], "{job:#?}");
+    }
+
+    /// Q6895: a schedule as a spreadsheet prints it (and as one read off its picture comes in):
+    /// its panel's name in a cell of its own over a `PANELBOARD DESIGNATION` caption, the
+    /// schedule's facts under it, its circuit numbers in columns with no heading at either end of
+    /// the header line, its breakers under `CB` as `20A-1P`, and a one-letter load code column
+    /// (`*`) beside each description.
+    pub(crate) fn designated_panel() -> Vec<TextItem> {
+        let mut v = vec![
+            t(223.0, 1526.0, "PANELBOARD SCHEDULE", 9.4),
+            t(749.0, 1523.0, "LP3", 9.4),
+            t(691.0, 1505.0, "PANELBOARD DESIGNATION", 6.5),
+            t(648.0, 1469.0, "VOLTAGE", 6.5),
+            t(749.0, 1469.0, "277/480", 6.5),
+            t(648.0, 1404.0, "MAINS", 6.5),
+            t(749.0, 1404.0, "100 AMP MCB", 6.5),
+            t(275.0, 1316.0, "DESCRIPTION", 7.7),
+            t(404.0, 1316.0, "*", 7.7),
+            t(431.0, 1316.0, "CB", 7.7),
+            t(471.0, 1316.0, "KVA", 7.7),
+            t(513.0, 1316.0, "A", 7.7),
+            t(549.0, 1316.0, "B", 7.7),
+            t(585.0, 1316.0, "C", 7.7),
+            t(612.0, 1316.0, "KVA", 7.7),
+            t(659.0, 1316.0, "CB", 7.7),
+            t(735.0, 1316.0, "DESCRIPTION", 7.7),
+            t(871.0, 1316.0, "*", 7.7),
+        ];
+        let rows = [
+            ("1", "WATER HEATER WH-2", "O", "20A-1P", "2", "LIGHTING ROOM 101", "L", "20A-1P"),
+            ("3", "WATER HEATER WH-3", "O", "20A-1P", "4", "LIGHTING ROOM 102", "L", "20A-1P"),
+            ("5", "UNIT HEATER UH-1", "O", "20A-1P", "6", "EXTERIOR LIGHTS", "L", "20A-1P"),
+            ("7", "SPARE", "", "30A-1P", "8", "SPARE", "", "20A-1P"),
+        ];
+        for (i, (ln, ld, lc, lb, rn, rd, rc, rb)) in rows.iter().enumerate() {
+            let y = 1288.0 - 33.0 * i as f64;
+            v.extend([t(223.0, y, ln, 6.5), t(270.0, y, ld, 6.5), t(425.0, y, lb, 6.5), t(478.0, y, "3.0", 6.5)]);
+            v.extend([t(651.0, y, rb, 6.5), t(727.0, y, rd, 6.5), t(886.0, y, rn, 6.5)]);
+            if !lc.is_empty() {
+                v.push(t(403.0, y, lc, 6.5));
+            }
+            if !rc.is_empty() {
+                v.push(t(871.0, y, rc, 6.5));
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn a_schedule_named_in_a_designation_cell_with_unheaded_circuit_numbers_is_read() {
+        let s = read(&designated_panel(), "E-6");
+        assert_eq!(s.len(), 1, "{s:#?}");
+        let bg = &s[0];
+        assert_eq!(bg.panel, "LP3");
+        let c = |n: &str| bg.circuits.iter().find(|c| c.number == n).unwrap_or_else(|| panic!("circuit {n}: {:#?}", bg.circuits));
+        assert_eq!(bg.circuits.len(), 8, "{:#?}", bg.circuits);
+        assert_eq!((c("1").description.as_str(), c("1").breaker.as_str(), c("1").poles), ("WATER HEATER WH-2", "20", 1));
+        assert_eq!((c("2").description.as_str(), c("2").breaker.as_str()), ("LIGHTING ROOM 101", "20"), "the load code is no word of it");
+        assert_eq!((c("7").description.as_str(), c("7").breaker.as_str()), ("SPARE", "30"));
+        assert_eq!(c("6").description, "EXTERIOR LIGHTS");
+        // its caption's own words are no panel's name
+        assert!(s.iter().all(|p| p.panel != "DESIGNATION"));
+    }
+
+    /// Q6895: circuit-number columns whose headings are cut short to fit (`NO...` `C...`, standing
+    /// left of the numbers) are headed: no heading is made up for them.
+    #[test]
+    fn number_columns_under_headings_cut_short_are_headed() {
+        let mut v = vec![t(2.31, 9.67, "Panel: C", 0.19)];
+        for (x, w) in [
+            (2.16, "NO... C..."),
+            (2.75, "CIRCUIT DESCRIPTION"),
+            (4.1, "WIRE"),
+            (4.4, "BRKR"),
+            (4.82, "#"),
+            (7.17, "#"),
+            (7.3, "BRKR"),
+            (7.6, "WIRE"),
+            (8.19, "CIRCUIT DESCRIPTION"),
+            (9.64, "C... NO..."),
+        ] {
+            v.push(t(x, 8.98, w, 0.08));
+        }
+        let rows = [
+            ("1", "FIRE BELL", "2", "COOLER LIGHT"),
+            ("3", "POS RECEPTACLE", "4", "INTERIOR LIGHTING"),
+            ("5", "EVAP COIL", "6", "POS"),
+            ("7", "SPARE", "8", "VCR"),
+        ];
+        for (i, (ln, ld, rn, rd)) in rows.iter().enumerate() {
+            let y = 8.81 - 0.17 * i as f64;
+            v.extend([t(2.52, y, ln, 0.08), t(2.69, y, ld, 0.06), t(4.18, y, "12", 0.08), t(4.53, y, "20", 0.08), t(4.82, y, "1", 0.08)]);
+            v.extend([t(7.17, y, "1", 0.08), t(7.4, y, "20", 0.08), t(7.75, y, "12", 0.08), t(8.01, y, rd, 0.06), t(9.7, y, rn, 0.08)]);
+        }
+        let words = header_words(&v);
+        assert!(unheaded_circuit_columns(&words).is_empty(), "{:?}", unheaded_circuit_columns(&words));
+        // with no headings at all, both number columns are given one
+        let bare: Vec<TextItem> = v.iter().filter(|x| !x.value.ends_with("...")).cloned().collect();
+        assert_eq!(unheaded_circuit_columns(&header_words(&bare)).len(), 2);
+        // one side headed: the line is left as it is
+        let one: Vec<TextItem> = v.iter().filter(|x| x.value != "C... NO...").cloned().collect();
+        assert!(unheaded_circuit_columns(&header_words(&one)).is_empty());
+        // another table (no breaker heading) with a column of rising numbers: no heading made up
+        let other: Vec<TextItem> = bare.iter().filter(|x| !x.value.contains("BRKR")).cloned().collect();
+        assert!(unheaded_circuit_columns(&header_words(&other)).is_empty());
+    }
+
+    #[test]
+    fn breaker_cells_printed_with_their_poles() {
+        assert_eq!(breaker_cell("20A-1P"), Some(("20".into(), "1".into())));
+        assert_eq!(breaker_cell("30A/2P"), Some(("30".into(), "2".into())));
+        assert_eq!(breaker_cell("100 3P"), Some(("100".into(), "3".into())));
+        for no in ["20A", "1P", "A-1P", "20A-9P", "EF-1", "WH-1/2", ""] {
+            assert_eq!(breaker_cell(no), None, "{no}");
+        }
     }
 }

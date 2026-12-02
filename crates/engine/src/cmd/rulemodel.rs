@@ -16,6 +16,7 @@
 //! - `rules.score {trade?}` — accuracy metrics per trade/category.
 //! - `rules.report {trade?}` — per-category summary report.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::{EntityKind, Handle, RawTag};
@@ -600,7 +601,7 @@ pub fn electrical_rules() -> RulePack {
         condition: RuleCondition {
             category: "device".into(),
             trade: Some(Trade::Electrical),
-            properties: [("device_type".into(), "receptacle".into())].into(),
+            properties: [(key::DEVICE_TYPE.into(), "receptacle".into())].into(),
             ..Default::default()
         },
         action: RuleAction {
@@ -620,7 +621,7 @@ pub fn electrical_rules() -> RulePack {
         condition: RuleCondition {
             category: "device".into(),
             trade: Some(Trade::Electrical),
-            properties: [("device_type".into(), "switch".into())].into(),
+            properties: [(key::DEVICE_TYPE.into(), "switch".into())].into(),
             ..Default::default()
         },
         action: RuleAction {
@@ -641,7 +642,7 @@ pub fn electrical_rules() -> RulePack {
             category: "device".into(),
             trade: Some(Trade::Electrical),
             location: "kitchen".into(),
-            properties: [("device_type".into(), "receptacle".into())].into(),
+            properties: [(key::DEVICE_TYPE.into(), "receptacle".into())].into(),
             ..Default::default()
         },
         action: RuleAction {
@@ -661,7 +662,7 @@ pub fn electrical_rules() -> RulePack {
         condition: RuleCondition {
             category: "device".into(),
             trade: Some(Trade::Electrical),
-            properties: [("device_type".into(), "pull_station".into())].into(),
+            properties: [(key::DEVICE_TYPE.into(), "pull_station".into())].into(),
             ..Default::default()
         },
         action: RuleAction {
@@ -735,7 +736,7 @@ pub fn plumbing_rules() -> RulePack {
         action: RuleAction {
             kind: "route".into(),
             value: "fixture_to_riser".into(),
-            params: [("system".into(), json!("cold_water"))].into(),
+            params: [(key::SYSTEM.into(), json!("cold_water"))].into(),
             ..Default::default()
         },
         source: "IPC 604".into(),
@@ -754,7 +755,7 @@ pub fn plumbing_rules() -> RulePack {
         action: RuleAction {
             kind: "route".into(),
             value: "fixture_to_riser".into(),
-            params: [("system".into(), json!("hot_water"))].into(),
+            params: [(key::SYSTEM.into(), json!("hot_water"))].into(),
             ..Default::default()
         },
         source: "IPC 607".into(),
@@ -1494,14 +1495,14 @@ pub fn read_model(
         let (Some(part), Some(level)) = (tags.first().copied(), tags.get(1).copied()) else { continue };
         let source = tags.get(2).copied().unwrap_or("");
         let mut props: BTreeMap<String, String> = BTreeMap::new();
-        props.insert("level".into(), level.into());
+        props.insert(key::LEVEL.into(), level.into());
         props.insert("part".into(), part.into());
         let traced = !source.trim_start_matches('0').is_empty();
         props.insert("source".into(), if traced { "print" } else { "generated" }.into());
         for t in tags.iter().skip(3) {
             let Some((k, v)) = t.split_once(':') else { continue };
             let k = if k == "part" { "piece".to_string() } else { k.trim().to_ascii_lowercase() };
-            if k.is_empty() || k == "level" || k == "source" {
+            if k.is_empty() || k == key::LEVEL || k == "source" {
                 continue;
             }
             props.entry(k).or_insert_with(|| v.trim().to_string());
@@ -1517,9 +1518,9 @@ pub fn read_model(
                 measures.insert("above_floor_in".into(), to_in(z0) - l.elevation_ft * 12.0);
             }
         }
-        let system = props.get("system").cloned().unwrap_or_default();
+        let system = props.get(key::SYSTEM).cloned().unwrap_or_default();
         let (trade, category) = if part == "mep" {
-            let kind = props.get("kind").cloned().unwrap_or_else(|| "equipment".into());
+            let kind = props.get(key::KIND).cloned().unwrap_or_else(|| "equipment".into());
             let trade = match kind.as_str() {
                 "duct" => Trade::Mechanical,
                 "pipe" if is_fire(&system) => Trade::FireProtection,
@@ -1541,7 +1542,7 @@ pub fn read_model(
             if kind == "pipe" {
                 props.insert("service".into(), if is_gravity(&system) { "gravity" } else { "pressure" }.into());
             }
-            let base = props.get("mepid").map(|id| id.rsplit_once('/').map_or(id.as_str(), |(b, _)| b).to_string());
+            let base = props.get(key::MEPID).map(|id| id.rsplit_once('/').map_or(id.as_str(), |(b, _)| b).to_string());
             if let Some(r) = base.as_deref().and_then(|b| runs.get(b)) {
                 let known = |src: &str| !src.is_empty() && src != "default";
                 let (size, height) = (known(&r.size_source), known(&r.height_source));
@@ -1569,7 +1570,7 @@ pub fn read_model(
         } else {
             (Trade::Architectural, part.to_string())
         };
-        let key = match props.get("mepid") {
+        let key = match props.get(key::MEPID) {
             Some(id) => format!("mep:{id}"),
             None if traced => format!("{part}@{}#{}", source.trim_start_matches('0'), level),
             None => e.handle.hex(),
@@ -1707,7 +1708,7 @@ pub fn evaluate_model(
             add_to_group(&mut groups, kind, r, e, example);
         }
         let mut inputs: BTreeMap<String, String> = e.measures.iter().map(|(k, v)| (k.clone(), format!("{v:.2}"))).collect();
-        for k in ["level", "source", "type", "system", "basis", "size_source", "height_source", "run", "piece"] {
+        for k in [key::LEVEL, "source", "type", key::SYSTEM, "basis", "size_source", "height_source", "run", "piece"] {
             if let Some(v) = e.props.get(k) {
                 inputs.insert(k.into(), v.clone());
             }
@@ -2042,9 +2043,9 @@ fn severity_rank(s: &str) -> u8 {
 fn finding_json(f: &Finding) -> Value {
     json!({
         "id": f.id,
-        "kind": f.kind,
+        key::KIND: f.kind,
         "trade": f.trade,
-        "level": f.level,
+        key::LEVEL: f.level,
         "severity": f.severity,
         "title": f.title,
         "detail": f.detail,
@@ -2142,8 +2143,8 @@ fn run_bottom_ft(r: &cadaddy_walk3d::MepRun) -> Option<f64> {
 /// above its floor). None when the rules can't decide (equal bands, columns, walls, attached
 /// models) or no height fits.
 fn plan_fix(sp: &cadaddy_walk3d::BuildingSpec, rules: &[&RuleDef], c: &Value, moved: &BTreeSet<usize>) -> Option<(usize, f64, String)> {
-    let kind = c.get("kind").and_then(Value::as_str)?;
-    let level_name = c.get("level").and_then(Value::as_str)?;
+    let kind = c.get(key::KIND).and_then(Value::as_str)?;
+    let level_name = c.get(key::LEVEL).and_then(Value::as_str)?;
     let level = sp.level(level_name)?;
     let at =
         c.get("at").and_then(Value::as_array).and_then(|a| Some(Vec2::new(a.first()?.as_f64()?, a.get(1)?.as_f64()?))).filter(|p| p.is_finite())?;
@@ -2199,8 +2200,8 @@ fn plan_fix(sp: &cadaddy_walk3d::BuildingSpec, rules: &[&RuleDef], c: &Value, mo
 
 /// A clash nothing in the rules resolves, as a finding: a judgement call for the agent.
 fn clash_finding(c: &Value) -> Finding {
-    let kind = c.get("kind").and_then(Value::as_str).unwrap_or("clash");
-    let level = c.get("level").and_then(Value::as_str).unwrap_or("").to_string();
+    let kind = c.get(key::KIND).and_then(Value::as_str).unwrap_or("clash");
+    let level = c.get(key::LEVEL).and_then(Value::as_str).unwrap_or("").to_string();
     let message = c.get("message").and_then(Value::as_str).unwrap_or("clash").to_string();
     let at = c.get("at").cloned().unwrap_or(Value::Null);
     let systems: Vec<String> =
@@ -2377,7 +2378,7 @@ fn apply_action(s: &mut Session, st: &mut RuleModelState, action: &str, target: 
     const CMD: &str = "rules.action";
     match action {
         "select" => {
-            let (_, r) = evaluate_live(s, st, str_param(p, "level"), str_param(p, "trade").and_then(Trade::parse))?;
+            let (_, r) = evaluate_live(s, st, str_param(p, key::LEVEL), str_param(p, "trade").and_then(Trade::parse))?;
             let category = str_param(p, "category");
             let rule_id = str_param(p, "rule");
             let below = num(p, "below");
@@ -2533,8 +2534,8 @@ fn apply_action(s: &mut Session, st: &mut RuleModelState, action: &str, target: 
             })
         }
         "add" => {
-            let system = str_param(p, "system").ok_or_else(|| bad(CMD, "`system` is required"))?.to_string();
-            let level = str_param(p, "level").ok_or_else(|| bad(CMD, "`level` is required"))?.to_string();
+            let system = str_param(p, key::SYSTEM).ok_or_else(|| bad(CMD, "`system` is required"))?.to_string();
+            let level = str_param(p, key::LEVEL).ok_or_else(|| bad(CMD, "`level` is required"))?.to_string();
             let pts = points_of(p, CMD)?;
             edit_spec(s, CMD, |sp| {
                 let sy =
@@ -2612,7 +2613,7 @@ fn apply_action(s: &mut Session, st: &mut RuleModelState, action: &str, target: 
             Ok(json!({"set": n, key: value}))
         }
         "rerun_rules" => {
-            let r = reevaluate(s, st, str_param(p, "level"), str_param(p, "trade").and_then(Trade::parse))?;
+            let r = reevaluate(s, st, str_param(p, key::LEVEL), str_param(p, "trade").and_then(Trade::parse))?;
             Ok(json!({"elements": r.elements.len(), "findings": r.findings.len()}))
         }
         "teach_symbol" => {
@@ -2623,7 +2624,7 @@ fn apply_action(s: &mut Session, st: &mut RuleModelState, action: &str, target: 
             if raw.to_string().len() > 16_000 {
                 return Err(bad(CMD, "the rule is too large"));
             }
-            let mut r: RuleDef = serde_json::from_value(json!({"priority": "project", "confidence": 1.0}).as_object().map_or(raw.clone(), |d| {
+            let mut r: RuleDef = serde_json::from_value(json!({"priority": "project", key::CONFIDENCE: 1.0}).as_object().map_or(raw.clone(), |d| {
                 let mut v = d.clone();
                 if let Some(o) = raw.as_object() {
                     v.extend(o.clone());
@@ -2714,7 +2715,7 @@ fn rule_from_answer(f: &Finding, action: &str, packs: &[RulePack]) -> Option<Rul
     let original = packs.iter().flat_map(|p| p.rules.iter()).find(|r| r.id == rule_id);
     let mut condition = original.map(|r| r.condition.clone()).unwrap_or_default();
     if !f.level.is_empty() {
-        condition.properties.insert("level".into(), f.level.clone());
+        condition.properties.insert(key::LEVEL.into(), f.level.clone());
     }
     let action = if f.kind == "low_confidence" {
         RuleAction { kind: "classify".into(), ..Default::default() }
@@ -2819,7 +2820,7 @@ fn run_evaluate(s: &mut Session, p: &Value) -> Result<Value> {
     if !st.threshold.is_finite() || st.threshold <= 0.0 {
         st.threshold = DEFAULT_THRESHOLD;
     }
-    let level = str_param(p, "level");
+    let level = str_param(p, key::LEVEL);
     let trade = str_param(p, "trade").and_then(Trade::parse);
     let result = reevaluate(s, &mut st, level, trade)?;
     st.build_count += 1;
@@ -2846,7 +2847,7 @@ fn run_evaluate(s: &mut Session, p: &Value) -> Result<Value> {
         "threshold": st.threshold,
         "build": st.build_count,
         "score": score.overall,
-        "top": open.iter().take(5).map(|f| json!({"id": f.id, "kind": f.kind, "severity": f.severity, "title": f.title, "count": f.elements.len()})).collect::<Vec<_>>(),
+        "top": open.iter().take(5).map(|f| json!({"id": f.id, key::KIND: f.kind, "severity": f.severity, "title": f.title, "count": f.elements.len()})).collect::<Vec<_>>(),
     }))
 }
 
@@ -2855,8 +2856,8 @@ fn run_worklist(s: &mut Session, p: &Value) -> Result<Value> {
     let trade_filter = str_param(p, "trade").and_then(Trade::parse);
     let status_filter = str_param(p, "status").unwrap_or("open");
     let severity_filter = str_param(p, "severity");
-    let kind_filter = str_param(p, "kind");
-    let level_filter = str_param(p, "level");
+    let kind_filter = str_param(p, key::KIND);
+    let level_filter = str_param(p, key::LEVEL);
     let cursor = p.get("cursor").and_then(Value::as_u64).unwrap_or(0).min(MAX_FINDINGS as u64) as usize;
     let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(PAGE_DEFAULT as u64).clamp(1, PAGE_MAX as u64) as usize;
     let filtered: Vec<&Finding> = ranked(&st.findings)
@@ -2960,7 +2961,7 @@ fn run_clashloop(s: &mut Session, p: &Value) -> Result<Value> {
                 auto += 1;
                 if moves.len() < 50 {
                     moves.push(
-                        json!({"run": r.id, "system": r.system, "level": r.level, "bottom_ft": (bottom * 1000.0).round() / 1000.0, "why": why}),
+                        json!({"run": r.id, key::SYSTEM: r.system, key::LEVEL: r.level, "bottom_ft": (bottom * 1000.0).round() / 1000.0, "why": why}),
                     );
                 }
             }

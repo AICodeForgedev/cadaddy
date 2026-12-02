@@ -12,6 +12,7 @@
 //! undo step, with who applied it in the spec's sources.
 
 use cadaddy_mepfix::arch_reader::{self, ArchResult};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::BuildingSpec;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -168,10 +169,11 @@ fn applied_spec(s: &Session, r: &ArchResult, author: &str) -> Result<(BuildingSp
     let same_room = |a: &Value, b: &Value| {
         text_of(a, "number").eq_ignore_ascii_case(text_of(b, "number"))
             && !text_of(b, "number").is_empty()
-            && text_of(a, "level").eq_ignore_ascii_case(text_of(b, "level"))
+            && text_of(a, key::LEVEL).eq_ignore_ascii_case(text_of(b, key::LEVEL))
     };
-    let same_row =
-        |a: &Value, b: &Value| text_of(a, "kind") == text_of(b, "kind") && text_of(a, "mark").trim().eq_ignore_ascii_case(text_of(b, "mark").trim());
+    let same_row = |a: &Value, b: &Value| {
+        text_of(a, key::KIND) == text_of(b, key::KIND) && text_of(a, "mark").trim().eq_ignore_ascii_case(text_of(b, "mark").trim())
+    };
     let marks: HashSet<String> = tags.iter().map(|t| text_of(t, "mark").trim().to_ascii_uppercase()).collect();
     {
         let Some(o) = v.as_object_mut() else { return Err(bad(CMD, "the building spec isn't an object")) };
@@ -212,7 +214,7 @@ fn applied_spec(s: &Session, r: &ArchResult, author: &str) -> Result<(BuildingSp
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let apply = bool_or(p, "apply", false);
-    let level = str_param(p, "level").map(str::trim).filter(|l| !l.is_empty()).map(|l| l.chars().take(40).collect::<String>());
+    let level = str_param(p, key::LEVEL).map(str::trim).filter(|l| !l.is_empty()).map(|l| l.chars().take(40).collect::<String>());
     let author: String = str_param(p, "author").map(str::trim).filter(|a| !a.is_empty()).unwrap_or("user").chars().take(80).collect();
     let offset = p.get("offset").and_then(Value::as_u64).map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let limit = match p.get("limit") {
@@ -230,7 +232,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = json!({
         "source": from,
         "sheets_read": files.len(),
-        "plans": r.plans.iter().map(|(sh, l)| json!({"sheet": sh, "level": l})).collect::<Vec<_>>(),
+        "plans": r.plans.iter().map(|(sh, l)| json!({"sheet": sh, key::LEVEL: l})).collect::<Vec<_>>(),
         "schedules": {"doors": sch.doors, "hardware": sch.hardware, "windows": sch.windows, "finishes": sch.finishes, "legend": sch.legend, "roof": sch.roof},
         "counts": {
             "doors": r.doors.len(),
@@ -268,7 +270,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         .take(limit)
         .map(|d| {
             json!({
-                "mark": d.mark, "level": d.level, "hand": d.hand, "swings_into": d.swings_into, "from_room": d.from_room,
+                "mark": d.mark, key::LEVEL: d.level, "hand": d.hand, "swings_into": d.swings_into, "from_room": d.from_room,
                 "card_reader": d.card_reader, "width_in": r2(d.width_in), "source": d.source.to_json(),
             })
         })
@@ -280,7 +282,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         .take(limit)
         .map(|rm| {
             json!({
-                "number": rm.number, "name": rm.name, "level": rm.level, "floor": rm.floor, "base": rm.base, "wall": rm.wall,
+                "number": rm.number, "name": rm.name, key::LEVEL: rm.level, "floor": rm.floor, "base": rm.base, "wall": rm.wall,
                 "ceiling": rm.ceiling, "plates": rm.plates, "source": rm.source.to_json(),
             })
         })

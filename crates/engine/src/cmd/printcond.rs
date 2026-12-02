@@ -27,6 +27,7 @@
 //! runs carry (`<tag id>#<n>`), so the takeoff counts conduit, wire, boxes and fittings by level
 //! and circuit ([`super::bom`]).
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::{Drawing, EntityKind};
@@ -177,7 +178,7 @@ pub(crate) fn conductor_note(s: &str) -> Option<String> {
 /// A circuit tag's conductors: its make-up, else (none, or a label a reader took for a note
 /// before it knew better: `PUMP #2`) the default.
 pub(crate) fn tag_conductors(t: &ElementTag) -> &str {
-    t.fields.get("conductors").map(|f| f.value.as_str()).filter(|v| !v.contains('#') || conductor_note(v).is_some()).unwrap_or(DEFAULT_CONDUCTORS)
+    t.fields.get(key::CONDUCTORS).map(|f| f.value.as_str()).filter(|v| !v.contains('#') || conductor_note(v).is_some()).unwrap_or(DEFAULT_CONDUCTORS)
 }
 
 /// A panel named by lettering: `PANEL LA`, `PNL 'D'`, `PANELBOARD LP1`.
@@ -470,7 +471,7 @@ impl CondRead {
             "devices_without_circuit": self.no_circuit,
             "unrouted": self.unrouted,
             "sheets": self.sheets.iter().map(|s| json!({
-                "sheet": s.sheet, "level": s.level, "conduit_runs": s.conduits, "conduit_ft": r1(s.conduit_ft),
+                "sheet": s.sheet, key::LEVEL: s.level, "conduit_runs": s.conduits, "conduit_ft": r1(s.conduit_ft),
                 "homeruns": s.homeruns, "panels": s.panels, "circuits": s.circuits, "estimated_ft": r1(s.estimated_ft),
             })).collect::<Vec<_>>(),
             "warnings": self.warnings,
@@ -692,12 +693,12 @@ pub(crate) fn read_sheets(d: &Drawing, sheets: &[SheetRef], upf: f64, devices: &
                 at_ft: [chain[0].at[0] / upf, chain[0].at[1] / upf],
                 ..ElementTag::default()
             };
-            t.set("circuit", label.clone(), "plan");
-            t.set("panel", panel.clone(), "plan");
+            t.set(key::CIRCUIT, label.clone(), "plan");
+            t.set(key::PANEL, panel.clone(), "plan");
             t.set("sheet", sh.number.clone(), "plan");
             t.set("devices", chain.len().to_string(), "computed");
             t.set("route", ESTIMATED, "rule");
-            t.set("conductors", conductors, source);
+            t.set(key::CONDUCTORS, conductors, source);
             t.set("conduit", "3/4\" EMT", "default");
             t.set("homerun", homerun.map_or("not drawn", |_| "read"), if homerun.is_some() { "plan" } else { "rule" });
             t.set("drops", drops.to_string(), "computed");
@@ -712,7 +713,7 @@ pub(crate) fn read_sheets(d: &Drawing, sheets: &[SheetRef], upf: f64, devices: &
                 None => {
                     t.issues.push("panel_not_found".into());
                     out.unrouted.push(json!({
-                        "circuit": label, "sheet": sh.number, "level": level,
+                        key::CIRCUIT: label, "sheet": sh.number, key::LEVEL: level,
                         "reason": format!("panel {panel} is not shown on the level's electrical plans: no home run counted"),
                     }));
                 }
@@ -863,13 +864,13 @@ pub(crate) fn room_circuits(devices: &[ReadDevice], panels: &BTreeMap<String, Ve
             at_ft: [chain[0].at[0] / upf, chain[0].at[1] / upf],
             ..ElementTag::default()
         };
-        t.set("circuit", label.clone(), "plan");
-        t.set("panel", panel.clone(), "plan");
-        t.set("room", room.clone(), "computed");
+        t.set(key::CIRCUIT, label.clone(), "plan");
+        t.set(key::PANEL, panel.clone(), "plan");
+        t.set(key::ROOM, room.clone(), "computed");
         t.set("sheet", chain[0].sheet.clone(), "plan");
         t.set("devices", chain.len().to_string(), "computed");
         t.set("route", ESTIMATED, "rule");
-        t.set("conductors", DEFAULT_CONDUCTORS, "default");
+        t.set(key::CONDUCTORS, DEFAULT_CONDUCTORS, "default");
         t.set("conduit", "3/4\" EMT", "default");
         match panel_at {
             Some(_) => t.set("homerun", format!("to the room's own panel {panel}, where its typical plan letters it"), "rule"),

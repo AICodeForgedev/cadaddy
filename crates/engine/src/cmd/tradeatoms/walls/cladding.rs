@@ -10,6 +10,7 @@
 //! system's rule and marked inferred with that rule as its basis.
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// The categories the other layouts take; a face layer of any other is a finish layer here.
 pub(super) const LAID_ELSEWHERE: &[&str] = &["framing", "masonry", "insulation", "sheathing", "furring", "board"];
@@ -59,7 +60,7 @@ impl System {
         let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
         let n = |k: &str, d: f64| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(d);
         let b = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
-        let name = s("system");
+        let name = s(key::SYSTEM);
         if name.is_empty() {
             return None;
         }
@@ -78,7 +79,7 @@ impl System {
                 "finishes" => "finishes",
                 _ => "cladding",
             },
-            kind: match s("kind").as_str() {
+            kind: match s(key::KIND).as_str() {
                 "plaster" => "plaster",
                 "panel" => "panel",
                 "siding" => "siding",
@@ -612,7 +613,7 @@ impl Face<'_> {
                         p.volume_cf = net / sf * th_in / 12.0;
                         p = p
                             .with("coats", num_text(sy.coats), system_src.clone())
-                            .with("system", sy.name.clone(), system_src.clone())
+                            .with(key::SYSTEM, sy.name.clone(), system_src.clone())
                             .computed("face", face)
                             .computed("panel_ft", format!("{}x{}", num_text((r.b - r.a) / upf), num_text((r.e - r.c) / upf)));
                         if open > 0.0 {
@@ -678,7 +679,7 @@ impl Face<'_> {
                     p.area_sf = net / sf;
                     p = p
                         .with("sheet_ft", format!("{}x{}", num_text(sy.stock.0), num_text(sy.stock.1)), system_src.clone())
-                        .with("system", sy.name.clone(), system_src.clone())
+                        .with(key::SYSTEM, sy.name.clone(), system_src.clone())
                         .computed("cut", if !r.full || open > 0.0 { "true" } else { "false" })
                         .computed("face", face);
                     self.body(&mut p, &r, pl.off, pl.depth);
@@ -714,7 +715,7 @@ impl Face<'_> {
                     p = p
                         .with("board_ft", num_text(board_ft), system_src.clone())
                         .with("exposure_in", num_text(sy.exposure_in), system_src.clone())
-                        .with("system", sy.name.clone(), system_src.clone())
+                        .with(key::SYSTEM, sy.name.clone(), system_src.clone())
                         .computed("face", face);
                     for (a, b) in runs.iter().take(32) {
                         p.blocks.push(w.block(*a, *b, pl.off, pl.depth, r.c, r.e));
@@ -736,7 +737,7 @@ impl Face<'_> {
                     p.qty = (net_sf * sy.units_per_sf).ceil().max(1.0);
                     p = p
                         .with("units_per_sf", num_text(sy.units_per_sf), system_src.clone())
-                        .with("system", sy.name.clone(), system_src.clone())
+                        .with(key::SYSTEM, sy.name.clone(), system_src.clone())
                         .computed("face", face);
                     self.body(&mut p, &r, pl.off, pl.depth);
                     batch.push(p);

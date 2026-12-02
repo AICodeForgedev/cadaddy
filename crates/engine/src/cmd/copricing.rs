@@ -20,6 +20,7 @@
 //!   default) the snapshot moves on, so the next change prices only itself.
 //! - `co.log {number?}`: the change orders priced so far, or one in full.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::EntityKind;
@@ -109,7 +110,7 @@ fn locate(sp: &cadaddy_walk3d::BuildingSpec, tags: &Tags, d: Option<&cadaddy_doc
 }
 
 fn where_json(w: &Where) -> Value {
-    json!(w.iter().map(|(id, level, b)| json!({ "id": id, "level": level, "box": b })).collect::<Vec<_>>())
+    json!(w.iter().map(|(id, level, b)| json!({ "id": id, key::LEVEL: level, "box": b })).collect::<Vec<_>>())
 }
 
 fn where_of(v: &Value) -> Where {
@@ -120,7 +121,7 @@ fn where_of(v: &Value) -> Where {
         .filter_map(|w| {
             let b = w["box"].as_array()?;
             let n = |i: usize| b.get(i).and_then(Value::as_f64).filter(|x| x.is_finite());
-            Some((w["id"].as_str()?.to_string(), w["level"].as_str().unwrap_or_default().to_string(), [n(0)?, n(1)?, n(2)?, n(3)?]))
+            Some((w["id"].as_str()?.to_string(), w[key::LEVEL].as_str().unwrap_or_default().to_string(), [n(0)?, n(1)?, n(2)?, n(3)?]))
         })
         .collect()
 }
@@ -144,7 +145,7 @@ fn take(s: &mut Session, st: &Map<String, Value>) -> Result<Vec<Value>> {
         .map(|p| {
             let ids = elements.get(&p.key).cloned().unwrap_or_else(|| ids_of(&p.line)).as_array().cloned().unwrap_or_default();
             json!({
-                "key": p.key, "kind": "line", "trade": p.line["trade"], "category": p.line["category"], "item": p.line["item"],
+                "key": p.key, key::KIND: "line", "trade": p.line["trade"], "category": p.line["category"], "item": p.line["item"],
                 "size": p.line["size"], "unit": p.unit, "qty": p.qty, "net": p.net,
                 "material_unit": p.material_unit, "labor_unit_hours": p.labor_unit_hours, "scope": p.scope, "via": p.via,
                 "where": where_json(&locate(&sp, &tags, d, &ids)),
@@ -163,7 +164,7 @@ fn take(s: &mut Session, st: &Map<String, Value>) -> Result<Vec<Value>> {
         let price = prices.iter().find(|p| p["item"].as_str().is_some_and(|i| i.eq_ignore_ascii_case(item)));
         let supply = r["supply"].as_str().unwrap_or_default();
         out.push(json!({
-            "key": format!("equipment|{supply}|{item}|"), "kind": "equipment", "trade": "", "category": "equipment", "item": item, "size": "",
+            "key": format!("equipment|{supply}|{item}|"), key::KIND: "equipment", "trade": "", "category": "equipment", "item": item, "size": "",
             "unit": "each", "qty": qty, "net": qty, "material_unit": price.and_then(|p| p["material"].as_f64()), "labor_unit_hours": null,
             "supply": supply, "scope": "in_contract", "via": price.map(|p| format!("price {}", p["source"].as_str().unwrap_or_default())), "where": [],
         }));
@@ -183,7 +184,7 @@ fn run_snapshot(s: &mut Session, p: &Value) -> Result<Value> {
     let out = json!({
         "label": label, "lines": lines.len(),
         "in_contract": n(&|l| l["scope"].as_str() == Some("in_contract")),
-        "unpriced": n(&|l| l["material_unit"].is_null() && l["kind"] == json!("line")),
+        "unpriced": n(&|l| l["material_unit"].is_null() && l[key::KIND] == json!("line")),
     });
     if let Some(co) = co_state(&mut st) {
         co.insert("baseline".into(), json!({ "label": label, "lines": lines }));
@@ -245,7 +246,7 @@ fn deltas(was: &[Value], now: &[Value], crew: f64) -> (Vec<Delta>, Vec<Value>) {
         if let Some(l) = ln.filter(|l| l["scope"].is_null())
             && (f(l, "qty") - lw.filter(|x| x["scope"].is_null()).map_or(0.0, |x| f(x, "qty"))).abs() > 1e-9
         {
-            findings.push(json!({ "kind": "undecided_scope", "line": k, "message": "the change adds a line with no scope", "fix": "set its scope (estimate.set_scope, or co.price `scope`) and price again with `replace`" }));
+            findings.push(json!({ key::KIND: "undecided_scope", "line": k, "message": "the change adds a line with no scope", "fix": "set its scope (estimate.set_scope, or co.price `scope`) and price again with `replace`" }));
         }
         if (qn - qw).abs() < 1e-9 && (nn - nw).abs() < 1e-9 {
             continue;
@@ -253,12 +254,12 @@ fn deltas(was: &[Value], now: &[Value], crew: f64) -> (Vec<Delta>, Vec<Value>) {
         let unit_price = |key: &str| ln.and_then(|l| l[key].as_f64()).or_else(|| lw.and_then(|l| l[key].as_f64())).filter(|v| v.is_finite());
         let (mu, lu) = (unit_price("material_unit"), unit_price("labor_unit_hours"));
         let unit = line["unit"].as_str().unwrap_or_default();
-        let equipment = line["kind"].as_str() == Some("equipment");
+        let equipment = line[key::KIND].as_str() == Some("equipment");
         if mu.is_none() {
-            findings.push(json!({ "kind": if equipment { "unpriced_equipment" } else { "unpriced" }, "line": k, "message": "a changed line has no price", "fix": "add a price (estimate.set_price) or map an assembly (estimate.set_assembly), then price again with `replace`" }));
+            findings.push(json!({ key::KIND: if equipment { "unpriced_equipment" } else { "unpriced" }, "line": k, "message": "a changed line has no price", "fix": "add a price (estimate.set_price) or map an assembly (estimate.set_assembly), then price again with `replace`" }));
         }
         if mu.is_some() && lu.is_none() && !equipment {
-            findings.push(json!({ "kind": "missing_labor", "line": k, "message": "a changed line has no labor per unit", "fix": "add labor hours or dollars to its price or assembly" }));
+            findings.push(json!({ key::KIND: "missing_labor", "line": k, "message": "a changed line has no labor per unit", "fix": "add labor hours or dollars to its price or assembly" }));
         }
         let (dq, dn) = (qn - qw, nn - nw);
         let money = dq * mu.unwrap_or(0.0);
@@ -395,7 +396,7 @@ fn run_price(s: &mut Session, p: &Value) -> Result<Value> {
     let (ds, mut findings) = deltas(&was, &now, crew);
     if crew <= 0.0 && ds.iter().any(|d| d.labor_hours.abs() > 0.0) {
         findings.push(
-            json!({ "kind": "no_crew_rate", "message": "labor hours changed but there is no crew rate", "fix": "estimate.settings {crew_rate}" }),
+            json!({ key::KIND: "no_crew_rate", "message": "labor hours changed but there is no crew rate", "fix": "estimate.settings {crew_rate}" }),
         );
     }
     let pm = |k: &str| p["markups"][k].as_f64().filter(|v| v.is_finite() && (0.0..=1e6).contains(v)).unwrap_or_else(|| setting(&st, k, 0.0));
@@ -424,7 +425,7 @@ fn run_price(s: &mut Session, p: &Value) -> Result<Value> {
                 .iter()
                 .filter(|x| x.revision.eq_ignore_ascii_case(r))
                 .take(2_000)
-                .map(|x| json!({ "item": x.item, "system": x.system, "level": x.level, "change": x.change, "from": x.from }))
+                .map(|x| json!({ "item": x.item, key::SYSTEM: x.system, key::LEVEL: x.level, "change": x.change, "from": x.from }))
                 .collect()
         })
         .unwrap_or_default();
@@ -439,7 +440,7 @@ fn run_price(s: &mut Session, p: &Value) -> Result<Value> {
             .count()
     });
     if revision.is_some() && rev_changes.is_empty() && rev_clouds == 0 {
-        findings.push(json!({ "kind": "revision_not_found", "message": format!("no printed revision {} (printrev.compare)", revision.as_deref().unwrap_or_default()), "fix": "give the label the revision was compared with" }));
+        findings.push(json!({ key::KIND: "revision_not_found", "message": format!("no printed revision {} (printrev.compare)", revision.as_deref().unwrap_or_default()), "fix": "give the label the revision was compared with" }));
     }
     let lines: Vec<Value> = ds.iter().map(Delta::to_json).collect();
     let date = st.get("settings").and_then(|x| x["today"].as_str()).unwrap_or_default().to_string();

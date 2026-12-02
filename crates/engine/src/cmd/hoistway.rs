@@ -31,6 +31,7 @@
 use cadaddy_doc::props::{self, Prop, Props, Source, SourceKind};
 use cadaddy_doc::{Common, Drawing, EntityKind, Handle, Mesh, RawTag, Space};
 use cadaddy_geom::{Bounds2, Vec2};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, CirculationKind, ElevatorData, Made, Part};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1053,7 +1054,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             }
         }
         report.push(json!({
-            "level": level.name, "name": name,
+            key::LEVEL: level.name, "name": name,
             "clear_ft": [(rect.width() / upf * 100.0).round() / 100.0, (rect.height() / upf * 100.0).round() / 100.0],
             "traced_ft": [(tr.width() / upf * 100.0).round() / 100.0, (tr.height() / upf * 100.0).round() / 100.0],
             "size_from": from,
@@ -1362,7 +1363,8 @@ pub(crate) fn relocate(sp: &mut BuildingSpec) -> Vec<String> {
             continue;
         }
         let viewed = t.fields.get("hoistway_part").and_then(|f| ShaftPart::from_name(&f.value));
-        let circuit = t.fields.get("circuit").map(|f| f.value.split(',').next().unwrap_or_default().trim().to_ascii_uppercase()).unwrap_or_default();
+        let circuit =
+            t.fields.get(key::CIRCUIT).map(|f| f.value.split(',').next().unwrap_or_default().trim().to_ascii_uppercase()).unwrap_or_default();
         let row = rows.get(&circuit).filter(|_| !circuit.is_empty());
         let (part, why) = match (viewed, row.and_then(|d| part_of(d, parts))) {
             (Some(p), _) => {

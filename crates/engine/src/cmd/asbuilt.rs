@@ -15,6 +15,7 @@
 //! file; the design model it is mapped against is the print set's `truth.json` (`model`: the file
 //! or its folder), remembered beside it (`asbuilt-model.json`).
 
+use cadaddy_mepfix::key;
 use std::sync::Arc;
 
 use cadaddy_mepfix::asbuilt::{self as ab, AsBuiltChange, AsBuiltRecord, ChangeKind, ChangeStatus, MappedMarkup};
@@ -207,8 +208,8 @@ fn detail(k: &ChangeKind) -> String {
 fn compact(c: &AsBuiltChange) -> Value {
     let short = |t: &str| t.chars().take(SHOW_TEXT).collect::<String>();
     let mut v = json!({
-        "id": c.id, "element": c.element_id, "element_kind": c.element_kind, "kind": kind_name(&c.kind), "status": status_name(c.status),
-        "level": c.level, "at": [r2(c.at_ft[0]), r2(c.at_ft[1])], "author": short(&c.author), "date": c.date, "reason": short(&c.reason),
+        "id": c.id, "element": c.element_id, "element_kind": c.element_kind, key::KIND: kind_name(&c.kind), "status": status_name(c.status),
+        key::LEVEL: c.level, "at": [r2(c.at_ft[0]), r2(c.at_ft[1])], "author": short(&c.author), "date": c.date, "reason": short(&c.reason),
         "detail": detail(&c.kind),
     });
     if !c.notes.is_empty() {
@@ -239,7 +240,7 @@ fn summary(rec: &AsBuiltRecord) -> Value {
 // ---- asbuilt.record ----------------------------------------------------------------------------
 
 fn run_record(s: &mut Session, p: &Value) -> Result<Value> {
-    let kind = text(p, "kind", 40).to_ascii_lowercase();
+    let kind = text(p, key::KIND, 40).to_ascii_lowercase();
     if kind.is_empty() {
         return Err(bad(RECORD, "`kind` is required: move, reroute, type, size, height, add, delete, verify, note or stud"));
     }
@@ -273,7 +274,7 @@ fn run_record(s: &mut Session, p: &Value) -> Result<Value> {
             date,
             reason,
             notes: if notes.is_empty() { format!("stud centre {} from the a end: {matches}", cadaddy_mepfix::framing::inch(centre)) } else { notes },
-            level: r.get("level").and_then(Value::as_str).unwrap_or_default().to_string(),
+            level: r.get(key::LEVEL).and_then(Value::as_str).unwrap_or_default().to_string(),
             at_ft: at,
             markup_id: None,
         };
@@ -281,7 +282,7 @@ fn run_record(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let t = model(s, RECORD, p)?;
-    let level_given = text(p, "level", 40);
+    let level_given = text(p, key::LEVEL, 40);
     let element = match str_param(p, "element").map(str::trim).filter(|e| !e.is_empty()) {
         Some(e) => Some(e.to_string()),
         None => match p.get("near").and_then(pt2) {
@@ -513,7 +514,7 @@ fn run_import(s: &mut Session, p: &Value) -> Result<Value> {
                 let needs = c.notes.strip_prefix("needs value: ").map(str::to_string);
                 if proposed.len() < PREVIEW_MAX {
                     let mut v = json!({
-                        "markup": m.id, "kind": m.kind, "text": m.text.chars().take(SHOW_TEXT).collect::<String>(), "element": c.element_id,
+                        "markup": m.id, key::KIND: m.kind, "text": m.text.chars().take(SHOW_TEXT).collect::<String>(), "element": c.element_id,
                         "element_kind": c.element_kind, "change": kind_name(&c.kind), "detail": detail(&c.kind), "id": c.id,
                     });
                     if let Some(n) = needs {
@@ -524,11 +525,11 @@ fn run_import(s: &mut Session, p: &Value) -> Result<Value> {
                 probe.changes.push(c.clone());
                 changes.push(c);
             }
-            None => unmapped.push(json!({ "markup": m.id, "kind": m.kind, "text": m.text.chars().take(SHOW_TEXT).collect::<String>(), "at": [r2(m.building_ft[0]), r2(m.building_ft[1])] })),
+            None => unmapped.push(json!({ "markup": m.id, key::KIND: m.kind, "text": m.text.chars().take(SHOW_TEXT).collect::<String>(), "at": [r2(m.building_ft[0]), r2(m.building_ft[1])] })),
         }
     }
     let mut out = json!({
-        "preview": !confirm, "sheet": sheet.number, "level": sheet.level, "markups": new.len() + already.len(), "already": already.len(),
+        "preview": !confirm, "sheet": sheet.number, key::LEVEL: sheet.level, "markups": new.len() + already.len(), "already": already.len(),
         "proposed": proposed, "changes": changes.len(), "unmapped": unmapped,
     });
     if confirm {
@@ -556,8 +557,8 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(parse_status(LIST, v)?),
         None => None,
     };
-    let level = str_param(p, "level").map(str::trim);
-    let kind = str_param(p, "kind").map(str::trim);
+    let level = str_param(p, key::LEVEL).map(str::trim);
+    let kind = str_param(p, key::KIND).map(str::trim);
     let element = str_param(p, "element").map(str::trim);
     let sel: Vec<&AsBuiltChange> = rec
         .changes
@@ -621,7 +622,7 @@ fn run_compare(s: &mut Session, p: &Value) -> Result<Value> {
     let include = bool_or(p, "include_pending", false);
     let rec = stored(s, COMPARE)?;
     let t = model(s, COMPARE, p)?;
-    let level = str_param(p, "level").map(str::trim);
+    let level = str_param(p, key::LEVEL).map(str::trim);
     let applied = AsBuiltRecord { changes: rec.changes.iter().filter(|c| ab::applies(c.status, include)).cloned().collect(), ..rec.clone() };
     let devs: Vec<ab::Deviation> =
         ab::compare_design_vs_asbuilt(&t, &applied).into_iter().filter(|d| level.is_none_or(|l| d.level.eq_ignore_ascii_case(l))).collect();
@@ -633,7 +634,7 @@ fn run_compare(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|d| {
             json!({
                 "element": d.element_id, "element_kind": d.element_kind, "description": d.description.chars().take(SHOW_TEXT).collect::<String>(),
-                "level": d.level, "at": [r2(d.at_ft[0]), r2(d.at_ft[1])], "magnitude": r2(d.magnitude), "change": d.change_id,
+                key::LEVEL: d.level, "at": [r2(d.at_ft[0]), r2(d.at_ft[1])], "magnitude": r2(d.magnitude), "change": d.change_id,
             })
         })
         .collect();
@@ -663,7 +664,7 @@ fn run_export(s: &mut Session, p: &Value) -> Result<Value> {
     for f in ab::asbuilt_sheet_files(&t, &rec) {
         let path = format!("{dir}/{}", f.name);
         crate::writefile::write(&path, &f.dxf).map_err(|e| bad(EXPORT, format!("{path}: {e}")))?;
-        sheets.push(json!({ "level": f.level, "path": path, "marks": f.marks }));
+        sheets.push(json!({ key::LEVEL: f.level, "path": path, "marks": f.marks }));
     }
     let mut out = json!({ "sheets": sheets, "include_pending": include });
     if bool_or(p, "ifc", true) {

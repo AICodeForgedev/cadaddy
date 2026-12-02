@@ -14,6 +14,7 @@
 //! - `unittypes.place`    — where each instance's items go, mirrored rooms flipped
 //! - `unittypes.detect`   — find the units on the open plan (unit tags in rooms) or by room size
 
+use cadaddy_mepfix::key;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -112,7 +113,7 @@ fn inst_type(i: &Value) -> &str {
 /// An instance's room number (else its room).
 fn inst_number(i: &Value) -> String {
     let n = i.get("number").map(as_text).unwrap_or_default();
-    if n.is_empty() { i.get("room").map(as_text).unwrap_or_default() } else { n }
+    if n.is_empty() { i.get(key::ROOM).map(as_text).unwrap_or_default() } else { n }
 }
 
 /// A type's id (else its tag).
@@ -202,7 +203,7 @@ fn type_name(types: &[&Value], id: &str) -> String {
 }
 
 fn level_ok(i: &Value, level: Option<&str>) -> bool {
-    level.is_none_or(|f| text(i, "level").eq_ignore_ascii_case(f))
+    level.is_none_or(|f| text(i, key::LEVEL).eq_ignore_ascii_case(f))
 }
 
 // --------------- read ---------------
@@ -281,7 +282,7 @@ fn run_list(s: &mut Session, _p: &Value) -> Result<Value> {
 // --------------- schedule ---------------
 
 fn run_schedule(s: &mut Session, p: &Value) -> Result<Value> {
-    let level_filter = str_param(p, "level");
+    let level_filter = str_param(p, key::LEVEL);
     let type_filter = str_param(p, "type");
     let spec = spec_value(s)?;
     let (types, instances) = units(&spec);
@@ -299,8 +300,8 @@ fn run_schedule(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let hand = Some(text(inst, "hand")).filter(|h| !h.is_empty()).unwrap_or("normal");
         rows.push(json!({
-            "id": text(inst, "id"), "type": ut, "type_name": type_name(&types, ut), "room": inst.get("room").map(as_text).unwrap_or_default(),
-            "number": inst_number(inst), "level": text(inst, "level"), "hand": hand,
+            "id": text(inst, "id"), "type": ut, "type_name": type_name(&types, ut), key::ROOM: inst.get(key::ROOM).map(as_text).unwrap_or_default(),
+            "number": inst_number(inst), key::LEVEL: text(inst, key::LEVEL), "hand": hand,
             "at": inst.get("at_ft").or_else(|| inst.get("at")).cloned().unwrap_or(Value::Null), "overrides": overrides,
             "source": inst.get("source").cloned().unwrap_or(Value::Null), "status": text(inst, "status"),
         }));
@@ -336,7 +337,7 @@ struct TypeLine {
 }
 
 fn run_takeoff(s: &mut Session, p: &Value) -> Result<Value> {
-    let level_filter = str_param(p, "level");
+    let level_filter = str_param(p, key::LEVEL);
     let spec = spec_value(s)?;
     let (types, instances) = units(&spec);
     let mut by: BTreeMap<String, TypeLine> = BTreeMap::new();
@@ -358,7 +359,7 @@ fn run_takeoff(s: &mut Session, p: &Value) -> Result<Value> {
             line.rooms.push(inst_number(inst));
         }
         if want_each {
-            let mut v = json!({"number": inst_number(inst), "level": text(inst, "level"), "type": id, "hand": text(inst, "hand"),
+            let mut v = json!({"number": inst_number(inst), key::LEVEL: text(inst, key::LEVEL), "type": id, "hand": text(inst, "hand"),
                 "overridden": ov.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>()});
             for cat in CATEGORIES {
                 v[cat] = json!(c.get(cat).cloned().unwrap_or_default());
@@ -479,7 +480,7 @@ fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
     for i in &of_type {
         for (k, v) in overrides_of(i) {
             if checked.iter().any(|(f, _)| *f == k) {
-                kept.push(json!({"number": inst_number(i), "level": text(i, "level"), "field": k, "value": v}));
+                kept.push(json!({"number": inst_number(i), key::LEVEL: text(i, key::LEVEL), "field": k, "value": v}));
             }
         }
     }
@@ -498,9 +499,9 @@ fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn run_override(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "unittypes.override";
-    let number = p.get("number").or_else(|| p.get("room")).map(as_text).filter(|n| !n.trim().is_empty());
+    let number = p.get("number").or_else(|| p.get(key::ROOM)).map(as_text).filter(|n| !n.trim().is_empty());
     let Some(number) = number else { return Err(bad(CMD, "`number` (the room number) is required")) };
-    let level = str_param(p, "level");
+    let level = str_param(p, key::LEVEL);
     let set = p.get("set").and_then(Value::as_object);
     let remove: Vec<String> = array(p, "remove", MAX_ITEMS).filter_map(|k| k.as_str().map(str::to_string)).collect();
     if set.is_none_or(Map::is_empty) && remove.is_empty() {
@@ -559,7 +560,7 @@ fn flip_side(side: &str, mirrored: bool) -> String {
 }
 
 fn run_place(s: &mut Session, p: &Value) -> Result<Value> {
-    let level = str_param(p, "level");
+    let level = str_param(p, key::LEVEL);
     let number = p.get("number").map(as_text);
     let spec = spec_value(s)?;
     let (types, instances) = units(&spec);
@@ -578,7 +579,7 @@ fn run_place(s: &mut Session, p: &Value) -> Result<Value> {
         let mut items = Vec::new();
         let mut placed: BTreeMap<(String, String), u64> = BTreeMap::new();
         for it in array(ty, "items", MAX_ITEMS) {
-            let (cat, kind) = (text(it, "category"), text(it, "kind"));
+            let (cat, kind) = (text(it, "category"), text(it, key::KIND));
             let (Some(u), Some(v)) = (num(it.get("u")), num(it.get("v"))) else { continue };
             // A kind whose count the instance overrides (a wardrobe left out for a column,
             // receptacles added to an end unit) isn't where the type's plan has it.
@@ -593,11 +594,11 @@ fn run_place(s: &mut Session, p: &Value) -> Result<Value> {
             *n += 1;
             let u = if mirrored { 1.0 - u } else { u };
             let pt = json!([x0 + u * w, y0 + v * d]);
-            items.push(json!({"category": cat, "kind": kind, "tag": text(it, "tag"), "at_ft": pt}));
+            items.push(json!({"category": cat, key::KIND: kind, "tag": text(it, "tag"), "at_ft": pt}));
             if kind == "ptac" {
                 // The PTAC's wall sleeve and its receptacle go where it goes.
-                items.push(json!({"category": cat, "kind": "ptac_sleeve", "tag": text(it, "tag"), "at_ft": pt}));
-                items.push(json!({"category": "devices", "kind": "ptac_receptacle", "tag": text(it, "tag"), "at_ft": pt}));
+                items.push(json!({"category": cat, key::KIND: "ptac_sleeve", "tag": text(it, "tag"), "at_ft": pt}));
+                items.push(json!({"category": "devices", key::KIND: "ptac_receptacle", "tag": text(it, "tag"), "at_ft": pt}));
             }
         }
         // What the overrides change: counted, not placed.
@@ -605,12 +606,12 @@ fn run_place(s: &mut Session, p: &Value) -> Result<Value> {
         for (cat, m) in &counts {
             for (kind, want) in m {
                 if *want > 0 && *want != of(&typed, cat, kind) {
-                    unplaced.push(json!({"category": cat, "kind": kind, "count": want}));
+                    unplaced.push(json!({"category": cat, key::KIND: kind, "count": want}));
                 }
             }
         }
         out.push(json!({
-            "number": inst_number(inst), "level": text(inst, "level"), "type": id, "hand": if mirrored { "mirrored" } else { "normal" },
+            "number": inst_number(inst), key::LEVEL: text(inst, key::LEVEL), "type": id, "hand": if mirrored { "mirrored" } else { "normal" },
             "wet_wall_side": flip_side(text(ty, "wet_wall_side"), mirrored), "hvac_sleeve_side": flip_side(text(ty, "hvac_sleeve_side"), mirrored),
             "at_ft": [x0, y0], "items": items, "unplaced": unplaced,
         }));
@@ -792,8 +793,8 @@ fn run_detect(s: &mut Session, p: &Value) -> Result<Value> {
         let hand = if u.mirrored { "mirrored" } else { "normal" };
         tally(&u.tag, u.mirrored);
         detected.push(json!({
-            "room": u.number, "number": u.number, "name": u.name, "width_ft": w, "depth_ft": dep,
-            "suggested_type": u.tag, "hand": hand, "confidence": if fits { 1.0 } else if ty.is_some() { 0.6 } else { 0.4 }, "by": "tag",
+            key::ROOM: u.number, "number": u.number, "name": u.name, "width_ft": w, "depth_ft": dep,
+            "suggested_type": u.tag, "hand": hand, key::CONFIDENCE: if fits { 1.0 } else if ty.is_some() { 0.6 } else { 0.4 }, "by": "tag",
         }));
     }
     if found.is_empty() {
@@ -823,8 +824,8 @@ fn run_detect(s: &mut Session, p: &Value) -> Result<Value> {
                 None => (None, 0.0),
             };
             detected.push(json!({
-                "room": text(rm, "id"), "number": text(rm, "number"), "name": text(rm, "name"), "width_ft": w, "depth_ft": dep,
-                "suggested_type": suggested, "confidence": confidence, "by": "size",
+                key::ROOM: text(rm, "id"), "number": text(rm, "number"), "name": text(rm, "name"), "width_ft": w, "depth_ft": dep,
+                "suggested_type": suggested, key::CONFIDENCE: confidence, "by": "size",
             }));
         }
     }

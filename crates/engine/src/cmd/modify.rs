@@ -29,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("copy", "Copy", run_copy)
             .menu(&["Modify", "Copy"])
             .alias(&["co", "cp"])
-            .params("{handles?, delta: [dx,dy] | [dx,dy,dz] | from,to ([x,y] or [x,y,z]), count?: n} (a height copies up or down, as 3dmove: a device to the floor above)")
+            .params("{handles?, delta: [dx,dy] | [dx,dy,dz] | from,to ([x,y] or [x,y,z]), count?: n, props?: {key: value} (the copies' properties, as the user's: the source's other keys don't come with them), layer?: name (the copies go on this layer)} (a height copies up or down, as 3dmove: a device to the floor above)")
             .interactive(|_| Ok(Box::new(DisplaceM::new(Op::Copy)))),
         CommandSpec::new("rotate", "Rotate", run_rotate)
             .menu(&["Modify", "Rotate"])
@@ -393,14 +393,34 @@ fn run_copy(s: &mut Session, p: &Value) -> Result<Value> {
     let hs = targets(s, p)?;
     let d = delta3_param("copy", p)?;
     let n = count_param("copy", p, "count", 1, 10_000)?.unwrap_or(1);
-    let mut out = Vec::new();
+    // A copy made to be another piece (Q6936): its own properties and layer, not its source's.
+    let props = super::elemprops::copy_props(s, "copy", p, &hs)?;
+    let layer = match p.get("layer") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(l)) => {
+            let name = s.doc()?.layer(l.trim()).map(|l| l.name.clone()).ok_or_else(|| bad("copy", format!("no layer named \"{}\"", l.trim())))?;
+            Some(name)
+        }
+        Some(_) => return Err(bad("copy", "`layer` is a layer name")),
+    };
+    let mut made_all = Vec::new();
     let mut kept = 0;
     for k in 1..=n {
         let (made, flat) = displace(s, &hs, d * k as f64, true)?;
         kept += flat;
-        out.extend(made.into_iter().map(|h| h.hex()));
+        made_all.extend(made);
     }
-    Ok(with_flat(json!({ "handles": out }), s, kept))
+    if let Some(name) = &layer {
+        let d = s.doc_mut()?;
+        for h in &made_all {
+            let _ = d.modify_entity(*h, |e| e.common.layer = name.as_str().into());
+        }
+    }
+    let mut out = json!({ "handles": made_all.iter().map(|h| h.hex()).collect::<Vec<_>>() });
+    if let Some(entries) = &props {
+        out["propped"] = json!(super::elemprops::put_on_copies(s, &made_all, entries)?);
+    }
+    Ok(with_flat(out, s, kept))
 }
 
 fn run_rotate(s: &mut Session, p: &Value) -> Result<Value> {

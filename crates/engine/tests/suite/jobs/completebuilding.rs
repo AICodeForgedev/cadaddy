@@ -151,7 +151,9 @@ fn filling_in_adds_work_and_leaves_what_the_documents_draw_alone() {
     assert_eq!(pb["runs"]["by_system"]["duct SA"]["derived"]["ft"], json!(31.3), "{pb}");
     // The drawn elements are the same in number; the filled-in ones come on top.
     assert_eq!(pa["drawn"], pb["drawn"], "{pa} {pb}");
-    assert_eq!(pa["inferred"], json!(0));
+    // Nothing inferred without filling in: a drawn pipe's hangers and clamps at the code's spacing
+    // are drawn work with it (Q6915), the code only says how it is hung.
+    assert_eq!(pa["inferred"], json!(0), "{pa}");
     assert!(pb["inferred"].as_u64().unwrap_or(0) > 0 && pb["derived"].as_u64().unwrap_or(0) > 0, "{pb}");
     // The takeoff counts filled-in work, each row apart from the drawn.
     let q = b.execute("mep.qty", &json!({})).expect("qty");

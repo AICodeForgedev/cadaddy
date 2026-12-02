@@ -101,7 +101,7 @@ pub(super) fn piece_box(p: &Piece) -> Option<Box3> {
 }
 
 /// How far two boxes are apart (their corners, all ways).
-fn box_gap(a: &Box3, b: &Option<Box3>) -> f64 {
+pub(super) fn box_gap(a: &Box3, b: &Option<Box3>) -> f64 {
     let Some(b) = b else { return f64::INFINITY };
     let d: f64 = (0..3).map(|k| (a.0[k] - b.0[k]).abs() + (a.1[k] - b.1[k]).abs()).sum();
     if d.is_finite() { d } else { f64::INFINITY }

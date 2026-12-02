@@ -4,6 +4,7 @@
 //! `UNIT-7`). [`Refs`] turns each into the model's objects, so every line resolves to handles
 //! (`bim.takeoff.show`, `bim.props.get`) and the ids the documents gave stay beside them.
 
+use cadaddy_mepfix::key;
 use std::collections::HashMap;
 
 use cadaddy_doc::{Drawing, Handle};
@@ -50,7 +51,7 @@ impl Refs {
             let h = e.handle.hex();
             let tags = super::fieldview::wallgen_tags(e);
             if tags.first() == Some(&"device")
-                && let Some(id) = super::fieldview::tag_value(&tags, "devid")
+                && let Some(id) = super::fieldview::tag_value(&tags, key::DEVID)
             {
                 push(&mut r.by_id, id, &h);
                 if !id.trim().is_empty() && r.devid_of.len() < MAX_BUILT {
@@ -64,7 +65,7 @@ impl Refs {
                 push(&mut r.by_id, tag, &h);
             }
             if tags.first() == Some(&"mep")
-                && let Some(id) = super::fieldview::tag_value(&tags, "mepid")
+                && let Some(id) = super::fieldview::tag_value(&tags, key::MEPID)
             {
                 // A run built as pieces names its part after the run (`<run>#0/elbow3`).
                 let base = id.rsplit_once('/').map_or(id, |(b, _)| b);
@@ -76,6 +77,11 @@ impl Refs {
             }
         }
         r
+    }
+
+    /// The spec device a device element was built from (`devid:`), by its handle.
+    pub(crate) fn devid_of(&self, handle: &str) -> Option<&str> {
+        self.devid_of.get(handle.trim()).map(String::as_str)
     }
 
     /// The objects `id` names: itself when it is an object of `d`, the elements built from the

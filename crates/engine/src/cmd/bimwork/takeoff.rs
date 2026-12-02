@@ -17,6 +17,7 @@
 //! listed, never priced at zero silently. A named `revision` is kept; `compare_to` another
 //! revision gives the change order between them.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::Handle;
@@ -45,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new(CMD, "Model Takeoff", run)
             .alias(&["takeoffmodel"])
-            .params("{force?: bool (replace an existing file; otherwise it is refused), group_by?: level|trade|system|type|circuit (default level; circuit: each level's lines per branch circuit) | [property key] (by the elements' properties, e.g. [\"level\", \"circuit\"]), filter?: {trade?, level?, category?, circuit?, text?} | text | {kind?, where?, key: value…} (by the elements' properties: e.g. {kind: \"device\", type: \"duplex\"}), compare_to?: {lines} (else the last takeoff), keep?: bool (keep this takeoff as the last; default true), file?: .csv|.xlsx} → {lines: [{key, level (one of the model's levels, else \"(unassigned level)\"), circuit?, trade, system, category, item, size, unit, qty, count?, length_ft?, area_sf?, volume_cy?, weight_lb?, elements (exactly the elements counted on it), element_count, elements_unresolved? (named elements the model has none of), status (\"by others\": another trade's devices, never priced; \"field work\": the model's field bends and offsets, the crew's labor, nothing bought, never priced), scope?, owner?, made: drawn|derived|inferred}], totals: {count, length_ft, area_sf, volume_cy, by_made: {drawn, derived, inferred} (each the same totals), by_others: {lines, count}, field_work: {lines, count}} (our lines: another trade's and the field work are apart), devices?: {built, on_lines, by_others, not_on_a_line, not_on_a_line_first} (every built device on a line, unfiltered), levels, unassigned_level?: {level, lines, elements} (the lines on no one level of the model), changes?: {added, removed, changed}, revision, csv, path?}")
+            .params("{force?: bool (replace an existing file; otherwise it is refused), group_by?: level|trade|system|type|circuit (default level; circuit: each level's lines per branch circuit) | [property key] (by the elements' properties, e.g. [\"level\", \"circuit\"]), filter?: {trade?, level?, category?, circuit?, text?} | text | {kind?, where?, key: value…} (by the elements' properties: e.g. {kind: \"device\", type: \"duplex\"}), compare_to?: {lines} (else the last takeoff), keep?: bool (keep this takeoff as the last; default true), file?: .csv|.xlsx} → {lines: [{key, level (one of the model's levels, else \"(unassigned level)\"), circuit?, trade, system, category, item, size, unit, qty, count?, length_ft?, area_sf?, volume_cy?, weight_lb?, elements (exactly the elements counted on it), element_count, elements_unresolved? (named elements the model has none of), status (\"by others\": another trade's devices, never priced; \"field work\": the model's field bends and offsets, the crew's labor, nothing bought, never priced), scope?, owner?, made: drawn|derived|inferred}], totals: {count, length_ft, area_sf, volume_cy, by_made: {drawn, derived, inferred} (each the same totals), by_others: {lines, count}, field_work: {lines, count}} (our lines: another trade's and the field work are apart), devices?: {built, on_lines, by_others, not_on_a_line, not_on_a_line_first, qty_gap?, qty_gap_note?} (every built device on a line, unfiltered; qty_gap: the device lines' quantity less the built devices on them, when not 0), levels, unassigned_level?: {level, lines, elements} (the lines on no one level of the model), changes?: {added, removed, changed}, revision, csv, path?}")
             .noundo(),
         CommandSpec::new(CMD_SHOW, "Show Takeoff Line", run_show)
             .params("{line: key or index (of the last takeoff) | elements: [handle]} → {key?, selected, handles, min, max, viewpoint} — selects the elements (marked in 3D) and points the 3D camera at them")
@@ -57,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// A BOM line's product fields (Q6164), kept on its takeoff line.
-pub(super) const PRODUCT_FIELDS: [&str; 5] = ["type_mark", "manufacturer", "catalog", "dimming", "product_source"];
+pub(super) const PRODUCT_FIELDS: [&str; 5] = [key::TYPE_MARK, "manufacturer", "catalog", key::DIMMING, "product_source"];
 
 /// The quantity columns a unit fills.
 fn measure(unit: &str) -> Option<&'static str> {
@@ -80,7 +81,7 @@ fn passes(f: &Value, l: &Value) -> bool {
         Value::Null => true,
         Value::String(t) => {
             let t = t.to_ascii_lowercase();
-            ["trade", "category", "item", "size", "level", "system"].iter().any(|k| has(k).contains(&t))
+            ["trade", "category", "item", "size", key::LEVEL, key::SYSTEM].iter().any(|k| has(k).contains(&t))
         }
         Value::Object(o) => o.iter().all(|(k, v)| {
             let want = v.as_str().unwrap_or_default().to_ascii_lowercase();
@@ -88,8 +89,8 @@ fn passes(f: &Value, l: &Value) -> bool {
                 return true;
             }
             match k.as_str() {
-                "text" => ["trade", "category", "item", "size", "system"].iter().any(|k| has(k).contains(&want)),
-                "trade" | "level" | "category" | "system" | "item" | "unit" | "circuit" => has(k) == want || has(k).contains(&want),
+                "text" => ["trade", "category", "item", "size", key::SYSTEM].iter().any(|k| has(k).contains(&want)),
+                "trade" | key::LEVEL | "category" | key::SYSTEM | "item" | "unit" | "circuit" => has(k) == want || has(k).contains(&want),
                 _ => true,
             }
         }),
@@ -131,8 +132,8 @@ fn by_others_lines(bom: &Value) -> Vec<Value> {
         .take(MAX_LINES)
         .filter_map(|o| {
             let element = o["element"].as_str().filter(|e| !e.is_empty())?;
-            let kind = o["kind"].as_str().filter(|k| !k.is_empty())?;
-            Some(json!({"level": o["level"], "trade": o["trade"], "category": "devices", "item": kind, "size": "", "unit": "each", "net": 1.0,
+            let kind = o[key::KIND].as_str().filter(|k| !k.is_empty())?;
+            Some(json!({key::LEVEL: o[key::LEVEL], "trade": o["trade"], "category": "devices", "item": kind, "size": "", "unit": "each", "net": 1.0,
                 "status": BY_OTHERS, "scope": o["scope"], "owner": o["owner"], "elements": [element], "made": "drawn"}))
         })
         .collect()
@@ -206,7 +207,7 @@ fn lines_of(s: &mut Session, group_by: &str, filter: &Value, others: bool) -> Re
         let by_others = l["status"] == BY_OTHERS;
         // The line's level as the model names it (Q6271): `2` or `L2` is `Level 2`; a level no
         // level of the model answers to stays as written while the elements are looked up.
-        let named = l["level"].as_str().unwrap_or_default().trim().to_string();
+        let named = l[key::LEVEL].as_str().unwrap_or_default().trim().to_string();
         let resolved = model_level(&named);
         let mut level = resolved.clone().unwrap_or_else(|| named.clone());
         let category = l["category"].as_str().unwrap_or_default().to_string();
@@ -216,7 +217,11 @@ fn lines_of(s: &mut Session, group_by: &str, filter: &Value, others: bool) -> Re
         // The BOM gives them as handles, with the ids it counted by that are not (`sources`)
         // and how many of those it found no object for.
         let ids = |k: &str| -> Vec<&str> { l[k].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default() };
-        let named_els: Vec<&str> = ids("elements").into_iter().chain(ids("sources")).collect();
+        // A source that is the spec device one of its own elements was built from is that element
+        // (fix-takeoff-devices-sharing-spot-miscounted): never every element built on its spot.
+        let own = ids("elements");
+        let own_devices: BTreeSet<&str> = own.iter().filter_map(|h| refs.devid_of(h)).collect();
+        let named_els: Vec<&str> = own.iter().copied().chain(ids("sources").into_iter().filter(|s| !own_devices.contains(s.trim()))).collect();
         let mut unresolved = 0usize;
         let mut elems: Vec<String> = Vec::new();
         for h in &named_els {
@@ -294,8 +299,7 @@ fn lines_of(s: &mut Session, group_by: &str, filter: &Value, others: bool) -> Re
         // What the line's items are by the documents (Q6216): drawn, derived or inferred; lines
         // of two kinds stay two.
         let made = l["made"].as_str().filter(|m| !m.is_empty()).unwrap_or("drawn").to_string();
-        let mut line =
-            json!({"level": level, "trade": trade, "system": system, "category": category, "item": item, "size": size, "unit": unit, "made": made});
+        let mut line = json!({key::LEVEL: level, "trade": trade, key::SYSTEM: system, "category": category, "item": item, "size": size, "unit": unit, "made": made});
         if !circuit.is_empty() {
             line["circuit"] = json!(circuit);
         }
@@ -328,7 +332,7 @@ fn lines_of(s: &mut Session, group_by: &str, filter: &Value, others: bool) -> Re
         }
         let key = match group_by {
             "trade" => format!("{trade}|{category}|{item}|{size}|{unit}{product}{filled}"),
-            "system" => format!("{system}|{item}|{size}|{unit}{product}{filled}"),
+            key::SYSTEM => format!("{system}|{item}|{size}|{unit}{product}{filled}"),
             "type" => format!("{item}|{size}|{unit}{product}{filled}"),
             "circuit" => format!("{level}|{circuit}|{trade}|{category}|{item}|{size}|{unit}{product}{filled}"),
             _ => format!("{level}|{trade}|{category}|{item}|{size}|{unit}{product}{filled}"),
@@ -343,10 +347,10 @@ fn lines_of(s: &mut Session, group_by: &str, filter: &Value, others: bool) -> Re
             x["waste_pct"] = l["waste_pct"].clone();
             x["levels"] = json!([]);
             x["elements_unresolved"] = json!(0);
-            if !matches!(group_by, "level" | "circuit") {
-                x["level"] = json!("");
+            if !matches!(group_by, key::LEVEL | "circuit") {
+                x[key::LEVEL] = json!("");
             }
-            if group_by == "type" || group_by == "system" {
+            if group_by == "type" || group_by == key::SYSTEM {
                 x["trade"] = line["trade"].clone();
             }
             x
@@ -438,9 +442,50 @@ fn device_check(built: &[String], lines: &[Value], filter: &Value) -> Option<Val
     let unlisted: Vec<&String> = built.iter().filter(|h| !ours.contains(h.as_str()) && !theirs.contains(h.as_str())).collect();
     let on_lines = built.len() - unlisted.len();
     let by_others = built.iter().filter(|h| theirs.contains(h.as_str())).count();
-    Some(json!({"built": built.len(), "on_lines": on_lines, "by_others": by_others, "not_on_a_line": unlisted.len(),
-        "not_on_a_line_first": unlisted.into_iter().take(MAX_UNLISTED).collect::<Vec<_>>()}))
+    let mut out = json!({"built": built.len(), "on_lines": on_lines, "by_others": by_others, "not_on_a_line": unlisted.len(),
+        "not_on_a_line_first": unlisted.into_iter().take(MAX_UNLISTED).collect::<Vec<_>>()});
+    // Each device counted once (fix-takeoff-devices-sharing-spot-miscounted): the device lines'
+    // quantity against the built devices on them; a gap is said. An inferred line naming devices
+    // that have their own line is a part of them (a sensor zone's power pack), not their count.
+    let built_set: BTreeSet<&str> = built.iter().map(String::as_str).collect();
+    let device_lines: Vec<(&Value, Vec<&str>)> = lines
+        .iter()
+        .filter(|l| DEVICE_CATEGORIES.contains(&l["category"].as_str().unwrap_or_default()))
+        .map(|l| {
+            (
+                l,
+                l["elements"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|h| built_set.contains(h))
+                    .collect(),
+            )
+        })
+        .filter(|(_, on): &(&Value, Vec<&str>)| !on.is_empty())
+        .collect();
+    let inferred = |l: &Value| l["made"] == "inferred";
+    let own: BTreeSet<&str> = device_lines.iter().filter(|(l, _)| !inferred(l)).flat_map(|(_, on)| on.iter().copied()).collect();
+    let (mut qty, mut counted) = (0.0, BTreeSet::new());
+    for (l, on) in &device_lines {
+        if inferred(l) && on.iter().all(|h| own.contains(h)) {
+            continue;
+        }
+        qty += l["qty"].as_f64().filter(|q| q.is_finite()).unwrap_or(0.0);
+        counted.extend(on.iter().copied());
+    }
+    let gap = r3(qty - counted.len() as f64);
+    if gap != 0.0 {
+        out["qty_gap"] = json!(gap);
+        out["qty_gap_note"] = json!(format!("the device lines count {} for the {} built devices on them", r3(qty), counted.len()));
+    }
+    Some(out)
 }
+
+/// The takeoff categories whose lines count devices, one per element.
+const DEVICE_CATEGORIES: [&str; 4] = ["devices", "fixtures", "plumbing fixtures", "plumbing equipment"];
 
 /// A built wall's length along the floor and its height, feet: the farthest two of its points in
 /// plan (its box's diagonal for a wall of many points), and its height span.
@@ -485,7 +530,7 @@ fn one_level(info: &BTreeMap<String, (String, String, String)>, elems: &[String]
 /// the built wall meshes, as BOM lines.
 fn built_wall_lines(d: &cadaddy_doc::Drawing, els: &[super::El], bom: &[Value], upf: f64) -> Vec<Value> {
     let has_line: BTreeSet<String> =
-        bom.iter().filter(|l| l["category"] == "walls").filter_map(|l| l["level"].as_str()).map(str::to_ascii_lowercase).collect();
+        bom.iter().filter(|l| l["category"] == "walls").filter_map(|l| l[key::LEVEL].as_str()).map(str::to_ascii_lowercase).collect();
     let mut by_level: BTreeMap<String, (f64, f64, Vec<String>)> = BTreeMap::new();
     for el in els.iter().filter(|e| e.category == "wall" && !has_line.contains(&e.level.to_ascii_lowercase())) {
         let Some(e) = d.entity(el.handle) else { continue };
@@ -498,7 +543,7 @@ fn built_wall_lines(d: &cadaddy_doc::Drawing, els: &[super::El], bom: &[Value], 
         }
     }
     let line = |level: &str, item: &str, unit: &str, net: f64, els: &[String]| {
-        json!({"level": level, "trade": "general", "category": "walls", "item": item, "size": "", "unit": unit, "net": r3(net), "status": "model",
+        json!({key::LEVEL: level, "trade": "general", "category": "walls", "item": item, "size": "", "unit": unit, "net": r3(net), "status": "model",
             "rule": "from the built wall meshes (no wall marks in the spec)", "elements": els})
     };
     by_level
@@ -545,13 +590,13 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     // By the elements' properties (Q6003): any keys, a filter by kind or property.
     if crate::cmd::propuse::by_properties(
         p,
-        &["level", "trade", "system", "type", "circuit"],
-        &["trade", "level", "category", "circuit", "text", "system", "item", "unit"],
+        &[key::LEVEL, "trade", key::SYSTEM, "type", "circuit"],
+        &["trade", key::LEVEL, "category", "circuit", "text", key::SYSTEM, "item", "unit"],
     ) {
         return crate::cmd::propuse::grouped(s, CMD, p);
     }
-    let group_by = str_param(p, "group_by").unwrap_or("level").to_ascii_lowercase();
-    if !matches!(group_by.as_str(), "level" | "trade" | "system" | "type" | "circuit") {
+    let group_by = str_param(p, "group_by").unwrap_or(key::LEVEL).to_ascii_lowercase();
+    if !matches!(group_by.as_str(), key::LEVEL | "trade" | key::SYSTEM | "type" | "circuit") {
         return Err(bad(CMD, "`group_by` is level, trade, system, type or circuit"));
     }
     let filter = p.get("filter").cloned().unwrap_or(Value::Null);
@@ -592,9 +637,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let by_circuit = group_by == "circuit";
     // Every row one line: what splits two lines of one level, trade, item and size (what they
     // are by the documents, their product) is written too, so no two rows read the same.
-    let mut head = ["level", "trade", "system", "category", "item", "size", "unit", "qty", "elements", "made", "mark"].map(String::from).to_vec();
+    let mut head =
+        [key::LEVEL, "trade", key::SYSTEM, "category", "item", "size", "unit", "qty", "elements", "made", "mark"].map(String::from).to_vec();
     if by_circuit {
-        head.insert(1, "circuit".into());
+        head.insert(1, key::CIRCUIT.into());
     }
     let rows: Vec<Vec<String>> = std::iter::once(head)
         .chain(lines.iter().map(|l| {
@@ -602,9 +648,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             // Another trade's line says so in its trade column.
             let trade = if l["status"] == BY_OTHERS || l["status"] == FIELD_WORK { format!("{} ({})", f("trade"), f("status")) } else { f("trade") };
             let mut row = vec![
-                f("level"),
+                f(key::LEVEL),
                 trade,
-                f("system"),
+                f(key::SYSTEM),
                 f("category"),
                 f("item"),
                 f("size"),
@@ -615,7 +661,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 product_of(l),
             ];
             if by_circuit {
-                row.insert(1, f("circuit"));
+                row.insert(1, f(key::CIRCUIT));
             }
             row
         }))
@@ -635,10 +681,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // The work on no one level of the model, counted (Q6271).
-    let unassigned: Vec<&Value> = lines.iter().filter(|l| l["level"] == UNASSIGNED_LEVEL).collect();
+    let unassigned: Vec<&Value> = lines.iter().filter(|l| l[key::LEVEL] == UNASSIGNED_LEVEL).collect();
     if !unassigned.is_empty() {
         let elements: u64 = unassigned.iter().filter_map(|l| l["element_count"].as_u64()).sum();
-        out["unassigned_level"] = json!({"level": UNASSIGNED_LEVEL, "lines": unassigned.len(), "elements": elements});
+        out["unassigned_level"] = json!({key::LEVEL: UNASSIGNED_LEVEL, "lines": unassigned.len(), "elements": elements});
     }
     if let Some(b) = &before {
         out["changes"] = diff(b, &now);
@@ -798,10 +844,10 @@ fn match_row(rows: &[Cost], l: &Value) -> Option<(usize, &'static str)> {
         "{item} {} {} {}",
         l["size"].as_str().unwrap_or_default(),
         l["category"].as_str().unwrap_or_default(),
-        l["system"].as_str().unwrap_or_default()
+        l[key::SYSTEM].as_str().unwrap_or_default()
     ));
     let mep = matches!(l["category"].as_str().unwrap_or_default(), "duct" | "pipe" | "conduit" | "tray" | "cable");
-    let sys_words = if mep { words(l["system"].as_str().unwrap_or_default()) } else { BTreeSet::new() };
+    let sys_words = if mep { words(l[key::SYSTEM].as_str().unwrap_or_default()) } else { BTreeSet::new() };
     let iw: BTreeSet<String> = words(item).into_iter().filter(|w| !sys_words.contains(w) && !w.chars().any(|c| c.is_ascii_digit())).collect();
     // Line's system and material keywords for the never-cross check.
     let line_sys: BTreeSet<&str> = SYSTEM_WORDS.iter().copied().filter(|s| have.contains(*s)).collect();
@@ -896,13 +942,13 @@ fn run_estimate(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("price_book").is_some_and(|v| !v.is_null()) {
         let by_level = bool_or(p, "by_level", false);
         let filter = p.get("filter").cloned().unwrap_or(Value::Null);
-        let lines = lines(s, if by_level { "level" } else { "type" }, &filter)?;
+        let lines = lines(s, if by_level { key::LEVEL } else { "type" }, &filter)?;
         return super::priced::run(p, &lines);
     }
     let rows = cost_rows(CMD_EST, p)?;
     let by_level = bool_or(p, "by_level", false);
     let filter = p.get("filter").cloned().unwrap_or(Value::Null);
-    let lines = lines(s, if by_level { "level" } else { "type" }, &filter)?;
+    let lines = lines(s, if by_level { key::LEVEL } else { "type" }, &filter)?;
     // Q6379: a line the cost table doesn't price takes the estimate's price for it (its
     // assembly, the estimate's prices, the price book, the starter cost book): one price per
     // line, whichever estimate command asks.
@@ -962,7 +1008,7 @@ fn run_estimate(s: &mut Session, p: &Value) -> Result<Value> {
             Some((cost, how, Some(est.via.clone())))
         } else if est.match_kind == "price_book" {
             // Excluded in the price book: not in the contract, so neither material nor labor.
-            unmatched.push(json!({"item": l["item"], "size": l["size"], "unit": l["unit"], "qty": qty, "level": l["level"], "reason": est.reason, "excluded": true}));
+            unmatched.push(json!({"item": l["item"], "size": l["size"], "unit": l["unit"], "qty": qty, key::LEVEL: l[key::LEVEL], "reason": est.reason, "excluded": true}));
             *by_source.entry("excluded in the price book".to_string()).or_default() += 1;
             continue;
         } else {
@@ -978,7 +1024,7 @@ fn run_estimate(s: &mut Session, p: &Value) -> Result<Value> {
                 None if !est.reason.is_empty() => est.reason.clone(),
                 None => "no cost-table row, estimate price, price-book key or starter-book row names this item in this unit".to_string(),
             };
-            unmatched.push(json!({"item": l["item"], "size": l["size"], "unit": l["unit"], "qty": qty, "level": l["level"], "reason": reason}));
+            unmatched.push(json!({"item": l["item"], "size": l["size"], "unit": l["unit"], "qty": qty, key::LEVEL: l[key::LEVEL], "reason": reason}));
             None
         };
         let source = match (&found, est.match_kind) {
@@ -1011,7 +1057,7 @@ fn run_estimate(s: &mut Session, p: &Value) -> Result<Value> {
                 hrs_total += h;
                 *hrs_by_trade.entry(l["trade"].as_str().unwrap_or_default().to_string()).or_default() += h;
                 out_lines.push(json!({
-                    "key": l["key"], "level": l["level"], "trade": l["trade"], "category": l["category"], "item": l["item"], "size": l["size"], "unit": l["unit"],
+                    "key": l["key"], key::LEVEL: l[key::LEVEL], "trade": l["trade"], "category": l["category"], "item": l["item"], "size": l["size"], "unit": l["unit"],
                     "qty": r3(qty), "waste_pct": 0.0, "qty_total": r3(qty), "cost_item": "", "matched_by": "unpriced",
                     "material_unit": Value::Null, "labor_hrs_unit": unit_hrs, "labor_source": labor_source, "labor_basis": labor_basis,
                     "material": 0.0, "labor_hrs": r3(h), "labor": r3(h * rate), "total": r3(h * rate),
@@ -1029,7 +1075,7 @@ fn run_estimate(s: &mut Session, p: &Value) -> Result<Value> {
         hrs_total += h;
         *hrs_by_trade.entry(l["trade"].as_str().unwrap_or_default().to_string()).or_default() += h;
         let mut line = json!({
-            "key": l["key"], "level": l["level"], "trade": l["trade"], "category": l["category"], "item": l["item"], "size": l["size"], "unit": l["unit"],
+            "key": l["key"], key::LEVEL: l[key::LEVEL], "trade": l["trade"], "category": l["category"], "item": l["item"], "size": l["size"], "unit": l["unit"],
             "qty": r3(qty), "waste_pct": r3(w), "qty_total": r3(qt), "cost_item": r.item, "matched_by": how,
             "material_unit": r.material, "labor_hrs_unit": unit_hrs, "labor_source": labor_source, "labor_basis": labor_basis,
             "material": r3(m), "labor_hrs": r3(h), "labor": r3(h * rate), "total": r3(m + h * rate),
@@ -1049,28 +1095,28 @@ fn run_estimate(s: &mut Session, p: &Value) -> Result<Value> {
     let mut warnings: Vec<Value> = Vec::new();
     if !explicit_rate {
         warnings.push(json!({
-            "kind": "default_labor_rate",
+            key::KIND: "default_labor_rate",
             "message": format!("using default labor rate ${DEFAULT_LABOR_RATE}/h; neither the call, the cost table nor the estimate's settings set one"),
             "fix": "set the project's crew rate (estimate.settings {crew_rate}), pass labor_rate ($/h for this call) or add a labor_rate column to the cost table",
         }));
     }
     if rate == 0.0 && hrs_total > 0.0 {
         warnings.push(json!({
-            "kind": "zero_labor_rate",
+            key::KIND: "zero_labor_rate",
             "message": format!("{:.0} labor hours are $0 because labor_rate is 0", hrs_total),
             "fix": "set labor_rate to your crew's hourly rate (e.g. 75 or 90)",
         }));
     }
     if !unmatched.is_empty() {
         warnings.push(json!({
-            "kind": "unpriced_lines",
+            key::KIND: "unpriced_lines",
             "message": format!("{} takeoff lines have no cost-table match; their material is not in the total (their labor is, from the labor book)", unmatched.len()),
             "fix": "add rows to the cost table for each unmatched item, or verify they are not in contract",
         }));
     }
     if !no_labor.is_empty() {
         warnings.push(json!({
-            "kind": "no_labor_units",
+            key::KIND: "no_labor_units",
             "message": format!("{} takeoff lines have no labor units: their labor is not in the total (no_labor lists them by trade and category)", no_labor.len()),
             "fix": "add labor hours for them to the cost table (labor_hrs)",
         }));
@@ -1078,7 +1124,7 @@ fn run_estimate(s: &mut Session, p: &Value) -> Result<Value> {
     let starter_lines = by_source.get(crate::cmd::estimate::STARTER_SOURCE).copied().unwrap_or(0);
     if starter_lines > 0 {
         warnings.push(json!({
-            "kind": "starter_cost_book",
+            key::KIND: "starter_cost_book",
             "message": format!("{starter_lines} line(s) priced with the starter cost book — generic values, not project-specific"),
             "fix": "add rows to the cost table for each starter-priced item, or import your own costs",
         }));
@@ -1113,7 +1159,7 @@ fn run_estimate(s: &mut Session, p: &Value) -> Result<Value> {
         let k = |l: &Value| {
             format!(
                 "{}|{}|{}|{}",
-                l["level"].as_str().unwrap_or_default(),
+                l[key::LEVEL].as_str().unwrap_or_default(),
                 l["item"].as_str().unwrap_or_default(),
                 l["size"].as_str().unwrap_or_default(),
                 l["unit"].as_str().unwrap_or_default()
@@ -1138,14 +1184,14 @@ fn run_estimate(s: &mut Session, p: &Value) -> Result<Value> {
             let src = a.or(b);
             co_total += dc;
             co.push(json!({
-                "item": src.map(|x| x["item"].clone()), "size": src.map(|x| x["size"].clone()), "unit": src.map(|x| x["unit"].clone()), "level": src.map(|x| x["level"].clone()),
+                "item": src.map(|x| x["item"].clone()), "size": src.map(|x| x["size"].clone()), "unit": src.map(|x| x["unit"].clone()), key::LEVEL: src.map(|x| x[key::LEVEL].clone()),
                 "before_qty": r3(bq), "after_qty": r3(aq), "delta_qty": r3(aq - bq), "delta_cost": r3(dc),
                 "change": if b.is_none() { "added" } else if a.is_none() { "removed" } else { "changed" },
             }));
         }
         out["change_order"] = json!({"lines": co, "total": r3(co_total)});
     }
-    let header = ["level", "item", "size", "unit", "qty", "waste_pct", "qty_total", "cost_item", "material", "labor_hrs", "labor", "total"];
+    let header = [key::LEVEL, "item", "size", "unit", "qty", "waste_pct", "qty_total", "cost_item", "material", "labor_hrs", "labor", "total"];
     let mut table: Vec<Vec<String>> = vec![header.iter().map(|h| (*h).to_string()).collect()];
     for l in out["lines"].as_array().map(Vec::as_slice).unwrap_or_default() {
         table.push(header.iter().map(|h| l[*h].as_str().map_or_else(|| l[*h].to_string(), str::to_string)).collect());

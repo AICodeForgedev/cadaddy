@@ -36,6 +36,7 @@
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Mesh, Space};
 use cadaddy_geom::{Vec2, Vec3};
+use cadaddy_mepfix::key;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -233,7 +234,7 @@ fn perfect_spec(levels: Value, extra: Value) -> Value {
         ],
         "wall_types": [{"name": "Walls", "thickness_in": 6}],
         "rooms": [{"name": "Office"}, {"name": "Lobby"}],
-        "families": [{"name": "Door", "kind": "door", "block": "DOOR*"}, {"name": "Window", "kind": "window", "block": "WIN*"}]
+        "families": [{"name": "Door", key::KIND: "door", "block": "DOOR*"}, {"name": "Window", key::KIND: "window", "block": "WIN*"}]
     });
     if let (Some(o), Some(x)) = (v.as_object_mut(), extra.as_object()) {
         o.extend(x.clone());
@@ -280,7 +281,7 @@ pub fn cases() -> Vec<Case> {
         truth,
         pdf: false,
         job: false,
-        spec: perfect_spec(spec_levels, json!({"stairs": [{"name": "S1", "level": "Level 1", "runs": [{"from": [280, 172], "to": [442, 172], "treads": 18}], "width_in": 44, "confirmed": true}]})),
+        spec: perfect_spec(spec_levels, json!({"stairs": [{"name": "S1", key::LEVEL: "Level 1", "runs": [{"from": [280, 172], "to": [442, 172], "treads": 18}], "width_in": 44, "confirmed": true}]})),
     });
     // messy
     let mut d = Drawing::new_imperial();
@@ -561,22 +562,40 @@ fn area(m: &Mesh) -> f64 {
 }
 
 /// Risers of a built stair: its tread and landing tops are each one riser above the last, and
-/// the floor it arrives at one more (see `cadaddy_walk3d::StairRule::geometry`).
+/// the floor it arrives at one more (see `cadaddy_walk3d::StairRule::geometry`). The tops are its
+/// up-facing flat faces at least 4" each way (an open stair's riser board edges, tread undersides
+/// and sloped stringers are none), above its lowest point.
 fn built_risers(m: &Mesh, upf: f64) -> u32 {
-    let mut zs: Vec<f64> = m.vertices.iter().map(|v| v.z).filter(|z| z.is_finite()).collect();
-    zs.sort_by(f64::total_cmp);
     let tol = 1e-3 * upf;
-    let mut levels = 0u32;
+    let least = 4.0 / 12.0 * upf;
+    let lowest = m.vertices.iter().map(|v| v.z).filter(|z| z.is_finite()).fold(f64::INFINITY, f64::min);
+    let mut zs: Vec<f64> = m
+        .faces
+        .iter()
+        .take(1 << 20)
+        .filter_map(|f| {
+            let p: Vec<Vec3> = f.v.iter().filter_map(|i| m.vertices.get(*i as usize).copied()).collect();
+            let [p0, p1, p2, p3] = p.as_slice() else { return None };
+            let z = p0.z;
+            if !z.is_finite() || [p1.z, p2.z, p3.z].iter().any(|w| (w - z).abs() > tol) || z <= lowest + tol {
+                return None;
+            }
+            let area = (p0.x * p1.y - p1.x * p0.y) + (p1.x * p2.y - p2.x * p1.y) + (p2.x * p3.y - p3.x * p2.y) + (p3.x * p0.y - p0.x * p3.y);
+            let (e1, e2) = (((p1.x - p0.x).powi(2) + (p1.y - p0.y).powi(2)).sqrt(), ((p2.x - p1.x).powi(2) + (p2.y - p1.y).powi(2)).sqrt());
+            (area > 0.0 && e1 >= least && e2 >= least).then_some(z)
+        })
+        .collect();
+    zs.sort_by(f64::total_cmp);
+    let mut tops = 0u32;
     let mut last: Option<f64> = None;
     for z in zs {
         if last.is_none_or(|l| z - l > tol) {
-            levels = levels.saturating_add(1);
+            tops = tops.saturating_add(1);
             last = Some(z);
         }
     }
-    // The lowest height is the stair's bottom, not a tread; the floor it arrives at adds that
-    // riser back, so the risers are the distinct heights. A flat mesh has none.
-    if levels < 2 { 0 } else { levels }
+    // The floor it arrives at adds the last riser. A flat mesh has none.
+    if tops == 0 { 0 } else { tops + 1 }
 }
 
 /// One level of the built model: what `model.build` made with this level's name on it.
@@ -741,7 +760,7 @@ fn truth_json(t: &Truth) -> Value {
             "name": l.name, "elevation_ft": l.elevation_ft, "height_ft": l.height_ft,
             "walls_ft": l.walls_ft, "doors": l.doors, "windows": l.windows,
         })).collect::<Vec<_>>(),
-        "stairs": t.stairs.iter().map(|(l, r)| json!({"level": l, "risers": r})).collect::<Vec<_>>(),
+        "stairs": t.stairs.iter().map(|(l, r)| json!({key::LEVEL: l, "risers": r})).collect::<Vec<_>>(),
     })
 }
 

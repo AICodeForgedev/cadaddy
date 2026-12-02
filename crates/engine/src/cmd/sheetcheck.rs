@@ -10,6 +10,7 @@
 //! (as the page is displayed): a picture's pixel `(px, py)` from its top-left is
 //! `(px / px_per_inch, paper_h − py / px_per_inch)`.
 
+use cadaddy_mepfix::key;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -474,7 +475,7 @@ impl SheetCorrection {
         let mut f = Vec::new();
         for (on, name) in [
             (self.kind.is_some(), "type"),
-            (self.level.is_some(), "level"),
+            (self.level.is_some(), key::LEVEL),
             (self.title.is_some(), "title"),
             (self.discipline.is_some(), "discipline"),
             (self.scale.is_some(), "scale"),
@@ -610,7 +611,7 @@ pub fn parse_corrections(job: &GuidedJob, answer: &Value) -> std::result::Result
                     }
                     c.kind = Some(t);
                 }
-                "level" => {
+                key::LEVEL => {
                     let t = text().ok_or_else(|| format!("sheet {shown}: level must be text (like \"2\" or \"Level 2\")"))?;
                     c.level = Some(level_code(&t).map_err(|e| format!("sheet {shown}: {e}"))?);
                 }
@@ -855,7 +856,7 @@ pub fn apply(job: &mut GuidedJob) {
                 o.insert("type".into(), json!(t));
             }
             if let Some(l) = &c.level {
-                o.insert("level".into(), json!(l));
+                o.insert(key::LEVEL.into(), json!(l));
                 o.insert("levels".into(), json!([l]));
                 o.insert("level_source".into(), json!("answer"));
             }
@@ -889,7 +890,7 @@ pub fn apply(job: &mut GuidedJob) {
     let view_levels = |sh: &Value| -> Vec<String> {
         sh.get("plan_views")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|v| v.get("level").and_then(Value::as_str)).filter(|l| !l.is_empty()).map(str::to_string).collect())
+            .map(|a| a.iter().filter_map(|v| v.get(key::LEVEL).and_then(Value::as_str)).filter(|l| !l.is_empty()).map(str::to_string).collect())
             .unwrap_or_default()
     };
     let moved: Vec<(String, Vec<String>)> = job
@@ -905,7 +906,7 @@ pub fn apply(job: &mut GuidedJob) {
                     let kind = sh.get("type").and_then(Value::as_str).unwrap_or("");
                     let mut on: Vec<String> = view_levels(sh);
                     if on.is_empty()
-                        && let Some(l) = sh.get("level").and_then(Value::as_str).filter(|l| !l.is_empty() && plan(kind))
+                        && let Some(l) = sh.get(key::LEVEL).and_then(Value::as_str).filter(|l| !l.is_empty() && plan(kind))
                     {
                         on.push(l.to_string());
                     }
@@ -989,7 +990,7 @@ fn is_plan_type(t: &str) -> bool {
 fn levels_of(sh: &Value) -> Vec<String> {
     let mut out: Vec<String> =
         sh.get("levels").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-    let l = str_of(sh, "level");
+    let l = str_of(sh, key::LEVEL);
     if out.is_empty() && !l.is_empty() {
         out.push(l.to_string());
     }
@@ -1078,7 +1079,7 @@ pub fn flags(job: &GuidedJob) -> Vec<Flag> {
         // 3. plans at another scale than their peers, or at paper size (the import's reading)
         // (a site plan is drawn at a site scale of its own)
         let site =
-            |sh: &Value| !super::guided::not_built_reason(str_of(sh, "discipline"), str_of(sh, "title"), str_of(sh, "level"), "title").is_empty();
+            |sh: &Value| !super::guided::not_built_reason(str_of(sh, "discipline"), str_of(sh, "title"), str_of(sh, key::LEVEL), "title").is_empty();
         let scales: Vec<SheetScale> = sheets
             .iter()
             .filter(|sh| str_of(sh, "type") == "plan" && !answered(sh, "scale") && !super::guided::spec_sheet(sh) && !site(sh))
@@ -1183,7 +1184,7 @@ pub fn flags(job: &GuidedJob) -> Vec<Flag> {
             && !discipline.eq_ignore_ascii_case("G")
             && !site
             && (levels_of(sh).is_empty() || str_of(sh, "level_source") == "ask")
-            && !answered(sh, "level")
+            && !answered(sh, key::LEVEL)
         {
             out.push(Flag {
                 kind: "trade_plan_no_level",
@@ -1312,7 +1313,7 @@ pub fn write_packet(job: &GuidedJob, dir: &Path) -> Value {
                         "title": sh.get("title"),
                         "discipline": sh.get("discipline"),
                         "type": sh.get("type"),
-                        "level": sh.get("level"),
+                        key::LEVEL: sh.get(key::LEVEL),
                         "levels": sh.get("levels"),
                         "level_source": sh.get("level_source"),
                         "scale": {
@@ -1330,7 +1331,7 @@ pub fn write_packet(job: &GuidedJob, dir: &Path) -> Value {
                         "not_built": sh.get("not_built"),
                         "corrected": given.map(|c| json!(c)),
                         "flags": flags.iter().filter(|f| same_sheet(&f.sheet, number) && !f.sheet.is_empty()).map(|f| f.kind).collect::<Vec<_>>(),
-                        "confidence": super::sheetanswers::sheet_confidence(&flags, number, &levels_of(sh)),
+                        key::CONFIDENCE: super::sheetanswers::sheet_confidence(&flags, number, &levels_of(sh)),
                     })
                 })
                 .collect()

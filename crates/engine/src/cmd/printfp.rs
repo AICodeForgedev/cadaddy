@@ -26,6 +26,7 @@
 //! The words are rule data (`wordrules.json`: `fp.*`), the sizes, heights and limits
 //! `printfp.json`, each with its source.
 
+use cadaddy_mepfix::key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::{Drawing, EntityKind};
@@ -1028,12 +1029,12 @@ pub(crate) struct SourceRead {
 impl SourceRead {
     fn to_json(&self) -> Value {
         json!({
-            "source": self.source, "kind": self.kind, "level": self.level, "heads": self.heads, "heads_by_type": self.heads_by_type,
+            "source": self.source, key::KIND: self.kind, key::LEVEL: self.level, "heads": self.heads, "heads_by_type": self.heads_by_type,
             "pipe_ft": printmep::r1(self.pipe_ft),
             "pipe_by_size": self.pipe_by_size.iter().map(|(k, v)| (k.clone(), json!(printmep::r1(*v)))).collect::<serde_json::Map<String, Value>>(),
             "table": self.table.iter().map(|(l, n, c)| json!({"row": l, "table": n, "counted": c})).collect::<Vec<_>>(),
             "table_differs": self.table_differs, "placed": self.placed,
-            "legend": self.legend.iter().map(|(l, k, f)| json!({"label": l, "kind": k, "symbol": f})).collect::<Vec<_>>(),
+            "legend": self.legend.iter().map(|(l, k, f)| json!({"label": l, key::KIND: k, "symbol": f})).collect::<Vec<_>>(),
         })
     }
 }
@@ -1101,11 +1102,11 @@ impl FpRead {
             "supervised_valves": {"callouts": self.callouts.len(), "built": self.valves,
                 "by_kind": self.mep.equipment.iter().filter(|e| e.kind == super::fpsupervise::VALVE_KIND)
                     .fold(BTreeMap::<String, usize>::new(), |mut m, e| { *m.entry(e.properties.get("VALVE_TYPE").cloned().unwrap_or_default()).or_default() += 1; m }),
-                "unplaced": self.valves_unplaced.iter().map(|v| json!({"kind": v.kind, "text": v.text, "sources": v.sources})).collect::<Vec<_>>(),
+                "unplaced": self.valves_unplaced.iter().map(|v| json!({key::KIND: v.kind, "text": v.text, "sources": v.sources})).collect::<Vec<_>>(),
                 "valves": self.mep.equipment.iter().filter(|e| e.kind == super::fpsupervise::VALVE_KIND).take(200)
-                    .map(|e| json!({"tag": e.tag, "type": e.properties.get("VALVE_TYPE"), "level": e.level,
+                    .map(|e| json!({"tag": e.tag, "type": e.properties.get("VALVE_TYPE"), key::LEVEL: e.level,
                         "at": [printmep::r1((e.min[0] + e.max[0]) / 2.0), printmep::r1((e.min[1] + e.max[1]) / 2.0)],
-                        "position": e.sources.get("position"), "level_from": e.sources.get("level")}))
+                        "position": e.sources.get("position"), "level_from": e.sources.get(key::LEVEL)}))
                     .collect::<Vec<_>>()},
             "rules": {"symbols": rules().symbols.source, "bars": rules().bars.source, "heights": rules().heights.source, "pages": rules().pages.source},
         })
@@ -1184,6 +1185,7 @@ fn add_source(
                 corrections: Vec::new(),
                 tag: String::new(),
                 cfm: None,
+                concealed: false,
             });
         }
         for p in &page.pipes {
@@ -1387,7 +1389,7 @@ fn place_page<'a>(page: &Drawing, tags: &[(String, P)], floors: &'a [Floor<'a>],
         Err(why) => (None, json!({"checked": false, "why": why})),
     };
     let how = json!({
-        "method": "room numbers", "onto": floor.sh.number, "level": floor.sh.level, "matched": n, "residual_ft": (res * 100.0).round() / 100.0,
+        "method": "room numbers", "onto": floor.sh.number, key::LEVEL: floor.sh.level, "matched": n, "residual_ft": (res * 100.0).round() / 100.0,
         "scale": (sim.scale() * 1.0e4).round() / 1.0e4, "rotation_deg": (sim.rotation_deg() * 100.0).round() / 100.0,
         "page_in_per_ft": (page_upf * 1.0e4).round() / 1.0e4, "walls": walls_json,
     });

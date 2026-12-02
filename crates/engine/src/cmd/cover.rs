@@ -18,6 +18,7 @@
 //! load re-checks it ([`CoverRecord::validate`]): an area that claims ready with open items or
 //! unsigned phases is no longer ready, and the answer says which.
 
+use cadaddy_mepfix::key;
 use std::sync::Arc;
 
 use cadaddy_mepfix::covercheck::{
@@ -158,7 +159,7 @@ fn kind_name(k: AreaKind) -> &'static str {
 
 fn compact(a: &CoverArea) -> Value {
     let (done, items) = a.checklist_progress();
-    let mut v = json!({ "id": a.id, "kind": kind_name(a.kind), "level": a.level, "rooms": a.rooms, "done": done, "items": items, "photos": a.photos.len(), "ready": a.ready_to_cover });
+    let mut v = json!({ "id": a.id, key::KIND: kind_name(a.kind), key::LEVEL: a.level, "rooms": a.rooms, "done": done, "items": items, "photos": a.photos.len(), "ready": a.ready_to_cover });
     if !a.face.is_empty() {
         v["face"] = json!(a.face);
     }
@@ -251,8 +252,8 @@ fn run_status(s: &mut Session, p: &Value) -> Result<Value> {
             json!({ "project": "", "levels": [], "total": 0, "offset": 0, "areas": [], "phases": [], "hint": "the drawing has no cover record yet: run cover.init {model: the print set's truth.json or its folder}" }),
         );
     };
-    let level = text(p, "level");
-    let kind = text(p, "kind").to_ascii_lowercase();
+    let level = text(p, key::LEVEL);
+    let kind = text(p, key::KIND).to_ascii_lowercase();
     let ready = p.get("ready").and_then(Value::as_bool);
     let offset = p.get("offset").and_then(Value::as_u64).map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
     let limit = p.get("limit").and_then(Value::as_u64).map_or(PAGE, |v| usize::try_from(v).unwrap_or(PAGE_MAX)).clamp(1, PAGE_MAX);
@@ -269,14 +270,14 @@ fn run_status(s: &mut Session, p: &Value) -> Result<Value> {
         .into_iter()
         .filter(|l| level.is_empty() || l.level.eq_ignore_ascii_case(&level))
         .map(|l| {
-            json!({ "level": l.level, "walls_total": l.walls_total, "walls_ready": l.walls_ready, "ceilings_total": l.ceilings_total, "ceilings_ready": l.ceilings_ready, "photos": l.photos, "phases_signed": l.phases_signed, "phases_total": l.phases_total })
+            json!({ key::LEVEL: l.level, "walls_total": l.walls_total, "walls_ready": l.walls_ready, "ceilings_total": l.ceilings_total, "ceilings_ready": l.ceilings_ready, "photos": l.photos, "phases_signed": l.phases_signed, "phases_total": l.phases_total })
         })
         .collect();
     let phases: Vec<Value> = rec
         .phases
         .iter()
         .filter(|ph| level.is_empty() || ph.levels.is_empty() || ph.levels.iter().any(|l| l.eq_ignore_ascii_case(&level)))
-        .map(|ph| json!({ "id": ph.id, "name": ph.name, "level": ph.levels.join(", "), "signed": ph.signed }))
+        .map(|ph| json!({ "id": ph.id, "name": ph.name, key::LEVEL: ph.levels.join(", "), "signed": ph.signed }))
         .collect();
     let mut v = json!({ "project": rec.project, "levels": levels, "total": total, "offset": offset, "areas": areas, "phases": phases });
     if offset.saturating_add(limit) < total {
@@ -324,7 +325,7 @@ fn run_uncheck(s: &mut Session, p: &Value) -> Result<Value> {
 fn run_sign(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut rec, cleared) = need(s, SIGN)?;
     let phase = req(SIGN, p, "phase")?;
-    let level = req(SIGN, p, "level")?;
+    let level = req(SIGN, p, key::LEVEL)?;
     let (inspector, date, permit, notes) = (text(p, "inspector"), text(p, "date"), text(p, "permit"), text(p, "notes"));
     if rec.sign_phase(&phase, &level, &inspector, &date) == 0 {
         let mut names: Vec<String> = Vec::new();
@@ -354,7 +355,7 @@ fn run_sign(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     store(s, SIGN, &rec)?;
-    Ok(with_cleared(json!({ "signed": signed, "level": level }), &cleared))
+    Ok(with_cleared(json!({ "signed": signed, key::LEVEL: level }), &cleared))
 }
 
 // ---- cover.ready ---------------------------------------------------------------------------------
@@ -395,7 +396,7 @@ fn run_wall(s: &mut Session, p: &Value) -> Result<Value> {
     let (rec, cleared) = need(s, WALL)?;
     let plan = stored_plan(s);
     let (wall, tapped) = if let Some(at) = p.get("at").and_then(pt2) {
-        let level = req(WALL, p, "level")?;
+        let level = req(WALL, p, key::LEVEL)?;
         let d = reach(p);
         let (area, _) = resolve_wall_tap(&rec, &plan.walls, at, &level, d)
             .ok_or_else(|| bad(WALL, format!("no wall within {d} ft of [{}, {}] on level {level}", at[0], at[1])))?;
@@ -415,7 +416,7 @@ fn run_wall(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let faces = rec.wall_areas(&wall);
     let level = faces.first().map(|a| a.level.clone()).unwrap_or_default();
-    let mut v = json!({ "wall": wall, "level": level, "faces": faces.iter().map(|a| face_value(a)).collect::<Vec<_>>() });
+    let mut v = json!({ "wall": wall, key::LEVEL: level, "faces": faces.iter().map(|a| face_value(a)).collect::<Vec<_>>() });
     if let Some(t) = &tapped {
         v["tapped"] = json!(t);
         let photos: Vec<Value> = rec.area(t).map(|a| a.photos.iter().map(photo_value).collect()).unwrap_or_default();
@@ -446,7 +447,7 @@ fn run_photo(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut rec, cleared) = need(s, PHOTO)?;
     let plan = stored_plan(s);
     let at = p.get("at").and_then(pt2).ok_or_else(|| bad(PHOTO, "give `at`: [x, y] in building feet, where the photo was taken"))?;
-    let level = req(PHOTO, p, "level")?;
+    let level = req(PHOTO, p, key::LEVEL)?;
     let uri = req(PHOTO, p, "uri")?;
     let id = Some(text(p, "id")).filter(|x| !x.is_empty()).unwrap_or_else(|| next_photo_id(&rec));
     let elevation_ft = match p.get("elevation_ft") {

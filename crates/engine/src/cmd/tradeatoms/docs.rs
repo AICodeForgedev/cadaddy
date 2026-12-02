@@ -21,6 +21,7 @@
 //! kept once per thing it counts, from the last file read in path order).
 
 use super::*;
+use cadaddy_mepfix::key;
 
 /// Most files read, pages per file, facts kept.
 const MAX_FILES: usize = 400;
@@ -1788,7 +1789,7 @@ fn accessory_kind_on_page(lines: &[(usize, &str)], i: usize, r: &Rules) -> Optio
         .list("specialties.accessory_kinds")
         .iter()
         .filter_map(|k| {
-            let name = k.get("kind")?.as_str()?.to_string();
+            let name = k.get(key::KIND)?.as_str()?.to_string();
             let words: Vec<String> = k.get("words")?.as_array()?.iter().filter_map(Value::as_str).map(str::to_ascii_uppercase).take(32).collect();
             Some((name, words))
         })
@@ -1891,18 +1892,20 @@ pub(crate) fn compare(facts: &[Fact], ix: &super::super::mepatoms::Index, level:
             continue;
         }
         let (what, model, query) = match f.key.as_str() {
-            "framing.joists_listed" => ("floor joists", q("framing", "joist", None).count as f64, json!({"trade": "framing", "kind": "joist"})),
-            "framing.joists_material" => {
-                ("floor joists (the material list's pieces)", q("framing", "joist", None).count as f64, json!({"trade": "framing", "kind": "joist"}))
-            }
-            "framing.trusses_listed" => ("roof trusses", q("framing", "truss", None).count as f64, json!({"trade": "framing", "kind": "truss"})),
+            "framing.joists_listed" => ("floor joists", q("framing", "joist", None).count as f64, json!({"trade": "framing", key::KIND: "joist"})),
+            "framing.joists_material" => (
+                "floor joists (the material list's pieces)",
+                q("framing", "joist", None).count as f64,
+                json!({"trade": "framing", key::KIND: "joist"}),
+            ),
+            "framing.trusses_listed" => ("roof trusses", q("framing", "truss", None).count as f64, json!({"trade": "framing", key::KIND: "truss"})),
             "openings.doors_listed" => {
-                ("doors (hardware sets' openings)", q("openings", "door", None).count as f64, json!({"trade": "openings", "kind": "door"}))
+                ("doors (hardware sets' openings)", q("openings", "door", None).count as f64, json!({"trade": "openings", key::KIND: "door"}))
             }
             "specialties.accessory" => {
                 // By its tag and model: two submittals can use one tag.
                 let t = q("specialties", "accessory", Some(&f.value));
-                ("toilet accessory", t.pieces(), json!({"trade": "specialties", "kind": "accessory", "item": f.value}))
+                ("toilet accessory", t.pieces(), json!({"trade": "specialties", key::KIND: "accessory", "item": f.value}))
             }
             _ => continue,
         };
@@ -1911,7 +1914,7 @@ pub(crate) fn compare(facts: &[Fact], ix: &super::super::mepatoms::Index, level:
             j["difference_pct"] = json!(p);
         }
         if mine {
-            j["level"] = json!(scope_level(f));
+            j[key::LEVEL] = json!(scope_level(f));
         } else if level.is_some() {
             j["note"] = json!("the documents' number is the whole job's; the model's is the level asked");
         }
@@ -1945,7 +1948,7 @@ pub(crate) fn compare(facts: &[Fact], ix: &super::super::mepatoms::Index, level:
             "documents_say": "the hardware schedule's sets: each item's quantity per door times the set's openings",
             "source": source,
             "model": model,
-            "model_query": {"trade": "openings", "kind": kind},
+            "model_query": {"trade": "openings", key::KIND: kind},
         });
         if let Some(p) = pct(n, model) {
             j["difference_pct"] = json!(p);

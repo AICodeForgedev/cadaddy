@@ -250,6 +250,11 @@ impl SheetLines {
         self.stripped.get(i).copied().unwrap_or(false)
     }
 
+    /// Drawing units per inch the linework was sampled at.
+    pub(crate) fn k_in(&self) -> f64 {
+        self.k_in
+    }
+
     /// The sheet holding `p`.
     pub(crate) fn sheet_at(&self, p: [f64; 2]) -> Option<usize> {
         let c = Vec2::new(p[0], p[1]);
@@ -350,6 +355,11 @@ impl SheetLines {
         let blocks = blocks(pts, 48.0 * self.k_in);
         let most = blocks.first().map_or(0, |b| b.0);
         blocks.into_iter().filter(|(n, _)| *n >= MIN_POINTS && *n as f64 >= VIEW_BLOCK_SHARE * most as f64).map(|(_, r)| r).collect()
+    }
+
+    /// The side of the cells a sheet's blocks of linework are grouped by (4'): [`Self::view_blocks`].
+    pub(crate) fn block_cell(&self) -> f64 {
+        48.0 * self.k_in
     }
 
     /// [`Self::fit_why`] of the points `src` (a sheet's, or one view's).

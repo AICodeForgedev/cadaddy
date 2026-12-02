@@ -25,6 +25,7 @@
 //! Positions come from Q255's sheet map (each sheet aligned by its grid), not from the truth.
 
 use crate::heights::{LevelContext, SegmentInput, TradeRules, resolve_heights};
+use crate::key;
 use crate::sheet_reader::{Alignment, RecognisedSheet, SheetMap, building_from_model};
 use crate::truth::{HeightSource, Truth};
 use cadaddy_doc::{Drawing, EntityKind};
@@ -666,8 +667,8 @@ pub fn score(t: &Truth, res: &ConduitResult) -> ConduitScore {
 /// `"StackRule"` for height, `"assumed route"` for homeruns).
 pub fn spec_runs(res: &ConduitResult, level_names: &[(&str, &str)]) -> (Vec<serde_json::Value>, Vec<serde_json::Value>, Vec<(String, String)>) {
     let systems = vec![
-        serde_json::json!({"name": CONDUIT_SYSTEM, "layer": CONDUIT_SYSTEM, "kind": "conduit", "size_in": [DEFAULT_SIZE_IN, 0], "bottom_ft": 9}),
-        serde_json::json!({"name": HOMERUN_SYSTEM, "layer": HOMERUN_SYSTEM, "kind": "cable", "size_in": [0.5, 0], "bottom_ft": 9}),
+        serde_json::json!({"name": CONDUIT_SYSTEM, "layer": CONDUIT_SYSTEM, key::KIND: "conduit", "size_in": [DEFAULT_SIZE_IN, 0], "bottom_ft": 9}),
+        serde_json::json!({"name": HOMERUN_SYSTEM, "layer": HOMERUN_SYSTEM, key::KIND: "cable", "size_in": [0.5, 0], "bottom_ft": 9}),
     ];
     let level_of = |code: &str| level_names.iter().find(|(c, _)| *c == code).map(|x| x.1);
     let pt = |p: [f64; 2]| serde_json::json!([p[0] * 12.0, p[1] * 12.0]);
@@ -685,7 +686,7 @@ pub fn spec_runs(res: &ConduitResult, level_names: &[(&str, &str)]) -> (Vec<serd
         untagged += usize::from(!c.size_from_tag);
         let size_src = if c.size_from_tag { "tag" } else { "default" };
         let mut run = serde_json::json!({
-            "system": CONDUIT_SYSTEM, "level": level,
+            key::SYSTEM: CONDUIT_SYSTEM, key::LEVEL: level,
             "points": [pt(c.from_ft), pt(c.to_ft)],
             "size_in": [c.size_in, 0], "bottoms_ft": [b],
             "source": format!("size {size_src}, height {}", height_src(&c.height_source)),
@@ -703,7 +704,7 @@ pub fn spec_runs(res: &ConduitResult, level_names: &[(&str, &str)]) -> (Vec<serd
         }
         homeruns += 1;
         let mut run = serde_json::json!({
-            "system": HOMERUN_SYSTEM, "level": level,
+            key::SYSTEM: HOMERUN_SYSTEM, key::LEVEL: level,
             "points": h.route_ft.iter().map(|p| pt(*p)).collect::<Vec<_>>(),
             "size_in": [0.5, 0], "bottoms_ft": h.bottoms_ft,
             "source": format!(

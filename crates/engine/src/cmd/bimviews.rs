@@ -29,6 +29,7 @@
 //!
 //! Counts, the takeoff, queries, clashes, exports and plots read the drawing, never a view.
 
+use cadaddy_mepfix::key;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -97,10 +98,10 @@ impl View {
     /// `m`, `f`, `r`).
     pub fn parse(s: &str) -> Option<View> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "systems" | "system" | "s" => Some(View::Systems),
+            "systems" | key::SYSTEM | "s" => Some(View::Systems),
             "architectural" | "architecture" | "arch" | "a" => Some(View::Architectural),
             "mep" | "m" => Some(View::Mep),
-            "floor" | "level" | "f" => Some(View::Floor),
+            "floor" | key::LEVEL | "f" => Some(View::Floor),
             "room" | "r" => Some(View::Room),
             _ => None,
         }
@@ -677,7 +678,7 @@ fn plates_of(d: &Drawing) -> HashMap<String, Plates> {
 
 /// A run's base id (its `mepid` before the piece).
 fn run_base_of(e: &Entity) -> Option<&str> {
-    bimlook::made_tag(e, "mepid").and_then(|id| id.rsplit_once('/')).map(|(b, _)| b)
+    bimlook::made_tag(e, key::MEPID).and_then(|id| id.rsplit_once('/')).map(|(b, _)| b)
 }
 
 /// A mesh's corners' box.
@@ -705,8 +706,8 @@ fn plan_point(d: &Drawing, e: &Entity) -> Option<Vec2> {
 fn circuit_of(e: &Entity) -> (Option<String>, Option<String>) {
     let ps = cadaddy_doc::props::read(&e.common.xdata);
     let get = |k: &str| ps.get(k).map(|p| p.text()).map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
-    let circuit = get("circuit").or_else(|| bimlook::made_tag(e, "circuit").map(str::to_string).filter(|t| !t.is_empty()));
-    let panel = get("panel").or_else(|| circuit.as_deref().and_then(|c| c.rsplit_once('-')).map(|(p, _)| p.trim().to_string()));
+    let circuit = get(key::CIRCUIT).or_else(|| bimlook::made_tag(e, key::CIRCUIT).map(str::to_string).filter(|t| !t.is_empty()));
+    let panel = get(key::PANEL).or_else(|| circuit.as_deref().and_then(|c| c.rsplit_once('-')).map(|(p, _)| p.trim().to_string()));
     (circuit, panel)
 }
 
@@ -717,9 +718,9 @@ fn text_of(e: &Entity, c: &Class) -> String {
         Some(c.ty.as_str()),
         bimlook::made_name(e),
         bimlook::made_tag(e, "tag"),
-        bimlook::made_tag(e, "kind"),
+        bimlook::made_tag(e, key::KIND),
         bimlook::made_tag(e, "part"),
-        bimlook::made_tag(e, "system"),
+        bimlook::made_tag(e, key::SYSTEM),
         bimlook::made_tag(e, "title"),
         bimlook::made_tag(e, "type"),
     ]
@@ -852,7 +853,7 @@ impl Scope {
         let text = text_of(e, c);
         let size = bimlook::made_tag(e, "size").and_then(super::fidelity::size_inches);
         if part == "mep" {
-            let kind = bimlook::made_tag(e, "kind").unwrap_or("").to_ascii_lowercase();
+            let kind = bimlook::made_tag(e, key::KIND).unwrap_or("").to_ascii_lowercase();
             let mpart = bimlook::made_tag(e, "part").unwrap_or("").to_ascii_lowercase();
             if let Some(piece) = mpart.strip_prefix("atom:") {
                 return match piece {
@@ -980,9 +981,9 @@ impl Scope {
     /// Raceway or cable: a feeder's (by the distribution data: what it reaches) or a branch
     /// circuit's; unknown, by its size.
     fn raceway(&self, e: &Entity, size: Option<f64>) -> What {
-        let system = bimlook::made_tag(e, "system").unwrap_or("").trim().to_string();
+        let system = bimlook::made_tag(e, key::SYSTEM).unwrap_or("").trim().to_string();
         let ps = cadaddy_doc::props::read(&e.common.xdata);
-        let prop_system = ps.get("system").map(|p| p.text()).unwrap_or_default();
+        let prop_system = ps.get(key::SYSTEM).map(|p| p.text()).unwrap_or_default();
         let feeder_sys = |s: &str| s.eq_ignore_ascii_case(super::gearbuild::FEEDER_SYSTEM);
         let base = run_base_of(e).or_else(|| ps.get("run").map(|_| "")).unwrap_or("");
         let ends = self.feeder_ends.get(base);
@@ -998,7 +999,7 @@ impl Scope {
                 || s.to_ascii_lowercase().starts_with(super::printcond::CIRCUIT_TAG)
                 || s.eq_ignore_ascii_case(super::ugplan::E_UG)
         };
-        if branch_sys(&system) || branch_sys(&prop_system) || ps.get("circuit").is_some_and(|p| !p.text().trim().is_empty()) {
+        if branch_sys(&system) || branch_sys(&prop_system) || ps.get(key::CIRCUIT).is_some_and(|p| !p.text().trim().is_empty()) {
             return What::Branch;
         }
         if size.is_some_and(|z| z >= self.rules.feeder_min_in) { What::Feeder { unit: false } } else { What::Branch }
@@ -1046,7 +1047,7 @@ impl Scope {
         if super::wallgen::made_as(e).as_deref() == Some("room") {
             return super::bspec::room_element_label(e).is_some_and(|n| n.eq_ignore_ascii_case(&r.name));
         }
-        let by_prop = cadaddy_doc::props::read(&e.common.xdata).get("room").map(|p| p.text()).filter(|t| !t.trim().is_empty());
+        let by_prop = cadaddy_doc::props::read(&e.common.xdata).get(key::ROOM).map(|p| p.text()).filter(|t| !t.trim().is_empty());
         if let Some(t) = by_prop
             && t.trim().eq_ignore_ascii_case(&r.name)
         {
@@ -1653,7 +1654,7 @@ fn follow(d: &Drawing, sp: Option<&cadaddy_walk3d::BuildingSpec>, s: &Scope, sta
             }
         }
         (None, None) => {
-            if let Some(sy) = bimlook::made_tag(e, "system").map(up).filter(|x| !x.is_empty()) {
+            if let Some(sy) = bimlook::made_tag(e, key::SYSTEM).map(up).filter(|x| !x.is_empty()) {
                 systems.insert(sy);
             }
         }
@@ -1673,7 +1674,7 @@ fn follow(d: &Drawing, sp: Option<&cadaddy_walk3d::BuildingSpec>, s: &Scope, sta
         }
         let lv = super::bspec::made_level(x).unwrap_or_default();
         let xt = bimlook::made_tag(x, "tag").map(up);
-        let sy = bimlook::made_tag(x, "system").map(up).unwrap_or_default();
+        let sy = bimlook::made_tag(x, key::SYSTEM).map(up).unwrap_or_default();
         let feeder_run = run_base_of(x).and_then(|b| s.feeder_ends.get(b)).is_some_and(|to| to.iter().any(|t| allowed(gear.get(t), &lv)));
         let hit = xt.as_ref().is_some_and(|t| allowed(gear.get(t), &lv))
             || (!sy.is_empty() && (systems.contains(&sy) || feeder_tags.contains(&sy)))
@@ -2241,8 +2242,8 @@ pub fn view_json(d: &Drawing, look: &Look) -> Value {
     let mut out = json!({
         "view": view.name(),
         "full": look.full_mep,
-        "level": scope.level,
-        "room": scope.room,
+        key::LEVEL: scope.level,
+        key::ROOM: scope.room,
         "breadcrumb": crumb,
         "switches": SWITCHES.iter().map(|k| (k.to_string(), json!(switch_on(look, k)))).collect::<serde_json::Map<String, Value>>(),
         "offered": offered,
@@ -2288,7 +2289,7 @@ fn run_view(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(b) = p.get("full").and_then(Value::as_bool) {
         look.full_mep = b;
     }
-    match p.get("level") {
+    match p.get(key::LEVEL) {
         None => {}
         Some(Value::Null) => {
             look.level = None;
@@ -2307,7 +2308,7 @@ fn run_view(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some(v) => return Err(bad(CMD, format!("`level` must be a level name or null, got {v}"))),
     }
-    match p.get("room") {
+    match p.get(key::ROOM) {
         None => {}
         Some(Value::Null) => {
             look.room = None;
@@ -2315,8 +2316,8 @@ fn run_view(s: &mut Session, p: &Value) -> Result<Value> {
                 look.view = Some(View::Floor.name().into());
             }
         }
-        Some(Value::String(_) | Value::Number(_)) if number_or_name_param(p, "room").is_some() => {
-            let r = number_or_name_param(p, "room").unwrap_or_default();
+        Some(Value::String(_) | Value::Number(_)) if number_or_name_param(p, key::ROOM).is_some() => {
+            let r = number_or_name_param(p, key::ROOM).unwrap_or_default();
             let level = look.level.clone().or_else(|| first_level(d, None)).ok_or_else(|| bad(CMD, "the Room view needs a level: give `level`"))?;
             let rooms = rooms_on(d, &level);
             let hit =
@@ -2541,11 +2542,11 @@ fn run_report(s: &mut Session, p: &Value) -> Result<Value> {
     let width = p.get("width").and_then(Value::as_u64).unwrap_or(1600).clamp(64, 8192) as u32;
     let height = p.get("height").and_then(Value::as_u64).unwrap_or(1000).clamp(64, 8192) as u32;
     let base = Look::of(d);
-    let level = match str_param(p, "level") {
+    let level = match str_param(p, key::LEVEL) {
         Some(l) => Some(level_named(d, REPORT, l)?),
         None => first_level(d, None),
     };
-    let room = number_or_name_param(p, "room").or_else(|| level.as_deref().and_then(|l| rooms_on(d, l).into_iter().next().map(|r| r.0)));
+    let room = number_or_name_param(p, key::ROOM).or_else(|| level.as_deref().and_then(|l| rooms_on(d, l).into_iter().next().map(|r| r.0)));
     let total = d.model.iter().take(MAX_SCAN).filter(|e| bimlook::classify(d, e).is_some()).count();
     let mut views = serde_json::Map::new();
     let mut at = |name: &str, view: View, full: bool| {
@@ -2566,8 +2567,8 @@ fn run_report(s: &mut Session, p: &Value) -> Result<Value> {
     at("mep", View::Mep, false);
     at("mep_full", View::Mep, true);
     at("floor", View::Floor, false);
-    at("room", View::Room, false);
-    Ok(json!({"total": total, "level": level, "room": room, "views": views}))
+    at(key::ROOM, View::Room, false);
+    Ok(json!({"total": total, key::LEVEL: level, key::ROOM: room, "views": views}))
 }
 
 #[cfg(test)]

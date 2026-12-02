@@ -12,6 +12,7 @@
 
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Handle, Mesh, MeshFace, MeshKind, RawTag, Space};
 use cadaddy_geom::{Polyline, Vec2, Vec3};
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, Issue, Level, Part, Role, level_at};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -213,7 +214,7 @@ pub(crate) fn skip_bad_made_runs(sp: &mut BuildingSpec, issues: &[Issue]) -> Vec
     for (k, msgs) in bad.iter().rev() {
         if *k < sp.mep.runs.len() {
             let r = sp.mep.runs.remove(*k);
-            rows.push(json!({"run": k, "id": r.id, "system": r.system, "level": r.level, "made": r.made.as_str(), "errors": msgs}));
+            rows.push(json!({"run": k, "id": r.id, key::SYSTEM: r.system, key::LEVEL: r.level, "made": r.made.as_str(), "errors": msgs}));
         }
     }
     rows.reverse();
@@ -426,22 +427,6 @@ struct TagStyle {
     number_shapes: std::collections::HashSet<String>,
 }
 
-/// A room number's shape: each digit `9`, each letter `A`.
-fn number_shape(t: &str) -> String {
-    t.trim()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_digit() {
-                '9'
-            } else if c.is_alphabetic() {
-                'A'
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
 /// [`TagStyle`] of the labels naming the spec's rooms; None without three of them.
 fn tag_height(sp: &BuildingSpec, texts: &[(Handle, String, Vec2, f64)]) -> Option<TagStyle> {
     let mut hs: Vec<f64> = texts
@@ -453,7 +438,8 @@ fn tag_height(sp: &BuildingSpec, texts: &[(Handle, String, Vec2, f64)]) -> Optio
         return None;
     }
     hs.sort_by(f64::total_cmp);
-    let number_shapes = sp.rooms.iter().filter_map(|r| r.number.as_deref()).filter(|n| !n.trim().is_empty()).map(number_shape).collect();
+    let number_shapes =
+        sp.rooms.iter().filter_map(|r| r.number.as_deref()).filter(|n| !n.trim().is_empty()).map(super::perceive::geometry::number_shape).collect();
     hs.get(hs.len() / 2).map(|&height| TagStyle { height, number_shapes })
 }
 
@@ -464,7 +450,7 @@ fn plan_room_tag(text: &str, height: f64, style: Option<&TagStyle>) -> bool {
     let Some(st) = style else { return false };
     let sized = height.is_finite() && height >= TAG_HEIGHT_BAND.0 * st.height && height <= TAG_HEIGHT_BAND.1 * st.height;
     let geo = |t: &str| super::perceive::geometry::room_name_score(t);
-    let number = super::perceive::geometry::room_number(text) && st.number_shapes.contains(&number_shape(text));
+    let number = super::perceive::geometry::room_number(text) && st.number_shapes.contains(&super::perceive::geometry::number_shape(text));
     sized && room_tag_text(text) && (number || (geo(text) >= 3 && super::autospec::room_like_name(text)))
 }
 
@@ -983,7 +969,7 @@ fn run_bim_from_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .map(|pg| {
             let sheet = pg.get("sheet").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or("(no number)");
-            match pg.get("level").and_then(Value::as_str).filter(|l| !l.is_empty()) {
+            match pg.get(key::LEVEL).and_then(Value::as_str).filter(|l| !l.is_empty()) {
                 Some(l) => format!("{sheet} (level {l})"),
                 None => sheet.to_string(),
             }
@@ -1063,6 +1049,9 @@ struct Traced {
     /// Why its outline is derived when no drawn line closes it (a room divided from the floor it
     /// shares with another): its element is marked derived with this basis.
     basis: Option<String>,
+    /// A room outside the building (a patio, a deck) traced to its drawn edges and the building's
+    /// face beside its shell (Q6855): no walls round it.
+    exterior: bool,
 }
 
 /// Grid cell size for the spatial index of traced rooms (Q6029): two rooms are the same only when
@@ -1127,6 +1116,9 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
     let mut outline_cache = None;
     // Each storey's floor grid, made the first time one of its rooms is traced.
     let mut floors: std::collections::HashMap<String, Option<wallgen::Floors>> = std::collections::HashMap::new();
+    // Each storey's lines that may bound a room outside the building, read the first time one is.
+    let mut exterior_edges: std::collections::HashMap<String, wallgen::ExteriorEdges> = std::collections::HashMap::new();
+    let upf_here = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let mut floor_misses: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut missed_labels: std::collections::BTreeMap<String, Vec<Vec2>> = std::collections::BTreeMap::new();
     // (level, room of its floor grid, name, where) of each room name traced on a storey's floor.
@@ -1177,10 +1169,28 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
             .map(|x| x.1.as_str()),
     );
     let spec_number = |t: &str| sp.rooms.iter().any(|r| numbers_room(r, t));
+    // The plans' room tag style (Q6899): the number shapes their room tags print (`101`, `M101`).
+    // Their other numbers (keynotes, detail and dimension pieces) number no room, and a name
+    // with no room word is a room's only printed with a number in that style. (A spec room's own
+    // number put at its tag, `Handle(0)`, is one.)
+    let style = {
+        let on_plans = |at: &Vec2| regions.is_empty() || level_at(&sp.levels, at.x, at.y).is_some();
+        let names = texts.iter().filter(|(h, _, at, _)| *h != Handle(0) && on_plans(at)).map(|(_, t, at, ht)| (t.as_str(), *at, *ht));
+        let numbers: Vec<(&str, Vec2, f64)> = texts
+            .iter()
+            .filter(|(h, t, at, _)| *h != Handle(0) && super::perceive::geometry::room_number(t) && !callouts.is_callout(t) && on_plans(at))
+            .map(|(_, t, at, ht)| (t.as_str(), *at, *ht))
+            .collect();
+        super::perceive::geometry::tag_number_shapes(names, &numbers)
+    };
+    let in_style = |h: Handle, t: &str| h == Handle(0) || style.as_ref().is_none_or(|st| st.contains(&super::perceive::geometry::number_shape(t)));
+    let styled_numbers = super::perceive::geometry::NumbersByY::of(
+        texts.iter().filter(|(h, t, _, _)| super::perceive::geometry::room_number(t) && in_style(*h, t)).map(|(_, _, at, ht)| (*at, *ht)),
+    );
     // The plans' room numbers, for a room left without one after the trace.
     let number_tags: Vec<(String, Vec2)> = texts
         .iter()
-        .filter(|(_, t, _, _)| super::perceive::geometry::room_number(t) && !callouts.is_callout(t))
+        .filter(|(h, t, _, _)| super::perceive::geometry::room_number(t) && (*h == Handle(0) || !callouts.is_callout(t)) && in_style(*h, t))
         .filter(|(_, t, _, h)| tagged || spec_number(t) || plan_room_tag(t, *h, tag_h.as_ref()))
         .map(|(_, t, at, _)| (t.trim().to_string(), *at))
         .take(MAX_ROOMS * 10)
@@ -1189,12 +1199,14 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
     // a room the spec knows by number alone.
     let name_labels: Vec<(String, Vec2)> = texts
         .iter()
-        .filter(|(_, t, _, h)| {
+        .filter(|(_, t, at, h)| {
             !super::perceive::geometry::room_number(t)
                 && room_tag_text(t)
                 && super::perceive::geometry::room_name_score(t) > 0
                 && super::autospec::room_like_name(t)
                 && tag_h.as_ref().is_none_or(|st| h.is_finite() && *h >= TAG_HEIGHT_BAND.0 * st.height && *h <= TAG_HEIGHT_BAND.1 * st.height)
+                // (No room word: a room's name only printed with its number in the tag style.)
+                && (super::perceive::geometry::room_name_score(t) >= 3 || style.is_none() || styled_numbers.printed_with(*at, *h, t.chars().count()))
         })
         .map(|(_, t, at, _)| (t.trim().to_string(), *at))
         .take(MAX_ROOMS * 10)
@@ -1229,6 +1241,7 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
             on_floor: true,
             floor_room: None,
             basis: None,
+            exterior: false,
         });
     }
     let n_circulation = out.len();
@@ -1240,12 +1253,38 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
         .map(|(_, t, at, _)| (t.trim().to_string(), *at))
         .take(MAX_ROOMS * 10)
         .collect();
+    // Where the plans label a room outside the building (`PATIO`): its label's other lines
+    // (`COVERED` over it, its number) are the same room's.
+    let exterior_at: Vec<Vec2> = texts.iter().filter(|(_, t, _, _)| exterior_label(t)).map(|(_, _, at, _)| *at).take(MAX_ROOMS * 10).collect();
+    // The lines of those labels (their lettering and where, numbers first): what finds the same
+    // label on another plan of its level (Q6855).
+    let mut exterior_lines: Vec<(String, Vec2, bool)> = texts
+        .iter()
+        .filter(|(_, _, at, _)| exterior_at.iter().any(|p| p.dist(*at) <= LABEL_LINES_FT * upf_here))
+        .map(|(_, t, at, _)| (label_key(t), *at, super::perceive::geometry::room_number(t)))
+        .take(MAX_ROOMS * 10)
+        .collect();
+    exterior_lines.sort_by_key(|(_, _, number)| !*number);
+    // Where the plan letters a spec room's number or name (not a note naming one): the labels a
+    // room outside the building takes no floor of another's from (Q6855).
+    let spec_marks: std::collections::HashSet<String> =
+        sp.rooms.iter().flat_map(|r| [r.number.as_deref(), Some(r.name.as_str())]).flatten().map(label_key).filter(|n| !n.is_empty()).collect();
+    let room_marks: Vec<Vec2> =
+        texts.iter().filter(|(_, t, _, _)| spec_marks.contains(&label_key(t))).map(|(_, _, at, _)| *at).take(MAX_ROOMS * 10).collect();
+    // Each storey's other architectural plans, read the first time a room outside its building
+    // finds nothing closing it on the storey's own plan; and what their edges traced.
+    let mut partial_plans: std::collections::HashMap<String, PartialPlans> = std::collections::HashMap::new();
+    let mut partial_traced: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    // Each label outside the building's room (by storey and the label's place, to a foot), traced once.
+    let mut exterior_traced: std::collections::HashMap<(String, i64, i64), Option<Vec<Vec2>>> = std::collections::HashMap::new();
     for (h, text, at, text_h) in texts {
         if out.len() >= MAX_ROOMS {
             break;
         }
         let plan_tag = plan_room_tag(&text, text_h, tag_h.as_ref());
-        if super::perceive::geometry::room_number(&text) && callouts.is_callout(&text) {
+        // (A spec room's own number put at its tag is its number whatever else it reads as: rooms
+        // numbered like the set's sheets, `M101`.)
+        if super::perceive::geometry::room_number(&text) && ((h != Handle(0) && callouts.is_callout(&text)) || !in_style(h, &text)) {
             continue;
         }
         if super::perceive::geometry::room_number(&text) {
@@ -1337,8 +1376,15 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
         // or number only (not a grid bubble's letter, a note's word): a note, a sentence, a stamp
         // or a title block's line is never a room.
         let score = super::perceive::geometry::room_name_score(&text);
-        let listed_or_tag =
-            if tagged { room_tag_text(&text) && (is_number || (score > 0 && super::autospec::room_like_name(&text))) } else { plan_tag };
+        let listed_or_tag = if tagged {
+            room_tag_text(&text)
+                && (is_number
+                    || (score > 0
+                        && super::autospec::room_like_name(&text)
+                        && (score >= 3 || style.is_none() || styled_numbers.printed_with(at, text_h, text.chars().count()))))
+        } else {
+            plan_tag
+        };
         if room.is_none() && !listed_or_tag {
             continue;
         }
@@ -1350,22 +1396,81 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
         // On a storey whose circulation was traced: the room on its floor (inside its walls, door
         // gaps closed, in what the circulation leaves); else the drawn outline round the tag.
         let level_key = level.name.to_ascii_uppercase();
-        let on_floor = floors
-            .entry(level_key.clone())
-            .or_insert_with(|| wallgen::room_floors(d, sp, &level.name))
-            .as_mut()
-            .and_then(|f| match f.room_at(at) {
-                Ok(found) => Some(found),
+        // A label off the building's shell beside it names a room outside it (a patio, a deck):
+        // traced to its drawn edges and the building's face, never the plan's border (Q6855).
+        let mut outside: Option<Option<Vec<Vec2>>> = None;
+        let on_floor = match floors.entry(level_key.clone()).or_insert_with(|| wallgen::room_floors(d, sp, &level.name)).as_mut() {
+            None => None,
+            Some(f) => match f.room_at(at) {
+                Ok((n, rects)) => Some((n, rects_outline(rects))),
                 Err(why) => {
-                    *floor_misses.entry(why).or_default() += 1;
+                    if f.outside_near(at) && exterior_at.iter().any(|p| p.dist(at) <= LABEL_LINES_FT * upf_here) {
+                        // Each label traced once, from its number where it has one (its lines
+                        // traced from each would part its floor differently): every line of it
+                        // takes the same room.
+                        let anchor = exterior_lines.iter().find(|(_, p, _)| p.dist(at) <= LABEL_LINES_FT * upf_here).map_or(at, |(_, p, _)| *p);
+                        let key = (level_key.clone(), (anchor.x / upf_here).round() as i64, (anchor.y / upf_here).round() as i64);
+                        if !exterior_traced.contains_key(&key) {
+                            // The other rooms' labels round it (not its own lines).
+                            let others: Vec<Vec2> = room_marks.iter().copied().filter(|p| p.dist(anchor) > LABEL_LINES_FT * upf_here).collect();
+                            let edges = exterior_edges.entry(level_key.clone()).or_insert_with(|| match f.shell_extents() {
+                                Some((lo, hi)) => {
+                                    let reach = wallgen::EXTERIOR_REACH_FT * upf_here;
+                                    let pad = Vec2::new(reach, reach);
+                                    wallgen::exterior_edges(d, sp, &level.name, lo - pad, hi + pad, (lo, hi))
+                                }
+                                None => wallgen::ExteriorEdges::default(),
+                            });
+                            let traced = f.exterior_room_at(anchor, edges, &others).or_else(|w| {
+                                // Nothing closes it on the storey's own plan: another plan of the
+                                // storey may draw its edges (a partial site or patio plan on a sheet
+                                // of its own), put onto the plan by its own grids where it letters
+                                // the same label.
+                                let lines: Vec<(String, Vec2)> = exterior_lines
+                                    .iter()
+                                    .filter(|(_, p, _)| p.dist(anchor) <= LABEL_LINES_FT * upf_here)
+                                    .map(|(t, p, _)| (t.clone(), *p))
+                                    .collect();
+                                let Some(shell) = f.shell_extents().filter(|_| !lines.is_empty()) else { return Err(w) };
+                                let plans = partial_plans.entry(level_key.clone()).or_insert_with(|| PartialPlans::of(d, sp, level));
+                                for (sheet, drawn, (lo, hi)) in plans.edges_for(d, upf_here, &lines, shell) {
+                                    let mut more = edges.clone();
+                                    more.drawn.extend(drawn);
+                                    more.region = Some(match more.region {
+                                        Some((a, b)) => (Vec2::new(a.x.min(lo.x), a.y.min(lo.y)), Vec2::new(b.x.max(hi.x), b.y.max(hi.y))),
+                                        None => (lo, hi),
+                                    });
+                                    if let Ok(rects) = f.exterior_room_at(anchor, &more, &others) {
+                                        *partial_traced.entry(sheet).or_default() += 1;
+                                        return Ok(rects);
+                                    }
+                                }
+                                Err(w)
+                            });
+                            if let Err(w) = &traced {
+                                *floor_misses.entry(format!("outside the building: {w}")).or_default() += 1;
+                            }
+                            exterior_traced.insert(key.clone(), traced.ok().map(|r| rects_outline(&r)));
+                        }
+                        outside = Some(exterior_traced.get(&key).cloned().flatten());
+                    } else {
+                        // Beyond the shell's extents (a keynote's or a legend's words beside the
+                        // plan): no room of the building, and traced on the plan's linework it
+                        // would take another room's number before it is dropped as outside the
+                        // walls.
+                        if why == wallgen::OFF_THE_GRID {
+                            outside = Some(None);
+                        }
+                        *floor_misses.entry(why).or_default() += 1;
+                    }
                     // A label that traced no room may be a room of its own: no pocket joins
                     // another room over it.
                     missed_labels.entry(level_key.clone()).or_default().push(at);
                     None
                 }
-            })
-            .map(|(n, rects)| (n, rects_outline(rects)))
-            .filter(|(_, o)| o.len() >= 3);
+            },
+        }
+        .filter(|(_, o)| o.len() >= 3);
         let traced_on_floor = on_floor.is_some();
         let (floor_room, on_floor) = match on_floor {
             Some((n, o)) => (Some(n), Some(o)),
@@ -1376,12 +1481,15 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
         if let Some(n) = floor_room.filter(|_| !is_number && floor_labels.len() < MAX_ROOMS * 10) {
             floor_labels.push((level_key.clone(), n, text.trim().to_string(), at));
         }
-        let outline = match on_floor {
-            Some(o) => o,
-            None => {
-                let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
-                let Some(o) = outline_round_label(plan, at, &mut outline_cache, MIN_ROOM_SF * upf * upf) else { continue };
-                o
+        let (outline, exterior) = match (on_floor, outside) {
+            (Some(o), _) => (o, false),
+            (None, Some(Some(o))) if o.len() >= 3 => (o, true),
+            // Outside the building with nothing closing it, or beyond its shell: no room (the
+            // plan's linework round it runs to the sheet's border or boxes in a tag).
+            (None, Some(_)) => continue,
+            (None, None) => {
+                let Some(o) = outline_round_label(plan, at, &mut outline_cache, MIN_ROOM_SF * upf_here * upf_here) else { continue };
+                (o, false)
             }
         };
         if outline.len() < 3 || cadaddy_geom::shoelace(&outline).abs() < 1e-9 {
@@ -1458,6 +1566,7 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
                     on_floor: traced_on_floor,
                     floor_room,
                     basis: None,
+                    exterior,
                 });
             }
         }
@@ -1475,7 +1584,20 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
     }
     // Numbers still in another room's trace: rooms open to each other (no door, no wall across)
     // traced as one floor, divided between their tags (Q6708).
-    let divided = divide_open_floors(&mut out, &carve, &mut floors, sp, &floor_labels, &mut claimed, tagged);
+    // The room areas the plans print (`245 SF` under a tag): each divided room's share (Q6856).
+    let printed_areas: Vec<(Vec2, f64)> = if carve.is_empty() {
+        Vec::new()
+    } else {
+        let t: Vec<&Arc<Entity>> = ents.iter().copied().filter(|e| matches!(e.kind, EntityKind::Text(_) | EntityKind::MText(_))).collect();
+        super::perceive::texts(&t)
+            .into_iter()
+            .filter(|(_, _, at, _)| at.is_finite())
+            .filter_map(|(_, tx, at, _)| super::perceive::geometry::area_figure_sf(&tx).map(|sf| (at, sf)))
+            .take(MAX_OBJECTS)
+            .collect()
+    };
+    let printed = PrintedAreas { at: &printed_areas, tags: &number_tags, upf: sp_upf(sp) };
+    let divided = divide_open_floors(&mut out, &carve, &mut floors, sp, &floor_labels, &mut claimed, tagged, &printed);
     if divided > 0 {
         notes.push(format!(
             "{divided} room(s) open to the next room (no door or wall across, no wall line to close it) were divided from the floor they share at the narrowest place between their tags (a room separation line across the opening)."
@@ -1545,8 +1667,9 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
     if floors.values().any(Option::is_some) {
         let on = out.iter().filter(|t| t.on_floor && !t.circulation).count();
         super::guided::progress_line(&format!(
-            "  rooms traced on the storeys' floors: {on}; by the drawing: {}; labels the floors refused: {floor_misses:?}",
-            out.iter().filter(|t| !t.on_floor).count()
+            "  rooms traced on the storeys' floors: {on}; outside the building: {} (labels traced to edges another plan of their storey draws, by sheet: {partial_traced:?}); by the drawing: {}; labels the floors refused: {floor_misses:?}",
+            out.iter().filter(|t| t.exterior).count(),
+            out.iter().filter(|t| !t.on_floor && !t.exterior).count()
         ));
     }
     for (i, r) in sp.rooms.iter().enumerate() {
@@ -1683,6 +1806,131 @@ pub(crate) fn outline_round_label_within(
         .min_by(|a, b| cadaddy_geom::shoelace(a).abs().total_cmp(&cadaddy_geom::shoelace(b).abs()))
 }
 
+/// How far apart the lines of one room label stand, feet (its name over its number).
+const LABEL_LINES_FT: f64 = 3.0;
+
+/// Whether a room label names a room outside the building (rule data `rooms.exterior_words`, a
+/// word of it: `COVERED TERRACE`, `DECK`).
+fn exterior_label(text: &str) -> bool {
+    let list = cadaddy_mepfix::wordrules::words("rooms.exterior_words");
+    text.to_ascii_uppercase().split(|c: char| !c.is_ascii_alphanumeric()).any(|w| !w.is_empty() && list.iter().any(|x| x.eq_ignore_ascii_case(w)))
+}
+
+/// Most other plans of a level looked at for the edges of a room outside the building (Q6855).
+const MAX_PARTIAL_PLANS: usize = 8;
+/// Most places on another plan of a level where a label's lettering is looked for.
+const MAX_PARTIAL_LETTERING: usize = 16;
+/// How far a room label's lettering on another plan of its level, put onto the level's plan by
+/// the grid lines both draw, may land from the label on the level's plan, feet.
+const PARTIAL_LABEL_MISS_FT: f64 = 3.0;
+
+/// A level's other architectural plans (Q6855): the sheets of the level besides the one its plan is
+/// on (a partial site or patio plan, an enlarged plan), each with its lettering, and the grid lines
+/// of the level's plan that put them onto it.
+struct PartialPlans {
+    plan: super::grids::DrawnGrids,
+    /// (sheet number, sheet rectangle, its lettering: text upper-cased, where).
+    sheets: Vec<(String, [f64; 4], Vec<(String, Vec2)>)>,
+    /// Each sheet's grid lines, read the first time a label is looked for on it.
+    grids: std::collections::HashMap<usize, super::grids::DrawnGrids>,
+    /// The edges read round a label (by sheet, the lettering's place there and the label's on
+    /// the level's plan, to [`PARTIAL_CACHE_FT`]): each line of a label finds the same ones.
+    read: std::collections::HashMap<(usize, [i64; 4]), Option<PartialEdges>>,
+}
+
+/// A partial plan's edges put onto its level's plan, and the rectangle they were read in there.
+type PartialEdges = (Vec<(Vec2, Vec2)>, (Vec2, Vec2));
+
+/// The edges read round a label on another plan are read once within this, feet.
+const PARTIAL_CACHE_FT: f64 = 10.0;
+
+/// A room label's lettering compared across sheets: upper case, single spaces.
+fn label_key(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase()
+}
+
+impl PartialPlans {
+    fn of(d: &Drawing, sp: &BuildingSpec, level: &Level) -> Self {
+        let inside = |r: &[f64; 4], c: Vec2| c.x >= r[0].min(r[2]) && c.x <= r[0].max(r[2]) && c.y >= r[1].min(r[3]) && c.y <= r[1].max(r[3]);
+        let own = level.region.map(|[x0, y0, x1, y1]| Vec2::new(0.5 * (x0 + x1), 0.5 * (y0 + y1)));
+        let mut rects: Vec<(String, [f64; 4])> = Vec::new();
+        for x in &sp.sheets {
+            let of_level = x.level.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(&level.name))
+                || x.levels.iter().any(|l| l.eq_ignore_ascii_case(&level.name));
+            let architectural = x.discipline.as_deref().is_some_and(|d| d.trim().eq_ignore_ascii_case("A"));
+            let Some(r) = x.rect.filter(|r| r.iter().all(|v| v.is_finite()) && r[0] != r[2] && r[1] != r[3]) else { continue };
+            if !of_level
+                || !architectural
+                || own.is_some_and(|c| inside(&r, c))
+                || rects.iter().any(|(_, q)| *q == r)
+                || rects.len() >= MAX_PARTIAL_PLANS
+            {
+                continue;
+            }
+            rects.push((x.number.clone(), r));
+        }
+        // The grid lines drawn in the level's own region (the level's other sheets show the same).
+        let plan = match level.region.filter(|_| !rects.is_empty()) {
+            Some(r) => super::grids::DrawnGrids::inside(d, &r),
+            None => super::grids::DrawnGrids::default(),
+        };
+        let ents = plan_objects(d);
+        let sheets = rects
+            .into_iter()
+            .map(|(n, r)| {
+                let on: Vec<&Arc<Entity>> = ents.iter().copied().filter(|e| centre(d, e).is_some_and(|c| inside(&r, c))).collect();
+                let texts = super::perceive::texts(&on)
+                    .into_iter()
+                    .filter(|(_, t, at, _)| !t.trim().is_empty() && at.is_finite())
+                    .map(|(_, t, at, _)| (label_key(&t), at))
+                    .collect();
+                (n, r, texts)
+            })
+            .collect();
+        PartialPlans { plan, sheets, grids: std::collections::HashMap::new(), read: std::collections::HashMap::new() }
+    }
+
+    /// The edges round a room outside the building that another plan of its level draws: on each of
+    /// those plans that letters one of the label's lines (`lines`: its lettering and where, on the
+    /// level's plan; its number first), shifted onto the level's plan by the grid lines both draw
+    /// (the shift nearest the lettering's own where the sheet repeats its grids in another view),
+    /// where that puts the lettering on the label; its edges read within
+    /// [`wallgen::EXTERIOR_REACH_FT`] of it. With the sheet's number and the rectangle the edges
+    /// were read in (on the level's plan).
+    fn edges_for(&mut self, d: &Drawing, upf: f64, lines: &[(String, Vec2)], shell: (Vec2, Vec2)) -> Vec<(String, Vec<(Vec2, Vec2)>, (Vec2, Vec2))> {
+        let reach = wallgen::EXTERIOR_REACH_FT * upf;
+        let cell = PARTIAL_CACHE_FT * upf;
+        let mut out = Vec::new();
+        for (i, (number, rect, texts)) in self.sheets.iter().enumerate() {
+            // Each place the sheet letters one of the label's lines (a name repeated on the sheet:
+            // the grids say which is this label).
+            let found = lines
+                .iter()
+                .flat_map(|(text, at)| texts.iter().filter(move |(t, _)| t == text).map(move |(_, p)| (*p, at)))
+                .take(MAX_PARTIAL_LETTERING);
+            for (p, at) in found {
+                let key = (i, [p.x, p.y, at.x, at.y].map(|v| (v / cell).round() as i64));
+                let plan = &self.plan;
+                // The grid lines the sheet draws (its bubbles stand round its views' edges).
+                let mine = self.grids.entry(i).or_insert_with(|| super::grids::DrawnGrids::inside(d, rect));
+                let read = self.read.entry(key).or_insert_with(|| {
+                    // Within reach of the lettering, on its own sheet.
+                    let lo = Vec2::new((p.x - reach).max(rect[0].min(rect[2])), (p.y - reach).max(rect[1].min(rect[3])));
+                    let hi = Vec2::new((p.x + reach).min(rect[0].max(rect[2])), (p.y + reach).min(rect[1].max(rect[3])));
+                    let t = super::grids::partial_plan_shift(d, mine, plan, *at - p)?;
+                    ((p + t).dist(*at) <= PARTIAL_LABEL_MISS_FT * upf).then_some(())?;
+                    Some((wallgen::exterior_view_edges(d, upf, (lo, hi), t, &mine.lines(), shell), (lo + t, hi + t)))
+                });
+                if let Some((drawn, within)) = read {
+                    out.push((number.clone(), drawn.clone(), *within));
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
 /// The most a carved room may take of the room it is carved from.
 const CARVE_MAX_SHARE: f64 = 0.5;
 /// Widest open side (feet) a room parted from the room it opens onto may have: its wall's line run
@@ -1779,6 +2027,7 @@ fn carve_rooms(
             on_floor: true,
             floor_room: Some(new),
             basis: None,
+            exterior: false,
         });
         n += 1;
         split += usize::from(parted);
@@ -1794,7 +2043,9 @@ fn carve_rooms(
 /// by its number or that name. The room keeps the part its own tag is on and the name there. Only
 /// numbers of the spec's rooms divide a floor (or, with no spec rooms, numbers on a room tag
 /// layer: `tagged`): a stray number on the plan (a keynote's, a detail's) makes no room. How many
-/// rooms were made (Q6708).
+/// rooms were made (Q6708). Where the plan prints the rooms' areas (`printed`), the floor is
+/// shared out to them ([`wallgen::Floors::divide`], Q6856).
+#[allow(clippy::too_many_arguments)]
 fn divide_open_floors(
     out: &mut Vec<Traced>,
     carve: &[(String, Vec2)],
@@ -1803,6 +2054,7 @@ fn divide_open_floors(
     labels: &[(String, usize, String, Vec2)],
     claimed: &mut std::collections::HashSet<usize>,
     tagged: bool,
+    printed: &PrintedAreas,
 ) -> usize {
     let listed = |num: &str| sp.rooms.iter().any(|r| numbers_room(r, num)) || (tagged && sp.rooms.is_empty());
     // (level key, floor room) -> the numbers on it, each once.
@@ -1834,10 +2086,13 @@ fn divide_open_floors(
         }
         let Some(Some(f)) = floors.get_mut(&key) else { continue };
         let on_n = |t: &Traced| t.on_floor && !t.circulation && t.floor_room == Some(n) && t.level.eq_ignore_ascii_case(&key);
-        let Some((host_at, level)) = out.iter().find(|t| on_n(t)).map(|t| (t.at, t.level.clone())) else { continue };
+        let Some((host_at, level, host_num)) = out.iter().find(|t| on_n(t)).map(|t| (t.at, t.level.clone(), t.number.clone())) else { continue };
         let mut seeds = vec![host_at];
         seeds.extend(nums.iter().map(|(_, at)| *at));
-        let got = f.divide(n, &seeds);
+        let owns = std::iter::once(host_num.as_deref()).chain(nums.iter().map(|(num, _)| Some(num.as_str())));
+        let sf: Vec<Option<f64>> = seeds.iter().zip(owns).map(|(at, own)| printed.of(*at, own, &seeds)).collect();
+        let got = f.divide(n, &seeds, &sf, super::wallcheck::rules().printed_area_gap);
+        let to_printed = sf.iter().all(Option::is_some);
         if got.is_empty() {
             continue;
         }
@@ -1889,9 +2144,14 @@ fn divide_open_floors(
                 on_floor: true,
                 floor_room: Some(*m),
                 basis: Some(
-                    "open to the next room with no door, wall or wall line across; the floor they share divided at the narrowest place between their tags (a room separation line across the opening)"
-                        .into(),
+                    if to_printed {
+                        "open to the next room with no door, wall or wall line across; the floor they share divided to the areas printed in their tags: at the narrowest place between their tags where its parts agree with those areas, else by straight lines across the open floor (a room separation line)"
+                    } else {
+                        "open to the next room with no door, wall or wall line across; the floor they share divided at the narrowest place between their tags (a room separation line across the opening)"
+                    }
+                    .into(),
                 ),
+                exterior: false,
             });
             made += 1;
         }
@@ -1901,6 +2161,54 @@ fn divide_open_floors(
 
 /// How far outside its outline a room's number tag may sit, feet (a tag set in the doorway).
 const NUMBER_REACH_FT: f64 = 3.0;
+
+/// The room areas a plan prints (`245 SF` in a room's tag) and the room tags they may belong
+/// to ([`divide_open_floors`], Q6856).
+struct PrintedAreas<'a> {
+    /// Each printed area: where, square feet.
+    at: &'a [(Vec2, f64)],
+    /// The plans' room number tags: a figure nearer another room's tag is that room's.
+    tags: &'a [(String, Vec2)],
+    upf: f64,
+}
+
+impl PrintedAreas<'_> {
+    /// The area printed in the tag at `at` of room `own` (one of `seeds`, the tags dividing a
+    /// floor; its tag the label or the number, and its own number printed beside it counts as its
+    /// tag too): the figure within [`PRINTED_AREA_REACH_FT`] of its tag nearest it, that no
+    /// other room's tag (of these or the plans') stands nearer.
+    fn of(&self, at: Vec2, own: Option<&str>, seeds: &[Vec2]) -> Option<f64> {
+        let reach = PRINTED_AREA_REACH_FT * self.upf;
+        let mine = |num: &str| own.is_some_and(|o| o.trim().eq_ignore_ascii_case(num.trim()));
+        let anchors: Vec<Vec2> =
+            std::iter::once(at).chain(self.tags.iter().filter(|(num, p)| mine(num) && p.dist(at) <= reach).map(|(_, p)| *p)).collect();
+        let near = |p: Vec2| anchors.iter().map(|a| p.dist(*a)).fold(f64::INFINITY, f64::min);
+        let others: Vec<Vec2> = seeds
+            .iter()
+            .copied()
+            .chain(self.tags.iter().filter(|(num, _)| !mine(num)).map(|(_, t)| *t))
+            .filter(|o| anchors.iter().all(|a| o.dist(*a) >= 1e-6))
+            .collect();
+        self.at
+            .iter()
+            .filter(|(p, _)| near(*p) <= reach)
+            .filter(|(p, _)| {
+                let d = near(*p);
+                others.iter().all(|o| p.dist(*o) >= d)
+            })
+            .min_by(|a, b| near(a.0).total_cmp(&near(b.0)))
+            .map(|(_, sf)| *sf)
+    }
+}
+
+/// How far from its room tag's number or name a printed room area may be, feet (the tag's
+/// lines stacked: name, number, area).
+const PRINTED_AREA_REACH_FT: f64 = 4.0;
+
+/// The spec's drawing units in a foot (12, inches, when it doesn't say).
+fn sp_upf(sp: &BuildingSpec) -> f64 {
+    if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 }
+}
 
 /// Each traced room (not circulation) without a name of its own, whose spec room is known by its
 /// number alone (the rooms of a unit type: the type is every one's name), takes the best room
@@ -2278,13 +2586,7 @@ fn keep_room(kept: &mut Vec<Traced>, t: Traced) {
         o.number = t.number;
     }
 }
-
-fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let d = b - a;
-    let l2 = d.dot(d);
-    let t = if l2 > 1e-18 { ((p - a).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    p.dist(a + d * t)
-}
+use crate::cmd::helpers::seg_dist;
 
 /// The footprints looked up by grid cell (`cell` wide, each footprint in every cell it comes
 /// within `tol` of).
@@ -2368,7 +2670,8 @@ fn walled_rooms(d: &Drawing, sp: &BuildingSpec, rooms: &mut Vec<Traced>, upf: f6
     for mut t in std::mem::take(rooms) {
         // A corridor, stair or hoistway, or a room on its storey's floor, was traced on the walls
         // themselves.
-        if t.on_floor {
+        // ... or a room outside the building on its drawn edges (no walls round it).
+        if t.on_floor || t.exterior {
             keep_room(&mut kept, t);
             continue;
         }
@@ -2624,6 +2927,15 @@ pub(crate) fn room_tag<'a>(e: &'a Entity, key: &str) -> Option<&'a str> {
     x.iter().skip(at + 4).take_while(|t| t.code != 1001).find_map(|t| t.value.strip_prefix(key)).map(str::trim)
 }
 
+/// The tag of a room element outside the building (a patio, a deck: Q6855).
+const OUTDOOR_TAG: &str = "space:exterior";
+
+/// Whether a room element is a room outside the building (a patio, a deck), traced to its drawn
+/// edges beside the building's shell: outside the shell by design (Q6855).
+pub(crate) fn outdoor_room(e: &Entity) -> bool {
+    wallgen::made_as(e).as_deref() == Some("room") && room_tag(e, "space:").is_some_and(|v| format!("space:{v}") == OUTDOOR_TAG)
+}
+
 /// A room element's `number` or `name` (Q6593: one room identity): the value its properties hold
 /// (a person's `bim.props.set`, a later reader's) outranks the label the build traced, so every
 /// layout, list and element reads the room as corrected. None: neither gives one.
@@ -2821,7 +3133,7 @@ fn add_room_elements(
         let tg = |code: i32, v: String| RawTag { code, value: v };
         let mut xdata = vec![
             tg(1001, wallgen::APP.into()),
-            tg(1000, "room".into()),
+            tg(1000, key::ROOM.into()),
             tg(1000, clip(&level.name)),
             tg(1000, t.tag.hex()),
             tg(1000, format!("type:{}", clip(&name))),
@@ -2831,6 +3143,10 @@ fn add_room_elements(
             xdata.push(tg(1000, format!("number:{}", clip(n))));
         }
         xdata.push(tg(1000, format!("area_sf:{:.2}", area_sf)));
+        // A room outside the building (a patio): its slab edge, not walls, bounds it (Q6855).
+        if t.exterior {
+            xdata.push(tg(1000, OUTDOOR_TAG.into()));
+        }
         // Derived (no drawn line closes it), with its basis: what the provenance stamp keeps.
         if let Some(b) = &t.basis {
             xdata.extend(super::provenance::tags(cadaddy_walk3d::Made::Derived, b));
@@ -2886,7 +3202,7 @@ fn unclaimed_unit_numbers(sp: &BuildingSpec, rooms: &[RoomElement]) -> Vec<(Stri
         .filter_map(|u| {
             let t = |k: &str| u.get(k).and_then(Value::as_str).unwrap_or_default().trim().to_string();
             let n = t("number");
-            (!n.is_empty() && !have.contains(&n.to_ascii_uppercase())).then(|| (t("level"), n))
+            (!n.is_empty() && !have.contains(&n.to_ascii_uppercase())).then(|| (t(key::LEVEL), n))
         })
         .collect()
 }
@@ -3000,6 +3316,7 @@ pub(crate) fn add_room_element(
         on_floor: false,
         floor_room: None,
         basis: None,
+        exterior: false,
     };
     let before: std::collections::HashSet<Handle> = d.model.iter().map(|e| e.handle).collect();
     let added = add_room_elements(d, sp, &[&t], upf, &std::collections::BTreeMap::new());
@@ -3097,6 +3414,28 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
     let mut notes: Vec<String> = Vec::new();
     s.event("build.progress", json!({"step": "trace_rooms", "detail": "tracing room outlines"}));
     let mut rooms = trace_rooms(s, &sp, &mut notes)?;
+    // A room traced in a space its upper floor's plan labels open to below or unoccupied (Q6879):
+    // that space has no floor, so no room (here, and again for a room traced on the built walls).
+    let open_labels: Vec<(String, Vec<Vec2>)> = {
+        let d = s.doc()?;
+        let levels = g.rules.levels.iter().filter(|l| l.sheet.is_none());
+        let lowest = levels.clone().map(|l| l.elevation_ft).fold(f64::INFINITY, f64::min);
+        levels
+            .filter(|l| l.elevation_ft > lowest + 1e-6)
+            .map(|l| (l.name.clone(), wallgen::open_below_labels(d, l)))
+            .filter(|(_, at)| !at.is_empty())
+            .collect()
+    };
+    let in_open_space =
+        |t: &Traced| open_labels.iter().any(|(level, at)| *level == t.level && at.iter().any(|p| cadaddy_geom::point_in_polygon(&t.outline, *p)));
+    let before = rooms.len();
+    rooms.retain(|t| !in_open_space(t));
+    if rooms.len() < before {
+        notes.push(format!(
+            "{} room(s) traced in a space the plan labels open to below or unoccupied left out: no floor there, no room.",
+            before - rooms.len()
+        ));
+    }
     build_step(s, "rooms traced", build_start);
     let trace_ms = build_start.elapsed().as_millis();
     s.event("build.progress", json!({"step": "trace_rooms_done", "rooms": rooms.len(), "ms": trace_ms}));
@@ -3124,7 +3463,20 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
             Some(wallgen::RoomCeiling { level: t.level.clone(), outline: t.outline.clone(), area: t.cached_area, ceiling_ft, source })
         })
         .collect();
-    let mut r = wallgen::build_with_progress(s, g, &deadline, &ceilings)?;
+    // The traced rooms the floors are under (Q6879): an outdoor one (a patio, a terrace) on a
+    // slab of its own.
+    let floors_under: Vec<wallgen::RoomFloor> = rooms
+        .iter()
+        .map(|t| {
+            let name = t.room.and_then(|i| sp.rooms.get(i)).map(|r| r.name.as_str()).or(t.name.as_deref()).unwrap_or_default();
+            let label = match t.number.as_deref().filter(|n| !n.trim().is_empty()) {
+                Some(n) => format!("{name} {n}"),
+                None => name.to_string(),
+            };
+            wallgen::RoomFloor { level: t.level.clone(), outline: t.outline.clone(), outdoor: wallgen::outdoor_room(name), name: label }
+        })
+        .collect();
+    let mut r = wallgen::build_with_progress(s, g, &deadline, &ceilings, &floors_under)?;
     build_step(s, "walls built", build_start);
     let wall_ms = build_start.elapsed().as_millis();
     s.event("build.progress", json!({"step": "walls_done", "ms": wall_ms, "walls": r["walls"]}));
@@ -3198,13 +3550,16 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
     let rooms: Vec<&Traced> = rooms
         .iter()
         .filter(|t| {
-            // A roof plan has no rooms (its title block, a curb's box).
-            if wallgen::roof_level(&sp.levels, &t.level) {
+            // A roof plan has no rooms (its title block, a curb's box), nor a space its plan labels
+            // open to below (Q6879).
+            if wallgen::roof_level(&sp.levels, &t.level) || in_open_space(t) {
                 return false;
             }
             let b = cadaddy_geom::Bounds2::from_points(t.outline.iter().copied());
+            // (A room outside the building, a patio, within its reach of them.)
+            let margin = if t.exterior { wallgen::EXTERIOR_REACH_FT * upf } else { upf };
             let inside = walls.iter().find(|(n, _)| n.eq_ignore_ascii_case(&t.level)).is_none_or(|(_, w)| {
-                let w = w.expand(upf);
+                let w = w.expand(margin);
                 b.min.x >= w.min.x && b.min.y >= w.min.y && b.max.x <= w.max.x && b.max.y <= w.max.y
             });
             if !inside && let Some(r) = t.room.and_then(|i| sp.rooms.get(i)) {
@@ -3456,6 +3811,10 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
     // Each plumbing fixture connected to its waste, vent and water lines (Q6161).
     let plumbing = super::plumbing::connect(d, &sp);
     mark("plumbing connections");
+    // The pipes' and ducts' insulation, the pipe hangers and the riser clamps (Q6868): the
+    // specifications' schedules and tables as read (`pipes.accessories.read`), else the code's.
+    let accessories = super::pipeaccess::build(d, &sp);
+    mark("pipe and duct insulation, hangers and riser clamps");
     // Each panel-schedule row a breaker inside its panel (Q6166), counted in the index.
     let breakers = super::breakers::build(d, &sp_routed);
     mark("breakers");
@@ -3530,6 +3889,7 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
         o.extend(x.clone());
     }
     r["plumbing"] = plumbing;
+    r["pipeAccessories"] = accessories;
     if let (Some(o), Some(x)) = (r.as_object_mut(), trade_pieces.as_object()) {
         o.extend(x.clone());
     }
@@ -3844,6 +4204,36 @@ pub(crate) fn prism(poly: &[Vec2], z0: f64, z1: f64) -> Option<Mesh> {
     Some(seamless(Mesh { vertices, faces, kind: MeshKind::Polyface }))
 }
 
+/// A prism over plan loops from `z0` up to `z1` (even-odd: an outline with openings, outer loops
+/// counter-clockwise and holes clockwise): both caps, and sides round every loop, faces outward.
+pub(crate) fn prism_loops(loops: &[Vec<Vec2>], z0: f64, z1: f64) -> Option<Mesh> {
+    let loops: Vec<Vec<Vec2>> = loops.iter().filter(|l| l.len() >= 3).cloned().collect();
+    let tris = cadaddy_doc::triangulate(&loops);
+    if tris.is_empty() || z1 <= z0 {
+        return None;
+    }
+    let n = u32::try_from(loops.iter().map(Vec::len).sum::<usize>()).ok()?;
+    let mut vertices: Vec<Vec3> = loops.iter().flatten().map(|q| Vec3::new(q.x, q.y, z0)).collect();
+    vertices.extend(loops.iter().flatten().map(|q| Vec3::new(q.x, q.y, z1)));
+    let id = |i: usize| u32::try_from(i).unwrap_or(0);
+    let mut faces: Vec<MeshFace> = Vec::new();
+    for t in &tris {
+        faces.push(MeshFace { v: vec![id(t[0]), id(t[2]), id(t[1])], hidden: 0 });
+        faces.push(MeshFace { v: vec![id(t[0]) + n, id(t[1]) + n, id(t[2]) + n], hidden: 0 });
+    }
+    // A hole's loop runs clockwise, so its sides face into the opening: out of the solid.
+    let mut base = 0u32;
+    for l in &loops {
+        let m = u32::try_from(l.len()).ok()?;
+        for i in 0..m {
+            let j = (i + 1) % m;
+            faces.push(MeshFace { v: vec![base + i, base + j, base + j + n, base + i + n], hidden: 0 });
+        }
+        base += m;
+    }
+    Some(seamless(Mesh { vertices, faces, kind: MeshKind::Polyface }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3865,6 +4255,7 @@ mod tests {
             on_floor: circulation,
             floor_room: None,
             basis: None,
+            exterior: false,
         }
     }
 

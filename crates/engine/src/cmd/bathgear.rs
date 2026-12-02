@@ -17,6 +17,7 @@
 //! ([`super::validate_gear::clear_face`]) never takes such a face for a panel only lettered or
 //! laid out by CADaddy, and moves one whose place is such a face.
 
+use cadaddy_mepfix::key;
 use std::collections::BTreeSet;
 
 use cadaddy_walk3d::BuildingSpec;
@@ -123,7 +124,7 @@ pub(crate) fn fixtures(sp: &BuildingSpec, b: &Bathroom, to: &dyn Fn(&str, [f64; 
     let named = |list: &[String], family: &str| list.iter().any(|w| w.trim().eq_ignore_ascii_case(family));
     let mut out = Vec::new();
     for t in sp.tags.iter().filter(|t| t.id.starts_with("device:") && t.kind == "plumbing_fixture").take(MAX_FIXTURES) {
-        let Some(name) = ["fixture", "description", "device_type", "type", "name"].iter().find_map(|k| field(t, k)) else { continue };
+        let Some(name) = ["fixture", "description", key::DEVICE_TYPE, "type", "name"].iter().find_map(|k| field(t, k)) else { continue };
         let Some((_, family)) = super::fixturefit::family_of(rules, &name) else { continue };
         let role = if named(&b.basin, &family.fixture) {
             Role::Basin

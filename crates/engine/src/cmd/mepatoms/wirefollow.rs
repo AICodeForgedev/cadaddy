@@ -36,6 +36,7 @@
 //! - **The check** ([`check`]): every wire lies inside a stick end to end (each corner and every
 //!   few inches along it within the stick's radius and 1/4 in).
 
+use cadaddy_mepfix::key;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 
@@ -91,7 +92,7 @@ fn is_wire(e: &Entity) -> bool {
 /// The run a piece was cut with, read cheaply: its build id (`<run>/<kind><n>`) before the last
 /// `/`; a piece with no build id, its `run` property.
 fn run_key(e: &Entity) -> Option<String> {
-    if let Some((r, _)) = super::super::bimlook::made_tag(e, "mepid").and_then(|id| id.rsplit_once('/'))
+    if let Some((r, _)) = super::super::bimlook::made_tag(e, key::MEPID).and_then(|id| id.rsplit_once('/'))
         && !r.trim().is_empty()
     {
         return Some(r.to_string());

@@ -11,7 +11,7 @@ use crate::{Result, Session};
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("sheet.facts", "Sheet Facts", run_sheet_facts)
-            .params("{census?: bool (default true), view?: view number or part of its title} → {sheet: {number, title, discipline, source} | null, views: [{number?, title, scale_text?, not_to_scale, at, region?, census?: {by_type, circuit_labels, by_panel, untyped_circuit_labels}}], plan_view: {title, rect, scale_text?} | null (the floor plan's view a job builds from when the sheet prints others beside it; null: the sheet is read whole), warnings}")
+            .params("{census?: bool (default true), view?: view number or part of its title} → {sheet: {number, title, discipline, source} | null, views: [{number?, title, scale_text?, not_to_scale, at, region?, census?: {by_type, circuit_labels, by_panel, untyped_circuit_labels}}], plan_view: {title, rect, scale_text?} | null (the floor plan's view a job builds from when the sheet prints others beside it; null: the sheet is read whole), diagrams: [[x0, y0, x1, y1]] (its riser and isometric diagrams' regions: never a source of runs or fixtures), warnings}")
             .noundo(),
     ]
 }
@@ -47,7 +47,8 @@ fn run_sheet_facts(s: &mut Session, p: &Value) -> Result<Value> {
     if want.is_some() && views.is_empty() {
         warnings.push("no view matches `view`");
     }
-    Ok(json!({"sheet": sheet, "views": views, "plan_view": plan_view, "warnings": warnings}))
+    let diagrams = super::printmep::diagram_regions(d);
+    Ok(json!({"sheet": sheet, "views": views, "plan_view": plan_view, "diagrams": diagrams, "warnings": warnings}))
 }
 
 /// The floor plan's view on a sheet that prints others beside it, as the job reads it

@@ -106,12 +106,33 @@ fn value_of(field: &str, rest: &str) -> Option<String> {
         }
         "height" => super::perceive::feet_inches(rest).map(|v| v.to_string()),
         "bearing" => bearing_inches(rest).map(|v| v.to_string()),
+        // A heel as truss designs print it (`0-5-0`, `5"`, `5 1/2"`), else in feet-inches.
+        "heel" => bearing_inches(rest).or_else(|| super::perceive::feet_inches(rest).filter(|v| *v > 0.0 && *v <= 120.0)).map(|v| v.to_string()),
+        "pitch" => pitch_in12(rest).map(|v| v.to_string()),
+        "top_chord" | "bottom_chord" | "webs" => lumber_of(rest),
         "reaction" => {
             let n: String = first.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
             n.parse::<f64>().ok().filter(|v| v.is_finite() && (1.0..=1_000_000.0).contains(v)).map(|v| v.to_string())
         }
         _ => Some(rest.chars().take(60).collect()),
     }
+}
+
+/// A top chord's pitch as rise per 12 (`4/12`, `4:12`, `4 / 12`, `6 12`, `0.25/12`): none past
+/// 24 in 12 (no roof truss is that steep), none 0.
+fn pitch_in12(rest: &str) -> Option<f64> {
+    let t = rest.trim().replace([':', '/'], " ");
+    let mut it = t.split_whitespace().map(|w| w.trim_end_matches([',', ';']).parse::<f64>().ok());
+    let (rise, run) = (it.next()??, it.next()??);
+    let v = rise / run * 12.0;
+    (rise.is_finite() && run.is_finite() && run > 0.0 && v.is_finite() && v > 0.0 && v <= 24.0).then_some(v)
+}
+
+/// The lumber a chord or web line gives (`2x4 SP #2;`): its nominal size as the lumber table
+/// knows it (`2X4`).
+fn lumber_of(rest: &str) -> Option<String> {
+    let first = rest.split_whitespace().next().unwrap_or_default().trim_end_matches([',', ';', '.']).to_ascii_uppercase();
+    super::elementadd::lumber_size(&first.to_ascii_lowercase()).map(|_| first)
 }
 
 /// A bearing width as truss designs print it, inches: `0-5-8` (feet, inches and sixteenths),
@@ -258,6 +279,11 @@ fn set(d: &mut TrussDesign, field: &str, v: &str) {
         "height" if d.height_in.is_none() => d.height_in = v.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0 && *x < 240.0),
         "bearing" if d.bearing_in.is_none() => d.bearing_in = v.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0),
         "reaction" if d.reaction_lb.is_none() => d.reaction_lb = v.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0),
+        "heel" if d.heel_in.is_none() => d.heel_in = v.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0),
+        "pitch" if d.pitch_in12.is_none() => d.pitch_in12 = v.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0),
+        "top_chord" if d.top_chord.is_empty() => d.top_chord = v.to_string(),
+        "bottom_chord" if d.bottom_chord.is_empty() => d.bottom_chord = v.to_string(),
+        "webs" if d.webs.is_empty() => d.webs = v.to_string(),
         _ => {}
     }
 }
@@ -513,6 +539,13 @@ pub(crate) fn read_pages(doc: &str, pages: &[(u32, Drawing)]) -> Option<TrussLay
                     x.qty = x.qty.or(d.qty);
                     x.ply = x.ply.or(d.ply);
                     x.height_in = x.height_in.or(d.height_in);
+                    x.heel_in = x.heel_in.or(d.heel_in);
+                    x.pitch_in12 = x.pitch_in12.or(d.pitch_in12);
+                    for (mine, theirs) in [(&mut x.top_chord, d.top_chord), (&mut x.bottom_chord, d.bottom_chord), (&mut x.webs, d.webs)] {
+                        if mine.is_empty() {
+                            *mine = theirs;
+                        }
+                    }
                     if x.type_text.is_empty() {
                         x.type_text = d.type_text;
                         x.kind = d.kind;
@@ -734,6 +767,11 @@ pub(crate) struct LaidTruss {
     /// The bearing width and largest reaction its design gives (inches, pounds).
     pub bearing_in: Option<f64>,
     pub reaction_lb: Option<f64>,
+    /// Its heel (inches), pitch (rise per 12) and its top chord's, bottom chord's and webs'
+    /// lumber (`2X4`), as its design gives them (Q6917): its profile.
+    pub heel_in: Option<f64>,
+    pub pitch_in12: Option<f64>,
+    pub lumber: [String; 3],
     pub a: Vec2,
     pub b: Vec2,
     pub basis: String,
@@ -803,6 +841,9 @@ pub(crate) fn lay(layout: &TrussLayout, grids: &[(String, Vec2, Vec2)], outline:
                     height_in: d.and_then(|d| d.height_in),
                     bearing_in: d.and_then(|d| d.bearing_in),
                     reaction_lb: d.and_then(|d| d.reaction_lb),
+                    heel_in: d.and_then(|d| d.heel_in),
+                    pitch_in12: d.and_then(|d| d.pitch_in12),
+                    lumber: d.map(|d| [d.top_chord.clone(), d.bottom_chord.clone(), d.webs.clone()]).unwrap_or_default(),
                     a,
                     b,
                     basis,
@@ -1136,6 +1177,34 @@ mod tests {
         let d = designs_of(3, &[t("Truss: G1 Qty: 2 Ply: 2 Req'd Bearing: 0-4-8 Max Reaction: 6250 lb", 5.0)]);
         let g = d.iter().find(|d| d.label == "G1").unwrap_or_else(|| panic!("{d:?}"));
         assert_eq!((g.ply, g.bearing_in, g.reaction_lb), (Some(2), Some(4.5), Some(6250.0)), "{d:?}");
+    }
+
+    /// Q6917: a design's profile as its page prints it, inline or as lines of its own: the heel
+    /// (feet-inches-sixteenths or inches), the top chord's pitch (`10/12`, `3:12`), and the chords'
+    /// and webs' lumber; text that is none of them gives nothing.
+    #[test]
+    fn a_design_gives_its_heel_pitch_and_lumber() {
+        let t = |v: &str, y: f64| TextItem { value: v.into(), at: Vec2::new(1.0, y), height: 0.1, rotation: 0.0 };
+        let d = designs_of(
+            7,
+            &[
+                t("Truss: MK7 Qty: 9 Ply: 1 Type: KICKER Heel: 0-5-8 Pitch: 10/12", 5.0),
+                t("Top chord: 2x4 SP #2;", 4.0),
+                t("Bot chord: 2x6 SP #2;", 3.8),
+                t("Webs: 2x3 SPF #3;", 3.6),
+            ],
+        );
+        let k = d.iter().find(|d| d.label == "MK7").unwrap_or_else(|| panic!("{d:?}"));
+        assert_eq!((k.kind.as_str(), k.heel_in, k.pitch_in12), ("mono", Some(5.5), Some(10.0)), "{d:?}");
+        assert_eq!((k.top_chord.as_str(), k.bottom_chord.as_str(), k.webs.as_str()), ("2X4", "2X6", "2X3"), "{d:?}");
+        assert_eq!(pitch_in12("3:12"), Some(3.0));
+        assert_eq!(pitch_in12("0.25 / 12"), Some(0.25));
+        assert_eq!(pitch_in12("REDUCTION BASED ON"), None);
+        assert_eq!(pitch_in12("40/12"), None);
+        assert_eq!(pitch_in12("4/0"), None);
+        assert_eq!(lumber_of("SEE DETAIL"), None);
+        let d = designs_of(8, &[t("Truss: T9 Qty: 4 Ply: 1 Heel Height: 1'-2\"", 5.0)]);
+        assert_eq!(d.first().and_then(|d| d.heel_in), Some(14.0), "{d:?}");
     }
 
     #[test]

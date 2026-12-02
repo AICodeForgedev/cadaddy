@@ -18,6 +18,7 @@
 //! Everything is in building feet (sheet alignment from Q255).
 
 use crate::ceiling_reader::CeilingResult;
+use crate::key;
 use crate::sheet_reader::{self, Alignment, SheetMap};
 use crate::struct_reader::StructuralModel;
 use crate::truth::{Truth, WallTypeLayer};
@@ -1368,7 +1369,7 @@ pub fn spec_patch(r: &WallResult, to_plan: &dyn Fn(&str, [f64; 2]) -> Option<[f6
         .filter_map(|w| {
             let t = w.wall_type.as_ref()?;
             let (a, b) = (to_plan(&w.level, w.a_ft)?, to_plan(&w.level, w.b_ft)?);
-            let mut m = json!({"level": w.level, "a": a, "b": b, "wall_type": t});
+            let mut m = json!({key::LEVEL: w.level, "a": a, "b": b, "wall_type": t});
             if let Some(h) = w.height_ft {
                 m["height_ft"] = json!(h);
             }

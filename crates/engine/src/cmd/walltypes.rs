@@ -1037,14 +1037,7 @@ const TAG_REACH_FT: f64 = 4.0;
 const RUN_GAP_FT: f64 = 4.0;
 /// Most walls one tag types (a wall line round a corridor's doors).
 const MAX_RUN: usize = 400;
-
-/// Distance from `p` to the segment `a`–`b`.
-fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let d = b - a;
-    let l2 = d.dot(d);
-    let t = if l2 > 1e-18 { ((p - a).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    p.dist(a + d * t)
-}
+use crate::cmd::helpers::seg_dist;
 
 /// Whether wall `w` carries on the line of wall `v`: parallel, on its centreline (within half
 /// its thickness, 2" at least), as thick (within 1"), and starting within a door's width of it.

@@ -382,3 +382,66 @@ fn a_pair_whose_leaves_swing_to_either_side_is_one_door_of_two_leaves() {
     assert!((width(&ds[0]) - 72.0).abs() < 1.0, "{}", width(&ds[0]));
     assert_eq!(in_solid_walls(&s), 0, "{built}");
 }
+
+#[test]
+fn a_scheduled_pair_drawn_with_both_swings_is_one_door_its_full_width_and_its_rows_height() {
+    // Q6874: a 6'-0" x 8'-0" pair whose two 3' leaves the plan draws, hinged at the jambs and
+    // meeting in the middle, tagged nearer one leaf: one door of two leaves, never the tagged
+    // leaf made a pair over the other drawn one.
+    let mut d = Drawing::new_imperial();
+    shell(&mut d);
+    partition_with_gap(&mut d, 8.0, 14.0);
+    swing(&mut d, (15.25, 14.0), 36.0, 270.0);
+    swing(&mut d, (15.25, 8.0), 36.0, 0.0);
+    let rows = json!([{"kind": "door", "mark": "P2", "width_in": 72, "height_in": 96}]);
+    let (s, built) = build(d, rows, &[("P2", 17.0, 12.5)]);
+    let ds = doors(&s);
+    assert_eq!(ds.len(), 1, "one door: {built}");
+    assert!((width(&ds[0]) - 72.0).abs() < 1.0, "the pair's 72\": {}", width(&ds[0]));
+    assert!((ds[0].z.1 - 96.0).abs() < 0.5, "its row's 8'-0\" head: {:?}", ds[0].z);
+    assert_eq!(in_solid_walls(&s), 0, "{built}");
+}
+
+/// The mark tag a build gave an element.
+fn mark_of(s: &Session) -> Vec<Option<String>> {
+    let d = s.doc().unwrap();
+    d.model
+        .iter()
+        .filter(|e| made_as(e).as_deref() == Some("door"))
+        .map(|e| e.common.xdata.iter().find_map(|t| t.value.strip_prefix("mark:").map(str::to_string)))
+        .collect()
+}
+
+#[test]
+fn a_door_row_no_plan_tags_goes_to_the_one_untagged_door_of_its_size() {
+    // Q6874: the schedule's 3'-0" x 8'-0" row D1 is tagged nowhere; the plan draws one 3' door
+    // and no tag by it. The sizes agree and nothing else could be it: the door is D1, 8'-0" high.
+    let mut d = Drawing::new_imperial();
+    shell(&mut d);
+    partition_with_gap(&mut d, 8.0, 11.0);
+    swing(&mut d, (15.25, 11.0), 36.0, 270.0);
+    let rows =
+        json!([{"kind": "door", "mark": "D1", "width_in": 36, "height_in": 96}, {"kind": "door", "mark": "D2", "width_in": 30, "height_in": 84}]);
+    let (s, built) = build(d, rows.clone(), &[]);
+    let ds = doors(&s);
+    assert_eq!(ds.len(), 1, "{built}");
+    assert!((ds[0].z.1 - 96.0).abs() < 0.5, "D1's 8'-0\" head: {:?}", ds[0].z);
+    assert_eq!(mark_of(&s), [Some("D1".to_string())]);
+    // Two untagged doors of its size: either could be it, so neither is (unsure, as drawn).
+    let mut d = Drawing::new_imperial();
+    shell(&mut d);
+    for x in [10.0, 20.0] {
+        for xx in [x - 0.25, x + 0.25] {
+            line(&mut d, "A-WALL", (xx, 0.5), (xx, 8.0));
+            line(&mut d, "A-WALL", (xx, 11.0), (xx, 15.5));
+        }
+        line(&mut d, "A-WALL", (x - 0.25, 8.0), (x + 0.25, 8.0));
+        line(&mut d, "A-WALL", (x - 0.25, 11.0), (x + 0.25, 11.0));
+        swing(&mut d, (x + 0.25, 11.0), 36.0, 270.0);
+    }
+    let (s, built) = build(d, rows, &[]);
+    let ds = doors(&s);
+    assert_eq!(ds.len(), 2, "{built}");
+    assert!(ds.iter().all(|dr| (dr.z.1 - 84.0).abs() < 0.5), "both as drawn: {:?}", ds.iter().map(|d| d.z).collect::<Vec<_>>());
+    assert_eq!(mark_of(&s), [None, None]);
+}

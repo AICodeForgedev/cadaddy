@@ -17,6 +17,7 @@
 //! built (the breaker, the conductors, the missing connection beside the unit) with the
 //! drawings' value kept beside it.
 
+use cadaddy_mepfix::key;
 use cadaddy_mepfix::sheet_facts::TextItem;
 use cadaddy_walk3d::EquipmentElectrical;
 
@@ -201,7 +202,7 @@ pub(crate) struct Conflict {
 }
 
 /// The checks a correction of the connection's protection or conductors settles ([`correct`]).
-pub(crate) const CORRECTED_CHECKS: &[&str] = &["protection", "protection_min", "conductors", "conductor_material", "conductor_min"];
+pub(crate) const CORRECTED_CHECKS: &[&str] = &["protection", "protection_min", key::CONDUCTORS, "conductor_material", "conductor_min"];
 /// The checks of what is missing around a unit on its plans ([`lacking`]): built beside it.
 pub(crate) const LACK_CHECKS: &[&str] = &["disconnect", "receptacle", "data"];
 
@@ -272,7 +273,7 @@ pub(crate) fn check(e: &EquipmentElectrical, feeder: Option<(&str, &str)>, afc: 
             && have + 1e-9 < need
         {
             out.push(Conflict {
-                check: "conductors",
+                check: key::CONDUCTORS,
                 message: format!(
                     "{}: its feeder's #{size} {material} carries {have:.0} A (75 C); its submittal needs {need:.0} A ({})",
                     e.tag, e.source
@@ -519,7 +520,7 @@ pub(crate) fn extra_circuit_tags(
         };
         let item = format!("{rating}disconnect, {}: {}", e.tag, x.name);
         for n in 0..x.qty {
-            if sp.tags.iter().filter(|t| t.fields.get("device_type").is_some_and(|f| f.value == item)).count() >= x.qty as usize {
+            if sp.tags.iter().filter(|t| t.fields.get(key::DEVICE_TYPE).is_some_and(|f| f.value == item)).count() >= x.qty as usize {
                 break;
             }
             // A spot nothing else stands on (a tag's id is its place).
@@ -547,9 +548,9 @@ pub(crate) fn extra_circuit_tags(
                 ..Default::default()
             };
             t.set("type", "DISC", "rule");
-            t.set("device_type", item.clone(), "submittal");
+            t.set(key::DEVICE_TYPE, item.clone(), "submittal");
             let serves = format!("{}: {}", e.tag, x.name);
-            t.set("serves", if n == 0 { serves } else { format!("{serves} #{}", n + 1) }, "submittal");
+            t.set(key::SERVES, if n == 0 { serves } else { format!("{serves} #{}", n + 1) }, "submittal");
             t.set("sheet", e.source.clone(), "submittal");
             t.set("symbol", "0", "rule");
             t.set("design_value", "not on the drawings", "plan");
@@ -590,7 +591,7 @@ fn gap_to(lo: [f64; 2], hi: [f64; 2], p: [f64; 2]) -> f64 {
 /// A device's words to tell what it is: its kind, type and device type.
 fn device_words(t: &cadaddy_walk3d::tags::ElementTag) -> String {
     let f = |k: &str| t.fields.get(k).map(|v| v.value.as_str()).unwrap_or("");
-    format!("{} {} {}", t.kind.replace('_', " "), f("type"), f("device_type")).to_ascii_uppercase()
+    format!("{} {} {}", t.kind.replace('_', " "), f("type"), f(key::DEVICE_TYPE)).to_ascii_uppercase()
 }
 
 /// The placed units of `e` that lack, on their plans, a connection their submittal or the code
@@ -735,7 +736,7 @@ pub(crate) fn build_lacking(
         let Some((id, at_ft)) = spot else { continue };
         if sp.tags.iter().any(|t| {
             t.level.eq_ignore_ascii_case(&l.level)
-                && t.fields.get("device_type").is_some_and(|f| f.value == item)
+                && t.fields.get(key::DEVICE_TYPE).is_some_and(|f| f.value == item)
                 && (t.at_ft[0] - at_ft[0]).hypot(t.at_ft[1] - at_ft[1]) < 4.0
         }) {
             continue;
@@ -748,11 +749,11 @@ pub(crate) fn build_lacking(
         if kind == "equipment_connection" {
             t.set("type", "DISC", "rule");
         }
-        t.set("device_type", item.clone(), "submittal");
+        t.set(key::DEVICE_TYPE, item.clone(), "submittal");
         t.set("equipment", e.tag.clone(), "submittal");
-        t.set("serves", e.tag.clone(), "submittal");
+        t.set(key::SERVES, e.tag.clone(), "submittal");
         if let Some(c) = circuit.filter(|c| !c.is_empty() && l.check == "disconnect") {
-            t.set("circuit", c, "schedule");
+            t.set(key::CIRCUIT, c, "schedule");
         }
         t.set("sheet", e.source.clone(), "submittal");
         t.set("symbol", "0", "rule");
