@@ -3832,6 +3832,9 @@ impl Session {
         cmd::hostfollow::after_command(self, before, uid);
         // The trade pieces of the walls it changed are laid again for those walls, a hand-edited
         // one moved with its wall (Q6839).
+        // The walls the doors and windows it changed stand in, or stood in, are cut again to
+        // them as they stand (Q6960), before the walls' pieces are laid again.
+        cmd::tradeatoms::openings_after_command(self, before, uid);
         cmd::tradeatoms::wall_pieces_after_command(self, before, uid);
         // A ceiling's boards or the ceiling moved: the ceiling, its boards and the devices hung
         // from it follow (Q6806), before their boxes follow the devices.

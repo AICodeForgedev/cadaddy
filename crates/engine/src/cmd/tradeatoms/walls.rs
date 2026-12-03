@@ -16,6 +16,7 @@ use cadaddy_walk3d::{Assembly, AssemblyLayer, LayerSide};
 
 mod cladding;
 pub(super) mod heads;
+pub(super) mod recut;
 
 /// Most walls laid out (hostile models).
 const MAX_WALLS: usize = 200_000;
