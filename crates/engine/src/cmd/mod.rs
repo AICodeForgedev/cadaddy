@@ -329,6 +329,7 @@ pub mod verify;
 pub mod walkpub;
 pub(crate) mod wallbuildup;
 pub(crate) mod wallcheck;
+pub(crate) mod wallfinish;
 pub mod wallgen;
 pub mod walllayout;
 pub(crate) mod walltypes;

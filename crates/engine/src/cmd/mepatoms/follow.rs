@@ -81,6 +81,10 @@ impl Motion {
     pub(crate) const fn lift(dz: f64) -> Self {
         Motion { pivot: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, cos: 1.0, sin: 0.0, shift: Vec3 { x: 0.0, y: 0.0, z: dz } }
     }
+    /// Shifted by `v`, not turned (a wall box set onto its board, Q6962).
+    pub(crate) const fn shift(v: Vec3) -> Self {
+        Motion { pivot: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, cos: 1.0, sin: 0.0, shift: v }
+    }
     fn apply(&self, p: Vec3) -> Vec3 {
         let (qx, qy) = (p.x - self.pivot.x, p.y - self.pivot.y);
         Vec3 {

@@ -828,6 +828,9 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<S
     // Each ceiling at the underside of its last board layer as laid, what hangs from it flush
     // with it, their boxes on the boards (Q6806).
     let finish = super::ceilfinish::settle(d, sp);
+    // Each wall device's plate on the finish laid over its face, its box flush with the board
+    // (Q6962).
+    let wall_finish = super::wallfinish::settle(d, sp).json();
     let rows = super::mepatoms::reindex(d);
     let total: usize = emitted.by_trade.values().flat_map(|m| m.values()).sum();
     let mut checks = batch.checks;
@@ -841,6 +844,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<S
     }
     json!({
         "ceilingFinish": finish,
+        "wallDeviceFinish": wall_finish,
         "tradePieces": total,
         "tradePiecesByTrade": emitted.by_trade,
         "tradeNotes": batch.notes.iter().take(40).collect::<Vec<_>>(),
@@ -1079,6 +1083,8 @@ pub(crate) fn relay_walls(d: &mut Drawing, sp: &BuildingSpec, walls: &BTreeMap<H
             e.common.xdata = props::write(&e.common.xdata, &ps).into();
         });
     }
+    // Their devices' plates on the finish laid again, their boxes on the board (Q6962).
+    let wall_finish = super::wallfinish::settle_on(d, sp, Some(&host_set));
     let laid: usize = r.emitted.by_trade.values().flat_map(|m| m.values()).sum();
     let types: BTreeSet<&str> = walls.values().map(String::as_str).collect();
     json!({
@@ -1094,6 +1100,7 @@ pub(crate) fn relay_walls(d: &mut Drawing, sp: &BuildingSpec, walls: &BTreeMap<H
         "personEditsCarried": r.carried,
         "byTrade": r.emitted.by_trade,
         "otherSources": other.json(),
+        "wallDeviceFinish": wall_finish.json(),
         "ms": (started.elapsed().as_secs_f64() * 1000.0).round(),
     })
 }
@@ -1484,8 +1491,11 @@ pub(crate) fn relay_finishes(d: &mut Drawing, sp: &BuildingSpec, focus: Focus, r
     let rules = Rules::of(d, sp);
     let only: BTreeSet<String> = ["finishes".to_string()].into_iter().collect();
     let (walls, rooms, ceilings) = (focus.walls.len(), focus.rooms.len(), focus.ceilings.len());
+    let wall_set = focus.walls.clone();
     let (batch, _) = lay_focused(d, sp, &rules, Some(&only), Some(focus));
     let r = replace_on(d, &batch, &hosts, Some("finishes"), reindex, upf_of(sp) / 12.0);
+    // The devices in those walls: their plates on the finish laid again (Q6962).
+    let wall_finish = super::wallfinish::settle_on(d, sp, Some(&wall_set));
     let laid: usize = r.emitted.by_trade.values().flat_map(|m| m.values()).sum();
     json!({
         "walls": walls,
@@ -1497,6 +1507,7 @@ pub(crate) fn relay_finishes(d: &mut Drawing, sp: &BuildingSpec, focus: Focus, r
         "coveredByKept": r.covered,
         "cutRoundKept": r.cut,
         "personEditsCarried": r.carried,
+        "wallDeviceFinish": wall_finish.json(),
         "ms": (started.elapsed().as_secs_f64() * 1000.0).round(),
     })
 }
@@ -2011,6 +2022,7 @@ fn run_build(s: &mut Session, p: &Value) -> Result<Value> {
         "indexRows": r["tradeIndexRows"],
         "shear_walls": r["shearWalls"],
         "ceiling_finish": r["ceilingFinish"],
+        "wall_device_finish": r["wallDeviceFinish"],
     }))
 }
 
