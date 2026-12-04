@@ -110,6 +110,7 @@ mod meppipe_build;
 mod mepreview;
 mod mount_blocking;
 mod ocrreviewtags;
+mod opening_recut;
 mod opening_size_text;
 mod openings_on_drawn_jambs;
 mod outline_openings;
