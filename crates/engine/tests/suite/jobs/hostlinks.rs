@@ -205,3 +205,49 @@ fn no_device_keeps_a_link_to_an_erased_wall() {
         assert!(text(&ps(get(d, h)), "placement").starts_with("review"));
     }
 }
+
+/// Q6957: a wall device moved (or copied) off its wall a short way into the room, as a shop
+/// drawing's glyph centre is a few inches off the wall line, never stands in the room's air: it is
+/// set back with its back on the nearest face it sees (its front flush with the face, at its
+/// height, where along the wall it was put) and marked unsure with how far it went. A copy takes
+/// the wall it stands in, never its original's host.
+#[test]
+fn a_wall_device_moved_or_copied_a_little_off_its_wall_is_set_back_on_the_face() {
+    let (mut s, devs, south) = two_on_south_wall();
+    let before = centre(get(s.doc().expect("doc"), devs[0]));
+    s.execute("3dmove", &json!({"handles": [devs[0].hex()], "delta": [3.0, 20.0, 0.0]})).expect("3dmove");
+    let d = s.doc().expect("doc");
+    let (lo, hi) = extent(get(d, devs[0]));
+    assert!((hi[1] - 6.0).abs() <= 0.01 && lo[1] < 6.0, "its front on the face, its back in the wall: {lo:?} {hi:?}");
+    let c = centre(get(d, devs[0]));
+    assert!((c[0] - before[0] - 3.0).abs() < 1e-6 && (c[2] - before[2]).abs() < 1e-6, "where along the wall it was put, at its height: {c:?}");
+    assert_eq!(host(d, devs[0]), Some(south));
+    assert!(normal(d, devs[0]).is_some_and(|n| n[1] > 0.99), "faces the room");
+    let p = ps(get(d, devs[0]));
+    assert!(text(&p, "placement").starts_with("review: a wall device moved off its wall"), "{}", text(&p, "placement"));
+    assert!(text(&p, "position_unsure").contains("20\""), "{}", text(&p, "position_unsure"));
+
+    // Moved 4 ft out into the room it stands in no wall (review); moved back to within 3 ft of the
+    // face it is set back on it.
+    s.execute("3dmove", &json!({"handles": [devs[0].hex()], "delta": [0.0, 48.0, 0.0]})).expect("out");
+    assert!(host(s.doc().expect("doc"), devs[0]).is_none());
+    s.execute("3dmove", &json!({"handles": [devs[0].hex()], "delta": [0.0, -30.0, 0.0]})).expect("back");
+    let d = s.doc().expect("doc");
+    assert_eq!(host(d, devs[0]), Some(south), "set back on the face it was left near");
+    assert!((extent(get(d, devs[0])).1[1] - 6.0).abs() <= 0.01);
+
+    // A copy put 15" out from the east wall's room face (x 234 in) takes that wall and face.
+    let src = devs[1];
+    let c = centre(get(s.doc().expect("doc"), src));
+    s.execute("3drotate", &json!({"handles": [src.hex()], "base": [c[0], c[1], c[2]], "axis": "z", "angle": 90.0})).expect("rotate");
+    let c = centre(get(s.doc().expect("doc"), src));
+    let r = s.execute("copy", &json!({"handles": [src.hex()], "delta": [234.0 - 15.0 - 1.0 - c[0], 60.0 - c[1]]})).expect("copy");
+    let d = s.doc().expect("doc");
+    let copy = devices(d).into_iter().find(|h| !devs.contains(h)).unwrap_or_else(|| panic!("a copy: {r}"));
+    let east = wall_at(d, [237.0, 60.0]);
+    assert_eq!(host(d, copy), Some(east), "the wall it stands by, not its original's");
+    let (lo, _) = extent(get(d, copy));
+    assert!((lo[0] - 234.0).abs() <= 0.01, "its front on the east wall's face: {lo:?}");
+    assert!(normal(d, copy).is_some_and(|n| n[0] < -0.99));
+    assert_eq!(host(d, src), Some(south), "the original keeps its own");
+}
