@@ -658,6 +658,31 @@ fn sheet_with_views(number: &str, title: &[&str], views: &[&str]) -> Drawing {
     d
 }
 
+/// Q6905: a sheet titled for its trade's plan (`MECHANICAL PLAN`) printing the roof plan's view
+/// first and the floor's plan (its view naming no level) beside it is the floor's plan, not the
+/// roof's, whichever view is printed first.
+#[test]
+fn a_trade_plan_printing_its_roof_view_beside_the_floor_is_the_floors() {
+    for views in [["MECHANICAL ROOF PLAN", "MECHANICAL PLAN"], ["MECHANICAL PLAN", "MECHANICAL ROOF PLAN"]] {
+        let project = classify(vec![
+            ("Set.pdf", 1, sheet("A1.0", &["FLOOR PLAN"], "")),
+            ("Set.pdf", 2, sheet("A4.0", &["ROOF PLAN"], "")),
+            ("Set.pdf", 3, sheet_with_views("M1.0", &["MECHANICAL PLAN"], &views)),
+        ]);
+        let index = printset::sheet_index(&project);
+        let m = index.sheets.iter().find(|s| s.number == "M1.0").unwrap_or_else(|| panic!("{:?}", index.sheets));
+        assert_eq!(m.level, "1", "{views:?}: {m:?}");
+    }
+    // a roof plan sheet whose one plan view is the roof's stays on the roof
+    let project = classify(vec![
+        ("Set.pdf", 1, sheet("A1.0", &["FLOOR PLAN"], "")),
+        ("Set.pdf", 2, sheet_with_views("M4.0", &["MECHANICAL PLAN"], &["MECHANICAL ROOF PLAN", "CURB DETAIL"])),
+    ]);
+    let index = printset::sheet_index(&project);
+    let m = index.sheets.iter().find(|s| s.number == "M4.0").unwrap_or_else(|| panic!("{:?}", index.sheets));
+    assert_eq!(m.level, "R", "{m:?}");
+}
+
 /// Details, sections and elevations that name a level (`LEVEL 3 SHEAR WALL DETAIL`) are no plan
 /// views: they never split their sheet into level plans nor make a level the floor plans don't.
 #[test]

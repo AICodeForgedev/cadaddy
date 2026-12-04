@@ -50,6 +50,7 @@ pub(crate) mod pdf_cells;
 pub(crate) mod pdf_glyphs;
 pub(crate) mod pdf_image;
 pub(crate) mod pdf_jbig2;
+pub mod pdf_lexicon;
 pub mod pdf_markups;
 pub mod pdf_merge;
 pub mod pdf_pictures;
