@@ -2561,16 +2561,21 @@ fn read_pipes_checked(
     let screened_here = |c: &cadaddy_doc::color::Color| screened(c) || screens.contains(c);
     let over_screen = {
         let (mut grey, mut all) = (0.0, 0.0);
+        let mut screen_segs: Vec<super::perceive::geometry::Seg> = Vec::new();
         for e in ents.iter().filter(|e| matches!(&e.kind, EntityKind::Line(_) | EntityKind::LwPolyline(_)) && !leaders.contains(&e.handle)) {
             // (Not what the import found is no drawing: lettering and its strokes, the title
             // block, fills, masks. A title block's frame or a hatch weighed in tips the share.)
             if cadaddy_io::pdf_read::is_non_drawing_layer(&e.common.layer) {
                 continue;
             }
-            let l: f64 = super::perceive::geometry::segments(&[e]).iter().map(|g| g.a.dist(g.b)).filter(|l| l.is_finite()).sum();
+            let segs = super::perceive::geometry::segments(&[e]);
+            let l: f64 = segs.iter().map(|g| g.a.dist(g.b)).filter(|l| l.is_finite()).sum();
             all += l;
             if screened_here(&e.common.color) {
                 grey += l;
+                if screen_segs.len() < MAX_SEGS {
+                    screen_segs.extend(segs);
+                }
             }
         }
         // ... and its dark lines on the walls' layer are not walls drawn dark (their two faces).
@@ -2604,7 +2609,10 @@ fn read_pipes_checked(
             .into_iter()
             .filter(|g| !(in_table(g.a, &wall_tables, upf) && in_table(g.b, &wall_tables, upf)))
             .collect();
-        all > 0.0 && grey >= TRADE_OVER_SCREEN_SHARE * all && !faced(&wall_segs, upf)
+        // A plan draws its walls once: where its screen draws them (its grey lines paired a
+        // wall's thickness apart), dark lines side by side on the walls' layer are the trade's
+        // pen, not walls drawn twice (cold, hot and hot water return run 10" apart, Q6946).
+        all > 0.0 && grey >= TRADE_OVER_SCREEN_SHARE * all && (!faced(&wall_segs, upf) || faced(&screen_segs, upf))
     };
     let linework: Vec<&Arc<Entity>> = ents
         .iter()
@@ -6867,6 +6875,35 @@ mod printed_plan_tests {
         let mut q = Plan::new();
         q.line((0.0, 0.0), (480.0, 0.0), "A-WALL", BLACK).text((100.0, 2.0), "4\"\u{f8}SW");
         assert!(q.read(PlanTitle::default()).is_empty());
+    }
+
+    /// A plan draws its walls once (Q6946): where its screen draws them by their two faces, the
+    /// trade's pen on the walls' layer is its piping, though its lines run side by side a wall's
+    /// thickness apart (cold, hot and hot water return 10" apart).
+    #[test]
+    fn a_screen_that_draws_the_walls_leaves_the_dark_walls_layer_to_the_trade() {
+        let water = |p: &mut Plan| {
+            for (y, tag) in [(0.0, "1/2\" CW"), (10.0, "1/2\" HW"), (20.0, "1/2\" HWR")] {
+                p.line((0.0, y), (480.0, y), "A-WALL", BLACK).text((100.0, y + 2.0), tag);
+            }
+        };
+        // The screen: two walls by their two faces, 6" apart.
+        let mut p = Plan::new();
+        for y in [-200.0, -206.0, -400.0, -406.0] {
+            p.line((0.0, y), (960.0, y), "A-WALL", GREY);
+        }
+        water(&mut p);
+        // (All three read as water; one pen's lines are told apart by their line types.)
+        let runs = p.read(PlanTitle::default());
+        let ft: f64 = ["CW", "HW", "HWR"].iter().map(|s| feet(&runs, s).0).sum();
+        assert!((ft - 120.0).abs() < 0.5, "{ft}: {runs:?}");
+        assert!(runs.iter().all(|r| r.size_in[0] == 0.5), "{runs:?}");
+        // A screen with no walls in it (a plan's walls drawn dark over grey fills): the dark lines
+        // side by side are still walls.
+        let mut w = Plan::new();
+        w.screened_background();
+        water(&mut w);
+        assert!(w.read(PlanTitle::default()).is_empty(), "{:?}", w.read(PlanTitle::default()));
     }
 
     /// Whether a plan is a trade's pen over screened architecture is weighed on its drawing only:
