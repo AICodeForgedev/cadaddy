@@ -583,8 +583,17 @@ where
 {
     // Each sheet's linework, its border and title block left out, and each level's plan's: to
     // check a placement by the frame and to fit a sheet nothing else places (Q6284).
+    // A sheet's plan views are its drawing, never the template its size group shares (Q6966):
+    // each sheet's titled plan views, every sheet read (those the placer read before are kept).
     let k_in0 = super::perceive::units_per_inch(d);
-    let lines = std::sync::Arc::new(super::sheetreg::SheetLines::new(d, &sheets.iter().map(|b| b.rect).collect::<Vec<_>>(), k_in0));
+    let rects: Vec<[f64; 4]> = sheets.iter().map(|b| b.rect).collect();
+    let plan_views: Vec<Vec<[f64; 4]>> = sheet_views
+        .of(d, &rects)
+        .iter()
+        .map(|v| v.iter().filter(|(title, _)| !cadaddy_mepfix::sheet_reader::names_no_plan(title)).map(|(_, r)| *r).collect())
+        .collect();
+    let lines = std::sync::Arc::new(super::sheetreg::SheetLines::with_views(d, &rects, k_in0, &plan_views));
+    lap(&format!("sheet templates ({})", lines.templates()));
     // A level's plan linework leaves out what its sheet's other views draw (an elevation or a
     // detail beside the plan, Q6396: a trade's roof plan fitted onto the roof sheet's elevation
     // of a screen wall), each sheet's views read off it alone. A point in a plan view stays.
