@@ -51,7 +51,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params("{kind?: leak|opening_not_in_wall|window_not_in_wall|window_inside_building (a built window in no wall, or in a wall inside the building, not an outside wall)|wall_without_height|walls_overlap|fixture_above_ceiling|fixture_below_floor|level_unmatched|not_built|outside_building|roof_off_walls (a roof standing over its walls on nothing, or off their outline), limit?: 1–1000 (100), cursor?: from `next`, bcf?: bool (a BCF topic per matching issue, up to 500), bcf_path?: .bcf file (those topics exported)} → {issues: [{kind, message, level?, at?, handles}] (a page: `limit` from `cursor`), total, byKind, next? (the cursor of the next page), bcf?: {created, topics, skipped, path?}}")
             .files(),
         CommandSpec::new("model.render", "Render Model View", run_render)
-            .params("{force?: bool (replace an existing file; otherwise it is refused), path?: PNG file (else the PNG comes back as base64), output?: same as path, width?, height? (800×600), style?: bim (default: trade colours, shaded with edges, the shell ghosted from outside)|realistic|shaded|shadedwithedges|hidden|wireframe, ghost?: bool, level?: name (an axonometric of its storey: what stands between its floor and the floor above, from every level, runs cut at the floor above), room?: name or number, eye?: [x,y,z], target?: [x,y,z] (a camera pose: the perspective from the eye, what is behind it left out, e.g. a room at eye height), projection?: perspective (default with a camera pose) | parallel (the pose's direction, everything ahead framed), fov?: degrees across the image (1–170, 60), lens?: mm on a 36 mm frame (in place of fov), dir?: [x,y,z] (view direction towards the viewer), around?: [x0,y0,x1,y1] (only the model inside this plan box: a close-up), mark?: [x,y] (a red post at this plan point on `level`'s floor), fidelity?: auto|building|floor|room|detail (draw the built model as the 3D view's fidelity tier does: auto by the view's height), view?: systems|architectural|mep|floor|room (draw this BIM view without changing the drawing's), section?: {min: [x,y,z], max: [x,y,z]} | bool (only the model inside this box, drawing units; default the coordination section box while it is on, false: none)} → {path?|png, width, height, triangles, projection: perspective|parallel, fov? (degrees, a perspective's), fidelity?, storey?: {level, floor_ft, top_ft} (a level's or room's: the floor above it is cut at, null at the top), view?, drawn?, switches?, legend?: [{key, label, group, color, count}]}: the whole building (or a `view`) exactly as the 3D BIM view draws it (bim.view and bim.look)")
+            .params("{force?: bool (replace an existing file; otherwise it is refused), path?: PNG file (else the PNG comes back as base64), output?: same as path, width?, height? (800×600), style?: bim (default: trade colours, shaded with edges, the shell ghosted from outside)|realistic|shaded|shadedwithedges|hidden|wireframe (a visual style draws the trades' pieces too, off layers or not: the paint, flooring and board in their own colours), ghost?: bool, level?: name (an axonometric of its storey: what stands between its floor and the floor above, from every level, runs cut at the floor above), room?: name or number, eye?: [x,y,z], target?: [x,y,z] (a camera pose: the perspective from the eye, what is behind it left out, e.g. a room at eye height), projection?: perspective (default with a camera pose) | parallel (the pose's direction, everything ahead framed), fov?: degrees across the image (1–170, 60), lens?: mm on a 36 mm frame (in place of fov), dir?: [x,y,z] (view direction towards the viewer), around?: [x0,y0,x1,y1] (only the model inside this plan box: a close-up), mark?: [x,y] (a red post at this plan point on `level`'s floor), fidelity?: auto|building|floor|room|detail (draw the built model as the 3D view's fidelity tier does: auto by the view's height), view?: systems|architectural|mep|floor|room (draw this BIM view without changing the drawing's), section?: {min: [x,y,z], max: [x,y,z]} | bool (only the model inside this box, drawing units; default the coordination section box while it is on, false: none)} → {path?|png, width, height, triangles, projection: perspective|parallel, fov? (degrees, a perspective's), fidelity?, storey?: {level, floor_ft, top_ft} (a level's or room's: the floor above it is cut at, null at the top), view?, drawn?, switches?, legend?: [{key, label, group, color, count}]}: the whole building (or a `view`) exactly as the 3D BIM view draws it (bim.view and bim.look)")
             .noundo(),
         CommandSpec::new("model.overlay", "Model Overlay", run_overlay)
             .params("{force?: bool (replace an existing file; otherwise it is refused), path?: PNG file (else base64), output?: same as path, width?, height? (1200×900), level?: name} → {path?|png, footprints, differences: [{kind: wall_not_built|opening_not_built|wall_not_in_plan, handle, at}]}")
@@ -89,6 +89,22 @@ fn built(d: &Drawing) -> Vec<Built> {
             Some(Built { handle: e.handle, part, level: made_level(e).unwrap_or_default(), name, source, mesh: m.clone() })
         })
         .collect()
+}
+
+/// The trades' pieces drawn by a render in a visual style (Q6961). Their layers are created off
+/// so the BIM view stays the shell until a person turns a trade on; a realistic (or shaded…)
+/// picture is of the building as finished, its paint, flooring and board in their own colours,
+/// so each off layer a piece is on is turned on in the render's drawing only. A frozen layer
+/// stays out (a person put it away), as does every layer no piece is on.
+fn show_trade_pieces(md: &mut Drawing) {
+    let on: HashSet<&str> = md.model.iter().filter(|e| super::tradeatoms::is_trade_piece(e)).map(|e| e.common.layer.as_str()).collect();
+    if on.is_empty() {
+        return;
+    }
+    let on: HashSet<String> = on.into_iter().map(str::to_ascii_lowercase).collect();
+    for l in md.layers.iter_mut().filter(|l| !l.on && !l.frozen && on.contains(&l.name.as_str().to_ascii_lowercase())) {
+        l.on = true;
+    }
 }
 
 /// The parts a building stands as: what a whole-building view frames, and what each level's
@@ -1403,11 +1419,22 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
         let z0 = b.mesh.vertices.iter().map(|v| v.z).fold(f64::INFINITY, f64::min);
         b.part == "floor" && floor_z.is_some_and(|f| z0.is_finite() && z0 > f + upf)
     };
-    let keep: Vec<Handle> = made
-        .iter()
-        .filter(|b| only.as_ref().is_none_or(|l| b.level.eq_ignore_ascii_case(l) && b.part != "ceiling" && b.part != "ground" && !over(b)))
-        .map(|b| b.handle)
-        .collect();
+    let shown = |b: &Built| only.as_ref().is_none_or(|l| b.level.eq_ignore_ascii_case(l) && b.part != "ceiling" && b.part != "ground" && !over(b));
+    // A trade piece goes with the element it is part of (Q6961): a ceiling's board, paint and
+    // tiles are left out with the ceiling, a slab's pieces with the slab over the level.
+    let left_out: HashSet<Handle> =
+        if only.is_some() { made.iter().filter(|b| b.part != "atom" && !shown(b)).map(|b| b.handle).collect() } else { HashSet::new() };
+    let host_left_out = |b: &Built| {
+        b.part == "atom"
+            && !left_out.is_empty()
+            && d.model.get(b.handle).is_some_and(|e| {
+                cadaddy_doc::props::read(&e.common.xdata)
+                    .get(key::HOST)
+                    .and_then(|p| Handle::parse_hex(p.text().trim()))
+                    .is_some_and(|h| left_out.contains(&h))
+            })
+    };
+    let keep: Vec<Handle> = made.iter().filter(|b| shown(b) && !host_left_out(b)).map(|b| b.handle).collect();
     // A level's (or a room's level's) view is its storey (Q6660): its runs cut at the floor
     // above, and the pieces of other levels' runs standing in it drawn (cut to it), whether the
     // build cut its risers at each floor or kept them whole.
@@ -1482,6 +1509,23 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
             }
             None => Vec::new(),
         };
+        // The trades' pieces drawn are many (every stud and sheet): those wholly out of a room's
+        // box or behind the camera are left out before the model is made (the view's clip would
+        // cut them all away).
+        let room_box = room.as_ref().map(|(o, _)| Bounds2::from_points(o.iter().copied()).expand(upf));
+        let front = match (eye, target) {
+            (Some(e), Some(t)) => Some((t - e).normalized()).filter(|f| f.is_finite()).map(|f| (f, f.dot(e))),
+            _ => None,
+        };
+        let out_of_view = |c: &Entity| {
+            let EntityKind::Mesh(m) = &c.kind else { return false };
+            if m.vertices.is_empty() || !super::tradeatoms::is_trade_piece(c) {
+                return false;
+            }
+            let all = |f: &dyn Fn(&Vec3) -> bool| m.vertices.iter().all(f);
+            room_box.is_some_and(|b| all(&|v| v.x < b.min.x) || all(&|v| v.x > b.max.x) || all(&|v| v.y < b.min.y) || all(&|v| v.y > b.max.y))
+                || front.is_some_and(|(n, k)| all(&|v| n.dot(*v) < k))
+        };
         for h in keep.iter().chain(from_others.iter()) {
             if let Some(e) = d.model.get(*h) {
                 let level = made_level(e).unwrap_or_default();
@@ -1498,9 +1542,13 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(o) = stacking.move_of(d, e, &level) {
                     c.kind.transform(&cadaddy_geom::Mat3::translate(o));
                 }
+                if out_of_view(&c) {
+                    continue;
+                }
                 md.model.push(c);
             }
         }
+        show_trade_pieces(&mut md);
         md
     };
     // Frame for outlier-resistant view fitting: the building's shell (walls, floors, columns,
