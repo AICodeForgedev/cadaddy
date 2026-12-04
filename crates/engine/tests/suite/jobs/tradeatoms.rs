@@ -171,15 +171,18 @@ fn the_build_lays_out_every_trade_and_the_index_counts_it() {
     for t in ["framing", "drywall", "insulation", "finishes", "concrete", "openings"] {
         assert!(trades.contains(&t), "trade {t} counted: {trades:?}");
     }
-    // The partition on level 2 (no door): its Type C board covers both faces whole.
+    // The partition on level 2 (no door): its Type C board covers both faces between the
+    // exterior walls' inside faces. It is built on into the exterior walls; none of its board is
+    // inside them (Q6970).
     let p2 = extents(&s, "wall", Some("P1"), "2");
     assert_eq!(p2.len(), 1, "one P1 wall on level 2: {p2:?}");
     let [dx, dy, dz] = p2[0];
-    let face = dx.max(dy) * dz;
+    let clear = dx.max(dy) - 2.0 * T / 12.0;
+    let face = clear * dz;
     let c2 = count(&mut s, json!({"trade": "drywall", "kind": "sheet", "type": "Type C", "level": "2"}));
     assert!((n(&c2, "area_sf") - 2.0 * face).abs() < 0.05, "Type C on level 2: {c2} vs 2 x {face}");
     // Its sheets: 4' columns of one 10' sheet (the wall is 10' high) on each face.
-    let cols = (dx.max(dy) / 4.0).ceil();
+    let cols = (clear / 4.0).ceil();
     assert_eq!(n(&c2, "count"), 2.0 * cols, "{c2}");
     // On level 1 the door takes its rough opening out of both faces (Q6826): the leaf and the
     // frame allowance the trade rules give an assumed hollow metal frame (1 1/8" each side, 2"
@@ -189,7 +192,7 @@ fn the_build_lays_out_every_trade_and_the_index_counts_it() {
     assert_eq!(doors.len(), 1, "the gap is a door: {doors:?}");
     // Level 1's partition is two walls either side of the door (one with the header over it).
     let p1 = extents(&s, "wall", Some("P1"), "1");
-    let face1: f64 = p1.iter().map(|e| e[0].max(e[1])).sum::<f64>() * p1[0][2];
+    let face1: f64 = (p1.iter().map(|e| e[0].max(e[1])).sum::<f64>() - 2.0 * T / 12.0) * p1[0][2];
     let opening = (36.0 + 2.0 * 1.125) * (84.0 + 2.0) / 144.0;
     assert!((n(&c1, "area_sf") - 2.0 * (face1 - opening)).abs() < 0.6, "Type C on level 1: {c1} vs 2 x ({face1} - {opening})");
     // Studs: the partition's at 16" (steel), the exterior's at 24" (wood, from its text).
