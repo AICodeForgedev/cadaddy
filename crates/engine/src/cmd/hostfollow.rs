@@ -183,7 +183,7 @@ fn host_of(ps: &Props) -> Option<Handle> {
 fn on_a_wall(ps: &Props) -> bool {
     host_of(ps).is_some()
         || normal_of(ps).is_some()
-        || ps.get("mounting").is_some_and(|p| p.text().trim().to_ascii_lowercase().starts_with("wall"))
+        || ps.get(key::MOUNTING).is_some_and(|p| p.text().trim().to_ascii_lowercase().starts_with("wall"))
         || ps.get("placement").is_some_and(|p| p.text() == UNHOSTED)
 }
 
