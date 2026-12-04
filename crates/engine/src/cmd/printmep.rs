@@ -167,14 +167,22 @@ impl SheetRef {
     pub fn builds(&self) -> bool {
         self.is_plan() && building_level(&self.level)
     }
+    /// Whether it is a combined mechanical and plumbing sheet: by its number's letters (`ME7`),
+    /// its title (`M.E.P. ROOF PLAN`) or its discipline (rule data
+    /// `sheets.combined_mech_plumbing_codes`, Q6891/Q6947).
+    pub fn combined(&self) -> bool {
+        cadaddy_mepfix::sheet_facts::combined_mech_plumbing(&self.number, &self.title)
+            || cadaddy_mepfix::sheet_facts::combined_mech_plumbing(&self.discipline, "")
+    }
     /// The trades read on this sheet: ducts on mechanical plans, pipes on plumbing plans, both on
     /// a combined mechanical and plumbing plan (Q6947: an `MEP ROOF PLAN` numbered `ME`, whose
-    /// discipline reads mechanical, draws the roof's gas piping beside its ductwork).
+    /// discipline reads mechanical, draws the roof's gas piping beside its ductwork; Q6891: a
+    /// combined plan's piping is read as a plumbing plan's).
     pub fn trades(&self) -> Vec<MepKind> {
         if !self.builds() {
             return Vec::new();
         }
-        if cadaddy_mepfix::sheet_facts::combined_mech_plumbing(&self.number, &self.title) {
+        if self.combined() {
             return vec![MepKind::Duct, MepKind::Pipe];
         }
         match self.discipline.to_ascii_uppercase().as_str() {
@@ -502,7 +510,10 @@ fn plan_title(sub: &Drawing) -> super::mep::PlanTitle {
         let has = |w: &str| up.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| x == w);
         has("VENT") && cadaddy_mepfix::wordrules::words("pipes.sanitary_title_words").iter().any(|w| has(w))
     });
-    super::mep::PlanTitle { system, dashed_vent, ..Default::default() }
+    // The services its titles name, and whether it is below the floor (Q6891).
+    let family = super::mep::linetypes::title_family(&titles);
+    let below_floor = super::mep::linetypes::below_floor_title(&titles);
+    super::mep::PlanTitle { system, dashed_vent, family, below_floor, ..Default::default() }
 }
 
 /// The regions of a sheet's riser and isometric diagrams (titled with no scale line,
@@ -608,18 +619,21 @@ fn unbuilt_air_tag(t: &cadaddy_mepfix::duct_reader::UnbuiltAirTag) -> String {
 /// Read one sheet's trade into spec parts in `d`'s units (`upf` per foot).
 #[cfg(test)]
 fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, SheetRead) {
-    read_sheet_with(d, sh, trade, upf, &super::linelegend::LineLegend::default(), None)
+    read_sheet_with(d, sh, trade, upf, &super::linelegend::LineLegend::default(), &[], None)
 }
 
-/// [`read_sheet`], with the line-type codes the set's legend gives (Q6872); `roof_ft` the roof's
-/// height over the sheet's floor where its storey is right under the roof (its ducts' turn-up
-/// symbols then rise to the roof: [`super::ductrisers`]).
+/// [`read_sheet`], with the line-type codes the set's legend gives (Q6872) and the set's piping
+/// legend line types (`line_types`): a plumbing plan's lines are typed by them where the plan's
+/// own legend and tags leave them untyped (Q6891); a mechanical plan's gas and condensate piping
+/// is read with its ducts. `roof_ft` the roof's height over the sheet's floor where its storey is
+/// right under the roof (its ducts' turn-up symbols then rise to the roof: [`super::ductrisers`]).
 fn read_sheet_with(
     d: &Drawing,
     sh: &SheetRef,
     trade: MepKind,
     upf: f64,
     legend: &super::linelegend::LineLegend,
+    line_types: &[super::mep::linetypes::LegendLine],
     roof_ft: Option<f64>,
 ) -> (Mep, SheetRead) {
     let level = level_name(&sh.level);
@@ -701,8 +715,37 @@ fn read_sheet_with(
             // other piping is left to its own readers).
             let mut t = Session::empty();
             t.open_drawing(sub.clone(), &sh.number, None);
-            match super::mep::read_with(&t, &spec, None, super::mep::PlanTitle::default()) {
+            // (A combined plan's piping is read by the pipe pass, [`SheetRef::trades`].)
+            let pipe_read = sh.reads(MepKind::Pipe);
+            match super::mep::read_with(
+                &t,
+                &spec,
+                None,
+                super::mep::PlanTitle { legend: legend.clone(), line_types: line_types.to_vec(), ..super::mep::PlanTitle::default() },
+            ) {
                 Ok((systems, runs)) => {
+                    // Its gas and condensate piping (Q6891): kept where no plumbing plan of the
+                    // level draws that service ([`read_sheets`]).
+                    let (piped, runs): (Vec<MepRun>, Vec<MepRun>) = runs.into_iter().partition(|r| {
+                        // (Sized by its own tag, or followed on from a sized one: a mark's
+                        // letter alone, a grille's `G`, is no gas line.)
+                        let sized = r.size_source == "tag" || (r.size_source.starts_with("followed from") && r.size_source.contains('"'));
+                        sized
+                            && !pipe_read
+                            && super::mep::linetypes::mechanical_plan_pipe(&r.system)
+                            && systems.iter().any(|s| s.name == r.system && s.kind == MepKind::Pipe)
+                    });
+                    for sy in systems.iter().filter(|s| s.kind == MepKind::Pipe && piped.iter().any(|r| r.system == s.name)) {
+                        if !m.systems.iter().any(|x| x.name == sy.name) {
+                            m.systems.push(sy.clone());
+                        }
+                    }
+                    let mut piped = super::runtidy::tidy_runs(piped, sheet_upf);
+                    for r in &mut piped {
+                        r.source_sheet.clone_from(&sh.number);
+                        r.objects.clear();
+                    }
+                    m.runs.extend(piped);
                     let (vent_systems, mut vents) = super::appvent::mechanical_plan_runs(&systems, runs);
                     for r in &mut vents {
                         r.source_sheet.clone_from(&sh.number);
@@ -742,7 +785,7 @@ fn read_sheet_with(
             m
         }
         _ => {
-            let title = super::mep::PlanTitle { legend: legend.clone(), ..plan_title(&sub) };
+            let title = super::mep::PlanTitle { legend: legend.clone(), line_types: line_types.to_vec(), ..plan_title(&sub) };
             // The inverts the sheet prints (`24" INVERT`): where its drains' depths come from.
             let invert_notes: Vec<InvertNote> = invert_notes(&sub);
             // The manifold bars it draws (fix-manifolds-not-from-plan-symbols): a plan of one
@@ -928,18 +971,21 @@ pub(crate) fn duct_end_notes(sub: &Drawing, mep: &Mep, level: &str, sheet: &str,
 /// Read every mechanical plan's ducts and plumbing plan's pipes among `sheets` of `d` (`upf`
 /// drawing units per foot); `only`: one trade.
 pub(crate) fn read_sheets(d: &Drawing, sheets: &[SheetRef], upf: f64, only: Option<MepKind>) -> SetRead {
-    read_sheets_with(d, sheets, upf, only, &super::linelegend::LineLegend::default(), None)
+    read_sheets_with(d, sheets, upf, only, &super::linelegend::LineLegend::default(), &[], None)
 }
 
 /// [`read_sheets`], the pipe plans read with the line-type codes the set's legend gives (Q6872:
-/// `—— D —— CONDENSATE LINE (D)`), for the building `spec` describes (its levels' heights: a
-/// duct's riser goes up to its roof).
+/// `—— D —— CONDENSATE LINE (D)`) and the piping legend line types of the set's sheets the
+/// drawing doesn't hold (`set_legend`: a legend sheet's, Q6891; the plumbing plans' own legends
+/// are read too, and each speaks for the others), for the building `spec` describes (its levels'
+/// heights: a duct's riser goes up to its roof).
 pub(crate) fn read_sheets_with(
     d: &Drawing,
     sheets: &[SheetRef],
     upf: f64,
     only: Option<MepKind>,
     legend: &super::linelegend::LineLegend,
+    set_legend: &[super::mep::linetypes::LegendLine],
     spec: Option<&BuildingSpec>,
 ) -> SetRead {
     let upf = if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
@@ -947,9 +993,56 @@ pub(crate) fn read_sheets_with(
     // Each sheet once per trade it is read for (a combined plan: its ducts, then its pipes).
     let mine: Vec<(&SheetRef, MepKind)> =
         sheets.iter().flat_map(|s| s.trades().into_iter().filter(|t| only.is_none_or(|o| o == *t)).map(move |t| (s, t))).take(MAX_SHEETS).collect();
+    // The set's piping legend: the legend sheets', then each plan's read for pipe.
+    let mut line_types: Vec<super::mep::linetypes::LegendLine> = set_legend.to_vec();
+    for (sh, _) in mine.iter().filter(|(_, t)| *t == MepKind::Pipe) {
+        for l in super::mep::linetypes::legend_of(&sheet_drawing(d, sh)) {
+            if !line_types.contains(&l) {
+                line_types.push(l);
+            }
+        }
+    }
+    if !line_types.is_empty() {
+        let mut rows: Vec<String> = line_types.iter().map(|l| format!("{} {}", l.code, l.pattern.kind.name())).collect();
+        rows.dedup();
+        out.warnings.push(format!("piping legend line types: {}", rows.join(", ")));
+    }
+    // A mechanical plan's gas and condensate, by sheet: kept where no plumbing plan of its level
+    // reads that service (each is drawn once, on one of them).
+    let mut on_mechanical: Vec<(usize, Vec<MepRun>, Vec<cadaddy_walk3d::MepSystem>)> = Vec::new();
     for (sh, trade) in mine {
         let roof_ft = spec.and_then(|sp| roof_over(sp, &level_name(&sh.level)));
-        let (mep, read) = read_sheet_with(d, sh, trade, upf, legend, roof_ft);
+        let (mut mep, mut read) = read_sheet_with(d, sh, trade, upf, legend, &line_types, roof_ft);
+        if trade == MepKind::Duct {
+            let pipes: Vec<String> = mep.systems.iter().filter(|s| s.kind == MepKind::Pipe).map(|s| s.name.clone()).collect();
+            let (piped, rest): (Vec<MepRun>, Vec<MepRun>) = std::mem::take(&mut mep.runs)
+                .into_iter()
+                .partition(|r| super::mep::linetypes::mechanical_plan_pipe(&r.system) && pipes.contains(&r.system));
+            mep.runs = rest;
+            let systems: Vec<cadaddy_walk3d::MepSystem> = mep.systems.iter().filter(|s| piped.iter().any(|r| r.system == s.name)).cloned().collect();
+            mep.systems.retain(|s| !(s.kind == MepKind::Pipe && super::mep::linetypes::mechanical_plan_pipe(&s.name)));
+            if !piped.is_empty() {
+                on_mechanical.push((out.sheets.len() + extra_levels_for(sh).len(), piped, systems));
+            }
+        } else {
+            // Its lines typed by the legend's line types.
+            let typed: Vec<&MepRun> = mep.runs.iter().filter(|r| r.basis.starts_with(super::mep::LEGEND_BASIS)).collect();
+            if !typed.is_empty() {
+                let mut by: BTreeMap<&str, f64> = BTreeMap::new();
+                for r in &typed {
+                    *by.entry(r.system.as_str()).or_default() += path_ft(&r.points, upf);
+                }
+                let ft: f64 = by.values().sum();
+                let each: Vec<String> = by.iter().map(|(s, f)| format!("{s}: {}", r1(*f))).collect();
+                read.warnings.push(format!(
+                    "{}: pipe typed by the legend's line types: {} runs, {} ft {{{}}}",
+                    sh.number,
+                    typed.len(),
+                    r1(ft),
+                    each.join(", ")
+                ));
+            }
+        }
         out.warnings.extend(read.warnings.iter().cloned());
         // Typical-floor replication: if the sheet covers several levels, clone the MEP
         // for each additional level (the first is the primary, already read).
@@ -987,6 +1080,39 @@ pub(crate) fn read_sheets_with(
             break;
         }
         add(&mut out.mep, mep, room);
+    }
+    // The mechanical plans' gas and condensate the plumbing plans don't draw.
+    for (si, piped, systems) in on_mechanical {
+        let drawn = |r: &MepRun| out.mep.runs.iter().any(|o| o.level == r.level && o.system == r.system);
+        let (kept, dropped): (Vec<MepRun>, Vec<MepRun>) = piped.into_iter().partition(|r| !drawn(r));
+        if let Some(read) = out.sheets.get_mut(si) {
+            for r in &dropped {
+                let ft = path_ft(&r.points, upf);
+                read.length_ft = (read.length_ft - ft).max(0.0);
+                read.runs = read.runs.saturating_sub(1);
+                if let Some(z) = read.by_system.get_mut(&r.system).and_then(|m| m.get_mut(&size_label(r.size_in[0]))) {
+                    *z = (*z - ft).max(0.0);
+                }
+            }
+            read.by_system.retain(|_, m| {
+                m.retain(|_, ft| *ft > 0.0);
+                !m.is_empty()
+            });
+            if !kept.is_empty() {
+                let mut by: BTreeMap<&str, f64> = BTreeMap::new();
+                for r in &kept {
+                    *by.entry(r.system.as_str()).or_default() += path_ft(&r.points, upf);
+                }
+                let each: Vec<String> = by.iter().map(|(s, f)| format!("{s} {} ft", r1(*f))).collect();
+                let w = format!("{}: {} read on the mechanical plan (no plumbing plan of {} draws it)", read.sheet, each.join(", "), read.level);
+                read.warnings.push(w.clone());
+                out.warnings.push(w);
+            }
+        }
+        let room = MAX_SET_RUNS.saturating_sub(out.mep.runs.len());
+        if room > 0 && !kept.is_empty() {
+            add(&mut out.mep, Mep { runs: kept, systems, ..Mep::default() }, room);
+        }
     }
     out
 }
@@ -2168,6 +2294,46 @@ mod tests {
                 assert!(joined, "{sys} at {x}: {:#?}", mep.runs);
             }
         }
+    }
+
+    /// Q6891 (a combined MEP plan): a combined MEP sheet's piping is read as a plumbing plan's;
+    /// a mechanical plan's gas is read where no plumbing plan of its level draws the gas, and
+    /// only there (once).
+    #[test]
+    fn a_combined_mep_plan_is_read_for_pipe_and_a_mechanical_plans_gas_once() {
+        assert!(sheet("ME7", "ME", "R", 0.0).reads(MepKind::Pipe));
+        assert!(sheet("X7", "ME", "R", 0.0).reads(MepKind::Pipe), "by its discipline");
+        assert!(sheet("E1", "E", "1", 0.0).trades().is_empty());
+        let gas = |s: &mut Session, x: f64| {
+            s.execute("line", &json!({"points": [[x, 0], [x + 600.0, 0]]})).expect("line");
+            s.execute("text", &json!({"at": [x + 300.0, 6], "text": "1\" G", "height": 4})).expect("tag");
+        };
+        let mut s = Session::new();
+        gas(&mut s, 0.0);
+        let d = s.doc().expect("doc").clone();
+        let m = SheetRef { rect: [-100.0, -10.0, 700.0, 500.0], ..sheet("M-101", "M", "1", 0.0) };
+        let read = read_sheets(&d, std::slice::from_ref(&m), 12.0, None);
+        let g: f64 = read.mep.runs.iter().filter(|r| r.system == "G").map(|r| path_ft(&r.points, 12.0)).sum();
+        assert!((g - 50.0).abs() < 1.0, "{g} {:?}", read.warnings);
+        assert!(read.warnings.iter().any(|w| w.contains("read on the mechanical plan")), "{:?}", read.warnings);
+        // A combined plan (Q6947's rule) draws it: read once, as a plumbing plan's, not again by
+        // its duct pass as a mechanical plan's.
+        let me = SheetRef { rect: [-100.0, -10.0, 700.0, 500.0], ..sheet("ME-101", "M", "1", 0.0) };
+        let read = read_sheets(&d, std::slice::from_ref(&me), 12.0, None);
+        let g: f64 = read.mep.runs.iter().filter(|r| r.system == "G").map(|r| path_ft(&r.points, 12.0)).sum();
+        assert!((g - 50.0).abs() < 1.0, "once: {g} {:?}", read.warnings);
+        assert!(!read.warnings.iter().any(|w| w.contains("read on the mechanical plan")), "{:?}", read.warnings);
+        // A plumbing plan of the level draws the gas too: it is read there only.
+        let mut t = Session::new();
+        gas(&mut t, 0.0);
+        gas(&mut t, 1000.0);
+        let d = t.doc().expect("doc").clone();
+        let p = SheetRef { rect: [900.0, -10.0, 1700.0, 500.0], ..sheet("P-101", "P", "1", 900.0) };
+        let read = read_sheets(&d, &[m, p], 12.0, None);
+        let g: Vec<&MepRun> = read.mep.runs.iter().filter(|r| r.system == "G").collect();
+        assert!(!g.is_empty() && g.iter().all(|r| r.source_sheet == "P-101"), "{g:?}");
+        let m_read = read.sheets.iter().find(|r| r.sheet == "M-101").expect("the mechanical plan");
+        assert!(!m_read.by_system.contains_key("G"), "{m_read:?}");
     }
 
     #[test]
