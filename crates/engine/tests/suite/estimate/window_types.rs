@@ -293,3 +293,44 @@ fn an_ocr_reading_kept_for_review_is_no_window_tag() {
         r["tags"].as_array().unwrap().iter().map(|t| (t["mark"].as_str().unwrap_or("").to_string(), t["at"][0].as_f64().unwrap_or(0.0))).collect();
     assert_eq!(tags, [("1".to_string(), 98.0)], "{r:#}");
 }
+
+/// Q6955: a schedule's quantity is read: a `QTY` column of a window schedule (any column
+/// order), and a type elevation's `QTY: n` label by its mark, each label its nearest mark's. A
+/// row giving none has none (the build counts it once).
+#[test]
+fn window_quantities_are_read_off_the_schedule_and_the_elevations() {
+    let mut s = Session::new();
+    let h = 6.0;
+    text(&mut s, [700.0, 330.0], "WINDOW SCHEDULE", 8.0);
+    for (x, t) in [(700.0, "MARK"), (760.0, "QTY"), (820.0, "WIDTH"), (880.0, "HEIGHT")] {
+        text(&mut s, [x, 300.0], t, h);
+    }
+    for (y, m, q) in [(276.0, "A", "3"), (252.0, "B", ""), (228.0, "C", "(2)")] {
+        text(&mut s, [700.0, y], m, h);
+        if !q.is_empty() {
+            text(&mut s, [760.0, y], q, h);
+        }
+        text(&mut s, [820.0, y], "4'-0\"", h);
+        text(&mut s, [880.0, y], "3'-0\"", h);
+    }
+    let r = s.execute("schedules.read", &json!({})).unwrap();
+    let rows = window_rows(&r);
+    let qty = |m: &str| row(&rows, m).get("qty").cloned();
+    assert_eq!((qty("A"), qty("B"), qty("C")), (Some(json!(3)), None, Some(json!(2))), "{r:#}");
+    assert_eq!(row(&rows, "A")["width_in"], json!(48.0), "the quantity column moves no size: {r:#}");
+
+    // Elevations: W-1 with `QTY: 2` under its mark, W-2 with `QTY. 1`, W-3 with none.
+    let mut s = Session::new();
+    elevation(&mut s, 0.0, 0.0, 120.0, 144.0, "10'-0\"", "12'-0\"");
+    text(&mut s, [40.0, -20.0], "W-1", 6.0);
+    text(&mut s, [36.0, -30.0], "QTY: 2", 4.0);
+    elevation(&mut s, 300.0, 36.0, 348.0, 108.0, "4'-0\"", "6'-0\"");
+    text(&mut s, [312.0, 16.0], "W-2", 6.0);
+    text(&mut s, [310.0, 6.0], "QTY. 1", 4.0);
+    elevation(&mut s, 700.0, 30.0, 760.0, 90.0, "5'-0\"", "5'-0\"");
+    text(&mut s, [712.0, 10.0], "W-3", 6.0);
+    let r = s.execute("schedules.read", &json!({"elevations": true, "title": "WINDOW TYPES"})).unwrap();
+    let rows = window_rows(&r);
+    let qty = |m: &str| row(&rows, m).get("qty").cloned();
+    assert_eq!((qty("W-1"), qty("W-2"), qty("W-3")), (Some(json!(2)), Some(json!(1)), None), "{r:#}");
+}

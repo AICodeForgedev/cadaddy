@@ -258,6 +258,11 @@ pub(crate) fn level_tag_points_by<'a>(sp: &'a BuildingSpec, level: &Level, kind:
         if named == Some(false) {
             continue;
         }
+        // A window's mark printed on a finish or furniture plan is that plan's code (a wall
+        // finish `W-1`), never a window's tag (Q6931): the floor plans tag the windows.
+        if kind == FamilyKind::Window && on_no_window_tag_plan(sp, tag.at) {
+            continue;
+        }
         let sheet = sheet_at(tag.at);
         let (at, types_only) = match (sheet, sheet.and_then(|l| l.registration.as_ref())) {
             // Printed on the sheet the plan is read off: where it is.
@@ -297,6 +302,28 @@ pub(crate) struct TagPoint<'a> {
     pub types_only: bool,
     /// The sheet it is printed on (its rectangle), when one is.
     pub printed_on: Option<[f64; 4]>,
+}
+
+/// Whether `at` (sheet units) lies on a plan whose title names a finish or furniture plan
+/// (`openings.not_window_tag_plan_words`, Q6931): its view's title when the sheet prints
+/// several, else the sheet's.
+fn on_no_window_tag_plan(sp: &BuildingSpec, at: [f64; 2]) -> bool {
+    let words = cadaddy_mepfix::wordrules::words("openings.not_window_tag_plan_words");
+    if words.is_empty() {
+        return false;
+    }
+    let names = |title: &str| {
+        let t = title.to_ascii_uppercase();
+        words.iter().any(|w| t.contains(&w.to_ascii_uppercase()))
+    };
+    let on: Vec<&cadaddy_walk3d::SheetLink> = sp.sheets.iter().filter(|l| l.rect.is_some_and(|r| inside(r, at))).take(MAX_TAGS).collect();
+    // The view it lies in, when the sheet's views hold it; else the sheet (its title, or its
+    // one kind of view's when every view it prints is named so).
+    let views: Vec<&cadaddy_walk3d::levels::SheetView> = on.iter().filter_map(|l| l.view.as_ref()).filter(|v| inside(v.rect, at)).collect();
+    if !views.is_empty() {
+        return views.iter().all(|v| names(&v.title));
+    }
+    on.iter().any(|l| names(&l.title)) || (!on.is_empty() && on.iter().all(|l| l.view.as_ref().is_some_and(|v| names(&v.title))))
 }
 
 /// How a door built at its tag was placed.
@@ -549,6 +576,7 @@ mod tests {
             frame: None,
             fire_rating: None,
             hardware: None,
+            qty: None,
         }
     }
 

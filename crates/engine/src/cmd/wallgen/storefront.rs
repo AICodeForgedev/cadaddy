@@ -27,6 +27,10 @@ pub(crate) struct Rules {
     pub mullion_break_share: f64,
     pub type_width_tol_in: f64,
     pub frame_basis: String,
+    /// A scheduled type no plan tags is set in the outside wall run whose length is its width
+    /// within this (Q6955, [`super::bywidth`]).
+    pub untagged_type_run_tol_in: f64,
+    pub untagged_type_basis: String,
 }
 
 impl Default for Rules {
@@ -39,6 +43,8 @@ impl Default for Rules {
             mullion_break_share: 0.2,
             type_width_tol_in: 6.0,
             frame_basis: "frame lf = the assembly's perimeter and one vertical mullion its height tall per mullion the plan draws".into(),
+            untagged_type_run_tol_in: 12.0,
+            untagged_type_basis: "inferred from the schedule by width, not tagged on plan: a scheduled storefront type no plan tags anywhere is set in the outside wall run whose length matches its width; review its place against the elevations".into(),
         }
     }
 }
@@ -56,6 +62,10 @@ pub(crate) fn rules() -> &'static Rules {
         r.mullion_break_max_in = keep(r.mullion_break_max_in, 0.5, 24.0, d.mullion_break_max_in);
         r.mullion_break_share = keep(r.mullion_break_share, 0.01, 0.5, d.mullion_break_share);
         r.type_width_tol_in = keep(r.type_width_tol_in, 0.0, 24.0, d.type_width_tol_in);
+        r.untagged_type_run_tol_in = keep(r.untagged_type_run_tol_in, 0.0, 36.0, d.untagged_type_run_tol_in);
+        if r.untagged_type_basis.trim().is_empty() {
+            r.untagged_type_basis = d.untagged_type_basis;
+        }
         r
     })
 }
