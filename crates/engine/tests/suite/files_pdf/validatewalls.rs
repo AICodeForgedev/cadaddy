@@ -194,7 +194,8 @@ fn a_job_built_models_devices_are_hosted_by_its_wall_elements() {
             assert!(host["off_face_in"].as_f64().unwrap().abs() <= off_in + 0.5, "hosted by the face the mesh has it {off_in:.2}\" off: {r:#}");
             assert_eq!(r["nearest_wall"]["wall"], host["wall"], "{r:#}");
         }
-        // Two feet out from its face: no host, and the wall 24" away.
+        // Four feet out from its face: no host, and the wall 48" away. (Within 3 ft a wall device a
+        // command moved is set back on the face, Q6957 `E-WALL-DEVICE-ON-FACE`: suite_jobs hostlinks.)
         if !moved_one && square {
             let dir = match host["face"].as_str().unwrap() {
                 "north" => [0.0, 1.0],
@@ -203,20 +204,20 @@ fn a_job_built_models_devices_are_hosted_by_its_wall_elements() {
                 _ => [-1.0, 0.0],
             };
             let was = host["off_face_in"].as_f64().unwrap();
-            let by = (24.0 - was) / 12.0 * k;
+            let by = (48.0 - was) / 12.0 * k;
             s.execute("move", &json!({"handles": [h], "delta": [dir[0] * by, dir[1] * by]})).unwrap();
             let r2 = s.execute("bim.element", &json!({"handle": h})).unwrap();
             if r2["nearest_wall"]["wall"] == host["wall"] {
-                assert!(r2["host"].is_null(), "2 ft off its wall a device has no host: {r2:#}");
+                assert!(r2["host"].is_null(), "4 ft off its wall a device has no host: {r2:#}");
                 let off = r2["nearest_wall"]["off_face_in"].as_f64().unwrap();
-                assert!((off - 24.0).abs() < 0.5, "2 ft off its wall's face: {r2:#}");
+                assert!((off - 48.0).abs() < 0.5, "4 ft off its wall's face: {r2:#}");
                 moved_one = true;
             }
             s.execute("undo", &json!({})).unwrap();
         }
     }
     assert!(snapped >= 5, "the job snapped devices to walls: {snapped}");
-    assert!(moved_one, "a device moved 2 ft off its wall was measured");
+    assert!(moved_one, "a device moved 4 ft off its wall was measured");
 }
 
 #[test]
