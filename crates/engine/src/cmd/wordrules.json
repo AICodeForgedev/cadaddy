@@ -5514,6 +5514,15 @@
     "SCHEMATIC"
    ]
   },
+  "sheets.diagram_not_plan_words": {
+   "source": "drafting convention (Q6945): view-title words that make a view a diagram of the piping even where its title says PLAN as well (`SANITARY ISOMETRIC PLAN`, `WATER RISER DIAGRAM PLAN`): an isometric or a diagram draws the plan's piping again, its lengths foreshortened or to no scale, so it is never laid on the floor as pipe; RISER alone stays a plan's word (`RISER ROOM PLAN`)",
+   "words": [
+    "ISOMETRIC",
+    "ISO",
+    "DIAGRAM",
+    "SCHEMATIC"
+   ]
+  },
   "sheets.not_plan_view_words": {
    "source": "View-title words that never name a plan. (drafting convention; moved from printlinks.rs `NOT_PLAN_WORDS`)",
    "words": [
