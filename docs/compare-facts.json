@@ -1,7 +1,7 @@
 {
   "commands": {
-    "callableAsJson": 1310,
-    "count": 1310,
+    "callableAsJson": 1311,
+    "count": 1311,
     "ids": [
       "-attedit",
       "-block",
@@ -206,6 +206,7 @@
       "bim.view",
       "bim.view.report",
       "bim.view.rules",
+      "bim.walls.recut",
       "blend",
       "block",
       "blockify",
