@@ -3391,7 +3391,7 @@ fn read_pipes_checked(
             let Some(to) = by_type.map(|(c, _)| c).or_else(|| system_code(&linetypes::rules().small_drain_water.system)) else { continue };
             let size = super::printmep::size_label(r.size_in[0]);
             r.corrections.push(cadaddy_walk3d::RunCorrection {
-                key: "system".into(),
+                key: key::SYSTEM.into(),
                 design: r.system.clone(),
                 corrected: to.to_string(),
                 reason: format!(
