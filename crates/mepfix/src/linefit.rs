@@ -27,6 +27,8 @@ const MAX_CANDIDATES: usize = 12;
 pub const MIN_COVERAGE: f64 = 0.45;
 /// The second-best place (somewhere else) must cover less than this share of the best.
 const MAX_RUNNER_UP: f64 = 0.85;
+/// A turned placement covering less than this share of the best unturned one's is outdone by it.
+const UNTURNED_LEAD: f64 = 0.95;
 
 /// A straight piece along an axis: `horiz` pieces run in x at y = `at`, from `lo` to `hi`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -286,15 +288,21 @@ pub fn fit_by_lines(view: &[AxisSeg], host: &[AxisSeg], scales: &[f64], tol: f64
     if cov < MIN_COVERAGE {
         return None;
     }
-    // Another place: turned otherwise, or its middle a tenth of the view away.
+    // Another place: turned otherwise, or its middle a tenth of the view away. A view is drawn
+    // square to its plan and unturned: a turned placement covering clearly less than the best
+    // unturned one is no rival (a rectangular room's walls lie on themselves turned half round, all
+    // but its door; Q6958). One covering as much (a room the same every way round) still is.
     let mid = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
     let (pb, turn_b) = (best.apply(mid), best.rotation_deg());
+    let unturned = turn_b.abs() <= 1.0;
     let runner_up = scored
         .iter()
         .skip(1)
-        .filter(|(f, _)| {
+        .filter(|(f, c)| {
             let p = f.apply(mid);
-            (p[0] - pb[0]).hypot(p[1] - pb[1]) > 0.1 * extent * best.scale() || (f.rotation_deg() - turn_b).abs() > 1.0
+            let turned = (f.rotation_deg() - turn_b).abs() > 1.0;
+            let outdone = turned && unturned && *c < UNTURNED_LEAD * cov;
+            !outdone && ((p[0] - pb[0]).hypot(p[1] - pb[1]) > 0.1 * extent * best.scale() || turned)
         })
         .map(|(_, c)| *c)
         .fold(0.0, f64::max);
@@ -436,6 +444,39 @@ mod tests {
         for p in [[250.0, 0.0], [820.0, 400.0]] {
             let q = fit.sim.apply(off.apply(p));
             assert!((q[0] - p[0]).abs() < 1.5 && (q[1] - p[1]).abs() < 1.5, "{p:?} -> {q:?}");
+        }
+    }
+
+    #[test]
+    fn a_rectangular_room_lands_unturned_when_turned_half_round_fits_less() {
+        // An equipment room on the plan: four walls, a door near the top of its right wall, and
+        // the floor's other rooms well off; its enlarged plan draws the same walls and the piping
+        // inside it, which the plan doesn't (Q6958). Turned half round its walls lie nearly on
+        // themselves (all but the door): the unturned placement covers more and is the view's.
+        let mut plan = vec![
+            [[0.0, 0.0], [0.0, 330.0]],
+            [[160.0, 0.0], [160.0, 210.0]],
+            [[160.0, 290.0], [160.0, 330.0]],
+            [[0.0, 330.0], [160.0, 330.0]],
+            [[0.0, 0.0], [160.0, 0.0]],
+        ];
+        for i in 0..6 {
+            let x = 600.0 + 130.0 * f64::from(i);
+            plan.extend([[[x, 0.0], [x, 210.0]], [[x, 210.0], [x + 90.0, 210.0]]]);
+        }
+        let host = axis_segments(&plan, 10.0, MAX_PAGE_LINES);
+        let off = Sim::scale_offset(1.0, [5_000.0, 800.0]);
+        let mut room: Vec<[[f64; 2]; 2]> = plan.iter().take(5).copied().collect();
+        for x in [40.0, 70.0, 100.0] {
+            room.push([[x, 30.0], [x, 300.0]]);
+        }
+        room.push([[20.0, 200.0], [140.0, 200.0]]);
+        let view = axis_segments(&turned(&room, &off), 10.0, MAX_PAGE_LINES);
+        let fit = fit_by_lines(&view, &host, &[1.0], 1.5, &|_| true).expect("placed");
+        assert!(fit.sim.rotation_deg().abs() < 1.0, "{fit:?}");
+        for p in [[0.0, 0.0], [160.0, 330.0]] {
+            let q = fit.sim.apply(off.apply(p));
+            assert!((q[0] - p[0]).abs() < 1.0 && (q[1] - p[1]).abs() < 1.0, "{p:?} -> {q:?}");
         }
     }
 

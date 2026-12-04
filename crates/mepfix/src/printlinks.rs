@@ -694,16 +694,29 @@ fn placed_box(b: [f64; 4], ins: &cadaddy_doc::Insert) -> Option<[f64; 4]> {
 pub fn split_round_symbol(d: &Drawing, block: &str) -> bool {
     let Some(blk) = d.block(block) else { return false };
     let ents = || blk.entities.iter().take(64);
+    // The straight pieces: lines, and the straight sides of open paths (a print draws a bubble's
+    // leader and its divider as one path, Q6958).
+    let pieces: Vec<[[f64; 2]; 2]> = ents()
+        .flat_map(|be| match &be.kind {
+            EntityKind::Line(l) => vec![[[l.a.x, l.a.y], [l.b.x, l.b.y]]],
+            EntityKind::LwPolyline(p) if !p.closed => p
+                .vertices
+                .windows(2)
+                .take(64)
+                .filter_map(|w| match w {
+                    [a, b] if a.bulge.abs() < 1e-9 => Some([[a.p.x, a.p.y], [b.p.x, b.p.y]]),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
     ents().filter_map(|be| sheet_reader::round_shape(&be.kind)).any(|(c, r)| {
-        ents().any(|be| match &be.kind {
-            EntityKind::Line(l) => {
-                let (a, b) = ([l.a.x, l.a.y], [l.b.x, l.b.y]);
-                (a[1] - b[1]).abs() < 0.1 * r
-                    && ((a[1] + b[1]) / 2.0 - c[1]).abs() < 0.3 * r
-                    && (a[0] - b[0]).abs() > 1.6 * r
-                    && ((a[0] + b[0]) / 2.0 - c[0]).abs() < 0.3 * r
-            }
-            _ => false,
+        pieces.iter().any(|[a, b]| {
+            (a[1] - b[1]).abs() < 0.1 * r
+                && ((a[1] + b[1]) / 2.0 - c[1]).abs() < 0.3 * r
+                && (a[0] - b[0]).abs() > 1.6 * r
+                && ((a[0] + b[0]) / 2.0 - c[0]).abs() < 0.3 * r
         })
     })
 }
@@ -2153,6 +2166,16 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
             .max_by_key(|(p, c)| {
                 (c.boundary.is_some(), c.kind == "enlarged_plan", p.sheet.discipline == e.page.sheet.discipline, p.sheet.level == level)
             });
+        // A view whose title names no level (an equipment room's enlarged plan on a sheet of every
+        // floor's views) shows the level of the plan its callout is drawn on, not its sheet's
+        // (Q6958).
+        if sheet_reader::detect_levels(&e.view.title).is_empty()
+            && let Some((p, _)) = host_callout
+            && !std::ptr::eq(p, e.page)
+            && !p.sheet.level.is_empty()
+        {
+            level = p.sheet.level.clone();
+        }
         // Grid lines the view and a plan both label (the plan of the same part of the building).
         let shared = |p: &LinkPage| {
             let n = |a: &[(String, f64)], b: &[(String, f64)]| a.iter().filter(|(l, _)| b.iter().any(|(m, _)| m == l)).count();
@@ -2254,11 +2277,19 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
             let theirs = e.called.unwrap_or(h.read.scale);
             (theirs.is_finite() && theirs > 0.0).then(|| theirs / own)
         };
+        // A view printed at another scale than its sheet's (a 3/8" equipment room beside 1/4" room
+        // plans, Q6958) on a sheet imported at its scale note is that ratio of the overall plan's
+        // size (both sheets read at their scale notes).
+        let sheet_ratio = || -> Option<f64> {
+            let (page, own) = (e.page.read.scale, scale_of(e.view)?);
+            let k = page / own;
+            (page.is_finite() && page > 0.0 && k.is_finite() && (k - 1.0).abs() > 0.02).then_some(k)
+        };
         let by_lines = |h: &LinkPage| -> Option<LineFit> {
             let rg = e.view.region?;
             let tol = 0.004 * (rg[2] - rg[0]).hypot(rg[3] - rg[1]);
             let printed = printed_ratio(h).filter(|r| (r - 1.0).abs() > 0.02);
-            let scales: Vec<f64> = [Some(1.0), printed].into_iter().flatten().collect();
+            let scales: Vec<f64> = [Some(1.0), printed, sheet_ratio()].into_iter().flatten().collect();
             let boxed = boxed_on(h);
             let near = host_callout.filter(|(p, _)| std::ptr::eq(*p, h)).map(|(_, c)| c.at);
             let accept = |f: &Sim| {

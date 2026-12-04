@@ -617,6 +617,29 @@ fn an_enlarged_plan_with_no_grid_tag_or_box_registers_by_the_walls_both_draw() {
     assert_eq!(l.double_counted, 0);
 }
 
+/// A view printed at another scale than its sheet's, on a sheet read at its own scale note (Q6958:
+/// a 3/8" equipment room on a sheet of 1/4" room plans): registered by its walls at that ratio of
+/// the overall plan's size. Here a 1/2" view on a sheet read at 1/4" lies at twice a 1/8" plan's
+/// size, not the printed scales' four times.
+#[test]
+fn a_view_at_another_scale_than_its_sheets_registers_by_its_walls_at_that_ratio() {
+    let (sheets, mut pages) = walled_set();
+    for p in pages.iter_mut().filter(|p| p.sheet.number == "E-3") {
+        p.read.scale = 0.25;
+        for v in p.read.views.iter_mut().chain(p.read.whole.as_mut()) {
+            v.scale_text = Some("1/2\" = 1'-0\"".into());
+        }
+    }
+    let l = printlinks::link_set(&sheets, &pages);
+    let e = &l.enlarged[0];
+    assert!(e.registered, "{e:#?}");
+    assert_eq!((e.method.as_str(), e.overall_sheet.as_str(), e.scale), ("lines", "E-1", Some(2.0)), "{e:#?}");
+    for p in [[6.0, 6.0], [20.0, 20.0]] {
+        let at = e.place(p).expect("placed");
+        assert!((at[0] - (p[0] / 2.0 + 6.0)).abs() < 0.05 && (at[1] - (p[1] / 2.0 + 2.0)).abs() < 0.05, "{p:?} -> {at:?}");
+    }
+}
+
 /// Placed by its walls alone, an enlarged plan goes onto the plan of its level its walls agree
 /// with most (Q6549): the callout's trade plan leaves out a closet of the core, the level's
 /// architectural plan draws every wall of it (drawn 40 units to the right), so it registers there.
@@ -696,6 +719,45 @@ fn a_bubble_made_a_symbol_still_links_its_enlarged_plan() {
     let b = e.boundary.expect("a boundary");
     let want = [7.5, 3.5, 16.5, 12.5];
     assert!(b.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.25), "boundary {b:?}, the drawn box {want:?}");
+}
+
+/// A callout bubble the import made a symbol of as a print draws it (Q6958: its circle a path of
+/// short segments, its leader and its divider one straight path) links its enlarged plan like a
+/// bubble drawn as a circle and a divider line, and its leader's box is the boundary.
+#[test]
+fn a_bubble_symbol_whose_leader_runs_on_as_its_divider_links_its_enlarged_plan() {
+    let (sheets, mut pages) = the_set();
+    for p in pages.iter_mut().filter(|p| p.sheet.number == "E-1") {
+        p.read = printlinks::read_page(&linkset::e1_symbol_bubble_on_a_leader(), "E-1");
+    }
+    let l = printlinks::link_set(&sheets, &pages);
+    assert!(
+        l.callouts.iter().any(|c| c.on_sheet == "E-1" && c.target_sheet == "E-3" && c.detail == "1" && c.kind != "enlarged_ref"),
+        "{:#?}",
+        l.callouts
+    );
+    let e = l.enlarged.iter().find(|e| e.sheet == "E-3").expect("the enlarged plan");
+    assert!(e.registered && e.overall_sheet == "E-1", "{e:#?}");
+    let b = e.boundary.expect("a boundary");
+    let want = [7.5, 3.5, 16.5, 12.5];
+    assert!(b.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.25), "boundary {b:?}, the drawn box {want:?}");
+}
+
+/// An enlarged view whose title names no level, on a sheet the index files on another floor (a
+/// sheet of every floor's enlarged views takes one of their levels, Q6958): the view shows the
+/// level of the plan its callout is drawn on.
+#[test]
+fn a_view_titled_by_no_level_takes_its_callouts_level_not_its_sheets() {
+    let (mut sheets, mut pages) = the_set();
+    for s in sheets.iter_mut().chain(pages.iter_mut().map(|p| &mut p.sheet)).filter(|s| s.number == "E-3") {
+        s.level = "4".into();
+    }
+    for p in pages.iter_mut().filter(|p| p.sheet.number == "E-3") {
+        p.read = printlinks::read_page(&linkset::enlarged_sheet(Some(("ENLARGED CORE PLAN", true))), "E-3");
+    }
+    let l = printlinks::link_set(&sheets, &pages);
+    let e = l.enlarged.iter().find(|e| e.sheet == "E-3").expect("the enlarged plan");
+    assert_eq!((e.overall_sheet.as_str(), e.level.as_str()), ("E-1", "1"), "{e:#?}");
 }
 
 /// Two enlarged views on a sheet that names no level, a break line drawn on under the second

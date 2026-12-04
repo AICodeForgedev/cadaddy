@@ -107,6 +107,34 @@ impl Sheet {
             b.entities.push(cadaddy_doc::Entity { handle: self.d.new_handle(), common: common(), kind });
             self.d.blocks.insert("PDF-SYM-2".into(), std::sync::Arc::new(b));
         }
+        self.bubble_insert("PDF-SYM-2", c, detail, sheet);
+    }
+    /// A callout bubble the import made a symbol of as a print draws it: its circle a closed path
+    /// of short segments, its leader and its divider one straight path (the leader `leader` long
+    /// out of the bubble's left side, carried on across the bubble as its divider).
+    fn symbol_bubble_one_path(&mut self, c: [f64; 2], detail: &str, sheet: &str, leader: f64) {
+        let r = 0.35;
+        let name = "PDF-SYM-3";
+        if !self.d.blocks.contains_key(name) {
+            let mut b = Block::new(name);
+            let v = |x: f64, y: f64| PolyVertex { p: Vec2::new(x, y), bulge: 0.0, start_width: 0.0, end_width: 0.0 };
+            let ring = (0..32).map(|k| {
+                let a = f64::from(k) * std::f64::consts::TAU / 32.0;
+                v(r * a.cos(), r * a.sin())
+            });
+            let kind =
+                EntityKind::LwPolyline(LwPolyline { vertices: ring.collect(), closed: true, const_width: 0.0, elevation: 0.0, plinegen: false });
+            b.entities.push(cadaddy_doc::Entity { handle: self.d.new_handle(), common: common(), kind });
+            let path = vec![v(-r - leader, 0.0), v(-r, 0.0), v(r, 0.0)];
+            let kind = EntityKind::LwPolyline(LwPolyline { vertices: path, closed: false, const_width: 0.0, elevation: 0.0, plinegen: false });
+            b.entities.push(cadaddy_doc::Entity { handle: self.d.new_handle(), common: common(), kind });
+            self.d.blocks.insert(name.into(), std::sync::Arc::new(b));
+        }
+        self.bubble_insert(name, c, detail, sheet);
+    }
+    /// A bubble symbol `block` placed at `c`, the sheet number its attribute and the detail
+    /// number over its divider as plain lettering.
+    fn bubble_insert(&mut self, block: &str, c: [f64; 2], detail: &str, sheet: &str) {
         let w = 0.35 * 0.12 * sheet.chars().count() as f64;
         let attrib = Attrib {
             tag: "TAG".into(),
@@ -119,7 +147,7 @@ impl Sheet {
             modes: AttribModes::default(),
         };
         let ins = Insert {
-            block: "PDF-SYM-2".into(),
+            block: block.into(),
             insert: Vec3::new(c[0], c[1], 0.0),
             scale: Vec3::new(1.0, 1.0, 1.0),
             rotation: 0.0,
@@ -243,6 +271,20 @@ pub fn e1_symbol_bubble() -> Drawing {
     s.rect([7.5, 3.5, 16.5, 12.5]);
     s.symbol_bubble([12.0, 12.85], "1", "E-3");
     s.text("1. CORE CIRCUITS: REFER TO ENLARGED PLANS FOR LAYOUT.", [24.0, 22.0], 0.1, 0.0);
+    s.view_title("1", "E-1", "FIRST FLOOR POWER PLAN - AREA A", "SCALE: 1/8\" = 1'-0\"", [4.0, 18.5]);
+    s.d
+}
+
+/// E-1 with its 1/E-3 bubble made a symbol beside its boundary, on a leader to the boundary's
+/// edge: the symbol's circle drawn as a path of short segments, its leader and its divider one
+/// straight path (as a print draws them).
+pub fn e1_symbol_bubble_on_a_leader() -> Drawing {
+    let mut s = Sheet::new();
+    s.title_block("E-1", "FIRST FLOOR POWER PLAN - AREA A");
+    s.grid(&[("1", 4.0), ("2", 8.0), ("3", 12.0), ("4", 16.0)], &[("A", 4.0), ("B", 8.0), ("C", 12.0)], [2.0, 17.0], [2.0, 14.0]);
+    s.rect([7.5, 3.5, 16.5, 12.5]);
+    // The bubble's left side 0.25 off the boundary's right edge, its leader reaching the edge.
+    s.symbol_bubble_one_path([17.1, 6.0], "1", "E-3", 0.25);
     s.view_title("1", "E-1", "FIRST FLOOR POWER PLAN - AREA A", "SCALE: 1/8\" = 1'-0\"", [4.0, 18.5]);
     s.d
 }
