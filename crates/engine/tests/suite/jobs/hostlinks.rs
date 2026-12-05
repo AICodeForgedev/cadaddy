@@ -251,3 +251,146 @@ fn a_wall_device_moved_or_copied_a_little_off_its_wall_is_set_back_on_the_face()
     assert!(normal(d, copy).is_some_and(|n| n[0] < -0.99));
     assert_eq!(host(d, src), Some(south), "the original keeps its own");
 }
+
+/// Where a device stands, for the failure messages.
+fn said(d: &Drawing, h: Handle) -> String {
+    let p = ps(get(d, h));
+    format!("host {:?} normal {:?} extent {:?} placement {:?}", host(d, h).map(|w| w.hex()), normal(d, h), extent(get(d, h)), text(&p, "placement"))
+}
+
+/// Q6976: the set-back rule (Q6957) is for wall devices standing in a room's air. A switch flush
+/// on its wall's face, a pier added a foot along the wall from it, then nudged by hand (its back
+/// still on its face) and rebuilt, stays on its own wall: never moved onto the pier's face,
+/// turned or re-hosted, its ring with it.
+#[test]
+fn a_device_flush_on_its_wall_is_never_set_back_onto_a_pier_beside_it() {
+    let mut s = room_with(&[("switch", 5.0, 0.8, 48.0)]);
+    let d = s.doc().expect("doc");
+    let dev = devices(d)[0];
+    let south = wall_at(d, [60.0, 3.0]);
+    assert_eq!(host(d, dev), Some(south), "{}", said(d, dev));
+    let c0 = centre(get(d, dev));
+    // A 6 in pier square off the south wall's room face, its near face 12 in along the wall from the switch.
+    let x = c0[0] + 12.0 + 3.0;
+    s.execute("element.add", &json!({"family": "wall", "level": "L1", "start": [x, 6.0], "end": [x, 30.0], "unit": "in", "size_in": [6.0]}))
+        .expect("pier");
+    // Nudged by hand along the wall, a hair proud of the face.
+    s.execute("3dmove", &json!({"handles": [dev.hex()], "delta": [0.5, 0.07, 0.0]})).expect("nudge");
+    let check = |s: &Session, why: &str| {
+        let d = s.doc().expect("doc");
+        let dev = devices(d).into_iter().next().expect("the switch");
+        let south = wall_at(d, [60.0, 3.0]);
+        let c = centre(get(d, dev));
+        assert_eq!(host(d, dev), Some(south), "{why}: still on its own wall: {}", said(d, dev));
+        assert!(normal(d, dev).is_some_and(|n| n[1] > 0.99), "{why}: still facing the room: {}", said(d, dev));
+        assert!((c[0] - c0[0] - 0.5).abs() < 0.01, "{why}: where it was put along the wall: {}", said(d, dev));
+        assert!(!text(&ps(get(d, dev)), "placement").contains("moved off its wall"), "{why}: {}", said(d, dev));
+        assert!(box_gap(d, dev) <= 1.0, "{why}: its box with it: {:.2} in", box_gap(d, dev));
+    };
+    check(&s, "after the nudge");
+    s.execute("model.build", &json!({"force": true})).expect("rebuild");
+    check(&s, "after a rebuild");
+}
+
+/// Q6976, the case the set-back met: a wall built once for two storeys (filed under the lower
+/// one, as a shaft or a two-storey wall is) with a switch of the upper storey flush on its face,
+/// and a pier of the upper storey a foot along the wall from it. Nudged by hand along the wall,
+/// a hair proud of its face, the switch stays on that wall: never set back onto the pier's face,
+/// turned or re-hosted.
+#[test]
+fn a_device_flush_on_a_wall_of_another_storey_is_never_set_back_onto_a_pier() {
+    let mut s = Session::empty();
+    s.open_drawing(Drawing::new_imperial(), "Sample Floor Plan", None);
+    let sp = json!({
+        "version": 1, "units_per_foot": 12,
+        "levels": [
+            {"name": "L1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9, "base": [0, 0]},
+            {"name": "L2", "elevation_ft": 10, "height_ft": 10, "ceiling_ft": 9, "base": [0, 0]}
+        ],
+        "wall_types": [{"name": "Partition", "thickness_in": 6}],
+    });
+    s.execute("bspec.set", &json!({"replace": true, "spec": sp})).expect("spec");
+    // Its faces at y 0 and 6 in, from the floor of L1 to the top of L2.
+    let w = s
+        .execute(
+            "element.add",
+            &json!({"family": "wall", "level": "L1", "start": [0, 3], "end": [240, 3], "unit": "in", "type": "Partition", "size_in": [6, 240]}),
+        )
+        .expect("wall");
+    let wall = Handle::parse_hex(w["element"]["handle"].as_str().unwrap_or_default()).expect("wall handle");
+    let sw = s
+        .execute(
+            "element.add",
+            &json!({"family": "switch", "level": "L2", "at": [60, 7], "unit": "in", "bottom_in": 46,
+            "properties": {"host_wall": wall.hex(), "face_normal": "0.000,1.000", "mounting": "wall"}}),
+        )
+        .expect("switch");
+    let dev = Handle::parse_hex(sw["element"]["handle"].as_str().unwrap_or_default()).expect("switch handle");
+    let c0 = centre(get(s.doc().expect("doc"), dev));
+    let x = c0[0] + 12.0 + 3.0;
+    s.execute("element.add", &json!({"family": "wall", "level": "L2", "start": [x, 6.0], "end": [x, 30.0], "unit": "in", "type": "Partition"}))
+        .expect("pier");
+    s.execute("3dmove", &json!({"handles": [dev.hex()], "delta": [0.5, 0.07, 0.0]})).expect("nudge");
+    let d = s.doc().expect("doc");
+    let c = centre(get(d, dev));
+    assert!((c[0] - c0[0] - 0.5).abs() < 0.01 && (c[1] - c0[1] - 0.07).abs() < 0.01, "where it was put: {}", said(d, dev));
+    assert!(!text(&ps(get(d, dev)), "placement").contains("moved off its wall"), "{}", said(d, dev));
+    assert!(normal(d, dev).is_none_or(|n| n[1] > 0.99), "not turned: {}", said(d, dev));
+    assert!(host(d, dev).is_none_or(|h| h == wall), "not re-hosted to the pier: {}", said(d, dev));
+}
+
+/// Q6976: a device moved a foot along its wall and off it by hand (set back on the face), then
+/// rebuilt (its move put back by its override, set back again), has its box and ring with it, as
+/// after a command: the build lays the boxes where the devices were built.
+#[test]
+fn a_device_set_back_again_after_a_rebuild_keeps_its_box() {
+    let (mut s, devs, south) = two_on_south_wall();
+    s.execute("3dmove", &json!({"handles": [devs[0].hex()], "delta": [12.0, 20.0, 0.0]})).expect("3dmove");
+    let d = s.doc().expect("doc");
+    assert_eq!(host(d, devs[0]), Some(south), "{}", said(d, devs[0]));
+    assert!(box_gap(d, devs[0]) <= 1.0, "after the move its box is with it: {:.2} in", box_gap(d, devs[0]));
+    s.execute("model.build", &json!({"force": true})).expect("rebuild");
+    let d = s.doc().expect("doc");
+    let south = wall_at(d, [60.0, 3.0]);
+    for h in devices(d) {
+        assert_eq!(host(d, h), Some(south), "{}", said(d, h));
+        assert!((extent(get(d, h)).1[1] - 6.0).abs() <= 0.01, "on the face: {}", said(d, h));
+        assert!(box_gap(d, h) <= 1.0, "its box with it after the rebuild: {:.2} in ({})", box_gap(d, h), said(d, h));
+    }
+}
+
+/// Q6976: a device whose body is deeper than half its wall (a deep back box in a thin furring
+/// wall: its middle stands past the wall's centreline), flush on its stored face and nudged up
+/// by hand, keeps that face: it is never turned to the wall's other face.
+#[test]
+fn a_deep_device_flush_on_a_thin_wall_keeps_its_face_when_nudged() {
+    let mut s = Session::empty();
+    s.open_drawing(Drawing::new_imperial(), "Sample Floor Plan", None);
+    let sp = json!({
+        "version": 1, "units_per_foot": 12,
+        "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9, "base": [0, 0]}],
+        "wall_types": [{"name": "Furring", "thickness_in": 2.5}],
+    });
+    s.execute("bspec.set", &json!({"replace": true, "spec": sp})).expect("spec");
+    // Its faces at y 0 and 2.5 in; the device 3.5 in deep, its front on the y 2.5 in face.
+    let w = s
+        .execute("element.add", &json!({"family": "wall", "level": "L1", "start": [0, 1.25], "end": [120, 1.25], "unit": "in", "type": "Furring"}))
+        .expect("wall");
+    let wall = Handle::parse_hex(w["element"]["handle"].as_str().unwrap_or_default()).expect("wall handle");
+    let dev = s
+        .execute(
+            "element.add",
+            &json!({"family": "device", "kind": "fire alarm device", "level": "L1", "at": [60, 0.75], "unit": "in", "size_in": [4.0, 3.5, 4.5], "bottom_in": 80,
+                "properties": {"host_wall": wall.hex(), "face_normal": "0.000,1.000", "mounting": "wall"}}),
+        )
+        .expect("device");
+    let dev = Handle::parse_hex(dev["element"]["handle"].as_str().unwrap_or_default()).expect("device handle");
+    let d = s.doc().expect("doc");
+    let (lo, hi) = extent(get(d, dev));
+    assert!((hi[1] - 2.5).abs() < 0.01 && lo[1] < 0.0, "its front on the face, its back past the other: {}", said(d, dev));
+    s.execute("3dmove", &json!({"handles": [dev.hex()], "delta": [0.0, 0.0, 0.5]})).expect("nudge");
+    let d = s.doc().expect("doc");
+    assert_eq!(host(d, dev), Some(wall), "{}", said(d, dev));
+    assert!(normal(d, dev).is_some_and(|n| n[1] > 0.99), "not turned to the other face: {}", said(d, dev));
+    assert!((extent(get(d, dev)).1[1] - 2.5).abs() < 0.01, "not moved off its face: {}", said(d, dev));
+}
