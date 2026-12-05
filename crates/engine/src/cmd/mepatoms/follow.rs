@@ -465,11 +465,23 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
 /// and raceway ends of the devices in `moved` follow them, each device's box moved by its
 /// motion, as after a command; `before` is the drawing before the devices moved. What it did.
 pub(crate) fn follow_moved(before: &Drawing, d: &mut Drawing, moved: &HashMap<Handle, Motion>, why: Why) -> Followed {
+    follow_moved_except(before, d, moved, &HashSet::new(), why)
+}
+
+/// [`follow_moved`], leaving the elements in `touched` as they are (a box a person moved
+/// themselves, put back by its override).
+pub(crate) fn follow_moved_except(
+    before: &Drawing,
+    d: &mut Drawing,
+    moved: &HashMap<Handle, Motion>,
+    touched: &HashSet<Handle>,
+    why: Why,
+) -> Followed {
     if moved.is_empty() {
         return Followed::default();
     }
     let upf = upf_of(d);
-    let (changes, done) = plan(before, d, moved, &HashSet::new(), upf, why);
+    let (changes, done) = plan(before, d, moved, touched, upf, why);
     apply(d, changes);
     done
 }

@@ -24,6 +24,14 @@
 //!   (trade practice `E-WALL-DEVICE-ON-FACE`). Further out it is left where it was put, unhosted,
 //!   for review. A copy takes the wall it stands in like a moved one; it never keeps its
 //!   original's host.
+//! - **A device on its wall stays there (Q6976).** One whose back is within [`ON_FACE_IN`] of a
+//!   wall's face, turned the way that face is (its own wall first, whatever storey the wall is
+//!   filed under: a wall built once for two storeys, a shaft), is on that wall: it is never set
+//!   back, turned (not even to its wall's other face) or re-hosted off it. Only a device off
+//!   every face is set back.
+//! - **Its box goes with it.** After a rebuild (the build lays the boxes where the devices were
+//!   built) every device moved since, by the moves put back or by this pass, takes its box, ring
+//!   and what lands in them along the whole way (after a command the box follow does that).
 //!
 //! A device the command moved itself is otherwise left where the command put it: only its links
 //! follow.
@@ -36,6 +44,7 @@ use cadaddy_doc::props::{self, Prop, Props, Source};
 use cadaddy_doc::{Drawing, Entity, EntityKind, Handle, Mesh};
 use cadaddy_geom::{Bounds2, Vec2, Vec3};
 
+use super::mepatoms::follow::{self, Motion, Why};
 use super::propfill::WithNote;
 use crate::Session;
 
@@ -65,6 +74,11 @@ const SAME_FACE_COS: f64 = 0.999;
 /// A wall device a command left this close to a wall's face (inches) is set back on it (the
 /// build's reach, `HOST_SNAP_FT`); further out it stays, unhosted (Q6957).
 const SNAP_IN: f64 = 36.0;
+/// A wall device whose back is this close (inches) to a wall's face is on that wall: it is never
+/// moved, turned or re-hosted (Q6976).
+const ON_FACE_IN: f64 = 1.0;
+/// A face this close (the cosine) to a device's stored face direction is the face it is on.
+const FACING_COS: f64 = 0.98;
 
 /// The rule every change here cites.
 pub(crate) const RULE: &str = "a hosted element's host, face and place follow the geometry: it moves with its wall's face (keeping its offset to the face), a moved one takes the wall it stands in and that wall's face toward it, and none keeps a link to a wall that is gone (Q6794)";
@@ -126,8 +140,41 @@ pub(crate) fn follow(before: &Drawing, d: &mut Drawing) -> Kept {
     if !changes.is_empty() {
         apply(d, changes);
     }
+    boxes_follow(before, d);
     k
 }
+
+/// The devices moved since the build `before` (by the moves put back, and by [`follow`]) take
+/// their boxes, rings and what lands in them along, the whole way from where they were built:
+/// the build laid the boxes where the devices were built, and outside a command no box follow
+/// runs after it (Q6976). An element the moves put back themselves (a box moved by hand) stays.
+fn boxes_follow(before: &Drawing, d: &mut Drawing) {
+    let (_, modified, _) = before.model.changes(&d.model);
+    if modified.len() > MAX_CHANGED {
+        return;
+    }
+    let tol = upf_of(d) / 12.0 / 64.0;
+    let mut moved: HashMap<Handle, Motion> = HashMap::new();
+    let mut touched: HashSet<Handle> = HashSet::new();
+    for h in modified {
+        let (Some(a), Some(b)) = (before.model.get(h), d.model.get(h)) else { continue };
+        if !is(b, "device") {
+            touched.insert(h);
+        } else if moved.len() < MAX_DEVICES
+            && let Some(m) = follow::motion(a, b, tol)
+        {
+            moved.insert(h, m);
+        }
+    }
+    follow::follow_moved_except(before, d, &moved, &touched, BOXES);
+}
+
+/// The notes on the boxes that followed a device this pass moved outside a command.
+const BOXES: Why = Why {
+    moved: "its device was moved by hand, moved with its wall's face or set back on a wall face",
+    apart: "the devices it held were moved by hand, moved with their wall faces or set back on wall faces",
+    relaid: "its end laid again to its box: its device was moved by hand, moved with its wall's face or set back on a wall face",
+};
 
 /// One device's new body (when it moved) and props.
 type Change = (Handle, Option<Mesh>, Props);
@@ -333,6 +380,62 @@ impl<'d> Walls<'d> {
                 let better = best.as_ref().is_none_or(|(k, off, ..)| (kept && !*k) || (kept == *k && st.off < *off));
                 if better {
                     best = Some((kept, st.off, p.wall, p.n * st.side));
+                }
+            }
+        }
+        best.map(|(_, _, w, out)| (w, out))
+    }
+
+    /// The wall face `b` already stands on (Q6976): a face of any wall at its height, whatever
+    /// storey the wall is filed under (a wall built once for two storeys, a shaft), with `b`'s
+    /// back within [`ON_FACE_IN`] in front of it (or in the wall), turned the way `b`'s stored
+    /// face `hint` is (with none, the side its middle stands to): the wall `keep` names first,
+    /// then the face nearest its back. The face's direction is `hint` when it has one, so the
+    /// device keeps its own.
+    fn face_on(&mut self, b: &Body, keep: Option<Handle>, hint: Option<Vec2>, inch: f64) -> Option<(Handle, Vec2)> {
+        let near = NEAR_IN * inch;
+        let walls: Vec<Handle> = self
+            .list
+            .iter()
+            .filter(|(_, _, bb)| b.c.x >= bb.min.x - near && b.c.x <= bb.max.x + near && b.c.y >= bb.min.y - near && b.c.y <= bb.max.y + near)
+            .map(|(h, _, _)| *h)
+            .collect();
+        let (slack, reach) = (SLACK_IN * inch, ON_FACE_IN * inch);
+        let mut best: Option<(bool, f64, Handle, Vec2)> = None;
+        for w in walls {
+            let (d, upf) = (self.d, self.upf);
+            let ps = self.cache.entry(w).or_insert_with(|| d.model.get(w).map(|e| pieces(e, upf)).unwrap_or_default());
+            for p in ps.iter() {
+                if b.z < p.z0 - slack || b.z > p.z1 + slack {
+                    continue;
+                }
+                let t = (b.c - p.a).dot(p.u);
+                if (-t).max(t - p.len) > slack {
+                    continue;
+                }
+                let across: Vec<f64> = b.pts.iter().map(|q| (*q - p.a).dot(p.n)).collect();
+                let side = match hint {
+                    Some(h) if h.dot(p.n).abs() >= FACING_COS => h.dot(p.n).signum(),
+                    Some(_) => continue,
+                    None => {
+                        let (lo, hi) = across.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, z), s| (a.min(*s), z.max(*s)));
+                        let mid = (lo + hi) / 2.0;
+                        if !mid.is_finite() || mid.abs() <= MIDDLE_IN * inch {
+                            continue;
+                        }
+                        mid.signum()
+                    }
+                };
+                // Its back and front past the face on that side (negative: in the wall).
+                let (back, front) =
+                    across.iter().map(|s| side * s - p.half).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, z), s| (a.min(s), z.max(s)));
+                if !(back.is_finite() && front.is_finite()) || back > reach || front < -2.0 * p.half {
+                    continue;
+                }
+                let gap = back.max(0.0);
+                let kept = keep == Some(p.wall);
+                if best.as_ref().is_none_or(|(k, g, ..)| (kept && !*k) || (kept == *k && gap < *g)) {
+                    best = Some((kept, gap, p.wall, hint.unwrap_or(p.n * side)));
                 }
             }
         }
@@ -717,6 +820,17 @@ fn plan(before: &Drawing, now: &Drawing) -> (Vec<Change>, Kept) {
         let Some(bd) = body(now_mesh) else { continue };
         let level = super::bspec::made_level(e);
         let at = index.host(&bd, level.as_deref(), old_host, hint, inch);
+        // A wall device already on a wall's face (its back within an inch of it) is on its wall:
+        // never set back, turned or re-hosted off it, its own wall first (Q6976).
+        let on = if mesh.is_none() && on_a_wall(&store) { index.face_on(&bd, old_host, stored, inch) } else { None };
+        // On its own wall's stored face, it keeps that wall and face, though another wall or the
+        // other face would take it (a body deeper than half its wall stands mostly past the
+        // centreline).
+        let at = match (at, on) {
+            (None, on) => on,
+            (Some(a), Some(o)) if old_host == Some(o.0) && (a.0 != o.0 || stored.is_some_and(|v| v.dot(a.1) <= SAME_FACE_COS)) => Some(o),
+            (a, _) => a,
+        };
         let set_back = if at.is_none() && moved.contains(&h) && on_a_wall(&store) {
             index.face_to_set_on(&bd, level.as_deref(), SNAP_IN * inch, inch)
         } else {
