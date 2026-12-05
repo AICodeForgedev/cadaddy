@@ -1287,9 +1287,12 @@ fn frame_joined(
 /// other way round (side 1 towards a room, side 2 towards none) is laid out turned, its exterior
 /// layers away from the rooms.
 fn facing_of(w: &Wall, asm: &Assembly, ctx: &Ctx) -> Facing {
-    let faces_room = |sign: f64| {
-        [0.25, 0.5, 0.75].iter().any(|f| ctx.room_at(&w.level, w.at(w.s0 + (w.s1 - w.s0) * f, sign * (w.t / 2.0 + 1.5 * ctx.upf))).is_some())
-    };
+    facing_by(w, asm, ctx.upf, &|level, p| ctx.room_at(level, p).is_some())
+}
+
+/// [`facing_of`] with the rooms looked up by `room_at` (whether a level has a room at a point).
+pub(super) fn facing_by(w: &Wall, asm: &Assembly, upf: f64, room_at: &dyn Fn(&str, Vec2) -> bool) -> Facing {
+    let faces_room = |sign: f64| [0.25, 0.5, 0.75].iter().any(|f| room_at(&w.level, w.at(w.s0 + (w.s1 - w.s0) * f, sign * (w.t / 2.0 + 1.5 * upf))));
     match (asm.external, faces_room(1.0), faces_room(-1.0)) {
         (true, true, false) => Facing::Turned,
         (true, true, true) => Facing::RoomsBothSides,
@@ -2714,7 +2717,7 @@ pub(super) fn paint_system(r: &Rules, substrate: &str, surface: &str) -> (usize,
 
 /// Which way an exterior wall's layers were laid out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Facing {
+pub(super) enum Facing {
     AsDrawn,
     /// Drawn the other way round: side 1 towards a room, side 2 towards none.
     Turned,

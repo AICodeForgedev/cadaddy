@@ -421,7 +421,9 @@
   },
   "firestopping": {
     "item": "firestop system",
-    "source": "IBC 714 / ASTM E814: every penetration of a fire-rated wall or floor is firestopped with a listed system"
+    "source": "IBC 714 / ASTM E814: every penetration of a fire-rated wall or floor is firestopped with a listed system",
+    "seals": ["framing", "masonry", "board", "sheathing"],
+    "seals_source": "IBC 714.4 / ASTM E814 (Q6973): a penetration firestop fills the layers of the rated assembly it is listed for (its board and sheathing, and the stud cavity or masonry core): never the exterior insulation, barrier or cladding outside them, so it stops behind the exterior finish face"
   },
   "openings": {
     "frame_steel": "hollow metal frame",
