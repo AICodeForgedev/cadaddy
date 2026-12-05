@@ -112,8 +112,8 @@ pub(crate) const FIT_F1: f64 = 0.75;
 pub(crate) const FIT_MARGIN: f64 = 0.03;
 
 /// A size group's template (Q6966): the spots most of its sheets draw that hang on the paper's
-/// edge (the outermost of them, or joined to one that is: the border, the title block on it),
-/// always; and the other spots most of them draw (a stamp, a legend's box), unless some
+/// edge (within [`EDGE_BAND`] of it, or joined to one that is: the border, the title block on
+/// it), always; and the other spots most of them draw (a stamp, a legend's box), unless some
 /// sheet of the group draws one inside a plan view (the floor plan the sheets of a scale print in
 /// one place). A title's region that runs over the border never takes the border out.
 struct Template {
@@ -123,17 +123,23 @@ struct Template {
     viewed: usize,
 }
 
+/// The share of the paper's width (height) along each side whose shared spots hang on its edge:
+/// a border is drawn a fraction of an inch in (half an inch of a 24" sheet is 2%); a plan stands
+/// clear of it. The paper's outermost shared spots are no test: sheets of several firms in one
+/// set share no border, and the outermost spot they share is the floor plan they all draw.
+const EDGE_BAND: f64 = 0.03;
 /// Most shared spots of a group weighed (a sheet's points are capped already).
 const MAX_SHARED_CELLS: usize = 400_000;
 
 impl Template {
     /// `shared`, the spots (template cells) most of a group's sheets draw; `viewed`, those some
-    /// sheet draws inside a plan view. The spots on the paper's edge are the outermost shared
-    /// ones (the border, where the sheets draw one) and those joined to them.
-    fn new(shared: HashSet<(i64, i64)>, viewed: &HashSet<(i64, i64)>) -> Self {
-        let lo = (shared.iter().map(|c| c.0).min().unwrap_or(0), shared.iter().map(|c| c.1).min().unwrap_or(0));
-        let hi = (shared.iter().map(|c| c.0).max().unwrap_or(0), shared.iter().map(|c| c.1).max().unwrap_or(0));
-        let on_edge = |c: &(i64, i64)| c.0 == lo.0 || c.0 == hi.0 || c.1 == lo.1 || c.1 == hi.1;
+    /// sheet draws inside a plan view; `paper`, the sheets' width and height in template cells.
+    fn new(shared: HashSet<(i64, i64)>, viewed: &HashSet<(i64, i64)>, paper: [f64; 2]) -> Self {
+        let n = |v: f64| if v.is_finite() && v > 0.0 { v.ceil().min(1e9) as i64 } else { 0 };
+        let (nx, ny) = (n(paper[0]), n(paper[1]));
+        let band = |m: i64| ((EDGE_BAND * m as f64).round() as i64).max(1);
+        let (bx, by) = (band(nx), band(ny));
+        let on_edge = |c: &(i64, i64)| c.0 < bx || c.0 >= nx - bx || c.1 < by || c.1 >= ny - by;
         let mut edge: HashSet<(i64, i64)> = HashSet::new();
         let mut stack: Vec<(i64, i64)> = shared.iter().filter(|c| on_edge(c)).copied().collect();
         if shared.len() <= MAX_SHARED_CELLS {
@@ -307,7 +313,7 @@ impl SheetLines {
             let need = ((g.len() as f64 * TEMPLATE_SHARE).ceil() as usize).max(3);
             let shared: HashSet<(i64, i64)> = count.into_iter().filter(|(_, n)| *n >= need).map(|(c, _)| c).collect();
             let Some(r) = g.first().and_then(|j| rects.get(*j)) else { continue };
-            let template = Template::new(shared, &viewed);
+            let template = Template::new(shared, &viewed, [(r[2] - r[0]) / cell, (r[3] - r[1]) / cell]);
             if summary.len() < MAX_GROUPS_REPORTED {
                 let with_views = g.iter().filter(|i| views.get(**i).is_some_and(|v| !v.is_empty())).count();
                 summary.push(format!(
@@ -1037,6 +1043,31 @@ mod tests {
             assert_eq!(lines.count(i, Some(&strip)), 0, "sheet {i}: the title block left out");
         }
         assert!(lines.count(0, Some(&region)) >= 300, "the floor kept: {}", lines.templates());
+        // Sheets of several firms that share no border (each its own frame, the floor the only
+        // drawing they share): the floor, the outermost spot they share, is no edge of the paper.
+        let mut d2 = Drawing::default();
+        let mut line2 = |a: [f64; 2], b: [f64; 2]| {
+            let l = cadaddy_doc::Line { a: cadaddy_geom::Vec3::new(a[0], a[1], 0.0), b: cadaddy_geom::Vec3::new(b[0], b[1], 0.0) };
+            d2.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), cadaddy_doc::EntityKind::Line(l)).ok();
+        };
+        for i in 0..5 {
+            let x0 = 2000.0 * f64::from(i);
+            let inset = 10.0 + 6.0 * f64::from(i);
+            for [a, b, c, e] in [
+                [inset, inset, 1728.0 - inset, inset],
+                [1728.0 - inset, inset, 1728.0 - inset, 1152.0 - inset],
+                [1728.0 - inset, 1152.0 - inset, inset, 1152.0 - inset],
+                [inset, 1152.0 - inset, inset, inset],
+            ] {
+                line2([x0 + a, b], [x0 + c, e]);
+            }
+            for [a, b, c, e] in FLOOR_WALLS {
+                line2([x0 + plan_at[0] + 2.0 * a, plan_at[1] + 2.0 * b], [x0 + plan_at[0] + 2.0 * c, plan_at[1] + 2.0 * e]);
+            }
+        }
+        let lines = SheetLines::with_views(&d2, &rects, 1.0, &(0..5).map(view).collect::<Vec<_>>());
+        let walls = lines.count(0, Some(&region));
+        assert!(walls >= 300, "the floor kept ({walls} points): {}", lines.templates());
         // The cause: with no plan views known, the floor its sheets all draw was their template.
         let blind = SheetLines::new(&d, &rects, 1.0);
         assert!(blind.count(0, Some(&region)) < 100, "{}", blind.count(0, Some(&region)));
