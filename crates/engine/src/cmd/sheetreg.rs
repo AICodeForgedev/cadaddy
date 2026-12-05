@@ -112,8 +112,8 @@ pub(crate) const FIT_F1: f64 = 0.75;
 pub(crate) const FIT_MARGIN: f64 = 0.03;
 
 /// A size group's template (Q6966): the spots most of its sheets draw that hang on the paper's
-/// edge (within [`EDGE_BAND`] of it, or joined to one that is: the border, the title block on
-/// it), always; and the other spots most of them draw (a stamp, a legend's box), unless some
+/// edge (within [`EDGE_BAND`] of it, or joined to one that is outside every plan view: the
+/// border, the title block on it), always; and the other spots most of them draw (a stamp, a legend's box), unless some
 /// sheet of the group draws one inside a plan view (the floor plan the sheets of a scale print in
 /// one place). A title's region that runs over the border never takes the border out.
 struct Template {
@@ -134,6 +134,8 @@ const MAX_SHARED_CELLS: usize = 400_000;
 impl Template {
     /// `shared`, the spots (template cells) most of a group's sheets draw; `viewed`, those some
     /// sheet draws inside a plan view; `paper`, the sheets' width and height in template cells.
+    /// The edge is never joined through a spot in a plan view: on a small sheet a cell is an
+    /// inch of paper, and the plan filling it stands a cell from the border.
     fn new(shared: HashSet<(i64, i64)>, viewed: &HashSet<(i64, i64)>, paper: [f64; 2]) -> Self {
         let n = |v: f64| if v.is_finite() && v > 0.0 { v.ceil().min(1e9) as i64 } else { 0 };
         let (nx, ny) = (n(paper[0]), n(paper[1]));
@@ -148,7 +150,7 @@ impl Template {
                 for dx in -1..=1 {
                     for dy in -1..=1 {
                         let c = (x + dx, y + dy);
-                        if shared.contains(&c) && edge.insert(c) {
+                        if shared.contains(&c) && !viewed.contains(&c) && edge.insert(c) {
                             stack.push(c);
                         }
                     }
@@ -1068,6 +1070,33 @@ mod tests {
         let lines = SheetLines::with_views(&d2, &rects, 1.0, &(0..5).map(view).collect::<Vec<_>>());
         let walls = lines.count(0, Some(&region));
         assert!(walls >= 300, "the floor kept ({walls} points): {}", lines.templates());
+        // A floor drawn a cell from the border (a small sheet the plan fills), just clear of the
+        // paper's edge band: the border is the template, never the floor joined to it (its wall
+        // in the border's own cells aside).
+        let mut d3 = Drawing::default();
+        let mut line3 = |a: [f64; 2], b: [f64; 2]| {
+            let l = cadaddy_doc::Line { a: cadaddy_geom::Vec3::new(a[0], a[1], 0.0), b: cadaddy_geom::Vec3::new(b[0], b[1], 0.0) };
+            d3.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), cadaddy_doc::EntityKind::Line(l)).ok();
+        };
+        let close = [60.0, 40.0];
+        for i in 0..5 {
+            let x0 = 2000.0 * f64::from(i);
+            for [a, b, c, e] in
+                [[20.0, 20.0, 1708.0, 20.0], [1708.0, 20.0, 1708.0, 1132.0], [1708.0, 1132.0, 20.0, 1132.0], [20.0, 1132.0, 20.0, 20.0]]
+            {
+                line3([x0 + a, b], [x0 + c, e]);
+            }
+            for [a, b, c, e] in FLOOR_WALLS {
+                line3([x0 + close[0] + 2.0 * a, close[1] + 2.0 * b], [x0 + close[0] + 2.0 * c, close[1] + 2.0 * e]);
+            }
+        }
+        let near_views: Vec<Vec<[f64; 4]>> =
+            (0..5).map(|i| vec![[2000.0 * i as f64 + close[0], close[1], 2000.0 * i as f64 + close[0] + 1440.0, close[1] + 960.0]]).collect();
+        let lines = SheetLines::with_views(&d3, &rects, 1.0, &near_views);
+        let floor_close = [close[0] - 10.0, close[1] - 10.0, close[0] + 1450.0, close[1] + 970.0];
+        let walls = lines.count(0, Some(&floor_close));
+        assert!(walls >= 250, "the floor kept ({walls} points): {}", lines.templates());
+        assert_eq!(lines.count(0, Some(&[1300.0, 1100.0, 1728.0, 1152.0])), 0, "the border left out: {}", lines.templates());
         // The cause: with no plan views known, the floor its sheets all draw was their template.
         let blind = SheetLines::new(&d, &rects, 1.0);
         assert!(blind.count(0, Some(&region)) < 100, "{}", blind.count(0, Some(&region)));
