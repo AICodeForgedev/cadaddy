@@ -2491,6 +2491,13 @@ fn read_pipes_checked(
     only: Option<&str>,
     title: PlanTitle,
 ) -> (Vec<MepSystem>, Vec<MepRun>, Marks, Option<PenCheck>) {
+    // An OCR reading kept for review only (strokes the import read as no word: a tangle of
+    // freehand tubing, a corner, a hatch) is no label of the plan: never a pipe's tag, nor one a
+    // line is broken round (Q6968: misreadings over a manifold's tubing joined its pieces across
+    // the room into thousands of runs). (It is still lettering a ring may be drawn round.)
+    let review: std::collections::HashSet<Handle> =
+        ents.iter().filter(|e| e.common.layer.eq_ignore_ascii_case(cadaddy_io::pdf_read::OCR_REVIEW_LAYER)).map(|e| e.handle).collect();
+    let label = |hd: &Handle| !review.contains(hd);
     let untagged = title.system;
     let legend = &title.legend;
     // Step 1: find all pipe-system text tags and their positions.
@@ -2509,7 +2516,7 @@ fn read_pipes_checked(
     let mut pipe_tags: Vec<PipeTag> = Vec::new();
     let mut lettering: Vec<(f64, usize)> = Vec::new();
     let by_handle: std::collections::HashMap<Handle, &Entity> = ents.iter().map(|e| (e.handle, e.as_ref())).collect();
-    for (note, (hd, t, at, h)) in notes.iter().enumerate() {
+    for (note, (hd, t, at, h)) in notes.iter().enumerate().filter(|(_, (hd, ..))| label(hd)) {
         // (A size with a code the set's legend decides: `3/4" D` is condensate where its legend
         // says so.)
         if let Some((sz, sys, also)) = legend_tag(t, legend).map(|(z, sys)| (Some(z), sys, None)).or_else(|| parse_pipe_tag(t))
@@ -2525,7 +2532,7 @@ fn read_pipes_checked(
     // points at one) whose pen the plan's tags, or its title, give a system (step 2b).
     let mut size_tags: Vec<PipeTag> = Vec::new();
     let mut size_lettering: Vec<(f64, usize)> = Vec::new();
-    for (note, (hd, t, at, h)) in notes.iter().enumerate() {
+    for (note, (hd, t, at, h)) in notes.iter().enumerate().filter(|(_, (hd, ..))| label(hd)) {
         if let Some(z) = parse_size_label(t)
             && parse_pipe_tag(t).is_none()
             && legend_tag(t, legend).is_none()
@@ -2551,7 +2558,7 @@ fn read_pipes_checked(
     let mut letter_tags: Vec<(PipeTag, (f64, usize))> = Vec::new();
     // (Of them, the letters a legend prints in a line: each names its own line, not its pen.)
     let mut by_legend_letters: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (note, (hd, t, at, h)) in notes.iter().enumerate() {
+    for (note, (hd, t, at, h)) in notes.iter().enumerate().filter(|(_, (hd, ..))| label(hd)) {
         let code = t.trim();
         let by_legend = legend.system(code).or_else(|| legend_letters(code));
         let by_code = || if size_only_code(code) { system_code(code).filter(|s| *s != "FP") } else { None };
@@ -2639,7 +2646,8 @@ fn read_pipes_checked(
 
     // The short labels lettered in line with the plan's lines: a line broken round its own
     // letters is one line (Q6744).
-    let breaks = label_breaks(notes, &by_handle);
+    let labels: Vec<(Handle, String, Vec2, f64)> = notes.iter().filter(|(hd, ..)| label(hd)).cloned().collect();
+    let breaks = label_breaks(&labels, &by_handle);
 
     // Step 2: collect line chains, excluding layers that are known to carry non-pipe geometry
     // (architecture walls, fills, title-block borders, masks) on content-mode PDF imports, and the
@@ -6916,6 +6924,18 @@ mod printed_plan_tests {
             };
             self.put(EntityKind::Text(t), "TEXT", BLACK)
         }
+        /// Lettering `h` high at `at` (its insertion point) on `layer`.
+        fn lettering(&mut self, at: (f64, f64), value: &str, h: f64, layer: &str) -> &mut Self {
+            self.text(at, value);
+            if let Some(e) = self.ents.last_mut() {
+                let e = Arc::make_mut(e);
+                e.common.layer = layer.into();
+                if let EntityKind::Text(t) = &mut e.kind {
+                    t.height = h;
+                }
+            }
+            self
+        }
         /// The architecture printed grey under the trade's pen: ten 30' walls.
         fn screened_background(&mut self) -> &mut Self {
             for k in 0..10 {
@@ -7340,6 +7360,41 @@ mod printed_plan_tests {
         framed.push((vec![Vec2::new(0.0, -12.0), Vec2::new(0.0, 48.0)], vec![]));
         framed.push((vec![Vec2::new(480.0, -12.0), Vec2::new(480.0, 48.0)], vec![]));
         assert!(table_rules(&framed, 12.0).iter().all(|t| *t));
+    }
+
+    /// Q6968: an OCR reading kept for review only (strokes the import read as no word, here two
+    /// feet tall over a tangle of tubing) is no label a line is broken round: two 6" pieces of
+    /// a tube two feet apart stay apart, never one run drawn straight across the gap. The same
+    /// lettering on the plan's text layer still joins them (the label rule, Q6744).
+    #[test]
+    fn an_ocr_reading_for_review_is_no_label_a_line_is_broken_round() {
+        let review = cadaddy_io::pdf_read::OCR_REVIEW_LAYER;
+        let plan = |layer: &str| {
+            let mut p = Plan::new();
+            p.line((24.0, 0.0), (30.0, 0.0), "PDF-GEOMETRY", BLACK)
+                .line((54.0, 0.0), (60.0, 0.0), "PDF-GEOMETRY", BLACK)
+                .text((22.0, 3.0), "1/2\" CW")
+                // `11` 24 high, its middle in the gap, along the line.
+                .lettering((25.2, -12.0), "11", 24.0, layer);
+            p
+        };
+        let across = |runs: &[MepRun]| runs.iter().any(|r| r.points.windows(2).any(|w| w[0][0].min(w[1][0]) <= 30.5 && w[0][0].max(w[1][0]) >= 53.5));
+        let read = plan(review).read(PlanTitle::default());
+        assert!(!across(&read), "a review-only reading joined the pieces: {read:?}");
+        let drawn_ft = 12.0 / 12.0;
+        let read_ft: f64 = read.iter().flat_map(|r| r.points.windows(2)).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) / 12.0).sum();
+        assert!(read_ft <= drawn_ft + 0.1, "read {read_ft} ft of {drawn_ft} ft drawn");
+        // On the text layer: a label lettered in the break, and the line joined across it.
+        assert!(across(&plan("TEXT").read(PlanTitle::default())), "the label rule no longer joins a line across its label");
+        // Nor is a review-only reading a pipe's tag: a 10' line beside `2" CW` read for review
+        // only is no pipe; lettered on the text layer, it is.
+        let tagged = |layer: &str| {
+            let mut p = Plan::new();
+            p.line((0.0, 0.0), (120.0, 0.0), "PDF-GEOMETRY", BLACK).lettering((40.0, 3.0), "2\" CW", 6.0, layer);
+            p.read(PlanTitle::default())
+        };
+        assert!(tagged(review).is_empty(), "{:?}", tagged(review));
+        assert!(tagged("TEXT").iter().any(|r| r.system == "CW"), "{:?}", tagged("TEXT"));
     }
 
     /// A code too short to be a tag alone names the line it is lettered in a break of (`—V—`),
