@@ -137,6 +137,7 @@ mod readerwire;
 mod rebuild_hand_made;
 mod relevel;
 mod render_atoms;
+mod render_tile_sides;
 mod requirements;
 mod reroutehand;
 mod rerouteone;
