@@ -669,6 +669,15 @@
       "on_face": "surface, on the wall's face"
     },
     {
+      "id": "E-WALL-DEVICE-FINISH",
+      "trade": "electrical",
+      "fills": "where a wall device's face and its box stand against the finished wall: the box in the wall, its front flush with the face of the board (or sheathing) on the side the device serves; the device and its plate on the finished surface, its face proud of the outermost finish laid on that face (paint coats, tile, panel finish, plaster, siding) by the plate's depth, so no finish covers it (numbers: plate_in, the plate's depth off the finished surface; reach_in, the farthest a device found behind the finished face is brought forward, one deeper is left where it is for review; box_tol_in, how far a box's front may stand off the board face and be left)",
+      "basis": "trade practice: the electrician sets the box with its front edge flush with the face of the board (NEC 314.20: in a combustible wall the box is flush with the finished surface or projects from it; in a noncombustible one it is set back no more than 1/4 in), the wall is finished, and the device and its plate are trimmed out last, the plate seated on the finished surface over the box's opening, so the finish never covers the device; the painter paints before the trim-out; alternative: an extension ring where the finish is thicker than the box's allowance",
+      "plate_in": 0.125,
+      "reach_in": 3.0,
+      "box_tol_in": 0.125
+    },
+    {
       "id": "E-JBOX-ACCESS",
       "trade": "electrical",
       "fills": "how a junction box the build infers where runs meet is kept accessible when it sits over a gypsum (hard-lid) ceiling or soffit (panel_item, panel_size, panel_in: the flush access panel set in the ceiling under it, an element of its own listed with the box); a box over a grid ceiling is reached through its tiles, one over an open ceiling is seen",

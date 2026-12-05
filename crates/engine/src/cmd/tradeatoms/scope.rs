@@ -395,6 +395,8 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<S
     let added: HashMap<Handle, Vec<Handle>> =
         back.into_iter().map(|(h, ix)| (h, ix.into_iter().filter_map(|i| emitted.each.get(i).copied().flatten()).collect())).collect();
     relink(d, &gone, &added);
+    // The wall devices' plates on the finish laid again, their boxes on the board (Q6962).
+    let wall_finish = super::super::wallfinish::settle(d, sp);
     let rows = super::super::mepatoms::reindex(d);
     let laid: usize = emitted.by_trade.values().flat_map(|m| m.values()).sum();
     let mut out = json!({
@@ -414,6 +416,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<S
         "missing": missing,
         "checks": checks,
         "indexRows": rows,
+        "wall_device_finish": wall_finish.json(),
     });
     fit(&mut out, "notes");
     out

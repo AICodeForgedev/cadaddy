@@ -197,6 +197,7 @@ mod underceiling;
 mod unit_finish_codes;
 mod unittypes;
 mod wall_assemblies;
+mod wall_device_finish;
 mod wall_layer_lines;
 mod wall_list_edits;
 mod wall_pen_neighbours;
