@@ -594,7 +594,9 @@ pub(super) fn step_model_built(
     // The documents' low-voltage pathways (Q6203): what the build routes each outlet's by.
     lv_pathways_step(s, job, scope_docs);
     documents_before_model(s, job, drain_slope)?;
+    let inline_devices = inline_devices_step(s);
     *result = s.execute("model.build", &json!({"budget_s": budget_s, "echo": false}))?;
+    result["inline_devices"] = inline_devices;
     result["scheduled_specialties"] = scheduled_specialties;
     result["unit_codes"] = unit_codes;
     few_openings_findings(job, result);
@@ -889,6 +891,23 @@ pub(super) fn spec_before_model(
 /// The slab level's drains under its floor, and the trades' documents read into the spec (kept from
 /// a resumed job's earlier read, or read now), before the model is built (a step of
 /// [`step_model_built`]).
+/// The in-line devices (pumps, valves, strainers, backflow preventers, meters) set in their
+/// pipes before the build (Q6967): centred on the pipe's axis, along it, at its height, the
+/// drawn place kept beside the corrected one; one in no pipe reported.
+pub(super) fn inline_devices_step(s: &mut Session) -> Value {
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Value::Null };
+    let rep = super::inline::host_all(&mut sp, None);
+    if rep["on_pipe"].as_u64().unwrap_or(0) + rep["in_no_pipe"].as_u64().unwrap_or(0) == 0 {
+        return rep;
+    }
+    progress_line(&format!("  in-line devices in their pipes: {} set ({} moved), {} in no pipe", rep["on_pipe"], rep["moved"], rep["in_no_pipe"]));
+    match s.doc_mut() {
+        Ok(d) => d.building_spec = Some(sp.to_json()).into(),
+        Err(e) => return json!({"error": e.to_string()}),
+    }
+    rep
+}
+
 pub(super) fn documents_before_model(s: &mut Session, job: &mut GuidedJob, drain_slope: &mut Value) -> Result<()> {
     // The slab level's drains its plans give no height (Q6148): under its floor to the building
     // drain, built there, not in its ceiling.

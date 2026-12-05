@@ -1,0 +1,17 @@
+{
+  "source": "trade practice: an in-line device (a pump, valve, strainer, backflow preventer or meter) is part of its pipe: its body is centred on the pipe's axis with its ports along the pipe, at the pipe's height (IPC 606 valves and IPC 608 backflow devices are installed in the piping they serve; in-line pumps and meters are set in the pipe by their makers' installation instructions)",
+  "words": ["VALVE", "STRAINER", "BACKFLOW", "METER", "CIRCULATOR", "RECIRCULATION PUMP", "RECIRCULATING PUMP", "CIRCULATING PUMP", "CIRCULATION PUMP", "IN-LINE PUMP", "INLINE PUMP", "IN LINE PUMP"],
+  "not_words": ["SUMP", "EJECTOR", "BOOSTER", "SEWAGE", "WATER HEATER", "TRAP PRIMER", "FLUSH VALVE", "SOCKET", "ELECTRIC", "GAS METER BY", "HEAT PUMP", "MANHOLE", "VAULT", "PIT"],
+  "words_source": "the words a device's own name or kind says it is in-line by (its schedule's fixture name, the legend's meaning, its kind); a packaged system (booster, sump, ejector), a fixture's own valve, an electric meter and the like stand on their own, not in a pipe",
+  "systems_by_words": [
+    {"words": ["RECIRCULATION", "RECIRCULATING", "CIRCULATOR", "CIRCULATING", "CIRCULATION"], "systems": ["HWR", "HWC", "HW"]}
+  ],
+  "systems_by_words_source": "trade practice: a domestic hot water recirculation pump is set in the recirculating (return) piping to the water heater, else in the hot water it circulates",
+  "not_systems": ["V", "VENT", "SAN", "ST", "STORM", "CD", "FLUE", "W", "WASTE", "OD", "OVERFLOW"],
+  "not_systems_source": "an in-line valve, pump or meter is in pressure piping: never set into a gravity drain, vent or flue (a run that falls is one too)",
+  "reach_in": 24.0,
+  "reach_source": "trade practice: a device drawn on its pipe sits on the drawn line; its symbol or tag drawn beside it is within its own size of the line (2 ft at most)",
+  "moved_in": 0.25,
+  "documented_height_words": ["AS PRINTED", "AFF", "PRINTED", "NOTE", "DETAIL", "SECTION", "ELEVATION VIEW"],
+  "documented_pipe_height": ["tag", "note", "override", "detail", "section"]
+}

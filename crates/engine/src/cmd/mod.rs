@@ -92,6 +92,7 @@ pub mod identity;
 mod imageattach;
 mod imageclip;
 pub mod import_check;
+mod inline;
 pub(crate) mod inquiry;
 pub mod inventory;
 mod layer;
