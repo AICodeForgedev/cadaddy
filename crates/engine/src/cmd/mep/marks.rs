@@ -98,6 +98,10 @@ pub(crate) struct Marks {
     pub leaders_ft: f64,
     pub outlines_ft: f64,
     pub hatch_ft: f64,
+    /// Not a mark: the lines of a plan typed by its legend's line types that show no line type
+    /// of the legend and carry no tag of their own (a dash-dot line's piece cut short at a
+    /// valve), left untyped (Q6971). Not in [`Marks::total_ft`].
+    pub untyped_ft: f64,
 }
 
 impl Marks {
@@ -114,6 +118,7 @@ impl Marks {
             leaders_ft: self.leaders_ft + o.leaders_ft,
             outlines_ft: self.outlines_ft + o.outlines_ft,
             hatch_ft: self.hatch_ft + o.hatch_ft,
+            untyped_ft: self.untyped_ft + o.untyped_ft,
         }
     }
 }

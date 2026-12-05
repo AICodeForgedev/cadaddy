@@ -356,12 +356,21 @@ fn periods(seq: &[f64], min_periods: usize, long_max: f64) -> Option<Pattern> {
 
 /// Dashes (`pieces`), `gap` apart: dashed when they are no longer than `dash_max` on average
 /// (a solid line broken at a fitting or two has long pieces), the pattern's dash their median.
+/// Not when more than odd pieces ([`Rules::odd_share`]) are over [`Rules::long_dash_max`] times
+/// that dash: a dashed line's dashes are of one length, a few run together where a line crosses
+/// it; a long dash between dots is a piece of a dash-dot kind cut short (its dots, `1" 36" 1"`:
+/// no dashed line, Q6971).
 fn dashes(pieces: &[f64], gap: f64, dash_max: f64) -> Pattern {
+    let r = rules();
     let drawn: f64 = pieces.iter().sum();
     if pieces.is_empty() || drawn > dash_max * pieces.len() as f64 {
         return Pattern::default();
     }
     let dash = median(&mut pieces.to_vec());
+    let long = pieces.iter().filter(|l| **l > r.long_dash_max * dash).count();
+    if long as f64 >= r.odd_share * pieces.len() as f64 {
+        return Pattern::default();
+    }
     Pattern { kind: Kind::Dashed, shorts: 0, dash, ratio: if gap > 0.0 { dash / gap } else { 0.0 } }
 }
 
@@ -967,5 +976,15 @@ mod tests {
         assert_eq!(min_size("SAN", false).map(|m| m.0), Some(1.25));
         assert_eq!(min_size("V", true).map(|m| m.0), Some(1.25));
         assert_eq!(min_size("CW", true), None);
+    }
+
+    /// Q6971: a dash-dot kind's long dash between two of its dots (a piece of its line cut short
+    /// at a valve) is no dashed line: a dashed line's dashes are of one length.
+    #[test]
+    fn a_long_dash_between_dots_is_no_dashed_line() {
+        assert_ne!(kind_of(&[1.0, 36.0, 1.0]).0, Kind::Dashed);
+        assert_ne!(kind_of(&[1.0, 36.0, 1.0, 1.0]).0, Kind::Dashed);
+        // (A few dashes run together where a line crosses are still a dashed line's.)
+        assert_eq!(kind_of(&[4.5, 4.5, 11.3, 4.5, 4.5, 4.5]).0, Kind::Dashed);
     }
 }

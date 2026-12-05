@@ -271,6 +271,9 @@ impl SheetRead {
                     "outlines": r1(m.outlines_ft), "hatching": r1(m.hatch_ft),
                 });
             }
+            if m.untyped_ft > 0.0 {
+                out["untyped_ft"] = json!(r1(m.untyped_ft));
+            }
             if let Some(c) = &self.pen_check {
                 out["pen_check"] = json!(c);
             }
