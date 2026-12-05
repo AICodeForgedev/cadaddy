@@ -712,13 +712,15 @@ fn a_trade_sheet_of_two_plan_views_is_fitted_view_by_view() {
         arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], Vec::new(), &[], "A", &SheetViews::default(), Default::default());
     let logged = || log.lock().map(|l| l.clone()).unwrap_or_default();
     // A receptacle in the power plan's fourth room and a light in the lighting plan's: each in
-    // that room on the floor plan (to the linework's resolution: its lines are compared a
-    // foot or two apart).
+    // that room on the floor plan (to the linework's resolution: its lines are sampled and
+    // compared 2' apart; Q6966: with the floors the sheets draw in one place kept in their views,
+    // never their template, the views' fits land 18" off in y where they landed 15" off).
+    let near = 24.0;
     let (dx, dy) = (700.0, 540.0);
     for at in [power_at, light_at] {
         let p = [at[0] + dx, at[1] + dy];
         let got = place(p, "Level 1").map(|m| m.apply(p)).unwrap_or_else(|| panic!("{p:?} not placed: {:#?}", logged()));
-        assert!((got[0] - 400.0 - dx).abs() < 18.0 && (got[1] - 800.0 - dy).abs() < 18.0, "{got:?}: {:#?}", logged());
+        assert!((got[0] - 400.0 - dx).abs() < near && (got[1] - 800.0 - dy).abs() < near, "{got:?}: {:#?}", logged());
     }
     let l = logged();
     // The whole sheet had nothing to weigh, and the log says how many points each side had.
@@ -741,7 +743,7 @@ fn a_trade_sheet_of_two_plan_views_is_fitted_view_by_view() {
     for at in [power_at, light_at] {
         let p = [at[0] + 40000.0 + dx, at[1] + dy];
         let got = place(p, "Level 1").map(|m| m.apply(p)).unwrap_or_else(|| panic!("{p:?} not placed: {:#?}", logged()));
-        assert!((got[0] - 400.0 - dx).abs() < 18.0 && (got[1] - 800.0 - dy).abs() < 18.0, "{got:?}: {:#?}", logged());
+        assert!((got[0] - 400.0 - dx).abs() < near && (got[1] - 800.0 - dy).abs() < near, "{got:?}: {:#?}", logged());
     }
     assert!(
         logged().iter().any(|v| v["sheet"] == "E-503" && v["method"] == "linework view" && v["view"].is_null() && v["used"] == true),
@@ -752,13 +754,13 @@ fn a_trade_sheet_of_two_plan_views_is_fitted_view_by_view() {
     // mezzanine's plan; the floor below's view is never put on the mezzanine.
     let p = [upper_at[0] + 600.0, upper_at[1] + 540.0];
     let got = place(p, "Mezzanine").map(|m| m.apply(p)).unwrap_or_else(|| panic!("{p:?} not placed: {:#?}", logged()));
-    assert!((got[0] - 10400.0 - 600.0).abs() < 18.0 && (got[1] - 800.0 - 540.0).abs() < 18.0, "{got:?}: {:#?}", logged());
+    assert!((got[0] - 10400.0 - 600.0).abs() < near && (got[1] - 800.0 - 540.0).abs() < near, "{got:?}: {:#?}", logged());
     let q = [lower_at[0] + dx, lower_at[1] + dy];
     assert_eq!(place(q, "Mezzanine"), None, "{:#?}", logged());
     // Its view given to its own level (as the job splits a sheet of several levels' plans), it
     // lands on that level's plan.
     let got = place(q, "Level 1").map(|m| m.apply(q)).unwrap_or_else(|| panic!("{q:?} not placed: {:#?}", logged()));
-    assert!((got[0] - 400.0 - dx).abs() < 18.0 && (got[1] - 800.0 - dy).abs() < 18.0, "{got:?}: {:#?}", logged());
+    assert!((got[0] - 400.0 - dx).abs() < near && (got[1] - 800.0 - dy).abs() < near, "{got:?}: {:#?}", logged());
     // A view the sheet map registered on the overall plan (by the box round it) goes where
     // that registration puts it, not where its own linework would.
     let registered = EnlargedFit {

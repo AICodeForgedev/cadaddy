@@ -111,13 +111,68 @@ pub(crate) const FIT_F1: f64 = 0.75;
 /// ...and this much over the best placement 10' or more away (a run of identical units).
 pub(crate) const FIT_MARGIN: f64 = 0.03;
 
+/// A size group's template (Q6966): the spots most of its sheets draw that hang on the paper's
+/// edge (the outermost of them, or joined to one that is: the border, the title block on it),
+/// always; and the other spots most of them draw (a stamp, a legend's box), unless some
+/// sheet of the group draws one inside a plan view (the floor plan the sheets of a scale print in
+/// one place). A title's region that runs over the border never takes the border out.
+struct Template {
+    edge: HashSet<(i64, i64)>,
+    rest: HashSet<(i64, i64)>,
+    /// Shared spots off the edge left out for lying in a plan view.
+    viewed: usize,
+}
+
+/// Most shared spots of a group weighed (a sheet's points are capped already).
+const MAX_SHARED_CELLS: usize = 400_000;
+
+impl Template {
+    /// `shared`, the spots (template cells) most of a group's sheets draw; `viewed`, those some
+    /// sheet draws inside a plan view. The spots on the paper's edge are the outermost shared
+    /// ones (the border, where the sheets draw one) and those joined to them.
+    fn new(shared: HashSet<(i64, i64)>, viewed: &HashSet<(i64, i64)>) -> Self {
+        let lo = (shared.iter().map(|c| c.0).min().unwrap_or(0), shared.iter().map(|c| c.1).min().unwrap_or(0));
+        let hi = (shared.iter().map(|c| c.0).max().unwrap_or(0), shared.iter().map(|c| c.1).max().unwrap_or(0));
+        let on_edge = |c: &(i64, i64)| c.0 == lo.0 || c.0 == hi.0 || c.1 == lo.1 || c.1 == hi.1;
+        let mut edge: HashSet<(i64, i64)> = HashSet::new();
+        let mut stack: Vec<(i64, i64)> = shared.iter().filter(|c| on_edge(c)).copied().collect();
+        if shared.len() <= MAX_SHARED_CELLS {
+            edge.extend(stack.iter().copied());
+            while let Some((x, y)) = stack.pop() {
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        let c = (x + dx, y + dy);
+                        if shared.contains(&c) && edge.insert(c) {
+                            stack.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        let off: Vec<(i64, i64)> = shared.into_iter().filter(|c| !edge.contains(c)).collect();
+        let total = off.len();
+        let rest: HashSet<(i64, i64)> = off.into_iter().filter(|c| !viewed.contains(c)).collect();
+        let viewed = total - rest.len();
+        Template { edge, rest, viewed }
+    }
+
+    /// Whether a point in spot `c` is the template's (a spot next to it is: lines a little off
+    /// from sheet to sheet); `in_view`, the point lies in one of its own sheet's plan views,
+    /// where only the template on the paper's edge is.
+    fn strips(&self, c: (i64, i64), in_view: bool) -> bool {
+        let near = |t: &HashSet<(i64, i64)>| (-1..=1).any(|dx| (-1..=1).any(|dy| t.contains(&(c.0 + dx, c.1 + dy))));
+        near(&self.edge) || (!in_view && near(&self.rest))
+    }
+}
+
 /// Each sheet's linework (points every 2'), its template left out.
 ///
 /// A size group's template is what most of its sheets draw OUTSIDE their plan views (border,
-/// title block, key plan), never linework inside a plan view's region (Q6966): the sheets of one
-/// scale often print the same floor plan in the same place (the architect's plan and each trade's
-/// plan over it), and their shared spots were the floor's own walls, more of them the more sheets
-/// of that scale loaded, so a sheet's fit changed with which other sheets came in.
+/// title block, key plan), never linework inside a plan view's region ([`Template`], Q6966): the
+/// sheets of one scale often print the same floor plan in the same place (the architect's plan
+/// and each trade's plan over it), and their shared spots were the floor's own walls, more of
+/// them the more sheets of that scale loaded, so a sheet's fit changed with which other sheets
+/// came in.
 pub(crate) struct SheetLines {
     rects: Vec<[f64; 4]>,
     pts: Vec<Vec<Vec2>>,
@@ -234,41 +289,40 @@ impl SheetLines {
             }
         }
         let mut stripped = vec![false; rects.len()];
-        // Each group's template: the group's first sheet's width, and its spots.
-        let mut templates: Vec<(f64, f64, HashSet<(i64, i64)>)> = Vec::new();
+        // Each group's template: the group's first sheet's width, and its spots (those that hang
+        // on the paper's edge: its border and title block; and the others).
+        let mut templates: Vec<(f64, f64, Template)> = Vec::new();
         for g in groups.iter().filter(|g| g.len() >= TEMPLATE_MIN_SHEETS) {
             let rel = |i: usize, p: &Vec2| (((p.x - rects[i][0]) / cell).floor() as i64, ((p.y - rects[i][1]) / cell).floor() as i64);
             let mut count: HashMap<(i64, i64), usize> = HashMap::new();
-            // Spots some sheet of the group draws inside one of its plan views: never template.
+            // Spots some sheet of the group draws inside one of its plan views.
             let mut viewed: HashSet<(i64, i64)> = HashSet::new();
             for &i in g {
-                let mut cells: HashSet<(i64, i64)> = HashSet::new();
-                for p in &pts[i] {
-                    if in_view(i, p) {
-                        viewed.insert(rel(i, p));
-                    } else {
-                        cells.insert(rel(i, p));
-                    }
-                }
+                let cells: HashSet<(i64, i64)> = pts[i].iter().map(|p| rel(i, p)).collect();
+                viewed.extend(pts[i].iter().filter(|p| in_view(i, p)).map(|p| rel(i, p)));
                 for c in cells {
                     *count.entry(c).or_default() += 1;
                 }
             }
             let need = ((g.len() as f64 * TEMPLATE_SHARE).ceil() as usize).max(3);
-            let template: HashSet<(i64, i64)> = count.into_iter().filter(|(c, n)| *n >= need && !viewed.contains(c)).map(|(c, _)| c).collect();
+            let shared: HashSet<(i64, i64)> = count.into_iter().filter(|(_, n)| *n >= need).map(|(c, _)| c).collect();
+            let Some(r) = g.first().and_then(|j| rects.get(*j)) else { continue };
+            let template = Template::new(shared, &viewed);
             if summary.len() < MAX_GROUPS_REPORTED {
                 let with_views = g.iter().filter(|i| views.get(**i).is_some_and(|v| !v.is_empty())).count();
-                summary.push(format!("{} sheets ({with_views} with plan views): {} cells", g.len(), template.len()));
+                summary.push(format!(
+                    "{} sheets ({with_views} with plan views): {} cells on the paper's edge, {} more, {} in plan views left out",
+                    g.len(),
+                    template.edge.len(),
+                    template.rest.len(),
+                    template.viewed
+                ));
             }
-            // A spot next to the template is its (lines a little off from sheet to sheet).
-            let near = |c: (i64, i64)| (-1..=1).any(|dx| (-1..=1).any(|dy| template.contains(&(c.0 + dx, c.1 + dy))));
             for &i in g {
-                pts[i].retain(|p| in_view(i, p) || !near(rel(i, p)));
+                pts[i].retain(|p| !template.strips(rel(i, p), in_view(i, p)));
                 stripped[i] = true;
             }
-            if let Some(r) = g.first().and_then(|j| rects.get(*j)) {
-                templates.push((r[2] - r[0], r[3] - r[1], template));
-            }
+            templates.push((r[2] - r[0], r[3] - r[1], template));
         }
         // A sheet of no group of its size whose paper is a group's (its plans drawn at another
         // scale than theirs: the page came in at another size): their template at its size
@@ -283,9 +337,8 @@ impl SheetLines {
             let Some((tw, _, template)) = templates.iter().find(|(tw, th, _)| *th > 0.0 && shape(*tw, *th)) else { continue };
             let k = tw / w;
             let rel = |p: &Vec2| ((((p.x - r[0]) * k) / cell).floor() as i64, (((p.y - r[1]) * k) / cell).floor() as i64);
-            let near = |c: (i64, i64)| (-1..=1).any(|dx| (-1..=1).any(|dy| template.contains(&(c.0 + dx, c.1 + dy))));
             if let Some(v) = pts.get_mut(i) {
-                v.retain(|p| in_view(i, p) || !near(rel(p)));
+                v.retain(|p| !template.strips(rel(p), in_view(i, p)));
             }
             if let Some(s) = stripped.get_mut(i) {
                 *s = true;
@@ -967,8 +1020,24 @@ mod tests {
         assert!(fits.windows(2).all(|w| w[0].1 == w[1].1 && w[0].2 == w[1].2 && w[0].3 == w[1].3), "the same fit whatever sheets came in: {fits:?}");
         let cells: Vec<&str> = fits.iter().filter_map(|f| f.0.rsplit(": ").next()).collect();
         assert!(cells.windows(2).all(|w| w[0] == w[1]), "the same template: {fits:?}");
-        // The cause: with no plan views known, the floor its sheets all draw was their template.
+        // A title's region that runs over the border (a sheet's view read to its edges) never
+        // takes the border and the title block out of the template: they stay out of every
+        // sheet's linework, the floor in.
         let rects: Vec<[f64; 4]> = (0..5).map(rect).collect();
+        let mut views: Vec<Vec<[f64; 4]>> = (0..5).map(view).collect();
+        views[0] = vec![[10.0, 10.0, 1500.0, 1145.0]];
+        let lines = SheetLines::with_views(&d, &rects, 1.0, &views);
+        let bottom = |i: usize| {
+            let x0 = 2000.0 * i as f64;
+            [x0, 0.0, x0 + 1540.0, 40.0]
+        };
+        for i in 0..2 {
+            assert_eq!(lines.count(i, Some(&bottom(i))), 0, "sheet {i}: the border left out: {}", lines.templates());
+            let strip = [2000.0 * i as f64 + 1540.0, 0.0, 2000.0 * i as f64 + 1728.0, 1152.0];
+            assert_eq!(lines.count(i, Some(&strip)), 0, "sheet {i}: the title block left out");
+        }
+        assert!(lines.count(0, Some(&region)) >= 300, "the floor kept: {}", lines.templates());
+        // The cause: with no plan views known, the floor its sheets all draw was their template.
         let blind = SheetLines::new(&d, &rects, 1.0);
         assert!(blind.count(0, Some(&region)) < 100, "{}", blind.count(0, Some(&region)));
     }
