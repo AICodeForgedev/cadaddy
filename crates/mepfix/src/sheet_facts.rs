@@ -60,6 +60,10 @@ pub struct SheetIdent {
     /// `title_block` (under a "DRAWING TITLE" label) or `largest_number` (the largest
     /// sheet-number lettering on the sheet).
     pub source: String,
+    /// The title was read by the looser rules of a title block lettered in strokes
+    /// ([`identify_sheet_in`]).
+    #[serde(skip)]
+    pub loose: bool,
 }
 
 /// A view drawn on the sheet, from its title.
@@ -299,12 +303,61 @@ pub fn number_candidates(d: &Drawing, texts: &[TextItem]) -> Vec<NumberCandidate
 
 /// The sheet's number, title and discipline from its title block.
 pub fn identify_sheet(texts: &[TextItem]) -> Option<SheetIdent> {
+    identify_sheet_in(texts, &HashSet::new())
+}
+
+/// Where the page's OCR lettering stands (texts read off strokes or outlines, in
+/// [`cadaddy_io::pdf_read::is_ocr_style`] styles): for [`identify_sheet_in`].
+pub fn ocr_lettering(d: &Drawing) -> HashSet<(i64, i64)> {
+    d.model
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntityKind::Text(t) if cadaddy_io::pdf_read::is_ocr_style(&t.style) => Some(spot(t.insert.xy())),
+            _ => None,
+        })
+        .take(MAX_TEXTS)
+        .collect()
+}
+
+/// A text's insertion point as a key of [`ocr_lettering`].
+fn spot(p: Vec2) -> (i64, i64) {
+    ((p.x * 1000.0).round() as i64, (p.y * 1000.0).round() as i64)
+}
+
+/// [`identify_sheet`]; `ocr`: where the page's OCR lettering stands ([`ocr_lettering`]). A title
+/// block whose label the OCR read is lettered in strokes: where the plain rules find no title
+/// under its label, the looser ones read it ([`title_lines`]) and the ident says so
+/// ([`SheetIdent::loose`]), Q6905.
+pub fn identify_sheet_in(texts: &[TextItem], ocr: &HashSet<(i64, i64)>) -> Option<SheetIdent> {
+    let mut id = labelled_sheet(texts, ocr)?;
+    // A title block that labels its title SHEET NAME (the number found as before): the lines
+    // under that label are the title, where none was read; a title so read is a looser one
+    // (the sheet reader's whole title stays over a part of it, Q6905).
+    if id.title.is_empty()
+        && let Some(l) = texts.iter().filter(|t| horizontal(t)).find(|t| t.value.to_ascii_uppercase().starts_with("SHEET NAME"))
+    {
+        let mut title = title_lines(texts, l, false);
+        if title.is_empty() && ocr.contains(&spot(l.at)) {
+            title = title_lines(texts, l, true);
+        }
+        if !title.is_empty() {
+            id.title = title.join(" ");
+            id.loose = true;
+        }
+    }
+    Some(id)
+}
+
+/// [`identify_sheet_in`] by the title block's DRAWING TITLE / SHEET TITLE label, its number
+/// label, else the largest sheet number.
+fn labelled_sheet(texts: &[TextItem], ocr: &HashSet<(i64, i64)>) -> Option<SheetIdent> {
     let label = texts.iter().filter(|t| horizontal(t)).find(|t| {
         let u = t.value.to_ascii_uppercase();
         u.starts_with("DRAWING TITLE") || u.starts_with("SHEET TITLE")
     });
     if let Some(l) = label {
         let h = l.height;
+        let stroked = ocr.contains(&spot(l.at));
         // The sheet number: the largest sheet-number lettering below the label, near it.
         let number = texts
             .iter()
@@ -312,27 +365,13 @@ pub fn identify_sheet(texts: &[TextItem]) -> Option<SheetIdent> {
             .max_by(|a, b| {
                 designator_prefix(number_text(&a.value)).cmp(&designator_prefix(number_text(&b.value))).then(a.height.total_cmp(&b.height))
             });
-        // The title: the lines right under the label, top down, until a gap or the number.
-        let mut lines: Vec<&TextItem> = texts
-            .iter()
-            .filter(|t| {
-                horizontal(t)
-                    && ((t.at.x - l.at.x).abs() <= 3.0 * h || (centre_x(t) - centre_x(l)).abs() <= 3.0 * h)
-                    && t.at.y < l.at.y
-                    && t.at.y > l.at.y - 14.0 * h
-                    && t.height >= 0.9 * h
-                    && !is_sheet_number(number_text(&t.value))
-            })
-            .collect();
-        lines.sort_by(|a, b| b.at.y.total_cmp(&a.at.y));
-        let mut title: Vec<&str> = Vec::new();
-        let mut last_y = l.at.y;
-        for t in lines {
-            if last_y - t.at.y > 3.0 * t.height.max(h) {
-                break;
-            }
-            title.push(&t.value);
-            last_y = t.at.y;
+        // The title: the lines right under the label, top down, until a gap or the number; a
+        // title block lettered in strokes whose lines the plain rules find none of, by the looser
+        // ones.
+        let mut title = title_lines(texts, l, false);
+        let loose = stroked && title.is_empty();
+        if loose {
+            title = title_lines(texts, l, true);
         }
         if let Some(n) = number {
             return Some(SheetIdent {
@@ -340,6 +379,7 @@ pub fn identify_sheet(texts: &[TextItem]) -> Option<SheetIdent> {
                 title: title.join(" "),
                 discipline: discipline_of(number_text(&n.value)),
                 source: "title_block".into(),
+                loose,
             });
         }
     }
@@ -359,6 +399,7 @@ pub fn identify_sheet(texts: &[TextItem]) -> Option<SheetIdent> {
                 title: String::new(),
                 discipline: discipline_of(number_text(&n.value)),
                 source: "number_label".into(),
+                loose: false,
             });
         }
     }
@@ -383,8 +424,81 @@ pub fn identify_sheet(texts: &[TextItem]) -> Option<SheetIdent> {
             title: String::new(),
             discipline: discipline_of(number_text(&n.value)),
             source: "largest_number".into(),
+            loose: false,
         })
 }
+
+/// The title lines under a title block's label `l`, top down, until a gap or the number. Plain
+/// (`loose` false): lines lined up with the label, each within three line heights of the one
+/// over it. Loose (a title block lettered in strokes, read back with its lines' spacing kept
+/// and none of its alignment, Q6905): the first line may stand further below the label, each
+/// next one lines up with the line over it, and pieces on one baseline run on as one line.
+fn title_lines<'a>(texts: &'a [TextItem], l: &TextItem, loose: bool) -> Vec<&'a str> {
+    let h = l.height;
+    let reach = if loose { TITLE_COLUMN_REACH } else { 3.0 };
+    let mut lines: Vec<&TextItem> = texts
+        .iter()
+        .filter(|t| {
+            horizontal(t)
+                && ((t.at.x - l.at.x).abs() <= reach * h || (centre_x(t) - centre_x(l)).abs() <= 3.0 * h)
+                && t.at.y < l.at.y
+                && t.at.y > l.at.y - 14.0 * h
+                && t.height >= 0.9 * h
+                && !is_sheet_number(number_text(&t.value))
+        })
+        .collect();
+    let mut title: Vec<&str> = Vec::new();
+    let mut last_y = l.at.y;
+    if !loose {
+        lines.sort_by(|a, b| b.at.y.total_cmp(&a.at.y));
+        for t in lines {
+            if last_y - t.at.y > 3.0 * t.height.max(h) {
+                break;
+            }
+            title.push(&t.value);
+            last_y = t.at.y;
+        }
+        return title;
+    }
+    // top down, and along each line (its baseline to half the label's height)
+    let row = |t: &TextItem| -(t.at.y / (0.5 * h)).round() as i64;
+    lines.sort_by(|a, b| row(a).cmp(&row(b)).then(a.at.x.total_cmp(&b.at.x)));
+    let lined_up = |t: &TextItem, over: &TextItem, tol: f64| (t.at.x - over.at.x).abs() <= tol || (centre_x(t) - centre_x(over)).abs() <= tol;
+    // a piece right after the line's last one on its baseline
+    let runs_on = |t: &TextItem, last: &TextItem| {
+        let end = last.at.x + last.value.chars().count().min(200) as f64 * AVG_LETTER_WIDTH * last.height;
+        (t.at.y - last.at.y).abs() <= 0.3 * last.height && t.at.x > last.at.x && t.at.x - end <= 2.0 * last.height
+    };
+    let (mut first_of_line, mut last): (Option<&TextItem>, Option<&TextItem>) = (None, None);
+    for t in lines {
+        // (the label sits at the top of its cell, the title lower in it)
+        let gap = if title.is_empty() { FIRST_TITLE_LINE_GAP } else { 3.0 };
+        if last_y - t.at.y > gap * t.height.max(h) {
+            break;
+        }
+        if last.is_some_and(|p| runs_on(t, p)) {
+            title.push(&t.value);
+            last = Some(t);
+            continue;
+        }
+        let aligned = match first_of_line {
+            None => lined_up(t, l, 3.0 * h),
+            Some(o) => lined_up(t, o, 3.0 * t.height.max(o.height)),
+        };
+        if aligned {
+            title.push(&t.value);
+            last_y = t.at.y;
+            (first_of_line, last) = (Some(t), Some(t));
+        }
+    }
+    title
+}
+
+/// How far (label heights) to either side of a title block's label its title lines are looked for.
+const TITLE_COLUMN_REACH: f64 = 30.0;
+
+/// How many line heights below its label a title block's first title line may stand.
+const FIRST_TITLE_LINE_GAP: f64 = 6.0;
 
 /// The middle of a line's lettering, from its start and an average letter width (a title block
 /// may centre its title under the label, so the lines start at other places than the label).
@@ -1699,7 +1813,7 @@ pub fn only_other_views_print(d: &Drawing, k: f64, tolerance: f64) -> Option<Str
 /// The sheet and its views.
 pub fn read_sheet_facts(d: &Drawing) -> SheetFacts {
     let t = texts(d);
-    SheetFacts { sheet: identify_sheet(&t), views: view_titles(d, &t) }
+    SheetFacts { sheet: identify_sheet_in(&t, &ocr_lettering(d)), views: view_titles(d, &t) }
 }
 
 #[cfg(test)]
@@ -2053,6 +2167,66 @@ mod tests {
             (s.number.as_str(), s.title.as_str(), s.discipline.as_str(), s.source.as_str()),
             ("Q-7", "POWER ENLARGED PLANS", "Q", "title_block")
         );
+    }
+
+    /// Every text of `d` as read by the OCR (a title block lettered in strokes).
+    fn stroked_label(d: &Drawing) -> HashSet<(i64, i64)> {
+        d.model
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EntityKind::Text(t) => Some(spot(t.insert.xy())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_sheet_name_label_names_the_sheet_too() {
+        // Q6905: a title block labelled SHEET NAME (its number under SHEET NUMBER below): the
+        // lines under the label are the title, as under DRAWING TITLE.
+        let mut d = Drawing::default();
+        for i in 0..20 {
+            text(&mut d, "NOTE", 10.0, f64::from(i) * 10.0, 4.0);
+        }
+        text(&mut d, "SHEET NAME:", 900.0, 92.0, 4.0);
+        text(&mut d, "MECHANICAL", 902.0, 82.0, 5.6);
+        text(&mut d, "PLAN", 902.0, 75.0, 5.6);
+        text(&mut d, "SHEET NUMBER:", 900.0, 50.0, 4.0);
+        text(&mut d, "Q1.0", 905.0, 30.0, 14.0);
+        let s = identify_sheet(&texts(&d)).expect("title block");
+        // the number as the title block's number label gives it; the title a looser read
+        assert_eq!((s.number.as_str(), s.title.as_str(), s.source.as_str(), s.loose), ("Q1.0", "MECHANICAL PLAN", "number_label", true));
+        assert!(ocr_lettering(&d).is_empty(), "lettered in text");
+        // the lines centred in the cell under a label at its left, the first further below it
+        // than the lines stand apart; a note in the next cell over is no line of it
+        let mut d = Drawing::default();
+        for i in 0..20 {
+            text(&mut d, "NOTE", 10.0, f64::from(i) * 10.0, 4.0);
+        }
+        text(&mut d, "SHEET TITLE", 900.0, 100.0, 3.0);
+        text(&mut d, "SANITARY WASTE AND", 906.0, 80.0, 6.0);
+        text(&mut d, "VENT PLAN", 920.0, 71.0, 6.0);
+        text(&mut d, "PROJECT NO. 12", 1000.0, 76.0, 6.0);
+        text(&mut d, "SHEET NUMBER", 900.0, 50.0, 3.0);
+        text(&mut d, "Q1.3", 905.0, 30.0, 14.0);
+        // read back off strokes, its lines' spacing kept, none of its alignment
+        let s = identify_sheet_in(&texts(&d), &stroked_label(&d)).expect("title block");
+        assert_eq!((s.number.as_str(), s.title.as_str()), ("Q1.3", "SANITARY WASTE AND VENT PLAN"));
+        // lettered in text: the plain rules (the sheet reader reads such a title)
+        let s = identify_sheet_in(&texts(&d), &HashSet::new()).expect("title block");
+        assert_eq!((s.number.as_str(), s.title.as_str()), ("Q1.3", ""));
+        // two pieces on one baseline run on as one line
+        let mut d = Drawing::default();
+        for i in 0..20 {
+            text(&mut d, "NOTE", 10.0, f64::from(i) * 10.0, 4.0);
+        }
+        text(&mut d, "SHEET NAME:", 900.0, 100.0, 3.0);
+        text(&mut d, "DETAILS", 931.0, 78.0, 6.0);
+        text(&mut d, "TYPICAL", 902.0, 78.0, 6.0);
+        text(&mut d, "SHEET NUMBER:", 900.0, 50.0, 3.0);
+        text(&mut d, "Q5.1", 905.0, 30.0, 14.0);
+        let s = identify_sheet_in(&texts(&d), &stroked_label(&d)).expect("title block");
+        assert_eq!(s.title, "TYPICAL DETAILS");
     }
 
     #[test]

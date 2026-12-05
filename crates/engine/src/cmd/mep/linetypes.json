@@ -1,0 +1,76 @@
+{
+  "source": "drafting convention: a single-line piping plan draws each service in a line type of its own (solid, dashed, dash-dot, dash-dot-dot), named in the set's piping legend by a short sample line beside the service's name and code; a print's import leaves each dash a piece of its own, so the type is read from the pieces' lengths (Q6891, mep/linetypes.rs)",
+  "split_ratio": 2.0,
+  "tight_ratio": 1.6,
+  "odd_share": 0.2,
+  "dotted_gap_share": 0.6,
+  "cluster_ratio": 1.5,
+  "long_dash_max": 3.0,
+  "max_shorts": 4,
+  "min_periods": 2,
+  "min_codes": 2,
+  "match_margin": 0.25,
+  "legend": {
+    "source": "drafting convention: a piping legend's line-type table is titled as a legend (`PLUMBING SYMBOLS LEGEND`, `LINETYPES`, `PLUMBING PIPES`) and gives each service a row: a short sample line, then (or before) its name with its code in brackets (`COLD WATER (CW)`); the samples of one table line up in a column",
+    "title_words": ["LEGEND", "LINETYPES", "LINE TYPES", "PIPING SYMBOLS", "PLUMBING PIPES", "PIPE TYPES"],
+    "min_rows": 2,
+    "row_band_h": 0.75,
+    "reach_h": 30.0,
+    "piece_gap_h": 3.0,
+    "near_h": 4.0,
+    "min_sample_h": 1.5,
+    "column_h": 2.0,
+    "max_words": 8,
+    "names": [
+      ["HOT WATER RETURN", "HWR"],
+      ["HOT WATER CIRCULATING", "HWR"],
+      ["HOT WATER RECIRCULATING", "HWR"],
+      ["HOT WATER RECIRCULATION", "HWR"],
+      ["HOT WATER CIRCULATION", "HWR"],
+      ["WATER SERVICE", "CW"],
+      ["ROOF DRAIN", "ST"],
+      ["FILTERED WATER", "FV"],
+      ["DOMESTIC COLD WATER", "CW"],
+      ["DOMESTIC HOT WATER", "HW"],
+      ["COLD WATER", "CW"],
+      ["HOT WATER", "HW"],
+      ["GREASE WASTE", "SAN"],
+      ["SANITARY", "SAN"],
+      ["SOIL", "SAN"],
+      ["WASTE", "SAN"],
+      ["VENT", "V"],
+      ["NATURAL GAS", "G"],
+      ["GAS", "G"],
+      ["STORM", "ST"],
+      ["RAIN", "ST"],
+      ["CONDENSATE", "CD"]
+    ]
+  },
+  "families": [
+    {"name": "water", "title_words": ["WATER", "DOMESTIC"], "systems": ["CW", "HW", "HWR", "FV"], "usual": "CW"},
+    {"name": "drainage", "title_words": ["SANITARY", "WASTE", "SOIL", "DWV", "VENT", "DRAINAGE", "STORM"], "systems": ["SAN", "V", "ST", "CD"], "usual": "SAN"},
+    {"name": "gas", "title_words": ["GAS"], "systems": ["G"], "usual": "G"}
+  ],
+  "size_vote": {
+    "source": "trade practice: domestic water branches are 1-1/4\" and under, sanitary and storm mains 3\" and over; a pen whose size labels are all of one side is that side's service",
+    "water_max_in": 1.25,
+    "drain_min_in": 3.0
+  },
+  "dwv_heavy_dash": {
+    "source": "drafting convention: on a waste and vent plan the below-slab waste is drawn heavy long-dash and the vent thin short-dash, unless the legend says otherwise",
+    "system": "SAN"
+  },
+  "below_floor_title_words": ["UNDERGROUND", "BELOW SLAB", "UNDER SLAB", "BELOW GRADE", "UNDERFLOOR", "UNDER FLOOR", "UNDERSLAB"],
+  "min_sizes": [
+    {"systems": ["SAN", "ST"], "min_in": 1.25, "below_floor_min_in": 2.0, "rule": "IPC/UPC: no drainage pipe is smaller than a fixture's 1-1/4\" trap arm, and none below a floor or underground is under 2\""},
+    {"systems": ["V"], "min_in": 1.25, "below_floor_min_in": 1.25, "rule": "IPC/UPC: no vent is smaller than 1-1/4\""}
+  ],
+  "small_drain_water": {
+    "source": "trade practice: a line too small to be drainage is water; below a floor the domestic cold water service is the usual one",
+    "system": "CW"
+  },
+  "mechanical_plan_pipe_systems": {
+    "source": "drafting convention: a mechanical plan draws the gas piping to its units, sized and lettered (`1\" G`); read there when no plumbing plan of the level draws gas (Q6891). Not condensate: a mechanical plan's `CD` is its ceiling diffusers' mark",
+    "systems": ["G"]
+  }
+}

@@ -109,6 +109,10 @@ pub struct PdfOptions {
     /// left at paper size, as one whose notes don't read is: for a plan whose only notes are its
     /// details' (Q6518).
     pub scale_notes: bool,
+    /// Words the set prints as real text (its other sheets' text, title-block names, schedule
+    /// marks), beside the page's own: a page lettered in strokes has its OCR readings matched to
+    /// them ([`crate::pdf_lexicon`], Q6905). Empty: the page's own and the rule data's.
+    pub ocr_words: std::sync::Arc<Vec<String>>,
     /// Read the tables the page prints as pictures (a schedule pasted as an image, scanned, or
     /// cut in strips) into text, in style [`crate::pdf_pictures::PICTURE_TEXT_STYLE`] (on by
     /// default, with `text` and `recover_text`). Pictures are decoded for it even when `images`
@@ -207,6 +211,7 @@ impl Default for PdfOptions {
             e_sheet_at_note_scale: false,
             merge_small_fills: false,
             scale_notes: true,
+            ocr_words: std::sync::Arc::default(),
             picture_text: true,
             table_cells: false,
         }
@@ -350,6 +355,55 @@ fn load_cached(bytes: &[u8]) -> Result<std::sync::Arc<Document>> {
             Err(IoError::Format(e.clone()))
         }
     }
+}
+
+/// The words a file's pages print as text, by content: `(fingerprint, length, words)`.
+type WordsSlot = std::sync::Arc<std::sync::OnceLock<std::sync::Arc<Vec<String>>>>;
+static SET_WORDS: std::sync::Mutex<Vec<(u64, usize, WordsSlot)>> = std::sync::Mutex::new(Vec::new());
+
+/// Most pages of a file whose text [`set_words`] reads, and the most a page's content may
+/// decompress to for it.
+const MAX_SET_WORD_PAGES: usize = 2_000;
+const MAX_SET_PAGE_BYTES: usize = 64 << 20;
+/// Most words [`set_words`] keeps of a file.
+const MAX_SET_WORDS: usize = 20_000;
+
+/// The words every page of `bytes`'s file prints as text (its text layer, hidden copies too),
+/// each once, in order: the vocabulary a page of the set lettered in strokes is read against
+/// ([`crate::pdf_lexicon`], Q6905). Read once per file while it is among the last few read; the
+/// same for every page, whichever is read first.
+fn set_words(bytes: &[u8], doc: &Document) -> std::sync::Arc<Vec<String>> {
+    let key = fingerprint(bytes);
+    let slot: WordsSlot = {
+        let Ok(mut cache) = SET_WORDS.lock() else { return std::sync::Arc::default() };
+        if let Some((_, _, slot)) = cache.iter().find(|(k, n, _)| *k == key && *n == bytes.len()) {
+            std::sync::Arc::clone(slot)
+        } else {
+            let slot: WordsSlot = std::sync::Arc::default();
+            cache.push((key, bytes.len(), std::sync::Arc::clone(&slot)));
+            while cache.len() > CACHE_MAX_DOCS {
+                cache.remove(0);
+            }
+            slot
+        }
+    };
+    let words = slot.get_or_init(|| {
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for n in doc.get_pages().into_keys().take(MAX_SET_WORD_PAGES) {
+            let Ok(text) = doc.extract_text_with_limit(&[n], MAX_SET_PAGE_BYTES) else { continue };
+            for w in text.split_whitespace() {
+                if seen.len() >= MAX_SET_WORDS {
+                    break;
+                }
+                let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+                if w.chars().count() >= 2 && w.chars().count() <= 24 && w.chars().any(char::is_alphabetic) {
+                    seen.insert(w.to_uppercase());
+                }
+            }
+        }
+        std::sync::Arc::new(seen.into_iter().collect())
+    });
+    std::sync::Arc::clone(words)
 }
 
 /// Whether the parsed file of `bytes` is kept for the next pages ([`load_cached`]).
@@ -2551,6 +2605,42 @@ fn join_split_scale_notes(texts: &[NoteText]) -> Vec<(NoteText, [usize; 2])> {
     out
 }
 
+/// Whether a reading is a length in whole feet whose marks didn't read (`1 O`, `1-0`: feet, a
+/// gap or a dash, a zero) — [`unmarked_real_lengths`] decides by where it stands.
+fn bare_feet_length(v: &str) -> bool {
+    let t: Vec<char> = v.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+    let Some((zero, feet)) = t.split_last() else { return false };
+    (1..=2).contains(&feet.len()) && feet.iter().all(char::is_ascii_digit) && matches!(zero, 'O' | '0' | 'o') && v.trim().contains([' ', '-'])
+}
+
+/// A scale note's real length read off strokes without its foot and inch marks (`1 O` for
+/// `1'-0"`, the marks too small to read and the 0 read as O): where it stands on the baseline
+/// right after a paper length (`1/4`), a gap short of an "=" and its spaces away, it is that
+/// length in feet (Q6905). Only the OCR's readings: a page's own text `1 0` is as printed.
+fn unmarked_real_lengths(readings: &mut [NoteText]) {
+    let bare_feet = bare_feet_length;
+    let paper = |v: &str| {
+        let v = v.trim().trim_end_matches('"');
+        v.split_once('/')
+            .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && a.chars().all(|c| c.is_ascii_digit()) && b.chars().all(|c| c.is_ascii_digit()))
+    };
+    let papers: Vec<NoteText> = readings.iter().filter(|t| paper(&t.value)).take(MAX_SPLIT_NOTE_PIECES).cloned().collect();
+    for r in readings.iter_mut().filter(|t| bare_feet(&t.value)).take(MAX_SPLIT_NOTE_PIECES) {
+        let follows = papers.iter().any(|a| {
+            let (ux, uy) = (a.rotation.to_radians().cos(), a.rotation.to_radians().sin());
+            let (dx, dy) = (r.at.0 - a.at.0, r.at.1 - a.at.1);
+            let along = dx * ux + dy * uy;
+            let across = -dx * uy + dy * ux;
+            let same_size = r.height >= a.height * 0.7 && r.height <= a.height * 1.4;
+            same_size && across.abs() <= a.height * 0.35 && along > 0.0 && along <= (a.value.trim().chars().count() as f64 + 6.0) * a.height
+        });
+        if follows {
+            let feet: String = r.value.chars().take_while(char::is_ascii_digit).collect();
+            r.value = format!("{feet}'-0\"");
+        }
+    }
+}
+
 /// Detect scale notes in text entities, with preference for those on TITLE/BORDER layers or
 /// near the bottom/right of the sheet (the title block area). Returns the best scale factor and
 /// the source text.
@@ -3437,6 +3527,7 @@ fn settle_ocr(
                             strokes_stay: false,
                             rotation: h.rotation,
                             in_cell: false,
+                            read_as: None,
                         })
                     }
                 }
@@ -3478,6 +3569,105 @@ fn settle_ocr(
     }
     kept.extend(taken.into_iter().flatten());
     Settled { kept, from_hidden, circles, weak, outsized, tiny, lone, patterned: patterned_readings }
+}
+
+/// How many times the page's real (visible) text the OCR's readings must hold, in characters,
+/// for a page that prints more than a few labels in text (a title block, a stamp, a schedule) to
+/// be lettered in strokes all the same: its readings are matched to the set's words (Q6905).
+const OCR_LEXICON_SHARE: usize = 4;
+
+/// Each OCR reading matched to the words the set prints ([`crate::pdf_lexicon::Lexicon`],
+/// Q6905): a reading whose words read as vocabulary words within the OCR's look-alikes takes
+/// those words and keeps what it read in `read_as`. A reading the vocabulary confirms (each of its
+/// words one of the set's now, or as read) stands at `floor` confidence at least: the words
+/// confirm what the strokes alone read unsure. Readings of hidden text (no confidence) aren't
+/// touched. Returns how many readings changed.
+fn apply_lexicon(readings: &mut [RecoveredText], lex: &crate::pdf_lexicon::Lexicon, floor: f64) -> usize {
+    let mut changed = 0;
+    for rt in readings.iter_mut() {
+        let Some(c) = rt.confidence else { continue };
+        match lex.correct(&rt.value) {
+            Some(fix) => {
+                rt.read_as = Some(std::mem::replace(&mut rt.value, fix.value));
+                if fix.confirmed {
+                    rt.confidence = Some(c.max(floor));
+                }
+                changed += 1;
+            }
+            None if c < floor && lex.confirms(&rt.value) => rt.confidence = Some(floor),
+            None => {}
+        }
+    }
+    changed
+}
+
+/// How far apart (in text heights) two readings in one column may stand, line to line: a
+/// schedule's rows. Farther, the readings are no neighbours.
+const MARK_COLUMN_MAX_GAP: f64 = 6.0;
+
+/// Most OCR readings on a page the mark-column check looks through (each against each).
+const MARK_COLUMN_MAX_READINGS: usize = 40_000;
+
+/// Readings stacked in a column whose nearest neighbours above and below are marks of one family
+/// (a schedule's mark column: `L7`, `LB`, `L9`), read as that family's mark
+/// ([`crate::pdf_lexicon::Lexicon::family_mark`], Q6954): ahead of the set's words, which may
+/// print the token as a word. A column is the readings of one direction whose starts lie within a
+/// text height of each other across it; a neighbour is the nearest such reading up or down the
+/// column, within [`MARK_COLUMN_MAX_GAP`] heights. Keeps what the OCR read in `read_as`. Returns
+/// how many readings changed.
+fn apply_mark_columns(readings: &mut [RecoveredText], lex: &crate::pdf_lexicon::Lexicon) -> usize {
+    if readings.len() > MARK_COLUMN_MAX_READINGS {
+        return 0;
+    }
+    // the OCR's readings are the neighbours (a row of another kind between two marks is no
+    // mark); short tokens among them (a mark's two to four characters) may change
+    let read = |rt: &RecoveredText| rt.confidence.is_some() && !rt.review;
+    let short = |rt: &RecoveredText| read(rt) && (2..=4).contains(&rt.value.trim().chars().count());
+    let neighbours: Vec<usize> = (0..readings.len()).filter(|i| readings.get(*i).is_some_and(read)).collect();
+    let candidates: Vec<usize> = (0..readings.len()).filter(|i| readings.get(*i).is_some_and(short)).collect();
+    let mut fixes: Vec<(usize, String)> = Vec::new();
+    for &i in &candidates {
+        let Some(rt) = readings.get(i) else { continue };
+        let h = rt.height;
+        if !(h.is_finite() && h > 0.0) {
+            continue;
+        }
+        let (sin, cos) = rt.rotation.to_radians().sin_cos();
+        // where `other` lies in this reading's frame: across the column and up it
+        let frame = |o: &RecoveredText| {
+            let (dx, dy) = (o.at.0 - rt.at.0, o.at.1 - rt.at.1);
+            (dx * cos + dy * sin, -dx * sin + dy * cos)
+        };
+        let mut up: Option<(f64, usize)> = None;
+        let mut down: Option<(f64, usize)> = None;
+        for &j in &neighbours {
+            let Some(o) = readings.get(j) else { continue };
+            if j == i || (o.rotation - rt.rotation).abs() > 1.0 || (o.height - h).abs() > 0.5 * h {
+                continue;
+            }
+            let (across, along) = frame(o);
+            if across.abs() > h || along.abs() > MARK_COLUMN_MAX_GAP * h || along.abs() < 0.5 * h {
+                continue;
+            }
+            let slot = if along > 0.0 { &mut up } else { &mut down };
+            if slot.is_none_or(|(d, _)| along.abs() < d) {
+                *slot = Some((along.abs(), j));
+            }
+        }
+        let (Some((_, a)), Some((_, b))) = (up, down) else { continue };
+        let (Some(above), Some(below)) = (readings.get(a), readings.get(b)) else { continue };
+        if let Some(mark) = lex.family_mark(&rt.value, above.value.trim(), below.value.trim()) {
+            fixes.push((i, mark));
+        }
+    }
+    let changed = fixes.len();
+    for (i, mark) in fixes {
+        if let Some(rt) = readings.get_mut(i) {
+            let read = std::mem::replace(&mut rt.value, mark);
+            rt.read_as.get_or_insert(read);
+        }
+    }
+    changed
 }
 
 /// What [`settle_ocr`] made of the OCR's readings.
@@ -3805,6 +3995,8 @@ struct OutlineRead {
     plain: usize,
     /// More glyph-sized outline pieces than [`MAX_OUTLINE_GLYPHS`]: the rest weren't read.
     capped: bool,
+    /// Readings the lexicon matched to the set's words ([`apply_lexicon`]).
+    lexicon: usize,
 }
 
 /// The glyphs of a filled outline: its loops grouped by overlapping boxes (a letter's outline
@@ -4091,6 +4283,7 @@ fn recover_outlined_lettering(
     taken_strokes: &HashSet<usize>,
     taken_fills: &HashSet<usize>,
     recovered: &[RecoveredText],
+    lexicon: Option<&crate::pdf_lexicon::Lexicon>,
 ) -> OutlineRead {
     let mut read = OutlineRead::default();
     let max_seg = ocr_max_seg(sheet);
@@ -4209,7 +4402,7 @@ fn recover_outlined_lettering(
         })
         .collect();
     let mut taken: Vec<Option<usize>> = vec![None; hidden.len()];
-    for rt in readings {
+    for mut rt in readings {
         let (mut own_fills, mut own_strokes) = (HashSet::new(), HashSet::new());
         for i in &rt.stroke_indices {
             match from.get(*i) {
@@ -4249,10 +4442,18 @@ fn recover_outlined_lettering(
                         strokes_stay: false,
                         rotation: h.rotation,
                         in_cell: false,
+                        read_as: None,
                     });
                 }
             }
             continue;
+        }
+        // The words the set prints first, the confidence floor after (Q6905): a bold view title
+        // in another font reads weakly, letter by letter, and is still its words.
+        if let Some(lex) = lexicon
+            && hidden.is_empty()
+        {
+            read.lexicon += apply_lexicon(std::slice::from_mut(&mut rt), lex, OUTLINE_MIN_CONFIDENCE);
         }
         if rt.confidence.is_none_or(|c| c < OUTLINE_MIN_CONFIDENCE) {
             read.weak += 1;
@@ -4266,6 +4467,12 @@ fn recover_outlined_lettering(
         let all_bars = own_strokes.is_empty() && !glyphs.is_empty() && glyphs.iter().all(|g| bars.get(*g).copied().unwrap_or(false));
         let has_word = rt.value.split_whitespace().any(|w| w.chars().filter(char::is_ascii_alphanumeric).count() >= 2);
         if !reads_as_word(&rt.value) || !has_word || all_bars {
+            // (a scale note's real length whose marks didn't read, `1 O`, is kept for review: the
+            // scale reader may join it to the paper length before it, Q6905)
+            if lexicon.is_some() && bare_feet_length(&rt.value) && !all_bars {
+                read.texts.push(RecoveredText { stroke_indices: HashSet::new(), unconfirmed: true, review: true, ..rt });
+                continue;
+            }
             read.plain += 1;
             continue;
         }
@@ -4300,6 +4507,9 @@ struct RecoveredText {
     /// Read inside a ruled table cell ([`crate::pdf_cells`]): one cell's entry, kept however
     /// short (a `1`, a `-`).
     in_cell: bool,
+    /// What the OCR read, when the lexicon ([`crate::pdf_lexicon`]) matched it to the words the
+    /// set prints and `value` is that match (Q6905).
+    read_as: Option<String>,
 }
 
 /// Recover SHX-stroked text by matching invisible (hidden) text entities to nearby stroke
@@ -4395,6 +4605,7 @@ fn recover_shx_from_hidden(strokes: &[Stroke], texts: &[TextOut], sheet: (f64, f
             strokes_stay: false,
             rotation: 0.0,
             in_cell: false,
+            read_as: None,
         });
     }
     result
@@ -4526,6 +4737,7 @@ fn recover_shx_fallback(strokes: &[Stroke], texts: &[TextOut], sheet: (f64, f64)
             strokes_stay: false,
             rotation: 0.0,
             in_cell: false,
+            read_as: None,
         });
     }
     result
@@ -4883,6 +5095,9 @@ pub struct OcrReport {
     pub unconfirmed_chars: usize,
     /// The texts it recovered, with their confidence.
     pub words: Vec<OcrWord>,
+    /// Readings matched to the words the set prints ([`crate::pdf_lexicon`], Q6905): each such
+    /// word keeps what the OCR read in [`OcrWord::read_as`].
+    pub lexicon: usize,
 }
 
 impl OcrReport {
@@ -4906,6 +5121,8 @@ pub struct OcrWord {
     pub at: (f64, f64),
     /// Its weakest character's confidence, 0..1 (1: an exact template fit; 0: at the threshold).
     pub confidence: f64,
+    /// What the OCR read, when the lexicon matched it to a word the set prints (Q6905).
+    pub read_as: Option<String>,
 }
 
 /// A matched glyph.
@@ -5617,6 +5834,7 @@ fn recover_shx_ocr_upright(
                 strokes_stay: false,
                 rotation: 0.0,
                 in_cell,
+                read_as: None,
             };
             if mark {
                 marks.push(text);
@@ -7868,19 +8086,38 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
         let loose = candidates.len().saturating_sub(pattern.len());
         excluded.extend(pattern.iter().copied());
         let lettering_is_strokes = texts.len() < OCR_REAL_TEXT_LIMIT || loose >= real_chars.saturating_mul(OCR_STROKES_PER_CHAR);
+        // A page lettered in strokes: no real text on it beyond a few labels. Its tables are
+        // read cell by cell, and its sure readings are its tags. A page lettered in real text
+        // has its tables and tags in that text: the strokes left in its cells are symbols (a
+        // legend's), and what the OCR reads off its linework is no tag.
+        let stroke_lettered = visible_chars < OCR_CELLS_REAL_CHARS;
+        // On a page lettered in strokes (no hidden text to confirm the readings; little real
+        // text, or far less than the OCR reads), the readings are matched to the words the set
+        // prints (Q6905): the rule data's, the page's own text, the set's other pages' and the
+        // caller's. A page lettered in text keeps every reading as read.
+        let make_lexicon = || {
+            let set = set_words(bytes, &doc);
+            crate::pdf_lexicon::Lexicon::new(texts.iter().map(|t| t.value.as_str()))
+                .with_set(opts.ocr_words.iter().chain(set.iter()).map(String::as_str))
+        };
+        let mut lexicon = (!has_hidden_text && stroke_lettered).then(make_lexicon);
         if has_shx_evidence || lettering_is_strokes {
-            // A page lettered in strokes: no real text on it beyond a few labels. Its tables are
-            // read cell by cell, and its sure readings are its tags. A page lettered in real text
-            // has its tables and tags in that text: the strokes left in its cells are symbols (a
-            // legend's), and what the OCR reads off its linework is no tag.
-            let stroke_lettered = visible_chars < OCR_CELLS_REAL_CHARS;
             let stroke_tables = stroke_lettered || (opts.table_cells && loose >= visible_chars.saturating_mul(OCR_CELLS_STROKES_PER_CHAR));
-            let (ocr_texts, report) = recover_shx_ocr(&strokes, sheet, &excluded, &HashMap::new(), stroke_tables);
+            let (ocr_texts, mut report) = recover_shx_ocr(&strokes, sheet, &excluded, &HashMap::new(), stroke_tables);
             // What the PDF's hidden text says is written where the OCR read takes that string;
             // a circle and a reading under the confidence floor aren't inserted (their strokes
             // stay linework).
             let Settled { kept: mut ocr_texts, from_hidden, circles, weak, outsized, tiny, lone, patterned } =
                 settle_ocr(ocr_texts, &texts, &strokes, &pattern, &mut recovered_texts);
+            let read_chars: usize = ocr_texts.iter().filter(|t| !t.review).map(|t| t.value.trim().chars().count()).sum();
+            if lexicon.is_none() && !has_hidden_text && read_chars >= OCR_LEXICON_SHARE.saturating_mul(visible_chars) {
+                lexicon = Some(make_lexicon());
+            }
+            if let Some(lex) = &mut lexicon {
+                lex.note_sizes(ocr_texts.iter().map(|t| t.value.as_str()));
+                report.lexicon += apply_lexicon(&mut ocr_texts, lex, OCR_CELL_LOW_CONFIDENCE);
+                report.lexicon += apply_mark_columns(&mut ocr_texts, lex);
+            }
             if tiny > 0 {
                 stats.insert("SHX OCR readings far smaller than the page's text left as linework".into(), tiny);
             }
@@ -7986,7 +8223,12 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
         }
         // Lettering drawn as shapes: filled glyph outlines and Type3 glyph procedures.
         let taken_fills: HashSet<usize> = instances.iter().flat_map(|inst| inst.fill_indices.iter().copied()).collect();
-        let outlined = recover_outlined_lettering(&strokes, &fills, &texts, sheet, &out.glyph_orders, &taken, &taken_fills, &recovered_texts);
+        let outlined =
+            recover_outlined_lettering(&strokes, &fills, &texts, sheet, &out.glyph_orders, &taken, &taken_fills, &recovered_texts, lexicon.as_ref());
+        ocr_report.lexicon += outlined.lexicon;
+        if ocr_report.lexicon > 0 {
+            stats.insert("OCR readings matched to the set's words".into(), ocr_report.lexicon);
+        }
         if outlined.shapes > 0 {
             stats.insert("outlined lettering glyph shapes".into(), outlined.shapes);
         }
@@ -8021,7 +8263,8 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
         // A scale note drawn as lettering (strokes or outlines) is the sheet's scale when its
         // text gave none: the lettering is read from the same shapes the sheet prints.
         if opts.scale.is_none() && opts.scale_notes && best_note.is_none() {
-            let readings: Vec<NoteText> = recovered_texts.iter().map(NoteText::of_reading).collect();
+            let mut readings: Vec<NoteText> = recovered_texts.iter().map(NoteText::of_reading).collect();
+            unmarked_real_lengths(&mut readings);
             let page: Vec<NoteText> = texts.iter().map(NoteText::of_text).collect();
             if let Some((k, note)) = detect_scale_note_in(&readings, &page, sheet) {
                 let e_sheet_drawn = is_e_sheet && !do_not_scale_visible && opts.e_sheet_at_note_scale;
@@ -8695,7 +8938,7 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
             ocr_report.unconfirmed_chars += chars;
         }
         if let Some(confidence) = rt.confidence {
-            ocr_report.words.push(OcrWord { value: rt.value.clone(), at: (p.x, p.y), confidence });
+            ocr_report.words.push(OcrWord { value: rt.value.clone(), at: (p.x, p.y), confidence, read_as: rt.read_as.clone() });
         }
     }
     if recovered_count > 0 {
@@ -9548,7 +9791,14 @@ pub fn read_json(bytes: &[u8], p: &serde_json::Value) -> std::result::Result<(Dr
             "stroke_chars": r.ocr.stroke_chars,
             "unconfirmed_chars": r.ocr.unconfirmed_chars,
             "stroke_share": (r.ocr.stroke_share() * 1000.0).round() / 1000.0,
-            "words": r.ocr.words.iter().take(500).map(|w| json!({"value": w.value, "at": [w.at.0, w.at.1], "confidence": (w.confidence * 1000.0).round() / 1000.0})).collect::<Vec<_>>(),
+            "lexicon": r.ocr.lexicon,
+            "words": r.ocr.words.iter().take(500).map(|w| {
+                let mut o = json!({"value": w.value, "at": [w.at.0, w.at.1], "confidence": (w.confidence * 1000.0).round() / 1000.0});
+                if let (Some(read), Some(m)) = (&w.read_as, o.as_object_mut()) {
+                    m.insert("read_as".into(), json!(read));
+                }
+                o
+            }).collect::<Vec<_>>(),
         },
         "notes": r.notes,
         "layers": r.drawing.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>(),
@@ -9691,6 +9941,7 @@ mod tests {
             strokes_stay: false,
             rotation: 0.0,
             in_cell: false,
+            read_as: None,
         };
         let ocr = vec![read("U", (300.0, 300.0)), read("M L#.'", (320.0, 300.0)), read("151", (400.0, 300.0)), read("A-1", (420.0, 300.0))];
         let kept = settle_ocr(ocr, &[hidden], &[], &HashSet::new(), &mut []).kept;
@@ -9791,6 +10042,7 @@ mod tests {
             strokes_stay: false,
             rotation: 0.0,
             in_cell: false,
+            read_as: None,
         };
         let readings = vec![read("268", 5.0), read("--.'", 5.0), read("Q7K", 30.0), read("--.'", 30.0), read("905Z", 49.0), read("-L-", 60.0)];
         let s = settle_ocr(readings, &texts, &[], &HashSet::new(), &mut []);
@@ -10583,6 +10835,7 @@ mod tests {
                 strokes_stay: false,
                 rotation: 0.0,
                 in_cell: false,
+                read_as: None,
             };
             let words = [RecoveredText { value: "AB".into(), stroke_indices: HashSet::new(), ..mark(1e12) }];
             keep_lone_marks(vec![mark(1e12)], &words, &strokes, 2.0).1
@@ -10635,6 +10888,14 @@ mod tests {
         out
     }
 
+    /// [`stroked`] in a plot font of another shape: each `(letter, drawn)` letter is drawn as the
+    /// stroke font draws `drawn` (the OCR's templates read it so), as a sheet lettered in a font
+    /// other than the templates' reads.
+    fn stroked_as(text: &str, at: (f64, f64), cap: f64, font: &[(char, char)]) -> String {
+        let drawn: String = text.chars().map(|c| font.iter().find(|(l, _)| *l == c).map_or(c, |(_, d)| *d)).collect();
+        stroked(&drawn, at, cap)
+    }
+
     fn read_page(content: &str) -> PdfImport {
         match read(&pdf_with(content.as_bytes()), &PdfOptions::default()) {
             Ok(r) => r,
@@ -10670,6 +10931,105 @@ mod tests {
         let r = read_page(&content);
         assert_eq!(r.scale, 1.0, "{}", r.scale_source);
         assert!(r.scale_source.contains("DO NOT SCALE") && r.scale_source.contains("96x"), "{}", r.scale_source);
+    }
+
+    #[test]
+    fn a_schedule_mark_column_reads_its_marks_by_family() {
+        // Q6954: a schedule's mark column lettered in strokes, one of its marks read with a B
+        // for its 8 (`KB` between `K7` and `K9`). The set prints KB as a word (a weight's unit),
+        // so the set's words alone keep it; its neighbours in the column are one family's marks,
+        // so it is K8. The same token alone elsewhere on the page stays as read.
+        let mut content = stroked("FIXTURE SCHEDULE", (100.0, 520.0), 7.0);
+        for (i, mark) in ["K2", "K3", "K4", "K7", "KB", "K9"].iter().enumerate() {
+            content.push_str(&stroked(mark, (100.0, 500.0 - 16.0 * i as f64), 7.0));
+            content.push_str(&stroked("RECESSED DOWNLIGHT", (160.0, 500.0 - 16.0 * i as f64), 7.0));
+        }
+        content.push_str(&stroked("KB", (500.0, 200.0), 7.0));
+        let opts = PdfOptions { ocr_words: std::sync::Arc::new(vec!["WEIGHT 40 KB".to_string()]), ..PdfOptions::default() };
+        let r = match read(&pdf_with(content.as_bytes()), &opts) {
+            Ok(r) => r,
+            Err(e) => panic!("{e}"),
+        };
+        let texts: Vec<(String, f64, f64)> = r
+            .drawing
+            .model
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EntityKind::Text(t) => Some((t.value.clone(), t.insert.x, t.insert.y)),
+                _ => None,
+            })
+            .collect();
+        // (sheet inches: the column stands an inch and a half in, the lone token seven)
+        let column: Vec<&str> = {
+            let mut c: Vec<&(String, f64, f64)> = texts.iter().filter(|(v, x, _)| v.starts_with('K') && *x < 3.0).collect();
+            c.sort_by(|a, b| b.2.total_cmp(&a.2));
+            c.iter().map(|(v, _, _)| v.as_str()).collect()
+        };
+        assert_eq!(column, ["K2", "K3", "K4", "K7", "K8", "K9"], "{texts:?}");
+        assert!(texts.iter().any(|(v, x, _)| v == "KB" && *x > 5.0), "the lone KB stays: {texts:?}");
+        assert!(r.ocr.words.iter().any(|w| w.value == "K8" && w.read_as.as_deref() == Some("KB")), "{:?}", r.ocr.words);
+    }
+
+    #[test]
+    fn stroked_lettering_in_another_font_reads_as_the_sets_words() {
+        // Q6905: the title block, the view title and the scale note are lettered in a font whose
+        // I the OCR reads as `/`, N as `W`, S as `3`, E as `G`, and whose foot mark reads as `/`
+        // (and the "=" not at all): `L/GHT/WG PLAW`, `SCALE: 1/4" 1/-0"`. The page prints no
+        // text. The words are the rule data's: LIGHTING, PLAN, SHEET, NAME, ELECTRICAL.
+        let font = [('I', '/'), ('N', 'W'), ('S', '3'), ('E', 'G'), ('\'', '/'), ('=', ' ')];
+        let content = [
+            stroked_as("SHEET NAME", (620.0, 140.0), 7.0, &font),
+            stroked_as("LIGHTING", (620.0, 120.0), 10.0, &font),
+            stroked_as("PLAN", (620.0, 104.0), 10.0, &font),
+            stroked_as("ELECTRICAL LIGHTING PLAN", (200.0, 90.0), 12.0, &font),
+            stroked_as("SCALE: 1/4\" = 1'-0\"", (200.0, 74.0), 7.0, &font),
+            stroked("A1 A2 D4", (300.0, 400.0), 7.0),
+        ]
+        .concat();
+        let r = read_page(&content);
+        let texts: Vec<String> = r
+            .drawing
+            .model
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EntityKind::Text(t) => Some(t.value.clone()),
+                _ => None,
+            })
+            .collect();
+        for want in ["SHEET NAME", "LIGHTING", "PLAN", "ELECTRICAL LIGHTING PLAN"] {
+            assert!(texts.iter().any(|t| t == want), "{want}: {texts:?}");
+        }
+        assert!(!texts.iter().any(|t| t.contains("PLAW") || t.contains("/GHT")), "{texts:?}");
+        // each replacement is recorded with what the OCR read
+        assert!(r.ocr.lexicon >= 4, "{} {texts:?}", r.ocr.lexicon);
+        assert!(r.ocr.words.iter().any(|w| w.value == "LIGHTING" && w.read_as.as_deref() == Some("L/GHT/WG")), "{:?}", r.ocr.words);
+        // the scale note's pieces join as one note: 1/4" = 1'-0"
+        assert_eq!(r.scale, 48.0, "{} {:?} {texts:?}", r.scale_source, r.notes);
+        // A view title over a scale note whose marks don't read at all (`1/4` and `1 O`, no
+        // SCALE word): the note under its title still scales the sheet.
+        let r = read_page(
+            &[
+                stroked_as("ELECTRICAL LIGHTING PLAN", (200.0, 90.0), 12.0, &font),
+                stroked("1/4  1 O", (200.0, 74.0), 7.0),
+                stroked("A1", (300.0, 400.0), 7.0),
+            ]
+            .concat(),
+        );
+        assert_eq!(r.scale, 48.0, "{} {:?}", r.scale_source, r.notes);
+        for v in ["1 O", "12-0", "1 0"] {
+            assert!(super::bare_feet_length(v), "{v}");
+        }
+        for v in ["1O", "1 é", "é", "", "123 0", "1 OO", "A 0"] {
+            assert!(!super::bare_feet_length(v), "{v}");
+        }
+        // words read as drawn stay as read
+        assert!(texts.iter().any(|t| t == "A1 A2 D4"), "{texts:?}");
+        assert!(r.ocr.words.iter().filter(|w| w.value == "A1 A2 D4").all(|w| w.read_as.is_none()));
+
+        // A page lettered in real text keeps its OCR readings as read (no lexicon there).
+        let text: String = (0..60).map(|i| format!("BT /F1 8 Tf 72 {} Td (GENERAL NOTE NUMBER {i} READS HERE) Tj ET\n", 100 + i * 10)).collect();
+        let r = read_page(&format!("{text}{}", stroked_as("PLAN", (620.0, 104.0), 10.0, &font)));
+        assert_eq!(r.ocr.lexicon, 0);
     }
 
     #[test]
@@ -11039,6 +11399,7 @@ mod tests {
             strokes_stay: false,
             rotation: 0.0,
             in_cell: false,
+            read_as: None,
         };
         let readings = vec![
             reading("R10", (100.0, 100.0), &[0, 1]),

@@ -1,0 +1,33 @@
+{
+ "words": {
+  "source": "drafting convention: the words a title block, a sheet index and a view title are lettered in (disciplines, kinds of sheet and view, title-block labels, issue words, levels). A stroke-OCR reading on a page lettered in strokes is checked against them and against the words the page prints as text (Q6905).",
+  "words": [
+   "PLAN", "PLANS", "FLOOR", "ROOF", "REFLECTED", "CEILING", "LIGHTING", "POWER", "ELECTRICAL", "MECHANICAL",
+   "PLUMBING", "FIRE", "PROTECTION", "ALARM", "SPRINKLER", "ARCHITECTURAL", "STRUCTURAL", "CIVIL", "SITE", "FOUNDATION",
+   "FRAMING", "ELEVATION", "ELEVATIONS", "SECTION", "SECTIONS", "DETAIL", "DETAILS", "SCHEDULE", "SCHEDULES", "PANEL",
+   "PANELS", "RISER", "DIAGRAM", "DIAGRAMS", "LINE", "SINGLE", "NOTES", "GENERAL", "LEGEND", "LEGENDS",
+   "SYMBOL", "SYMBOLS", "SHEET", "NAME", "NUMBER", "SCALE", "DATE", "DESCRIPTION", "REVISION", "REVISIONS",
+   "ISSUED", "ISSUE", "PERMIT", "CONSTRUCTION", "REVIEW", "PROJECT", "DRAWN", "CHECKED", "TITLE", "KEYED",
+   "NOTE", "ENLARGED", "LEVEL", "FIRST", "SECOND", "THIRD", "FOURTH", "FIFTH", "GROUND", "BASEMENT",
+   "MEZZANINE", "LOWER", "UPPER", "EXISTING", "DEMOLITION", "PARTIAL", "OVERALL", "EQUIPMENT", "KITCHEN", "FIXTURE",
+   "FIXTURES", "LUMINAIRE", "LUMINAIRES", "DEVICES", "RECEPTACLE", "RECEPTACLES", "SWITCH", "SWITCHES", "CIRCUIT", "CIRCUITS",
+   "HVAC", "DUCT", "DUCTWORK", "PIPING", "WATER", "SANITARY", "VENT", "STORM", "WASTE", "DOMESTIC",
+   "SUPPLY", "RETURN", "EXHAUST", "UNIT", "UNITS", "ROOFTOP", "DIFFUSER", "GRILLE", "CONTROL", "CONTROLS",
+   "PHOTOMETRIC", "LOAD", "LOADS", "SPECIFICATIONS", "COVER", "INDEX", "ABBREVIATIONS", "INTERIOR", "EXTERIOR", "FINISH",
+   "FINISHES", "DOOR", "DOORS", "WINDOW", "WINDOWS", "WALL", "WALLS", "TYPES", "TYPE", "PARTITION",
+   "ROOM", "AREA", "SEATING", "SIGNAGE", "LIFE", "SAFETY", "CODE", "ANALYSIS", "OCCUPANCY", "TYPICAL"
+  ]
+ },
+ "confusions": {
+  "source": "letters a plot font's strokes are read as by the OCR's templates when the drawing's font draws them otherwise: I as / or 1, N as W, S as 3 or 5, E as G, C as # or Q, O as Q or 0, H as R, F as P, 1 as 7, B as 8, Z as 2, G as 6 or O (Q6905). Each entry is the two characters; the pair goes both ways.",
+  "pairs": ["I/", "I1", "NW", "S3", "S5", "EG", "C#", "CQ", "OQ", "O0", "HR", "FP", "17", "B8", "Z2", "G6", "GO"]
+ },
+ "sequences": {
+  "source": "a bold or outlined letter whose strokes the OCR splits into two or three glyphs: an N read as IXI, IIW or IW (its diagonal between its stems), a K read as I( (Q6905). Each entry is what is read and the letter it is.",
+  "pairs": [["IXI", "N"], ["IIW", "N"], ["IW", "N"], ["I(", "K"], ["I<", "K"]]
+ },
+ "specks": {
+  "source": "marks the OCR reads off specks beside a letter (a period, a colon, a tick): a word read with one too many of them is the word (Q6905).",
+  "chars": ".,:;'`\""
+ }
+}
