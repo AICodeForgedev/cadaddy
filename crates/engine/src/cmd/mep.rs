@@ -1343,6 +1343,8 @@ pub(crate) fn read_with_marks(
         }
     }
     let notes = texts(&ents);
+    // (What the layers' runs ask of the titles after the tag reading takes them, Q6963.)
+    let (below_floor, legend) = (title.below_floor, title.legend.clone());
     let mut runs = Vec::new();
     let mut marks = Marks::default();
     let mut check = None;
@@ -1436,6 +1438,8 @@ pub(crate) fn read_with_marks(
             // Each tag goes to its nearest segment of this run (within reach).
             let mut size: Option<[f64; 2]> = None;
             let mut heights: Vec<Option<(f64, String)>> = vec![None; segs.len()];
+            // The pipe tags within reach and the services they name, by distance (Q6963).
+            let mut near_tags: Vec<(f64, &'static str, &str)> = Vec::new();
             for (_, t, at, _) in &notes {
                 let near = segs.iter().enumerate().map(|(i, (a, b))| (i, seg_dist(*at, *a, *b))).min_by(|x, y| x.1.total_cmp(&y.1));
                 let Some((i, dist)) = near.filter(|(_, dd)| *dd <= reach) else { continue };
@@ -1447,6 +1451,12 @@ pub(crate) fn read_with_marks(
                     .any(|e| super::perceive::geometry::segments(&[e]).iter().any(|g| seg_dist(*at, g.a, g.b) < dist - 1e-9));
                 if other_nearer {
                     continue;
+                }
+                // (The services it names: its own codes, else the set's legend's, Q6872.)
+                if let Some((_, sy, also)) = parse_pipe_tag(t) {
+                    near_tags.extend(std::iter::once(sy).chain(also).map(|sy| (dist, sy, t.as_str())));
+                } else if let Some((_, sy)) = legend_tag(t, &legend) {
+                    near_tags.push((dist, sy, t.as_str()));
                 }
                 if let Some(sz) = size_tag(t) {
                     size.get_or_insert(sz);
@@ -1463,6 +1473,18 @@ pub(crate) fn read_with_marks(
             }
             let size_from_tag = size.is_some();
             let size = size.unwrap_or(sy.size_in);
+            // A line of a vent's layer sized by a tag smaller than any vent is no vent (Q6963): the
+            // service of the nearest tag that size allows, else left untyped and reported. (A
+            // layer is its line type: no legend pattern is read here.)
+            let (system, corrections) =
+                match least_vent_fix(&sy.name, size[0], below_floor, None, &near_tags).filter(|_| size_from_tag && sy.kind == MepKind::Pipe) {
+                    Some(VentFix::Typed(to, c)) => (to.to_string(), vec![c]),
+                    Some(VentFix::Untyped) => {
+                        marks.untyped_ft += pts.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>() / upf;
+                        continue;
+                    }
+                    None => (sy.name.clone(), Vec::new()),
+                };
             let section_ft = if size[1] > 0.0 { size[1] } else { size[0] } / 12.0;
             let mut bottoms: Vec<Option<f64>> = heights.iter().map(|h| h.as_ref().and_then(|(_, t)| height_tag(t, section_ft))).collect();
             let has_height_tag = bottoms.iter().any(|b| b.is_some());
@@ -1483,7 +1505,7 @@ pub(crate) fn read_with_marks(
             }
             let round = |v: f64| (v * 9600.0).round() / 9600.0;
             runs.push(MepRun {
-                system: sy.name.clone(),
+                system,
                 level: level.name.clone(),
                 points: pts.iter().map(|p| [p.x, p.y]).collect(),
                 size_in: size,
@@ -1500,13 +1522,31 @@ pub(crate) fn read_with_marks(
                 slope_in_per_ft: 0.0,
                 made: Default::default(),
                 basis: String::new(),
-                corrections: Vec::new(),
+                corrections,
                 storey_points: Default::default(),
             });
             if runs.len() >= MAX_RUNS {
                 break;
             }
         }
+    }
+    // The services the least vent typed lines of a vent's layer as (Q6963), where no layer gave one.
+    for r in &runs {
+        if r.corrections.is_empty() || systems.iter().any(|o| o.kind == MepKind::Pipe && o.name.eq_ignore_ascii_case(&r.system)) {
+            continue;
+        }
+        let (_, _, _, size, bottom) =
+            PIPE_SYSTEMS.iter().find(|(_, c, ..)| c.eq_ignore_ascii_case(&r.system)).copied().unwrap_or(("", "", "", 2.0, 10.0));
+        systems.push(MepSystem {
+            name: r.system.clone(),
+            layer: format!("P-{}", r.system),
+            kind: MepKind::Pipe,
+            size_in: [size, 0.0],
+            bottom_ft: bottom,
+            show: true,
+            duct_type: None,
+            color_index: pipe_system_color(&r.system),
+        });
     }
     Ok((systems, runs, marks, check))
 }
@@ -1746,6 +1786,57 @@ fn least_drain_fix(code: &'static str, size_in: f64) -> Option<(&'static str, ca
             corrected: format!("{to} {size}"),
             reason: format!("read as {code} drainage at {size}: no drainage line is under {least}, so a line that small in its pen is {to}"),
             rule: r.source.clone(),
+        },
+    ))
+}
+
+/// What a line read as vent but sized smaller than any vent is ([`least_vent_fix`], Q6963).
+#[derive(Debug)]
+enum VentFix {
+    /// The service the line type or a tag gives it, and the correction that says so.
+    Typed(&'static str, cadaddy_walk3d::RunCorrection),
+    /// None: no line type or tag gives it a service that size allows. Left untyped, reported.
+    Untyped,
+}
+
+/// Whether a line of `code` may be `size_in`: no smaller than the least vent (plumbing rules
+/// data `least_vent`) nor than its service's least size (`linetypes.json` `min_sizes`).
+fn size_allows(code: &str, size_in: f64, below_floor: bool) -> bool {
+    let v = super::plumbing::least_vent();
+    let vent_ok = !v.systems.iter().any(|s| s.eq_ignore_ascii_case(code)) || size_in >= v.size_in - 1e-9;
+    vent_ok && linetypes::min_size(code, below_floor).is_none_or(|(m, _)| size_in >= m - 1e-9)
+}
+
+/// A line read as vent but sized (by a tag) smaller than the least vent (plumbing rules data
+/// `least_vent`: no vent is under 1-1/4", Q6963) is no vent. Its service: its line type's by the
+/// legend (`by_type`), else that of the nearest of `tags` (each a tag's distance from the line,
+/// a service it names and its text) whose service that size allows; never a guess, else it is
+/// left untyped. None: the line is no vent, or no smaller than the least vent.
+fn least_vent_fix(code: &str, size_in: f64, below_floor: bool, by_type: Option<&'static str>, tags: &[(f64, &'static str, &str)]) -> Option<VentFix> {
+    let v = super::plumbing::least_vent();
+    if !(size_in.is_finite() && size_in > 0.0 && size_in < v.size_in - 1e-9 && v.systems.iter().any(|s| s.eq_ignore_ascii_case(code))) {
+        return None;
+    }
+    let (size, least) = (super::printmep::size_label(size_in), super::printmep::size_label(v.size_in));
+    let by_tag = || {
+        tags.iter()
+            .filter(|(d, to, _)| d.is_finite() && !to.eq_ignore_ascii_case(code) && size_allows(to, size_in, below_floor))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, to, text)| (*to, format!("the nearest tag of a service that size can be, `{}`", text.trim())))
+    };
+    let typed = by_type
+        .filter(|to| !to.eq_ignore_ascii_case(code) && size_allows(to, size_in, below_floor))
+        .map(|to| (to, "its line type in the legend".to_string()))
+        .or_else(by_tag);
+    let Some((to, by)) = typed else { return Some(VentFix::Untyped) };
+    Some(VentFix::Typed(
+        to,
+        cadaddy_walk3d::RunCorrection {
+            key: key::SYSTEM.into(),
+            design: format!("{code} {size}"),
+            corrected: format!("{to} {size}"),
+            reason: format!("read as {code} at {size}: no vent is under {least}, so a line that small is no vent; typed {to} by {by}"),
+            rule: v.source.clone(),
         },
     ))
 }
@@ -3358,7 +3449,9 @@ fn read_pipes_checked(
     }
 
     // The runs of a pen the legend's line types gave a system say so; and a run too small for
-    // the drainage it was read as is water (Q6891: a 3/4" line can't be sanitary).
+    // the drainage it was read as is water (Q6891: a 3/4" line can't be sanitary), one too small
+    // for a vent no vent (Q6963). The runs left with no service: not built, their length reported.
+    let mut untyped: Vec<bool> = vec![false; runs.len()];
     {
         let mut chain_of: Vec<Option<usize>> = vec![None; runs.len()];
         for (ci, ri) in run_of.iter().enumerate() {
@@ -3378,6 +3471,39 @@ fn read_pipes_checked(
             let labelled = !matches!(r.size_source.as_str(), "default" | "drawn width");
             let tag_text = tag_of_run.get(ri).copied().flatten().and_then(|k| pipe_tags.get(k)).map(|t| t.text.clone()).unwrap_or_default();
             let below = title.below_floor || linetypes::below_floor_title(&[tag_text]);
+            // A vent sized smaller than any vent is no vent (Q6963): typed by its line type, else
+            // by the nearest tag of a service that size allows, else left untyped.
+            if labelled {
+                let first = ci.and_then(|ci| all_chains.get(ci)).and_then(|(_, hs)| hs.first()).and_then(|h| by_handle.get(h));
+                let by_type = ci
+                    .and_then(|ci| patterns.get(ci).copied())
+                    .and_then(|p| linetypes::legend_system(&line_types, p, first.and_then(|e| linetypes::weight(e)), None, &[r.size_in[0]]))
+                    .map(|(c, _)| c);
+                let tags: Vec<(f64, &'static str, &str)> = match ci {
+                    Some(ci) => pipe_tags
+                        .iter()
+                        .map(|t| (chain_dist(t.line, ci), t))
+                        .filter(|(d, _)| *d < reach)
+                        .flat_map(|(d, t)| std::iter::once(t.system).chain(t.also).map(move |sy| (d, sy, t.text.as_str())))
+                        .collect(),
+                    None => Vec::new(),
+                };
+                match least_vent_fix(&r.system, r.size_in[0], below, by_type, &tags) {
+                    Some(VentFix::Typed(to, c)) => {
+                        r.corrections.push(c);
+                        r.system = to.to_string();
+                        systems_seen.insert(to, true);
+                        continue;
+                    }
+                    Some(VentFix::Untyped) => {
+                        if let Some(slot) = untyped.get_mut(ri) {
+                            *slot = true;
+                        }
+                        continue;
+                    }
+                    None => {}
+                }
+            }
             let Some((min, rule)) = linetypes::min_size(&r.system, below).filter(|(m, _)| labelled && r.size_in[0] > 0.0 && r.size_in[0] < *m - 1e-9)
             else {
                 continue;
@@ -3409,6 +3535,20 @@ fn read_pipes_checked(
         }
     }
 
+    let untyped_ft: f64 = runs
+        .iter()
+        .zip(&untyped)
+        .filter(|(_, u)| **u)
+        .map(|(r, _)| r.points.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f64>() / upf)
+        .sum();
+    {
+        let mut k = 0;
+        runs.retain(|_| {
+            k += 1;
+            !untyped.get(k - 1).copied().unwrap_or(false)
+        });
+    }
+    let unmarked_marks = Marks { untyped_ft, ..unmarked.marks };
     // A run that turns one way only round three sides of a small box, meeting no other pipe at
     // either end, is a shape's outline under a tag (a tub's or a box's edges), not a pipe.
     let ends_free = |i: usize, r: &MepRun| {
@@ -3453,11 +3593,11 @@ fn read_pipes_checked(
         let pen: Vec<Vec<Vec2>> = join_dashes(chains(&dark), &dash_pen, upf, &breaks, false).0.into_iter().map(|(pts, _)| pts).collect();
         let check = PenCheck::of(&runs, &pen, upf);
         if !check.kept {
-            return (Vec::new(), Vec::new(), unmarked.marks, Some(check));
+            return (Vec::new(), Vec::new(), unmarked_marks, Some(check));
         }
-        return (systems, runs, unmarked.marks, Some(check));
+        return (systems, runs, unmarked_marks, Some(check));
     }
-    (systems, runs, unmarked.marks, None)
+    (systems, runs, unmarked_marks, None)
 }
 
 /// The start of the basis of a run whose system its line type gave by the piping legend.
@@ -6803,6 +6943,39 @@ mod printed_plan_tests {
             };
             read_pipes_from_tags(&refs, &notes, &sp, 12.0, None, title).1
         }
+        fn spec() -> BuildingSpec {
+            BuildingSpec {
+                units_per_foot: 12.0,
+                levels: vec![cadaddy_walk3d::Level {
+                    name: "L1".into(),
+                    elevation_ft: 0.0,
+                    height_ft: 10.0,
+                    ceiling_ft: 8.0,
+                    region: None,
+                    base: None,
+                    attr: None,
+                    sheet: None,
+                }],
+                ..BuildingSpec::default()
+            }
+        }
+        /// [`Plan::read`], with what the read left out ([`read_pipes_checked`]'s marks).
+        fn read_marked(&self, title: PlanTitle) -> (Vec<MepRun>, Marks) {
+            let refs: Vec<&Arc<Entity>> = self.ents.iter().collect();
+            let notes = texts(&refs);
+            let (_, runs, marks, _) = read_pipes_checked(&refs, &notes, &Self::spec(), 12.0, None, title);
+            (runs, marks)
+        }
+        /// The plan as a drawing whose layers name its services ([`read_with_marks`]).
+        fn read_by_layers(&self) -> (Vec<MepSystem>, Vec<MepRun>, Marks) {
+            let mut d = Drawing::default();
+            for e in &self.ents {
+                let _ = d.add(&cadaddy_doc::Space::Model, e.common.clone(), e.kind.clone());
+            }
+            let mut s = Session::empty();
+            s.open_drawing(d, "P-1", None);
+            read_with_marks(&s, &Self::spec(), None, PlanTitle::default()).map(|(sy, r, m, _)| (sy, r, m)).unwrap_or_default()
+        }
     }
 
     /// Feet of `system` among `runs`, and their sizes.
@@ -7380,6 +7553,70 @@ mod printed_plan_tests {
             fixed.iter().all(|c| c.key == "system" && c.design == "ST 3/4\"" && c.corrected == "CD 3/4\"" && c.rule.contains("IPC")),
             "{fixed:?}"
         );
+    }
+
+    /// Q6963: a line typed vent but tagged smaller than any vent (1/2" under a vent's tag) is no
+    /// vent. It is the service of the nearest tag that size allows (the 1/2" cold water lettered
+    /// on the line beside it), the vent reading kept beside it as the correction; with no tag of
+    /// such a service, and no line type to say, it is left untyped and its length reported, never
+    /// guessed. A 2" vent stays vent.
+    #[test]
+    fn a_vent_smaller_than_any_vent_is_no_vent() {
+        let mut p = Plan::new();
+        p.screened_background()
+            .line((0.0, 0.0), (360.0, 0.0), "PDF-GEOMETRY", BLACK)
+            .text((100.0, 2.0), "2\" V")
+            .line((0.0, 120.0), (360.0, 120.0), "PDF-GEOMETRY", BLACK)
+            .text((100.0, 122.0), "1/2\" V")
+            .line((0.0, 138.0), (360.0, 138.0), "PDF-GEOMETRY", Color::Index(5))
+            .text((200.0, 140.0), "1/2\" CW");
+        let (runs, marks) = p.read_marked(PlanTitle::default());
+        let (vent, vent_sizes) = feet(&runs, "V");
+        let (cw, cw_sizes) = feet(&runs, "CW");
+        assert!((vent - 30.0).abs() < 0.5 && vent_sizes == [2.0], "only the 2\" vent is vent, {vent} ft: {runs:#?}");
+        assert!((cw - 60.0).abs() < 0.5 && cw_sizes == [0.5], "the 1/2\" line is the cold water beside it, {cw} ft: {runs:#?}");
+        let fixed: Vec<&cadaddy_walk3d::RunCorrection> = runs.iter().flat_map(|r| &r.corrections).collect();
+        assert_eq!(fixed.len(), 1, "{runs:#?}");
+        let c = fixed[0];
+        assert_eq!((c.key.as_str(), c.design.as_str(), c.corrected.as_str()), ("system", "V 1/2\"", "CW 1/2\""));
+        assert!(c.reason.contains("1-1/4\"") && c.reason.contains("1/2\" CW") && c.rule.contains("IPC"), "{c:?}");
+        assert_eq!(marks.untyped_ft, 0.0);
+
+        // No tag of a service a 1/2" line can be: not built, reported.
+        let mut p = Plan::new();
+        p.screened_background()
+            .line((0.0, 0.0), (360.0, 0.0), "PDF-GEOMETRY", BLACK)
+            .text((100.0, 2.0), "2\" V")
+            .line((0.0, 120.0), (240.0, 120.0), "PDF-GEOMETRY", BLACK)
+            .text((100.0, 122.0), "1/2\" V");
+        let (runs, marks) = p.read_marked(PlanTitle::default());
+        assert!(runs.iter().all(|r| r.size_in[0] >= 1.25), "no line under the least vent is built: {runs:#?}");
+        let (vent, vent_sizes) = feet(&runs, "V");
+        assert!((vent - 30.0).abs() < 0.5 && vent_sizes == [2.0], "{runs:#?}");
+        assert!((marks.untyped_ft - 20.0).abs() < 0.1, "the untyped line reported: {marks:?}");
+    }
+
+    /// Q6963: the same rule on a drawing whose layers name its services: a line on the vent layer
+    /// sized 1/2" by the tag beside it is the cold water that tag names; one with only a size by
+    /// it is left untyped and reported; a 2" vent stays vent.
+    #[test]
+    fn a_vent_layers_line_smaller_than_any_vent_is_no_vent() {
+        let mut p = Plan::new();
+        p.line((0.0, 0.0), (360.0, 0.0), "P-N-VENT", BLACK)
+            .text((100.0, 6.0), "1/2\" CW")
+            .line((0.0, 240.0), (240.0, 240.0), "P-N-VENT", BLACK)
+            .text((100.0, 246.0), "1/2\"")
+            .line((0.0, 480.0), (360.0, 480.0), "P-N-VENT", BLACK)
+            .text((100.0, 486.0), "2\" V");
+        let (systems, runs, marks) = p.read_by_layers();
+        let (vent, vent_sizes) = feet(&runs, "V");
+        let (cw, cw_sizes) = feet(&runs, "CW");
+        assert!((vent - 30.0).abs() < 0.5 && vent_sizes == [2.0], "{runs:#?}");
+        assert!((cw - 30.0).abs() < 0.5 && cw_sizes == [0.5], "{runs:#?}");
+        assert!(systems.iter().any(|s| s.name == "CW" && s.kind == MepKind::Pipe), "its service is a system of the plan: {systems:?}");
+        let c = runs.iter().find(|r| r.system == "CW").and_then(|r| r.corrections.first()).expect("the correction");
+        assert_eq!((c.design.as_str(), c.corrected.as_str()), ("V 1/2\"", "CW 1/2\""));
+        assert!((marks.untyped_ft - 20.0).abs() < 0.1, "the untyped line reported: {marks:?}");
     }
 
     /// An air handler's cassette drawn in the condensate's pen round its `AHU-1` mark, open where

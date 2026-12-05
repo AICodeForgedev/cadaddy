@@ -965,7 +965,10 @@ mod tests {
     fn small_drainage_is_too_small() {
         assert_eq!(min_size("SAN", true).map(|m| m.0), Some(2.0));
         assert_eq!(min_size("SAN", false).map(|m| m.0), Some(1.25));
-        assert_eq!(min_size("V", true).map(|m| m.0), Some(1.25));
+        // (A vent's least size is the plumbing rules' least vent, Q6963: a vent read smaller is
+        // no vent, not small water.)
+        assert_eq!(min_size("V", true), None);
+        assert_eq!(crate::cmd::plumbing::least_vent().size_in, 1.25);
         assert_eq!(min_size("CW", true), None);
     }
 }

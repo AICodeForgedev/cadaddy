@@ -271,6 +271,9 @@ impl SheetRead {
                     "outlines": r1(m.outlines_ft), "hatching": r1(m.hatch_ft),
                 });
             }
+            if m.untyped_ft > 0.0 {
+                out["untyped_ft"] = json!(r1(m.untyped_ft));
+            }
             if let Some(c) = &self.pen_check {
                 out["pen_check"] = json!(c);
             }
@@ -831,14 +834,24 @@ fn read_sheet_with(
                         }
                     }
                     m.runs = super::runtidy::tidy_runs(std::mem::take(&mut m.runs), sheet_upf);
-                    // What was read as drainage too small to be one (Q6872).
-                    let small: Vec<&MepRun> = m.runs.iter().filter(|r| r.corrections.iter().any(|c| c.key == key::SYSTEM)).collect();
-                    if let Some(c) = small.first().and_then(|r| r.corrections.first()) {
-                        let ft: f64 = small.iter().map(|r| path_ft(&r.points, sheet_upf)).sum();
+                    // What was read as drainage too small to be one (Q6872), or as vent (Q6963):
+                    // by the rule that retyped it.
+                    let mut small: BTreeMap<&str, (f64, &cadaddy_walk3d::RunCorrection)> = BTreeMap::new();
+                    for r in &m.runs {
+                        if let Some(c) = r.corrections.iter().find(|c| c.key == key::SYSTEM) {
+                            small.entry(c.rule.as_str()).or_insert((0.0, c)).0 += path_ft(&r.points, sheet_upf);
+                        }
+                    }
+                    for (ft, c) in small.values() {
+                        let kind = if super::plumbing::least_vent().source == c.rule {
+                            "vent under the least vent size"
+                        } else {
+                            "drainage under the least drain size"
+                        };
                         read.warnings.push(format!(
-                            "{}: {} ft read as drainage under the least drain size taken for {} ({} -> {}: {})",
+                            "{}: {} ft read as {kind} taken for {} ({} -> {}: {})",
                             sh.number,
-                            r1(ft),
+                            r1(*ft),
                             c.corrected.split_whitespace().next().unwrap_or(""),
                             c.design,
                             c.corrected,
