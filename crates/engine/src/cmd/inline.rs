@@ -56,6 +56,8 @@ pub(crate) struct Rules {
     pub reach_source: String,
     pub moved_in: f64,
     pub documented_height_words: Vec<String>,
+    pub undocumented_height_words: Vec<String>,
+    pub documented_height_source: String,
     pub documented_pipe_height: Vec<String>,
 }
 
@@ -206,8 +208,9 @@ pub(crate) fn pipe_for(runs: &[MepRun], pipes: &BTreeSet<String>, level: &str, p
 
 /// Whether the documents give a device's own height (`as printed (AFF)`, a note's, a detail's).
 fn height_documented(e: &MepEquipment) -> bool {
+    let r = rules();
     let src = ["height", "elevation"].iter().filter_map(|k| e.sources.get(*k)).map(|s| s.to_ascii_uppercase()).collect::<Vec<_>>().join(" | ");
-    !src.contains("RULE") && rules().documented_height_words.iter().any(|w| has_words(&src, w))
+    !r.undocumented_height_words.iter().any(|w| has_words(&src, w)) && r.documented_height_words.iter().any(|w| has_words(&src, w))
 }
 
 fn ft_in(ft: f64) -> String {
@@ -544,6 +547,22 @@ mod tests {
         // 8 x 2 turned 45 deg: (8 + 2) / 2 / sqrt 2 each way.
         let half = (e.max[0] - e.min[0]) / 2.0;
         assert!((half - 5.0 / 2f64.sqrt()).abs() < 1e-9, "{half}");
+    }
+
+    /// A height a rule or default gave (its words mentioning a detail that sets none) is no
+    /// documented height: the valve goes to its pipe's centreline.
+    #[test]
+    fn a_default_height_that_speaks_of_a_detail_is_not_a_documented_one() {
+        let runs = vec![run("HW", &[[0.0, 0.0], [200.0, 0.0]], 1.0, 9.0)];
+        let mut v = device("V-2", "isolation_valve", "isolation valve", [50.0, 3.0], 3.0, 8.0);
+        v.sources.clear();
+        v.sources
+            .insert("height".into(), "plenum: trade practice (company default): hung 3 in over the ceiling where no detail sets its height".into());
+        let mut sp = spec(runs, vec![v]);
+        host_all(&mut sp, None);
+        let (_, z) = mid(&sp.mep.equipment[0]);
+        assert!((z - (9.0 + 1.0 / 24.0)).abs() < 1e-9, "{z}");
+        assert!(!sp.mep.equipment[0].properties.contains_key("REVIEW"));
     }
 
     /// Only the tags asked for move, and a pump's connection box moves with it.

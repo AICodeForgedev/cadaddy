@@ -13,5 +13,7 @@
   "reach_source": "trade practice: a device drawn on its pipe sits on the drawn line; its symbol or tag drawn beside it is within its own size of the line (2 ft at most)",
   "moved_in": 0.25,
   "documented_height_words": ["AS PRINTED", "AFF", "PRINTED", "NOTE", "DETAIL", "SECTION", "ELEVATION VIEW"],
+  "undocumented_height_words": ["RULE", "RULES", "DEFAULT", "TRADE PRACTICE", "USUAL", "NO DOCUMENT", "NOT PRINTED"],
+  "documented_height_source": "a device's height is the documents' when its source says it was printed (a note, a detail, a section, AFF), and never when it says a rule, a default or trade practice gave it (a manifold's valve hung 'where no detail sets its height' is a default's)",
   "documented_pipe_height": ["tag", "note", "override", "detail", "section"]
 }
