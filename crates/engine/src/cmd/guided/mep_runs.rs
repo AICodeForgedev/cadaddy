@@ -156,6 +156,12 @@ pub(super) fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result
             marks.hatch_ft
         ));
     }
+    if marks.untyped_ft > 0.0 {
+        progress_line(&format!(
+            "  plumbing plans' lines no line type, tag or rule could give a service they can be, left untyped: {:.1} ft",
+            marks.untyped_ft
+        ));
+    }
     let duct_ft = read.length_ft("duct");
     let pipe_ft = read.length_ft("pipe");
     let (duct_runs, pipe_runs) = (read.runs("duct"), read.runs("pipe"));
