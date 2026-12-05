@@ -361,7 +361,7 @@ pub(super) fn lay_out(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, 
         doors_and_windows(d, sp, r, ctx, batch, upf, k);
     }
     if want("firestopping") {
-        firestops(d, sp, r, batch, upf, k);
+        firestops(d, sp, r, ctx, batch, upf, k);
     }
 }
 
@@ -845,14 +845,29 @@ pub(super) fn pen_of(e: &cadaddy_doc::Entity) -> Option<Pen> {
 }
 
 /// Firestops at the penetrations of rated walls and of floors.
-fn firestops(d: &Drawing, sp: &BuildingSpec, r: &Rules, batch: &mut Batch, upf: f64, k: f64) {
+fn firestops(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, upf: f64, k: f64) {
     let rated: Vec<Rated> = d.model.iter().filter_map(|e| rated_wall(e, sp)).take(200_000).collect();
     let pens: Vec<Pen> = d.model.iter().filter(|e| is_penetrant(e)).filter_map(|e| pen_of(e)).take(MAX_PENETRANTS).collect();
-    for p in wall_firestops(&rated, &pens, r, upf, k, &|_, _| true) {
+    let env = Envelope::of(d, sp, r, upf, &|level, p| ctx.room_at(level, p).is_some());
+    let (mut cut, mut gone) = (0, 0);
+    let mut laid = wall_firestops(&rated, &pens, r, upf, k, &|_, _| true, &env);
+    laid.extend(floor_firestops(d, sp, &pens, r, k));
+    for mut p in laid {
+        match env.keep_behind(&mut p, r) {
+            Behind::Clear => {}
+            Behind::Cut => cut += 1,
+            Behind::Gone => {
+                gone += 1;
+                continue;
+            }
+        }
         batch.push(p);
     }
-    for p in floor_firestops(d, sp, &pens, r, k) {
-        batch.push(p);
+    if cut + gone > 0 {
+        batch.notes.push(format!(
+            "{cut} firestops cut back out of an exterior wall's finish, {gone} left out (their crossing in the finish itself) ({})",
+            r.source_text("firestopping.seals")
+        ));
     }
     if rated.is_empty() {
         batch.missing.insert("firestopping (walls)".into(), "no fire-rated wall types (the partition legend gives no ratings)".into());
@@ -861,9 +876,29 @@ fn firestops(d: &Drawing, sp: &BuildingSpec, r: &Rules, batch: &mut Batch, upf: 
 
 /// The firestop at each place a penetrant's plan line crosses a rated wall's centreline inside
 /// the wall (not through an opening), for the pairs `pair(penetrant, wall)` takes.
-pub(super) fn wall_firestops(rated: &[Rated], pens: &[Pen], r: &Rules, upf: f64, k: f64, pair: &dyn Fn(Handle, Handle) -> bool) -> Vec<Piece> {
+/// Each one fills the layers of the wall it seals ([`sealed_span`]), its exterior finish left out
+/// (Q6973); `env` says which face of an exterior wall is its outside.
+pub(super) fn wall_firestops(
+    rated: &[Rated],
+    pens: &[Pen],
+    r: &Rules,
+    upf: f64,
+    k: f64,
+    pair: &dyn Fn(Handle, Handle) -> bool,
+    env: &Envelope,
+) -> Vec<Piece> {
     let mut out = Vec::new();
     let src = r.source("firestopping.item");
+    let seals = r.words("firestopping.seals");
+    // Each rated wall's sealed layers across it (towards side 1 as it stands), and what they are.
+    let spans: Vec<Option<(f64, f64, String)>> = rated
+        .iter()
+        .map(|(w, _)| {
+            let asm = assembly_of(env.spec_types.as_slice(), &w.wall_type)?;
+            let (lo, hi, what) = sealed_span(asm, &seals, k)?;
+            Some(if env.turned(w.handle) { (-hi, -lo, what) } else { (lo, hi, what) })
+        })
+        .collect();
     // A grid of the rated walls by level.
     let cell = 10.0 * upf;
     let key = |p: Vec2| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
@@ -933,13 +968,331 @@ pub(super) fn wall_firestops(rated: &[Rated], pens: &[Pen], r: &Rules, upf: f64,
                     );
                     p.touches = vec![*h, w.handle];
                     let r0 = 3.0 * k;
-                    p.blocks.push(Block::new(at - w.n * (w.t / 2.0), at + w.n * (w.t / 2.0), r0 * 2.0, z - r0, z + r0));
+                    // Through the layers it seals, not the whole wall (Q6973).
+                    let (lo, hi) = match spans.get(wi).and_then(Option::as_ref) {
+                        Some((lo, hi, what)) => {
+                            p = p.with("seals", what.clone(), r.source("firestopping.seals"));
+                            (*lo, *hi)
+                        }
+                        None => (-w.t / 2.0, w.t / 2.0),
+                    };
+                    p.blocks.push(Block::new(at + w.n * lo, at + w.n * hi, r0 * 2.0, z - r0, z + r0));
                     out.push(p);
                 }
             }
         }
     }
     out
+}
+
+// ─── Firestops stop behind the exterior finish (Q6973) ───────────────────────
+
+/// The wall type's assembly (by its name, any case).
+pub(super) fn assembly_of<'a>(types: &'a [(String, cadaddy_walk3d::Assembly)], name: &str) -> Option<&'a cadaddy_walk3d::Assembly> {
+    types.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, a)| a)
+}
+
+/// The layers a penetration firestop fills across a wall of assembly `asm`: the core (the stud
+/// cavity, the masonry) and the face layers of the categories `seals` names (upper case; the
+/// rules': board and sheathing), from the face of the first to the face of the last, as offsets
+/// towards side 1 from the centreline the way the layers are laid out
+/// ([`super::walls::place_layers`], sheet units), and what they are. Exterior insulation, the
+/// barrier and the cladding outside them are never filled. None when the assembly lists none.
+pub(super) fn sealed_span(asm: &cadaddy_walk3d::Assembly, seals: &[String], k: f64) -> Option<(f64, f64, String)> {
+    let mut span: Option<(f64, f64)> = None;
+    let mut what: Vec<String> = Vec::new();
+    for p in super::walls::place_layers(asm, k) {
+        let cat = p.layer.category.trim().to_ascii_uppercase();
+        let sealed = p.layer.side == cadaddy_walk3d::LayerSide::Core || seals.contains(&cat);
+        if !sealed || p.depth.is_nan() || p.depth <= 0.0 {
+            continue;
+        }
+        let (a, b) = (p.off - p.depth / 2.0, p.off + p.depth / 2.0);
+        if !(a.is_finite() && b.is_finite()) {
+            continue;
+        }
+        span = Some(span.map_or((a, b), |(lo, hi)| (lo.min(a), hi.max(b))));
+        let c = cat.to_ascii_lowercase();
+        if !c.is_empty() && !what.contains(&c) {
+            what.push(c);
+        }
+    }
+    let (lo, hi) = span.filter(|(lo, hi)| hi - lo > 1e-9)?;
+    Some((lo, hi, what.join(", ")))
+}
+
+/// The built rooms' outlines by level (upper case), for [`Envelope::of`] where no layout context
+/// is at hand: whether a level has a room at a point.
+pub(super) struct Rooms(HashMap<String, Vec<Vec<Vec2>>>);
+
+impl Rooms {
+    pub(super) fn of(d: &Drawing) -> Rooms {
+        let mut by: HashMap<String, Vec<Vec<Vec2>>> = HashMap::new();
+        for e in d.model.iter().filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("room")).take(MAX_ELEMENTS) {
+            let EntityKind::Mesh(m) = &e.kind else { continue };
+            let outline: Vec<Vec2> = m.vertices.iter().take(10_000).map(|v| Vec2::new(v.x, v.y)).collect();
+            if outline.len() >= 3 {
+                by.entry(super::super::bspec::made_level(e).unwrap_or_default().to_ascii_uppercase()).or_default().push(outline);
+            }
+        }
+        Rooms(by)
+    }
+    pub(super) fn at(&self, level: &str, p: Vec2) -> bool {
+        self.0.get(&level.to_ascii_uppercase()).is_some_and(|rs| rs.iter().any(|o| cadaddy_geom::point_in_polygon(o, p)))
+    }
+}
+
+/// An exterior wall's outside face: the wall, its outward normal, how far out from its
+/// centreline a firestop may reach (the outer face of the layers it seals) and the outer face of
+/// its layers (its finish's face).
+struct Face {
+    w: super::walls::Wall,
+    out: Vec2,
+    limit: f64,
+    outer: f64,
+}
+
+/// What [`Envelope::keep_behind`] did to a firestop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Behind {
+    /// Nothing of it reaches an exterior finish.
+    Clear,
+    /// Cut back to stop behind one.
+    Cut,
+    /// Its crossing is in an exterior wall's finish and neither side of it keeps 1/4": nothing is
+    /// left of it.
+    Gone,
+}
+
+/// How a box stands to an exterior wall's finish.
+enum Clip {
+    Clear,
+    To(Block),
+    Gone,
+}
+
+/// The exterior walls' outside faces as built, indexed in plan: no firestop reaches into their
+/// finish (exterior insulation, barrier, cladding), whichever wall or floor it seals (Q6973).
+#[derive(Default)]
+pub(super) struct Envelope {
+    faces: Vec<Face>,
+    grid: HashMap<(i64, i64), Vec<usize>>,
+    cell: f64,
+    /// Exterior walls laid out turned (drawn with side 1 towards a room).
+    turned: BTreeSet<Handle>,
+    /// The wall types' assemblies, by name.
+    pub(super) spec_types: Vec<(String, cadaddy_walk3d::Assembly)>,
+    k: f64,
+}
+
+impl Envelope {
+    /// The built exterior walls of `d` (a wall of an exterior type), each outside face found as
+    /// the wall layout finds it (`room_at`: whether a level has a room at a point).
+    pub(super) fn of(d: &Drawing, sp: &BuildingSpec, r: &Rules, upf: f64, room_at: &dyn Fn(&str, Vec2) -> bool) -> Envelope {
+        let k = upf / 12.0;
+        let seals = r.words("firestopping.seals");
+        let types: Vec<(String, cadaddy_walk3d::Assembly)> =
+            sp.wall_types.iter().filter_map(|t| Some((t.name.clone(), t.assembly.clone()?))).take(10_000).collect();
+        let mut env = Envelope { cell: (10.0 * upf).max(1e-6), k, ..Default::default() };
+        if types.iter().any(|(_, a)| a.external) {
+            for e in d.model.iter().filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("wall")).take(200_000) {
+                let Some(w) = super::walls::read_wall(e) else { continue };
+                let Some(asm) = assembly_of(&types, &w.wall_type).filter(|a| a.external) else { continue };
+                let Some((_, limit, _)) = sealed_span(asm, &seals, k) else { continue };
+                let outer = super::walls::place_layers(asm, k).iter().map(|p| p.off + p.depth / 2.0).fold(w.t / 2.0, f64::max);
+                let turned = super::walls::facing_by(&w, asm, upf, room_at) == super::walls::Facing::Turned;
+                if turned {
+                    env.turned.insert(w.handle);
+                }
+                let out = if turned { w.n * -1.0 } else { w.n };
+                let reach = outer.max(w.t / 2.0);
+                let [a, b] = w.ends();
+                let (lo, hi) = (Vec2::new(a.x.min(b.x) - reach, a.y.min(b.y) - reach), Vec2::new(a.x.max(b.x) + reach, a.y.max(b.y) + reach));
+                let i = env.faces.len();
+                if env.index(lo, hi, i) {
+                    env.faces.push(Face { w, out, limit, outer });
+                }
+            }
+        }
+        env.spec_types = types;
+        env
+    }
+
+    /// The face `i` in the cells over `lo`..`hi` (false: too many cells, left out).
+    fn index(&mut self, lo: Vec2, hi: Vec2, i: usize) -> bool {
+        let cells = self.cells(lo, hi);
+        if cells.is_empty() {
+            return false;
+        }
+        for c in cells {
+            self.grid.entry(c).or_default().push(i);
+        }
+        true
+    }
+
+    fn cells(&self, lo: Vec2, hi: Vec2) -> Vec<(i64, i64)> {
+        if !(lo.is_finite() && hi.is_finite()) {
+            return Vec::new();
+        }
+        let key = |v: f64| (v / self.cell).floor() as i64;
+        let (x0, x1, y0, y1) = (key(lo.x), key(hi.x), key(lo.y), key(hi.y));
+        if (x1 - x0 + 1).saturating_mul(y1 - y0 + 1) > 10_000 {
+            return Vec::new();
+        }
+        (x0..=x1).flat_map(|x| (y0..=y1).map(move |y| (x, y))).collect()
+    }
+
+    /// Whether the exterior wall `h` was laid out turned.
+    pub(super) fn turned(&self, h: Handle) -> bool {
+        self.turned.contains(&h)
+    }
+
+    /// How box `b` stands to each exterior wall's finish near it, cut back where it reaches one.
+    fn clip(&self, b: Block) -> Clip {
+        let (lo, hi) = plan_box(&b);
+        let mut seen: BTreeSet<usize> = BTreeSet::new();
+        let mut cur = b;
+        let mut cut = false;
+        for c in self.cells(lo, hi) {
+            for &i in self.grid.get(&c).into_iter().flatten() {
+                if !seen.insert(i) {
+                    continue;
+                }
+                let Some(f) = self.faces.get(i) else { continue };
+                match clip_to(cur, f, self.k) {
+                    Clip::Clear => {}
+                    Clip::To(nb) => {
+                        cur = nb;
+                        cut = true;
+                    }
+                    Clip::Gone => return Clip::Gone,
+                }
+            }
+        }
+        if cut { Clip::To(cur) } else { Clip::Clear }
+    }
+
+    /// A firestop kept behind every exterior finish: its bodies cut back where they reach one,
+    /// and it says so (the rule).
+    pub(super) fn keep_behind(&self, p: &mut Piece, r: &Rules) -> Behind {
+        if self.faces.is_empty() {
+            return Behind::Clear;
+        }
+        let mut cut = false;
+        let mut kept = Vec::with_capacity(p.blocks.len());
+        for b in p.blocks.iter().copied() {
+            match self.clip(b) {
+                Clip::Clear => kept.push(b),
+                Clip::To(nb) => {
+                    cut = true;
+                    kept.push(nb);
+                }
+                Clip::Gone => cut = true,
+            }
+        }
+        if !cut {
+            return Behind::Clear;
+        }
+        if kept.is_empty() {
+            return Behind::Gone;
+        }
+        p.blocks = kept;
+        p.extra.push(("cut_back", "kept out of the exterior finish of the wall it meets".into(), r.source("firestopping.seals")));
+        Behind::Cut
+    }
+
+    /// Whether a body (its points in plan, its bottom and top: a firestop as built) reaches into
+    /// an exterior finish.
+    pub(super) fn reaches(&self, plan: &[Vec2], z: (f64, f64)) -> bool {
+        if self.faces.is_empty() || plan.is_empty() || !plan.iter().all(|p| p.is_finite()) {
+            return false;
+        }
+        let lo = plan.iter().fold(Vec2::new(f64::INFINITY, f64::INFINITY), |m, p| Vec2::new(m.x.min(p.x), m.y.min(p.y)));
+        let hi = plan.iter().fold(Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY), |m, p| Vec2::new(m.x.max(p.x), m.y.max(p.y)));
+        let mut seen: BTreeSet<usize> = BTreeSet::new();
+        self.cells(lo, hi).into_iter().any(|c| {
+            self.grid
+                .get(&c)
+                .into_iter()
+                .flatten()
+                .any(|&i| seen.insert(i) && self.faces.get(i).is_some_and(|f| into_finish(plan, z, f, self.k).is_some()))
+        })
+    }
+}
+
+/// Whether points `pts` (a body in plan, from `z.0` up to `z.1`) run into face `f`'s finish: the
+/// body's extents across the wall (outwards) when they do. `k`: sheet units per inch.
+fn into_finish(pts: &[Vec2], z: (f64, f64), f: &Face, k: f64) -> Option<(f64, f64, f64, f64)> {
+    let w = &f.w;
+    let eps = 0.01 * k;
+    if !(z.1 > w.zf + eps && z.0 < w.zt - eps) {
+        return None;
+    }
+    let q = |p: &Vec2| (*p - w.o).dot(f.out);
+    let s = |p: &Vec2| (*p - w.o).dot(w.u);
+    let (qmin, qmax) = pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(q(p)), b.max(q(p))));
+    let (smin, smax) = pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(s(p)), b.max(s(p))));
+    // Into its finish: past the limit, not wholly outside its face, along the wall.
+    (qmax > f.limit + eps && qmin < f.outer - eps && smax > w.s0 + eps && smin < w.s1 - eps).then_some((qmin, qmax, smin, smax))
+}
+
+/// A box's four plan corners.
+fn corners(b: &Block) -> [Vec2; 4] {
+    let ax = b.b - b.a;
+    let len = ax.len();
+    let d = if len > 1e-12 { ax * (1.0 / len) } else { Vec2::new(1.0, 0.0) };
+    let e = d.perp() * (b.t / 2.0);
+    [b.a + e, b.a - e, b.b + e, b.b - e]
+}
+
+/// A box's plan extents.
+fn plan_box(b: &Block) -> (Vec2, Vec2) {
+    let c = corners(b);
+    let lo = c.iter().fold(Vec2::new(f64::INFINITY, f64::INFINITY), |m, p| Vec2::new(m.x.min(p.x), m.y.min(p.y)));
+    let hi = c.iter().fold(Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY), |m, p| Vec2::new(m.x.max(p.x), m.y.max(p.y)));
+    (lo, hi)
+}
+
+/// Box `b` against exterior wall face `f`: clear of its finish, or cut to stay out of it. A box
+/// whose middle is inside the finish's back (the outer face of the layers a firestop seals) stops
+/// there; one whose middle is past the finish's face (a crossing outside the wall: a rated wall
+/// run on past it) stops at that face; one whose middle is in the finish keeps its larger side.
+/// It is cut at its far end where its length runs through the wall, at its side where its width
+/// does, else to its extents in the wall's frame. `k`: sheet units per inch.
+fn clip_to(b: Block, f: &Face, k: f64) -> Clip {
+    let w = &f.w;
+    let least = 0.25 * k;
+    let pts = corners(&b);
+    let q = |p: Vec2| (p - w.o).dot(f.out);
+    let Some((qmin, qmax, smin, smax)) = into_finish(&pts, (b.z0, b.z1), f, k) else { return Clip::Clear };
+    let mid = pts.iter().map(|p| q(*p)).sum::<f64>() / 4.0;
+    let inside = (f.limit - qmin).max(0.0);
+    let outside = (qmax - f.outer).max(0.0);
+    let (t0, t1) = if mid <= f.limit || (mid < f.outer && inside >= outside) { (qmin, f.limit) } else { (f.outer, qmax) };
+    if t1 - t0 < least {
+        return Clip::Gone;
+    }
+    let ax = b.b - b.a;
+    let len = ax.len();
+    let along = if len > 1e-12 { (ax * (1.0 / len)).dot(f.out) } else { 0.0 };
+    let nb = if along.abs() > 0.999 {
+        // Its length runs through the wall: an end past the cut comes back to it.
+        let back = |p: Vec2| p - f.out * (q(p) - q(p).clamp(t0, t1));
+        let (a2, b2) = (back(b.a), back(b.b));
+        if a2.dist(b2) < least {
+            return Clip::Gone;
+        }
+        Block { a: a2, b: b2, ..b }
+    } else if along.abs() < 0.001 {
+        // Its width runs through the wall: its side past the cut comes back to it.
+        let shift = (t0 + t1) / 2.0 - q(b.a);
+        Block { a: b.a + f.out * shift, b: b.b + f.out * shift, t: t1 - t0, ..b }
+    } else {
+        // Oblique to it: its extents in the wall's frame, cut.
+        let m = w.o + w.u * ((smin + smax) / 2.0);
+        Block::new(m + f.out * t0, m + f.out * t1, (smax - smin).max(least), b.z0, b.z1)
+    };
+    Clip::To(nb)
 }
 
 /// The firestop at each floor above the lowest a riser (a penetrant standing up) passes: where
