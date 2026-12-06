@@ -1551,6 +1551,15 @@ pub(crate) fn read_with_marks(
     Ok((systems, runs, marks, check))
 }
 
+/// The pipe system codes the reader knows (`CW`, `HWR`, `SAN`…): a code lettered by itself is a
+/// pipe's label, never a device's mark.
+pub(crate) fn pipe_codes() -> Vec<String> {
+    let mut v: Vec<String> = PIPE_SYSTEMS.iter().flat_map(|(a, b, ..)| [a.to_string(), b.to_string()]).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// Pipe system abbreviations: (abbreviation, canonical code, full name, default size inches,
 /// default bottom feet).
 const PIPE_SYSTEMS: &[(&str, &str, &str, f64, f64)] = &[

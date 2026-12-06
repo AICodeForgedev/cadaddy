@@ -229,6 +229,7 @@ pub mod part;
 pub mod parts;
 pub mod pdfplans;
 mod perceive;
+pub(crate) mod pictvalves;
 pub(crate) mod pipefollow;
 pub mod review_impact;
 pub mod walledit;

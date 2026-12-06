@@ -542,6 +542,20 @@ pub(super) fn runs_tidied_and_water_derived(
     if manifolds_twice > 0 {
         progress_line(&format!("  water manifolds and their valves drawn on two sheets, one kept: {manifolds_twice} dropped"));
     }
+    // A valve drawn pictorially on double-line pipe (Q6982) that an enlarged plan and a detail
+    // both draw is one, the enlarged plan's kept as its pipe is.
+    let pictorial_twice =
+        crate::cmd::pictvalves::drop_drawn_twice(&mut sp.mep.equipment, upf_runs, &|sheet| u8::from(!enlarged.contains(&sheet_key(sheet))));
+    let pictorial: Vec<&cadaddy_walk3d::MepEquipment> =
+        sp.mep.equipment.iter().filter(|e| e.properties.get("READ_BY").is_some_and(|v| v == crate::cmd::pictvalves::READ_BY)).collect();
+    if !pictorial.is_empty() || pictorial_twice > 0 {
+        let named = pictorial.iter().filter(|e| e.kind != crate::cmd::pictvalves::rules().unknown_kind).count();
+        let unpiped = pictorial.iter().filter(|e| !e.properties.contains_key("SYSTEM")).count();
+        progress_line(&format!(
+            "  valves drawn on double-line pipe: {} built (inferred; {named} of a kind lettered beside them, {unpiped} on no pipe read), {pictorial_twice} drawn on two sheets dropped",
+            pictorial.len()
+        ));
+    }
     // A level whose plans draw its drainage but no water: the plumbers piped it all
     // the same. Over the area where its rooms stack on the floor it is piped like
     // (rules data: the one below, else above), that floor's drawn mains are copied,
