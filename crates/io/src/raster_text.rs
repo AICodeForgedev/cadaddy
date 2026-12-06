@@ -670,30 +670,41 @@ fn field(pts: &[[f64; 2]]) -> Vec<f32> {
 }
 
 /// Chamfer distance field (weights 1 and 1.4).
+///
+/// Worked on a copy with a border one cell wide that stays far (as a cell off the grid reads), so
+/// each cell's neighbours are read straight (Q6972: every character's shape makes one; a picture
+/// of a sheet of tables has tens of thousands).
 fn distance(on: &[bool], w: usize, h: usize) -> Vec<f32> {
     let big = 1e6f32;
-    let mut d: Vec<f32> = on.iter().map(|&o| if o { 0.0 } else { big }).collect();
-    let get = |d: &[f32], x: i64, y: i64| -> f32 {
-        if x < 0 || y < 0 || x as usize >= w || y as usize >= h { big } else { d.get(y as usize * w + x as usize).copied().unwrap_or(big) }
-    };
+    let pw = w + 2;
+    let mut d = vec![big; pw * (h + 2)];
+    for (i, &o) in on.iter().enumerate().take(w * h) {
+        if o && let Some(c) = d.get_mut((i / w + 1) * pw + i % w + 1) {
+            *c = 0.0;
+        }
+    }
+    // forward: from the cells before (left, above, above-left, above-right); then back from the
+    // cells after
     for pass in 0..2 {
-        let ys: Vec<i64> = if pass == 0 { (0..h as i64).collect() } else { (0..h as i64).rev().collect() };
-        let xs: Vec<i64> = if pass == 0 { (0..w as i64).collect() } else { (0..w as i64).rev().collect() };
-        let s = if pass == 0 { -1 } else { 1 };
-        for &y in &ys {
-            for &x in &xs {
-                let v = get(&d, x, y)
-                    .min(get(&d, x + s, y) + 1.0)
-                    .min(get(&d, x, y + s) + 1.0)
-                    .min(get(&d, x + s, y + s) + 1.4)
-                    .min(get(&d, x - s, y + s) + 1.4);
-                if let Some(c) = d.get_mut(y as usize * w + x as usize) {
-                    *c = v;
+        for k in 0..h {
+            let y = if pass == 0 { k + 1 } else { h - k };
+            let (row, next) = (y * pw, if pass == 0 { (y - 1) * pw } else { (y + 1) * pw });
+            for j in 0..w {
+                let x = if pass == 0 { j + 1 } else { w - j };
+                let (xs, xo) = if pass == 0 { (x - 1, x + 1) } else { (x + 1, x - 1) };
+                let (Some(&v), Some(&a), Some(&b), Some(&c), Some(&e)) =
+                    (d.get(row + x), d.get(row + xs), d.get(next + x), d.get(next + xs), d.get(next + xo))
+                else {
+                    continue;
+                };
+                let v = v.min(a + 1.0).min(b + 1.0).min(c + 1.4).min(e + 1.4);
+                if let Some(cell) = d.get_mut(row + x) {
+                    *cell = v;
                 }
             }
         }
     }
-    d
+    (0..h).flat_map(|y| (0..w).map(move |x| (y + 1) * pw + x + 1)).map(|i| d.get(i).copied().unwrap_or(big)).collect()
 }
 
 fn sample(d: &[f32], p: [f64; 2]) -> f64 {
@@ -1612,6 +1623,58 @@ fn direction(ink: &Ink, r: [usize; 4]) -> (usize, usize) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The distance field as it was first written (every neighbour read through a bounds check):
+    /// the reference the faster one must match exactly.
+    fn distance_reference(on: &[bool], w: usize, h: usize) -> Vec<f32> {
+        let big = 1e6f32;
+        let mut d: Vec<f32> = on.iter().map(|&o| if o { 0.0 } else { big }).collect();
+        let get = |d: &[f32], x: i64, y: i64| -> f32 {
+            if x < 0 || y < 0 || x as usize >= w || y as usize >= h { big } else { d.get(y as usize * w + x as usize).copied().unwrap_or(big) }
+        };
+        for pass in 0..2 {
+            let ys: Vec<i64> = if pass == 0 { (0..h as i64).collect() } else { (0..h as i64).rev().collect() };
+            let xs: Vec<i64> = if pass == 0 { (0..w as i64).collect() } else { (0..w as i64).rev().collect() };
+            let s = if pass == 0 { -1 } else { 1 };
+            for &y in &ys {
+                for &x in &xs {
+                    let v = get(&d, x, y)
+                        .min(get(&d, x + s, y) + 1.0)
+                        .min(get(&d, x, y + s) + 1.0)
+                        .min(get(&d, x + s, y + s) + 1.4)
+                        .min(get(&d, x - s, y + s) + 1.4);
+                    if let Some(c) = d.get_mut(y as usize * w + x as usize) {
+                        *c = v;
+                    }
+                }
+            }
+        }
+        d
+    }
+
+    /// Q6972: the distance field read straight off a bordered copy is the same, to the bit, as
+    /// the one read cell by cell through bounds checks (every character's shape makes one).
+    #[test]
+    fn distance_field_matches_the_reference_exactly() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (w, h, density) in [(GRID_W, GRID_H, 40), (GRID_W, GRID_H, 3), (1, 1, 2), (5, 1, 2), (1, 7, 3), (13, 9, 1000), (31, 17, 9)] {
+            for _ in 0..20 {
+                let on: Vec<bool> = (0..w * h).map(|_| next() % density == 0).collect();
+                let want = distance_reference(&on, w, h);
+                let got = distance(&on, w, h);
+                assert_eq!(got.len(), want.len());
+                assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{w}x{h}");
+            }
+        }
+        // nothing inked: every cell far
+        assert!(distance(&vec![false; 12], 4, 3).iter().all(|v| *v == 1e6));
+    }
 
     /// Draws `s` in the stroke font with a pen `pen` px wide at cap height `cap`, at (x, y) (the
     /// baseline's start, y down), into `ink`.

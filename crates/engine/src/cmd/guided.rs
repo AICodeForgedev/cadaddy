@@ -1511,6 +1511,9 @@ fn advance_stages(s: &mut Session, job: &mut GuidedJob) -> Result<()> {
         }
         super::perceive::geometry::settle_rooms(s, None);
         release_stage_caches();
+        // the page readings the stage's steps shared (a build step reads a sheet's page again
+        // after another step read it: kept for the stage, Q6972)
+        cadaddy_io::pdf_read::clear_page_cache();
         // The firestops at the crossings of the runs and walls the stage added, moved or removed
         // (Q6781), before its checkpoint.
         super::tradeatoms::firestops_after_step(s);

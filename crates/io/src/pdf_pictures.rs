@@ -446,6 +446,40 @@ mod tests {
         assert!(!d.model.iter().any(|e| matches!(&e.kind, cadaddy_doc::EntityKind::Text(t) if is_picture_style(&t.style))));
     }
 
+    /// Q6972: a job imports each sheet once per stage; a page's pictures are decoded and read
+    /// the first time only, and every later import of the page gives the same reading.
+    #[test]
+    fn a_page_read_again_does_not_decode_its_pictures_again() {
+        // rows of its own, so no other test has read this file before
+        let rows: Vec<&[&str]> = vec![&["MARK", "SIZE", "REMARKS"], &["7", "40A-3P", "PUMP P-9 FEED"], &["9", "15A-1P", "EXIT SIGNS EAST"]];
+        let ink = table(&rows, &[90, 200, 520], 22.0);
+        let bits: Vec<Vec<bool>> = (0..ink.h).map(|y| (0..ink.w).map(|x| ink.get(x as i64, y as i64)).collect()).collect();
+        let pdf = fax_pdf(&bits, 0.24);
+        // read again with another option that doesn't change the pictures (not the page reading
+        // kept for the same options)
+        let read = |markups: bool| {
+            let before = crate::pdf_read::PICTURE_DECODES.with(std::cell::Cell::get);
+            let (d, _) = crate::pdf_read::read_json(&pdf, &serde_json::json!({"page": 1, "images": false, "markups": markups})).expect("read");
+            let decoded = crate::pdf_read::PICTURE_DECODES.with(std::cell::Cell::get) - before;
+            let mut texts: Vec<String> = d
+                .model
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    cadaddy_doc::EntityKind::Text(t) if is_picture_style(&t.style) => Some(t.value.clone()),
+                    _ => None,
+                })
+                .collect();
+            texts.sort();
+            (decoded, texts)
+        };
+        let (first_decodes, first) = read(true);
+        assert_eq!(first_decodes, 1, "the picture is decoded the first time");
+        assert!(first.iter().any(|t| t == "PUMP P-9 FEED"), "{first:?}");
+        let (again_decodes, again) = read(false);
+        assert_eq!(again_decodes, 0, "the page's pictures were read before");
+        assert_eq!(again, first, "the same reading");
+    }
+
     /// A table cut in strips where one strip runs down a column screened grey: the picture as a
     /// whole is paper and ink, so it is read (the strip alone looks like a photograph).
     #[test]
