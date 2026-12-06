@@ -648,39 +648,45 @@ fn along_shift(old: &[Piece], new: &[Piece], b: &Body, inch: f64) -> Option<Vec2
     if !(lo.is_finite() && hi.is_finite()) {
         return None;
     }
-    // The new piece along the same line nearest across, its ends in the old one's terms.
-    let mid = po.a + po.u * ((lo + hi) / 2.0).clamp(0.0, po.len);
-    let q = new
-        .iter()
-        .filter(|q| q.u.cross(po.u).abs() <= PARALLEL_SIN && b.z >= q.z0 - slack && b.z <= q.z1 + slack)
-        .filter(|q| ((mid - q.a).dot(q.n)).abs() <= q.half + po.half + slack)
-        .min_by(|x, y| {
-            let gap = |q: &Piece| {
-                let (e0, e1) = ((q.a - po.a).dot(po.u), (q.a + q.u * q.len - po.a).dot(po.u));
-                (e0.min(e1) - hi).max(lo - e0.max(e1)).max(0.0)
-            };
-            gap(x).total_cmp(&gap(y))
-        })?;
-    let (e0, e1) = ((q.a - po.a).dot(po.u), (q.a + q.u * q.len - po.a).dot(po.u));
-    let (n0, n1) = (e0.min(e1), e0.max(e1));
+    // The wall's own ends along that line, as it was and is (Q6978): every piece of it in line
+    // with the one it stands on, at any height. A piece's end at a door's or window's edge (the
+    // pier beside it, the head over it) is no end of the wall: what stands there stays.
+    let (w0, w1) = line_extent(old, po, slack);
+    let (n0, n1) = line_extent(new, po, slack);
+    if !(w0.is_finite() && w1.is_finite() && n0.is_finite() && n1.is_finite()) {
+        return None;
+    }
     // At an end: it reaches the end (or past it, set into the wall it meets) from inside.
-    let at_end = hi >= po.len - slack;
-    let at_start = lo <= slack;
+    let at_end = hi >= w1 - slack;
+    let at_start = lo <= w0 + slack;
     if at_end && at_start {
         return None;
     }
-    let shift = if at_end && (n1 - po.len).abs() > slack / 64.0 {
-        n1 - po.len
-    } else if at_start && n0.abs() > slack / 64.0 {
-        n0
-    } else if hi > n1 + slack / 64.0 {
+    let tiny = slack / 64.0;
+    let shift = if at_end && (n1 - w1).abs() > tiny {
+        n1 - w1
+    } else if at_start && (n0 - w0).abs() > tiny {
+        n0 - w0
+    } else if hi > n1 + tiny {
         n1 - hi
-    } else if lo < n0 - slack / 64.0 {
+    } else if lo < n0 - tiny {
         n0 - lo
     } else {
         return None;
     };
     shift.is_finite().then(|| po.u * shift)
+}
+
+/// The extent along `po` (in its terms) of the pieces of `of` in line with it: parallel, their
+/// centreline within its body across (`slack` beside). Infinite when none is.
+fn line_extent(of: &[Piece], po: &Piece, slack: f64) -> (f64, f64) {
+    of.iter()
+        .filter(|q| q.u.cross(po.u).abs() <= PARALLEL_SIN && ((q.a - po.a).dot(po.n)).abs() <= po.half.max(q.half) + slack)
+        .map(|q| {
+            let (e0, e1) = ((q.a - po.a).dot(po.u), (q.a + q.u * q.len - po.a).dot(po.u));
+            (e0.min(e1), e0.max(e1))
+        })
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, z), (x, y)| (a.min(x), z.max(y)))
 }
 
 /// A piece laid on a wall (`piece`, its body) carried with the wall from `old` to `new` (Q6839): the
