@@ -655,22 +655,26 @@ pub(crate) fn find(d: &Drawing, upf: f64, systems: &[String]) -> Vec<Valve> {
     out.into_iter().map(|(v, _)| v).collect()
 }
 
-/// A drainage, vent or flue run, a riser, or a run that falls: no valve's pipe.
-fn valve_pipe(run: &MepRun, r: &Rules) -> bool {
-    let sys = run.system.trim().to_ascii_uppercase();
+/// Whether a system carries no valves: drainage, vent, flue (rules data `not_systems`, a
+/// prefixed name by its last part: `P-UG-SAN`).
+pub(crate) fn no_valves_on(system: &str) -> bool {
+    let sys = system.trim().to_ascii_uppercase();
     let base = sys.rsplit('-').next().unwrap_or(&sys).to_string();
-    run.top_ft.is_none()
-        && run.slope_in_per_ft.abs() <= 1e-9
-        && !r.not_systems.iter().any(|x| x.eq_ignore_ascii_case(&sys) || x.eq_ignore_ascii_case(&base))
+    rules().not_systems.iter().any(|x| x.eq_ignore_ascii_case(&sys) || x.eq_ignore_ascii_case(&base))
 }
 
-/// The run a valve is drawn on: a pressure pipe along its axis (within its pipe's width of it),
-/// within reach. Its index, segment and the distance off the axis.
+/// A drainage, vent or flue run, or a run that falls: no valve's pipe.
+fn valve_pipe(run: &MepRun) -> bool {
+    run.slope_in_per_ft.abs() <= 1e-9 && !no_valves_on(&run.system)
+}
+
+/// The run a body is drawn on: the pipe read along its axis (within its pipe's width of it),
+/// within reach, never a riser. Its index and segment.
 fn pipe_of(v: &Valve, runs: &[MepRun], r: &Rules) -> Option<(usize, usize)> {
     let reach = v.along / 2.0 + r.pipe_reach_ratio * v.along.max(v.across);
     let off_most = v.pipe_width.max(v.across / 2.0);
     let mut best: Option<(f64, f64, usize, usize)> = None;
-    for (ri, run) in runs.iter().enumerate().filter(|(_, run)| valve_pipe(run, r)) {
+    for (ri, run) in runs.iter().enumerate().filter(|(_, run)| run.top_ft.is_none()) {
         for (si, w) in run.points.windows(2).enumerate() {
             let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
             let (a, b) = (Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]));
@@ -703,6 +707,10 @@ pub(crate) fn equipment(valves: &[Valve], runs: &[MepRun], level: &str, sheet: &
     let mut out = Vec::new();
     for (k, v) in valves.iter().enumerate() {
         let pipe = pipe_of(v, runs, r).and_then(|(ri, si)| runs.get(ri).map(|run| (run, si)));
+        // A body on a drain, vent or flue is its fitting (a cleanout, a carrier), never a valve.
+        if pipe.is_some_and(|(run, _)| !valve_pipe(run)) {
+            continue;
+        }
         let (d, n) = (v.dir, v.dir.perp());
         let corners = [
             v.at - d * (v.along / 2.0) - n * (v.across / 2.0),
@@ -977,8 +985,8 @@ mod tests {
             corrections: vec![],
             storey_points: Default::default(),
         };
-        // A waste line nearer the axis is no valve's pipe; the hot water along it is.
-        let runs = vec![run("SAN", 0.0, 4.0), run("HW", 0.01, 3.0)];
+        // The hot water along its axis is its pipe (a waste line beside it is not).
+        let runs = vec![run("SAN", 0.06, 4.0), run("HW", 0.01, 3.0)];
         let eq = equipment(&[v], &runs, "L1", "S-1", UPF);
         assert_eq!(eq.len(), 1);
         let e = eq.first().cloned().unwrap_or_default();
@@ -988,9 +996,16 @@ mod tests {
         assert!(super::super::inline::is_inline(&e), "the in-line pass sets it in its pipe");
         // Its middle at the pipe's centreline height.
         assert!((e.bottom_ft + e.height_ft / 2.0 - (9.0 + 3.0 / 24.0)).abs() < 1e-9);
+        // A body on a drain is the drain's fitting: no valve.
+        assert!(equipment(&[v_on_axis()], &[run("SAN", 0.0, 4.0)], "L1", "S-1", UPF).is_empty());
+        assert!(equipment(&[v_on_axis()], &[run("P-UG-SAN", 0.0, 4.0)], "L1", "S-1", UPF).is_empty());
         // With no pipe read there: reported in its sources, still built.
         let eq = equipment(&[eq_valve()], &[], "L1", "S-1", UPF);
         assert!(eq.first().is_some_and(|e| e.sources.get(key::SYSTEM).is_some_and(|s| s.starts_with("not read"))));
+    }
+
+    fn v_on_axis() -> Valve {
+        Valve { dir: Vec2::new(1.0, 0.0), ..eq_valve() }
     }
 
     fn eq_valve() -> Valve {

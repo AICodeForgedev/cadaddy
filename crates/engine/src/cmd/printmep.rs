@@ -804,6 +804,8 @@ fn read_sheet_with(
             // A sheet read whole (its plan view not isolated): its riser and isometric diagrams
             // are still no source of runs (Q6896); a sheet read in its plan's view has them cut.
             let diagrams = if sh.view.is_none() { diagram_regions(&sub) } else { Vec::new() };
+            // (A plan of drainage alone, a sanitary plan, draws no valves: Q6982.)
+            let drainage_plan = title.system.is_some_and(super::pictvalves::no_valves_on);
             let mut t = Session::empty();
             t.open_drawing(sub, &sh.number, None);
             match super::mep::read_with_marks(&t, &spec, None, title) {
@@ -864,6 +866,7 @@ fn read_sheet_with(
                     // detail) draws as their bodies across the pipe (Q6982), its size and system
                     // the pipe's. (Never a single-line plan's symbols; none in a diagram.)
                     if marks.double_line
+                        && !drainage_plan
                         && let Ok(drawn) = t.doc()
                     {
                         let pictorial: Vec<super::pictvalves::Valve> = super::pictvalves::find(drawn, sheet_upf, &super::mep::pipe_codes())
@@ -2240,11 +2243,10 @@ mod tests {
         assert!(ducts.inverts.is_empty());
     }
 
-    /// Q6982: a detail drawing its pipe double (to scale, inches) with a valve drawn as its round
-    /// body across a 3" hot water pipe, the pipe's edges broken round it at two flanges; and the
-    /// same pipe unbroken with a circle drawn over it (no valve).
-    #[test]
-    fn a_valve_drawn_on_a_double_line_pipe_is_built_in_that_pipe_of_its_size() {
+    /// A drawing of its pipe double (to scale, inches): a round body across a 3" pipe broken
+    /// round it at two flanges, and the same pipe unbroken with a circle drawn over it; both
+    /// pipes tagged `tag`.
+    fn double_line_bodies(tag: &str) -> Drawing {
         let mut s = Session::new();
         for (y, broken) in [(100.0, true), (160.0, false)] {
             let (lo, hi) = (y - 1.75, y + 1.75);
@@ -2260,10 +2262,30 @@ mod tests {
                 }
             }
             s.execute("circle", &json!({"center": [100.0, y], "radius": 2.5})).expect("body");
-            s.execute("text", &json!({"at": [30.0, y + 2.5], "text": "3\" HW", "height": 2})).expect("tag");
-            s.execute("text", &json!({"at": [150.0, y + 2.5], "text": "3\" HW", "height": 2})).expect("tag");
+            s.execute("text", &json!({"at": [30.0, y + 2.5], "text": tag, "height": 2})).expect("tag");
+            s.execute("text", &json!({"at": [150.0, y + 2.5], "text": tag, "height": 2})).expect("tag");
         }
-        let d = s.doc().expect("doc").clone();
+        s.doc().expect("doc").clone()
+    }
+
+    /// Q6982: the same drawn as drainage (a sanitary plan's pipe drawn double): its round bodies
+    /// are the drain's fittings, never valves.
+    #[test]
+    fn a_body_on_a_double_line_drain_is_no_valve() {
+        let d = double_line_bodies("4\" SAN");
+        let sh = SheetRef { rect: [-20.0, 50.0, 220.0, 220.0], ..sheet("P-501", "P", "1", 0.0) };
+        let (mep, read) = read_sheet(&d, &sh, MepKind::Pipe, 12.0);
+        assert!(mep.runs.iter().any(|r| r.system == "SAN"), "{read:?} {:#?}", mep.runs);
+        let valves = mep.equipment.iter().filter(|e| e.properties.get("READ_BY").is_some_and(|v| v == super::super::pictvalves::READ_BY)).count();
+        assert_eq!(valves, 0, "{:#?}", mep.equipment);
+    }
+
+    /// Q6982: a detail drawing its pipe double (to scale, inches) with a valve drawn as its round
+    /// body across a 3" hot water pipe, the pipe's edges broken round it at two flanges; and the
+    /// same pipe unbroken with a circle drawn over it (no valve).
+    #[test]
+    fn a_valve_drawn_on_a_double_line_pipe_is_built_in_that_pipe_of_its_size() {
+        let d = double_line_bodies("3\" HW");
         let sh = SheetRef { rect: [-20.0, 50.0, 220.0, 220.0], ..sheet("P-501", "P", "1", 0.0) };
         let (mep, read) = read_sheet(&d, &sh, MepKind::Pipe, 12.0);
         let valves: Vec<&cadaddy_walk3d::MepEquipment> =
