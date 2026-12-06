@@ -99,8 +99,10 @@ pub(crate) struct Marks {
     pub outlines_ft: f64,
     pub hatch_ft: f64,
     /// Not a mark: the lines read as pipe that no line type, tag or rule could give a service
-    /// they can be (a line typed vent but sized smaller than any vent, with no tag of a service
-    /// that size allows, Q6963), left untyped and reported. Not in [`Marks::total_ft`].
+    /// they can be, left untyped and reported: a line typed vent but sized smaller than any vent,
+    /// with no tag of a service that size allows (Q6963), and the lines of a plan typed by its
+    /// legend's line types that show no line type of the legend and carry no tag of their own (a
+    /// dash-dot line's piece cut short at a valve, Q6971). Not in [`Marks::total_ft`].
     pub untyped_ft: f64,
 }
 
