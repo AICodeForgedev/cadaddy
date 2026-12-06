@@ -732,8 +732,6 @@ pub(crate) fn equipment(valves: &[Valve], runs: &[MepRun], level: &str, sheet: &
         props.insert("DRAWN_BODY".into(), if v.round { "round".into() } else { "boxed".into() });
         props.insert("PLAN_ANGLE_DEG".into(), format!("{}", r1(d.angle().to_degrees().rem_euclid(180.0))));
         props.insert("PIPE_DRAWN_WIDTH_IN".into(), format!("{}", r1(v.pipe_width / inch)));
-        // Drawn on its pipe: the in-line pass sets it only in a pipe through its own body.
-        props.insert("PIPE_REACH_IN".into(), format!("{}", r1((v.across / 2.0).max(v.pipe_width) / inch)));
         props.insert("BASIS".into(), format!("{} (the body drawn across the pipe, its edges broken round it, on {sheet})", r.source));
         sources.insert("sheet".into(), sheet.to_string());
         sources.insert("position".into(), format!("valve body drawn on the double-line pipe on {sheet}"));

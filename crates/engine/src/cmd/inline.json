@@ -15,5 +15,9 @@
   "documented_height_words": ["AS PRINTED", "AFF", "PRINTED", "NOTE", "DETAIL", "SECTION", "ELEVATION VIEW"],
   "undocumented_height_words": ["RULE", "RULES", "DEFAULT", "TRADE PRACTICE", "USUAL", "NO DOCUMENT", "NOT PRINTED"],
   "documented_height_source": "a device's height is the documents' when its source says it was printed (a note, a detail, a section, AFF), and never when it says a rule, a default or trade practice gave it (a manifold's valve hung 'where no detail sets its height' is a default's)",
-  "documented_pipe_height": ["tag", "note", "override", "detail", "section"]
+  "documented_pipe_height": ["tag", "note", "override", "detail", "section"],
+  "not_systems_by_trade": [
+    {"trade": "plumbing", "systems": ["FP", "FS", "FSP", "SPR", "SPK", "SPRINKLER", "STANDPIPE", "FIRE"]}
+  ],
+  "not_systems_by_trade_source": "trade practice: a domestic plumbing device (a valve, pump, strainer or meter on the water, gas or recirculating piping) is never installed in the fire sprinkler or standpipe system, a separate system of its own trade (NFPA 13, NFPA 14)"
 }
