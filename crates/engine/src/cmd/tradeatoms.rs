@@ -1630,14 +1630,30 @@ pub(crate) fn framing_members(d: &Drawing, sp: &BuildingSpec) -> Vec<Member> {
     out
 }
 
+/// A device or a piece of casework a layout looks up (backing behind it, blocking).
+#[derive(Clone, Debug)]
+pub(crate) struct DeviceEl {
+    pub level: String,
+    /// Its kind (`receptacle`; `casework` for every piece of casework).
+    pub kind: String,
+    /// Its body's centre, underside and top (sheet units).
+    pub c: Vec3,
+    pub h: Handle,
+    pub z0: f64,
+    pub z1: f64,
+    /// What it is called (its item, type, family and tag, joined).
+    pub name: String,
+}
+
 /// What every layout looks up: the built walls, rooms, doors and windows by level, the levels'
 /// floors and the electrical and MEP pieces (for crossings).
 pub(crate) struct Ctx {
     pub upf: f64,
     /// Rooms: level, name, outline (sheet units), handle.
     pub rooms: Vec<RoomEl>,
-    /// Devices and casework: level, kind, centre, handle.
-    pub devices: Vec<(String, String, Vec3, Handle)>,
+    /// Devices and casework: level, kind, centre, handle, the underside and top of its body and
+    /// its name (Q6979).
+    pub devices: Vec<DeviceEl>,
     /// What the other trades set inside the walls (boxes, devices, equipment): the stud layout
     /// stands its studs beside them (Q6623).
     pub in_wall: InWallIndex,
@@ -1947,7 +1963,17 @@ impl Ctx {
                         ps.get(key::KIND).map(Prop::text).unwrap_or_default().replace(' ', "_").to_ascii_lowercase()
                     };
                     let c = Vec3::new((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0);
-                    devices.push((level, kind, c, e.handle));
+                    // What it is called: its item, type, family, tag and name (a `WINDOW STOOL`).
+                    let name = ["item", "type", "family", "tag", "name", "description"]
+                        .iter()
+                        .filter_map(|k| ps.get(k).map(Prop::text))
+                        .filter(|t| !t.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(400)
+                        .collect();
+                    devices.push(DeviceEl { level, kind, c, h: e.handle, z0: lo[2], z1: hi[2], name });
                 }
                 _ => {}
             }

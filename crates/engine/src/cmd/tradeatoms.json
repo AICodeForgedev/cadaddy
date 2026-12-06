@@ -121,9 +121,11 @@
       {"kinds": ["tv", "television", "tv_outlet", "catv"], "item": "TV mounting backing", "width_in": 48, "height_in": 12, "source": "company default: TV backing 48\" wide behind the TV outlet"},
       {"kinds": ["grab_bar", "water_closet", "toilet", "wc"], "item": "grab bar backing", "width_in": 48, "height_in": 12, "at_aff_in": 33, "source": "ADA 609 / company default: backing behind grab bars at 33\" to 36\" AFF"},
       {"kinds": ["lavatory", "sink", "wall_hung_lavatory"], "item": "lavatory carrier backing", "width_in": 24, "height_in": 12, "at_aff_in": 30, "source": "company default: backing behind a wall-hung lavatory"},
-      {"kinds": ["casework", "cabinet", "upper_cabinet", "wall_cabinet", "millwork"], "item": "cabinet backing", "width_in": 0, "height_in": 6, "source": "company default: a backing strip along the top and bottom of wall-hung casework"},
+      {"kinds": ["casework", "cabinet", "upper_cabinet", "wall_cabinet", "millwork"], "not_words": ["SILL", "WINDOWSILL", "STOOL", "APRON"], "item": "cabinet backing", "width_in": 0, "height_in": 6, "source": "company default: a backing strip along the top and bottom of wall-hung casework; a window sill, stool or apron bears on the rough sill and gets none"},
       {"kinds": ["accessory"], "item": "accessory backing", "width_in": 16, "height_in": 6, "source": "company default: backing behind a toilet accessory"}
     ],
+    "backing_sill_reach_in": 3,
+    "backing_sill_reach_source": "trade practice (Q6979): a piece over a door's or window's opening whose underside or top is within 3 in of its rough sill bears on the sill (a stool, a sill piece) or hangs under it (an apron); it gets no backing, and backing never stands inside an opening's clear width and height",
     "mount_blocking": [
       {"class": "grab bar", "kinds": ["grab bar"], "note_words": ["GRAB BAR", "SAFETY BAR"], "band_in": 8, "always": true, "source": "ICC A117.1 / 2010 ADA Standards 609.8: a grab bar and its mounting take 250 lbf at any point, so it is fastened to blocking between the studs behind it, never to the board alone"},
       {"class": "handrail", "kinds": ["handrail"], "note_words": ["HANDRAIL", "HAND RAIL", "STAIR RAIL"], "band_in": 8, "drop_in": 2.5, "always": true, "source": "IBC 1607.9 / 1014.7: a handrail takes 200 lbf at any point, so its brackets (a little under the rail) go into blocking along the rail's slope between the studs behind it"},
