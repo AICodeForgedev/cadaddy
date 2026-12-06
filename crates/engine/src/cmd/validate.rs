@@ -187,6 +187,9 @@ pub(crate) struct Frame {
     spec_levels: Vec<cadaddy_walk3d::Level>,
     /// Level name, how far `model.build` moved its built objects to stack the levels.
     moved: Vec<(String, Vec2)>,
+    /// Level name, the one move every element of the level is taken back by, when the frame
+    /// places elements where the drawing's model has them ([`Frame::placing_as_modelled`]).
+    shell: Option<Vec<(String, Vec2)>>,
 }
 
 /// How far `model.build` moved each level's built objects to stack the levels (levels it did
@@ -211,12 +214,64 @@ fn build_moves(d: &Drawing, levels: usize) -> Vec<(String, Vec2)> {
     out
 }
 
+/// The built parts whose stacking move is their level's, first to last: what `model.build` builds
+/// and stacks with the level (Q6977).
+const SHELL_PARTS: [&str; 6] = ["wall", "room", "floor", "slab", "roof", "parapet"];
+
+/// The most distinct moves counted on one level (a guard: a level has one or a few).
+const MAX_LEVEL_MOVES: usize = 64;
+
+/// Each spec level's stacking move, as its shell records it: the move most of its first shell
+/// part present carries (its walls, else its rooms, floors, roofs), else the move most of its
+/// elements carry, else none (Q6977). One move per level, so every element of the level is placed
+/// alike.
+fn shell_moves(d: &Drawing, levels: &[cadaddy_walk3d::Level]) -> Vec<(String, Vec2)> {
+    // Per level, per rank (each shell part, then any other part): each move and its count.
+    let mut seen: Vec<Vec<Vec<(Vec2, usize)>>> = vec![vec![Vec::new(); SHELL_PARTS.len() + 1]; levels.len()];
+    for e in d.model.iter().take(MAX_ENTITIES) {
+        let Some(part) = super::wallgen::made_as(e) else { continue };
+        let Some(level) = super::bspec::made_level(e) else { continue };
+        let Some(li) = levels.iter().position(|l| l.name.eq_ignore_ascii_case(level.trim())) else { continue };
+        let rank = SHELL_PARTS.iter().position(|p| part.eq_ignore_ascii_case(p)).unwrap_or(SHELL_PARTS.len());
+        let off = super::bspec::stacked_by(e);
+        let Some(moves) = seen.get_mut(li).and_then(|r| r.get_mut(rank)) else { continue };
+        if let Some(m) = moves.iter_mut().find(|(o, _)| (*o - off).len() <= 1e-6) {
+            m.1 += 1;
+        } else if moves.len() < MAX_LEVEL_MOVES {
+            moves.push((off, 1));
+        }
+    }
+    levels
+        .iter()
+        .zip(seen)
+        .map(|(l, ranks)| {
+            let most = ranks.into_iter().find(|m| !m.is_empty()).and_then(|m| m.into_iter().reduce(|a, b| if b.1 > a.1 { b } else { a }));
+            (l.name.clone(), most.map_or(Vec2::ZERO, |m| m.0))
+        })
+        .collect()
+}
+
 impl Frame {
     /// The frame of the spec's levels without deriving the scene (the levels' base points
     /// only): what one element's place needs.
     pub(crate) fn of_spec(d: &Drawing, sp: &BuildingSpec) -> Frame {
         let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
-        Frame { upf, levels: cadaddy_walk3d::level_bases(d, &sp.to_rules()), spec_levels: sp.levels.clone(), moved: build_moves(d, sp.levels.len()) }
+        Frame {
+            upf,
+            levels: cadaddy_walk3d::level_bases(d, &sp.to_rules()),
+            spec_levels: sp.levels.clone(),
+            moved: build_moves(d, sp.levels.len()),
+            shell: None,
+        }
+    }
+    /// The frame that takes every element of a level back onto its plan by one move, the one the
+    /// build gave the level's shell ([`shell_moves`]), not by each element's own recorded move:
+    /// an element goes where the drawing's (stacked) model has it, relative to its level, whatever
+    /// build laid it or what move it recorded (Q6977: site pieces moved with another level's move,
+    /// pieces laid after the stack with none).
+    pub(crate) fn placing_as_modelled(mut self, d: &Drawing) -> Frame {
+        self.shell = Some(shell_moves(d, &self.spec_levels));
+        self
     }
     /// The spec's name of a level (any case), else the name as given.
     fn level_name(&self, level: &str) -> String {
@@ -250,7 +305,8 @@ impl Frame {
     }
     /// A built object's point in building feet on `level`'s plan.
     pub(crate) fn built_on(&self, level: &str, e: &Entity, p: Vec2) -> [f64; 2] {
-        self.to_ft_on(level, p - super::bspec::stacked_by(e))
+        let level_move = self.shell.as_ref().and_then(|sh| sh.iter().find(|(n, _)| n.eq_ignore_ascii_case(level.trim()))).map(|m| m.1);
+        self.to_ft_on(level, p - level_move.unwrap_or_else(|| super::bspec::stacked_by(e)))
     }
     /// A built object's level (its build tag; else where the point lies on the sheets) and the
     /// point in building feet.
@@ -391,6 +447,7 @@ pub(crate) fn model_of(d: &Drawing, sp: &BuildingSpec) -> (Model, Frame) {
         levels: scene.levels.iter().map(|l| (l.name.clone(), l.base)).collect(),
         spec_levels: sp.levels.clone(),
         moved: build_moves(d, sp.levels.len()),
+        shell: None,
     };
     let types = types(d);
     let mut m = Model {

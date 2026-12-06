@@ -1491,6 +1491,33 @@ struct Built {
     dropped_far: BTreeMap<String, usize>,
     /// Elements cut at the scope's plan box (a corridor wall running past the room).
     clipped: usize,
+    /// An element placed off its level's frame in the package (Q6977): what, and how far.
+    stray: Option<String>,
+}
+
+/// The most an element of a package may stray from its level's one frame (Q6977): 0.1 in, in
+/// metres.
+const FRAME_TOLERANCE_M: f64 = 0.1 * 0.0254;
+
+/// An element's low plan corner as the drawing's model has it (drawing units: its least x and
+/// greatest y, the corner its node is placed by), from the corners its faces use, or all its
+/// corners when it is drawn as its box.
+fn model_corner(it: &Item, as_box: bool) -> Option<[f64; 2]> {
+    let EntityKind::Mesh(m) = &it.e.kind else { return None };
+    let mut c = [f64::INFINITY, f64::NEG_INFINITY];
+    let mut take = |v: &cadaddy_geom::Vec3| {
+        if v.x.is_finite() && v.y.is_finite() {
+            c = [c[0].min(v.x), c[1].max(v.y)];
+        }
+    };
+    if as_box {
+        m.vertices.iter().take(MAX_FACES * 4).for_each(&mut take);
+    } else {
+        for f in m.faces.iter().take(MAX_FACES) {
+            f.v.iter().take(MAX_FACE_VERTICES).filter_map(|i| m.vertices.get(*i as usize)).for_each(&mut take);
+        }
+    }
+    c.iter().all(|v| v.is_finite()).then_some(c)
 }
 
 fn materials_for(items: &[Item], rules: &Rules, mode: &str) -> (Vec<Material>, Vec<usize>) {
@@ -1586,6 +1613,10 @@ fn build_scene(d: &Drawing, items: &[Item], gens: &[Generated], place: &Place, r
     });
     let mut clipped = 0usize;
     let mut dropped_far: BTreeMap<String, usize> = BTreeMap::new();
+    // Each level's offset between where the package places its elements and where the model has
+    // them, from its first element: every other element of the level must share it (Q6977).
+    let mut frames: HashMap<String, ([f64; 2], String)> = HashMap::new();
+    let mut stray: Option<String> = None;
     for i in order {
         let (Some(it), Some(&mat)) = (items.get(i), mat_of.get(i)) else { continue };
         if it.context && step.context == Ctx::Off {
@@ -1624,9 +1655,34 @@ fn build_scene(d: &Drawing, items: &[Item], gens: &[Generated], place: &Place, r
             meta.insert("cut_to_scope".into(), json!(true));
             clipped += 1;
         }
+        // Its frame, unless the scope's box or a cut height changed its extent.
+        if !cut
+            && it.cut_m.is_none()
+            && stray.is_none()
+            && let Some(c) = model_corner(it, as_box)
+        {
+            let k = place.frame.upf();
+            let off = [at[0] - c[0] / k * M_PER_FT, at[2] + c[1] / k * M_PER_FT];
+            match frames.get(&it.level.to_ascii_lowercase()) {
+                Some((first, by)) => {
+                    let far = (off[0] - first[0]).abs().max((off[1] - first[1]).abs());
+                    if far > FRAME_TOLERANCE_M {
+                        stray = Some(format!(
+                            "{name} ({}) is placed {:.1} in off the frame of {by} on level {}",
+                            it.e.handle.hex(),
+                            far / 0.0254,
+                            it.level
+                        ));
+                    }
+                }
+                None => {
+                    frames.insert(it.level.to_ascii_lowercase(), (off, name.clone()));
+                }
+            }
+        }
         scene.nodes.push(Node { name, geometry: gi, translation: at, meta });
     }
-    Built { scene, dropped_far, clipped }
+    Built { scene, dropped_far, clipped, stray }
 }
 
 // ─── The command ─────────────────────────────────────────────────────────────
@@ -1731,7 +1787,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let max_tris = cap_param(p, "max_triangles", rules.caps.max_triangles)?;
     let max_bytes = cap_param(p, "max_bytes", rules.caps.max_bytes)?;
-    let frame = Frame::of_spec(d, &sp);
+    let frame = Frame::of_spec(d, &sp).placing_as_modelled(d);
     let all = rooms(d, &frame);
     let sc = scope_of(p, &all, &sp)?;
     let anchor = anchor_of(s, p, &sc, &sp, &frame, &rules, &all)?;
@@ -1860,6 +1916,10 @@ fn fit(
         let last = at + 1 >= steps.len();
         let cap = if step.far { tri_cap } else { usize::MAX };
         let mut built = build_scene(d, items, gens, place, rules, mode, step, cap);
+        // Every element of a level in one frame, or no file at all (Q6977).
+        if let Some(why) = built.stray.take() {
+            return Err(bad(CMD, format!("the export would place a level's elements in two frames: {why}")));
+        }
         if built.scene.drawn_triangles() > tri_cap && !last {
             at += 1;
             continue;
