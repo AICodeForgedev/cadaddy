@@ -9824,7 +9824,7 @@ const PAGE_CACHE_PAGES: usize = 128;
 const PAGE_CACHE_OBJECTS: usize = 1_000_000;
 
 fn page_objects(r: &PageReading) -> usize {
-    r.0.model.len().saturating_add(r.0.blocks.iter().map(|(_, b)| b.entities.len()).sum::<usize>())
+    r.0.model.len().saturating_add(r.0.blocks.values().map(|b| b.entities.len()).sum::<usize>())
 }
 
 fn cached_page(key: &PageKey) -> Option<PageReading> {

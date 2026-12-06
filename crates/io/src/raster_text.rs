@@ -1673,7 +1673,7 @@ pub(crate) mod tests {
             }
         }
         // nothing inked: every cell far
-        assert!(distance(&vec![false; 12], 4, 3).iter().all(|v| *v == 1e6));
+        assert!(distance(&[false; 12], 4, 3).iter().all(|v| *v == 1e6));
     }
 
     /// Draws `s` in the stroke font with a pen `pen` px wide at cap height `cap`, at (x, y) (the
