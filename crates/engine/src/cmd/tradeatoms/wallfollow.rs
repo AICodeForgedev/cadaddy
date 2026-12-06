@@ -37,6 +37,138 @@ const OWN_PASS: [&str; 2] = ["finishes", "firestopping"];
 pub(crate) const RULE: &str = "a wall edit is a scoped re-layout of that wall: its framing, board, insulation and sheathing laid again from its type at its faces and ends now, the blocking, ledgers and connectors bearing on it with them; a piece edited by hand moves with its face and keeps its edit (Q6839)";
 const CARRIED: &str = "moved with its wall's face (the wall was moved or reshaped), keeping the edit a person made";
 
+/// How near (inches) a member must stand to a slot of the same role to fill it (Q6978).
+const SLOT_IN: f64 = 1.0;
+/// How far round a changed wall (inches) the members standing in its plane are looked for.
+const NEAR_IN: f64 = 24.0;
+/// Most standing members looked at in one pass.
+const MAX_STAYS: usize = 50_000;
+/// The rule a re-lay after a body edit keeps the members already standing by.
+pub(crate) const SLOT_RULE: &str = "a re-lay after a wall body edit changes only the members it made itself for that wall: a framing member already standing in a slot (same kind and role within 1 in, on any host: a neighbour piece in line, a hand-placed member) is kept and none is laid beside it; a member the re-lay did not make is never erased or moved; a stud never runs through a plate or into a member over it (Q6978)";
+
+/// A framing member a re-lay leaves standing (Q6978): what it is and its box.
+#[derive(Clone, Debug)]
+struct Stay {
+    kind: String,
+    role: String,
+    lo: [f64; 3],
+    hi: [f64; 3],
+}
+
+/// The kinds of member a stud stops under.
+fn caps_studs(kind: &str) -> bool {
+    matches!(kind, "plate" | "track" | "beam" | "header" | "joist" | "rim" | "truss" | "ledger")
+}
+
+/// What a re-lay after a wall's body edit keeps (Q6978): the framing members standing near the
+/// walls it lays again that it does not take out (on another host, or made or edited by hand),
+/// and the structure's beams there.
+/// A new member whose slot one of them fills is left out; a new stud stops under one over it.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Relay {
+    stays: Vec<Stay>,
+}
+
+impl Relay {
+    /// Whether a member of `p`'s kind and role stands in `p`'s slot already: on every axis their
+    /// boxes overlap and one of their sides lines up within [`SLOT_IN`].
+    pub(super) fn filled(&self, p: &Piece, inch: f64) -> bool {
+        if !trade_eq("framing", p.trade) {
+            return false;
+        }
+        let Some((lo, hi)) = super::standin::piece_box(p) else { return false };
+        let role = p.extra.iter().find(|(k, ..)| *k == "role").map(|(_, v, _)| v.trim().to_ascii_lowercase()).unwrap_or_default();
+        let tol = SLOT_IN * inch;
+        self.stays.iter().any(|s| {
+            s.kind.eq_ignore_ascii_case(p.kind)
+                && (s.role.is_empty() || role.is_empty() || s.role == role)
+                && (0..3).all(|k| {
+                    let (a0, a1, b0, b1) = (lo[k], hi[k], s.lo[k], s.hi[k]);
+                    a0 < b1 && b0 < a1 && ((a0 - b0).abs() <= tol || (a1 - b1).abs() <= tol)
+                })
+        })
+    }
+
+    /// `p` (a new stud) stopped under the lowest plate or member standing over it in its body:
+    /// whether it was.
+    pub(super) fn stop_under(&self, p: &mut Piece, inch: f64) -> bool {
+        if !(trade_eq("framing", p.trade) && p.kind == "stud") {
+            return false;
+        }
+        let Some((lo, hi)) = super::standin::piece_box(p) else { return false };
+        let eps = inch / 16.0;
+        let cut = self
+            .stays
+            .iter()
+            .filter(|s| caps_studs(&s.kind))
+            .filter(|s| (0..2).all(|k| lo[k] < s.hi[k] - eps && s.lo[k] < hi[k] - eps))
+            .filter(|s| s.lo[2] > lo[2] + inch && s.lo[2] < hi[2] - eps)
+            .map(|s| s.lo[2])
+            .fold(f64::INFINITY, f64::min);
+        let was = hi[2] - lo[2];
+        // (`cut` stands over its foot by an inch at least, so every block keeps a body.)
+        if !cut.is_finite() || p.blocks.is_empty() || was.is_nan() || was <= 0.0 || p.blocks.iter().any(|b| b.z0 >= cut) {
+            return false;
+        }
+        for b in &mut p.blocks {
+            b.z1 = b.z1.min(cut);
+        }
+        p.length_ft *= ((cut - lo[2]) / was).clamp(0.0, 1.0);
+        p.extra.push(("stopped_under", "a plate or member over it".to_string(), Source::from_doc(SourceKind::Rule, SLOT_RULE)));
+        true
+    }
+
+    /// The framing members standing near the walls of `ch` in `d` that the re-lay leaves: on
+    /// another host than those walls, or made or edited by hand (`by_hex`: those walls).
+    fn of(d: &Drawing, ch: &Changed, by_hex: &HashMap<String, Handle>, upf: f64) -> Relay {
+        let pad = NEAR_IN * upf / 12.0;
+        let boxes: Vec<([f64; 3], [f64; 3])> = ch.values().filter_map(|(_, now)| mesh_of(now).and_then(box_of)).collect();
+        let near = |lo: &[f64; 3], hi: &[f64; 3]| boxes.iter().any(|(a, b)| (0..3).all(|k| lo[k] < b[k] + pad && a[k] - pad < hi[k]));
+        let mut stays = Vec::new();
+        for e in d.model.iter().take(MAX_ELEMENTS) {
+            if stays.len() >= MAX_STAYS {
+                break;
+            }
+            // The framing pieces, and the structure's beams (a flush beam over a wall).
+            let beam = super::super::wallgen::made_as(e).as_deref() == Some("beam");
+            if !beam && !(is_trade_piece(e) && trade_of(e).is_some_and(|t| trade_eq("framing", &t))) {
+                continue;
+            }
+            let ps = props::read(&e.common.xdata);
+            if !beam && owner_of(&ps, by_hex).is_some() && !super::super::overrides::hand_edited(e) {
+                continue;
+            }
+            let Some((lo, hi)) = mesh_of(e).and_then(box_of) else { continue };
+            if !near(&lo, &hi) {
+                continue;
+            }
+            let kind = if beam { "beam".to_string() } else { key_of_element(e, &ps).1 };
+            let kind = if kind.is_empty() {
+                super::super::bimlook::made_tag(e, "part").map(|p| p.trim().trim_start_matches("atom:").to_string()).unwrap_or_default()
+            } else {
+                kind
+            };
+            let role = ps.get("role").map(|p| p.text().trim().to_ascii_lowercase()).unwrap_or_default();
+            stays.push(Stay { kind: kind.trim().to_ascii_lowercase(), role, lo, hi });
+        }
+        Relay { stays }
+    }
+}
+
+/// A mesh's box: least and most x, y, z.
+fn box_of(m: &Mesh) -> Option<([f64; 3], [f64; 3])> {
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for v in m.vertices.iter().take(1 << 16) {
+        for (i, c) in [v.x, v.y, v.z].into_iter().enumerate() {
+            if let (Some(l), Some(h)) = (lo.get_mut(i), hi.get_mut(i)) {
+                *l = l.min(c);
+                *h = h.max(c);
+            }
+        }
+    }
+    lo.iter().chain(&hi).all(|c| c.is_finite()).then_some((lo, hi))
+}
+
 /// Walls a command changed: each as it was and is.
 type Changed = BTreeMap<Handle, (Arc<cadaddy_doc::Entity>, Arc<cadaddy_doc::Entity>)>;
 
@@ -111,6 +243,10 @@ pub(crate) struct Followed {
     pub removed: usize,
     pub laid: usize,
     pub kept_hand_edited: usize,
+    /// New members left out where one stood in their slot already, and new studs stopped under a
+    /// plate or member over them (Q6978).
+    pub kept_filled: usize,
+    pub stopped: usize,
 }
 
 /// `d`'s pieces on the walls `ch` changed from `before`, laid again (module doc).
@@ -170,9 +306,14 @@ fn follow_changes(d: &mut Drawing, sp: &BuildingSpec, ch: &Changed, reindex: boo
         }
         owner_of(ps, &by_hex)
     };
-    let r = replace_owned(d, &batch, &of_piece, &of_element, reindex, upf / 12.0);
+    // The members standing that it does not lay again: none laid beside one in its slot, no
+    // stud through one (Q6978).
+    let relay = Relay::of(d, ch, &by_hex, upf);
+    let r = replace_owned(d, &batch, &of_piece, &of_element, reindex, upf / 12.0, Some(&relay));
     out.walls = walls.len();
     out.removed = r.gone;
+    out.kept_filled = r.filled;
+    out.stopped = r.stopped;
     out.laid = r.emitted.by_trade.values().flat_map(|m| m.values()).sum();
     out.kept_hand_edited = r.kept.len();
     out
@@ -208,13 +349,15 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
     let started = web_time::Instant::now();
     // The count index follows the pieces in the command's own pass after this one.
     let f = follow_changes(d, &sp, &ch, false);
-    if f.laid > 0 || f.removed > 0 || f.carried > 0 {
+    if f.laid > 0 || f.removed > 0 || f.carried > 0 || f.kept_filled > 0 {
         s.echo(format!(
-            "{} wall(s) edited: their trade pieces laid again ({} removed, {} laid), {} hand-edited piece(s) moved with the wall ({} ms).",
+            "{} wall(s) edited: their trade pieces laid again ({} removed, {} laid), {} hand-edited piece(s) moved with the wall, {} member(s) already standing kept in their slot, {} stud(s) stopped under a member over them ({} ms).",
             f.walls,
             f.removed,
             f.laid,
             f.carried,
+            f.kept_filled,
+            f.stopped,
             (started.elapsed().as_secs_f64() * 1000.0).round()
         ));
     }

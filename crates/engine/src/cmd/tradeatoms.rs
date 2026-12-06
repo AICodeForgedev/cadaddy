@@ -78,6 +78,7 @@ pub(crate) mod shear;
 mod stairframe;
 mod standin;
 mod wallfollow;
+use wallfollow::Relay;
 pub(crate) mod wallnotes;
 mod wallpacks;
 mod walls;
@@ -1064,7 +1065,7 @@ pub(crate) fn relay_walls(d: &mut Drawing, sp: &BuildingSpec, walls: &BTreeMap<H
         }
         ps.get(key::HOST).and_then(|p| hosts.get(p.text().trim()).copied())
     };
-    let r = replace_owned(d, &batch, &of_piece, &of_element, true, upf / 12.0);
+    let r = replace_owned(d, &batch, &of_piece, &of_element, true, upf / 12.0, None);
     // A kept piece is the new type's now.
     for (h, i) in &r.kept {
         let Some(p) = batch.pieces.get(*i) else { continue };
@@ -1286,6 +1287,10 @@ struct Replaced {
     /// New pieces that took over the properties a person set on the piece they replace.
     carried: usize,
     emitted: Emitted,
+    /// Following a body edit ([`Relay`]): new pieces left out where a member stands in their slot
+    /// already, and new studs stopped under a plate or member over them.
+    filled: usize,
+    stopped: usize,
 }
 
 /// The pieces on `hosts` (of `trade`, or any) replaced by the new layout's on them in `batch`
@@ -1305,7 +1310,7 @@ fn replace_on(d: &mut Drawing, batch: &Batch, hosts: &HashMap<String, Handle>, t
         }
         ps.get(key::HOST).and_then(|p| hosts.get(p.text().trim()).copied())
     };
-    replace_owned(d, batch, &of_piece, &of_element, reindex, inch)
+    replace_owned(d, batch, &of_piece, &of_element, reindex, inch, None)
 }
 
 /// [`replace_on`] over the pieces an owner is found for: `of_piece` for the layout's pieces,
@@ -1318,6 +1323,7 @@ fn replace_owned(
     of_element: &dyn Fn(&cadaddy_doc::Entity, &Props) -> Option<Handle>,
     reindex: bool,
     inch: f64,
+    relay: Option<&Relay>,
 ) -> Replaced {
     let mine: Vec<usize> = (0..batch.pieces.len()).filter(|i| batch.pieces.get(*i).is_some_and(|p| of_piece(*i, p).is_some())).collect();
     let mut gone: Vec<Handle> = Vec::new();
@@ -1383,6 +1389,10 @@ fn replace_owned(
                 kept.push((k.handle, i));
                 stays.push(n);
             }
+            // Following a wall's body edit, a piece a person made or edited is no layout's to
+            // take out (Q6978): it stays where it is, and stands in for what fills its slot
+            // ([`Relay::filled`]).
+            None if relay.is_some() => {}
             None => {
                 hand_gone += 1;
                 gone.push(k.handle);
@@ -1409,8 +1419,14 @@ fn replace_owned(
     }
     let (mut covered, mut cut) = (0usize, 0usize);
     let mut take: Vec<(usize, Option<Piece>)> = Vec::new();
+    let mut filled = 0usize;
     for i in mine {
         let Some(p) = batch.pieces.get(i) else { continue };
+        // A member already standing in its slot (Q6978): kept, none laid beside it.
+        if relay.is_some_and(|r| r.filled(p, inch)) {
+            filled += 1;
+            continue;
+        }
         let near: &[usize] = match of_piece(i, p) {
             Some(h) if !round.is_empty() => round.get(&(h, standin::item_of(&key_of_piece(p)))).map(Vec::as_slice).unwrap_or(&[]),
             _ => &[],
@@ -1445,9 +1461,16 @@ fn replace_owned(
     }
     let at: HashMap<usize, usize> = take.iter().enumerate().map(|(n, (i, _))| (*i, n)).collect();
     let mut sub = Batch::default();
+    let mut filled_cut = 0usize;
     for (i, cut_to) in take {
         let Some(p) = cut_to.or_else(|| batch.pieces.get(i).cloned()) else { continue };
         let mut p = p;
+        // A stud stops under the plate or member it would run into (Q6978).
+        if let Some(r) = relay
+            && r.stop_under(&mut p, inch)
+        {
+            filled_cut += 1;
+        }
         p.links = p.links.iter().filter_map(|j| at.get(j).copied()).collect();
         sub.pieces.push(p);
     }
@@ -1474,7 +1497,7 @@ fn replace_owned(
     if reindex {
         super::mepatoms::reindex(d);
     }
-    Replaced { gone: gone.len(), kept, hand_gone, covered, cut, carried, emitted }
+    Replaced { gone: gone.len(), kept, hand_gone, covered, cut, carried, emitted, filled, stopped: filled_cut }
 }
 
 /// Lay the finishes of the focus's walls, rooms and ceilings again (Q6816): their flooring,

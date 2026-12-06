@@ -80,6 +80,7 @@ mod floorjoists;
 mod floornotes;
 mod flooroutline;
 mod followups_626;
+mod framing_relay;
 mod furnish;
 mod furniture_plan_ink;
 mod gear;
