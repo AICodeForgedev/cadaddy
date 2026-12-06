@@ -2150,3 +2150,105 @@ fn a_general_notes_corridor_bumper_runs_on_every_wall_face_broken_at_doors() {
     assert!(boxes.iter().all(|(lo, _)| lo[1] > 140.0 && lo[0] > 2000.0), "none in the other rooms");
     assert_eq!(r["checks"]["wall_rails"]["runs"], json!(5), "{}", r["checks"]["wall_rails"]);
 }
+
+/// Every finishes piece with its render colour: kind, item, type (a ceiling's marked), host,
+/// colour (None: by layer).
+type ColouredPiece = (cadaddy_doc::Handle, String, String, String, String, Option<cadaddy_color::Rgb>);
+
+fn coloured_finishes(s: &Session) -> Vec<ColouredPiece> {
+    let d = s.doc().unwrap();
+    d.model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("atom") && prop(e, "trade") == "finishes")
+        .map(|e| {
+            let kind = e.common.xdata.iter().find_map(|t| t.value.strip_prefix("part:atom:").map(str::to_string)).unwrap_or_default();
+            let rgb = match e.common.color {
+                cadaddy_doc::color::Color::True(c) => Some(c),
+                cadaddy_doc::color::Color::ByLayer => None,
+                other => Some(other.resolve(cadaddy_doc::color::Color::Index(7), cadaddy_doc::color::Color::Index(7))),
+            };
+            // A ceiling's paint is another finish than the walls' (the schedule names each).
+            let ty = if prop(e, "face") == "ceiling" { format!("{} (ceiling)", prop(e, "type")) } else { prop(e, "type") };
+            (e.handle, kind, prop(e, "item").to_ascii_lowercase(), ty, prop(e, "host"), rgb)
+        })
+        .collect()
+}
+
+/// Pieces of one finish type (kind, item and type) whose render colours differ.
+fn mixed_colours(pieces: &[ColouredPiece]) -> Vec<String> {
+    let mut by: std::collections::BTreeMap<(String, String, String), std::collections::BTreeMap<String, usize>> = Default::default();
+    for p in pieces {
+        *by.entry((p.1.clone(), p.2.clone(), p.3.clone())).or_default().entry(format!("{:?}", p.5)).or_default() += 1;
+    }
+    by.into_iter().filter(|(_, c)| c.len() > 1).map(|(k, c)| format!("{k:?}: {c:?}")).collect()
+}
+
+/// Q6980: every finish piece takes its finish's colour when it is made. The rooms' schedule names
+/// their floor and wall finish by colour; as built, each piece has a colour of its own (the
+/// scheduled one: the flooring brown, the wall paint white), and every piece of a finish type the
+/// same.
+#[test]
+fn finish_pieces_take_their_finish_colour_when_laid() {
+    let s = building_with(|sp| {
+        for r in sp["rooms"].as_array_mut().unwrap() {
+            r["materials"] = json!({"floor": "LVT-1 BROWN", "wall": "PT-1 EGGSHELL WHITE"});
+        }
+    });
+    let built = coloured_finishes(&s);
+    assert!(!built.is_empty());
+    let bylayer: Vec<_> = built.iter().filter(|p| p.5.is_none()).map(|p| format!("{} {} {}", p.1, p.2, p.3)).collect();
+    assert!(
+        bylayer.is_empty(),
+        "finish pieces made in the layer colour, not their finish's: {} of {}: {:?}",
+        bylayer.len(),
+        built.len(),
+        &bylayer[..bylayer.len().min(8)]
+    );
+    assert!(mixed_colours(&built).is_empty(), "as built: {:#?}", mixed_colours(&built));
+    let colour_of =
+        |kind: &str, ty: &str| built.iter().find(|p| p.1 == kind && p.3 == ty).and_then(|p| p.5).unwrap_or_else(|| panic!("a {kind} {ty}"));
+    let paint = colour_of("paint", "finish coat");
+    assert!(paint.0 > 230 && paint.1 > 230 && paint.2 > 220, "the scheduled white paint: {paint:?}");
+    let floor = built.iter().find(|p| p.1 == "flooring").and_then(|p| p.5).unwrap();
+    assert!(floor.0 > floor.2 + 30 && floor.0 < 200, "the scheduled brown flooring: {floor:?}");
+    // Where nothing names a colour: the base in its material's or kind's.
+    assert!(built.iter().filter(|p| p.1 == "base").all(|p| p.5.is_some()), "the base in its own colour");
+}
+
+/// Q6980, the field's case: a person (or an agent) sets the paint, flooring and base to a colour
+/// of their choosing; the partition moved 1/2" re-lays the paint on it and both rooms' flooring
+/// and base: the pieces laid again have the colour of the pieces they replace, the same as the
+/// untouched pieces of their finish type.
+#[test]
+fn a_follow_relay_keeps_the_colour_of_the_pieces_it_replaces() {
+    let mut s = building_with(|sp| {
+        for r in sp["rooms"].as_array_mut().unwrap() {
+            r["materials"] = json!({"floor": "LVT-1 BROWN", "wall": "PT-1 EGGSHELL WHITE"});
+        }
+    });
+    let built = coloured_finishes(&s);
+    // A person's colour on every paint, flooring and base piece.
+    let mine = cadaddy_color::Rgb(250, 249, 246);
+    let picked: Vec<String> = built.iter().filter(|p| matches!(p.1.as_str(), "paint" | "flooring" | "base")).map(|p| p.0.hex()).collect();
+    s.execute("properties.set", &json!({"handles": picked, "color": "250,249,246"})).unwrap();
+    let wall = wall_of(&s, "P1", "2");
+    let before: Vec<cadaddy_doc::Handle> = coloured_finishes(&s).iter().map(|p| p.0).collect();
+    s.execute("3dmove", &json!({"handles": [wall.clone()], "delta": [0.5, 0.0, 0.0]})).unwrap();
+    let now = coloured_finishes(&s);
+    let relaid: Vec<&ColouredPiece> = now.iter().filter(|p| !before.contains(&p.0)).collect();
+    assert!(relaid.iter().any(|p| p.1 == "paint" && p.4 == wall), "the partition's paint laid again: {}", relaid.len());
+    assert!(relaid.iter().any(|p| p.1 == "flooring"), "the rooms' flooring laid again");
+    let off: Vec<String> = relaid
+        .iter()
+        .filter(|p| matches!(p.1.as_str(), "paint" | "flooring" | "base") && p.5 != Some(mine))
+        .map(|p| format!("{} {} {} on {}: {:?}", p.1, p.2, p.3, p.4, p.5))
+        .collect();
+    assert!(
+        off.is_empty(),
+        "laid again without the colour of the piece it replaced: {} of {}: {:#?}",
+        off.len(),
+        relaid.len(),
+        &off[..off.len().min(8)]
+    );
+    assert!(mixed_colours(&now).is_empty(), "after the follow: {:#?}", mixed_colours(&now));
+}
