@@ -293,7 +293,7 @@ fn has_words(words: &str, w: &str) -> bool {
     })
 }
 
-/// Whether a piece of lettering is a device's mark (`RP`, `BP-1`, `TMV`): short, a letter
+/// Whether a piece of lettering is a device's mark (`CP`, `PMP-2`, `MV`): short, a letter
 /// first, letters, digits and dashes only, not a word of the rules' non-marks, not a valve
 /// kind's word, not a pipe system's code.
 fn device_mark(text: &str, systems: &[String], r: &Rules) -> bool {
@@ -909,7 +909,7 @@ mod tests {
         // A tagged device on a broken pipe (a pump): its own reader builds it.
         pipe_x(&mut d, 3.0, 0.1, 0.0, 2.0, Some((0.9, 1.1)));
         circle(&mut d, (1.0, 3.0), 0.075);
-        text(&mut d, (1.1, 3.1), "RP");
+        text(&mut d, (1.1, 3.1), "CP");
         assert_eq!(find(&d, UPF, &[]), Vec::new());
     }
 
