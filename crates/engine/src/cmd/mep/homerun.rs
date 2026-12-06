@@ -38,6 +38,11 @@ const ARROW_ON_BASE_H: f64 = 0.25;
 const SAME_TIP_H: f64 = 1.0;
 /// Most lines and polylines followed along one leader.
 const LEADER_HOPS: usize = 3;
+/// A line that carries on past its start across a gap this many text heights wide at most (a
+/// pipe broken where it crosses another) starts at no lettering: it is no leader (Q6981).
+const CARRIES_ON_GAP_H: f64 = 1.0;
+/// ... in line with it to within this many text heights.
+const CARRIES_ON_OFF_H: f64 = 0.1;
 /// Ends of tubes this close (feet) are at one manifold's ports.
 const PORT_GAP_FT: f64 = 0.4;
 /// A manifold has at least this many tubes.
@@ -118,11 +123,33 @@ pub(crate) fn leader_tips(at: Vec2, h: f64, chars: usize, strokes: &[Stroke], ar
                 && p.y <= hi.y + 0.5 * h
         })
     };
+    // A line drawn on past `start` away from its far end, beyond a short gap: the line is a pipe
+    // broken where it crosses another, not a leader begun at the lettering.
+    let carries_on = |start: Vec2, next: Vec2| {
+        let d = start - next;
+        let l = d.dot(d).sqrt();
+        if !(l.is_finite() && l > 1e-12) {
+            return false;
+        }
+        let u = d * (1.0 / l);
+        strokes.iter().any(|t| {
+            let (Some(&c), Some(&e)) = (t.first(), t.last()) else { return false };
+            [(c, e), (e, c)].into_iter().any(|(near, other)| {
+                let (gap, off) = ((near - start).dot(u), (near - start).cross(u).abs());
+                gap > 1e-9
+                    && gap <= CARRIES_ON_GAP_H * h
+                    && off <= CARRIES_ON_OFF_H * h
+                    && (other - near).dot(u) > 0.0
+                    && (other - near).cross(u).abs() <= CARRIES_ON_OFF_H * h
+            })
+        })
+    };
     let mut found: Vec<(f64, Vec2)> = Vec::new();
     for s in strokes {
         let (Some(&a), Some(&b)) = (s.first(), s.last()) else { continue };
-        for (start, far) in [(a, b), (b, a)] {
-            if !beside(start) {
+        let ends = [(a, b, s.get(1).copied().unwrap_or(b)), (b, a, s.len().checked_sub(2).and_then(|i| s.get(i)).copied().unwrap_or(a))];
+        for (start, far, next) in ends {
+            if !beside(start) || carries_on(start, next) {
                 continue;
             }
             // Follow lines joined end to end from the far end.
@@ -595,6 +622,13 @@ mod tests {
         // A line far from the tag is not its leader; an arrowhead too big is not one.
         assert!(leader_tips(at, h, 9, &[vec![v(300.0, 100.0), v(260.0, 70.0)]], &[[v(258.0, 68.0), v(262.0, 72.0)]]).is_empty());
         assert!(leader_tips(at, h, 9, std::slice::from_ref(&leader), &[[v(40.0, 50.0), v(80.0, 90.0)]]).is_empty());
+        // Q6981: a pipe broken where it crosses the line the tag is lettered on, down to a
+        // valve's triangle beside the tag, is no leader: it carries on past its start.
+        let pipe = vec![v(140.0, 98.0), v(140.0, 60.0)];
+        let on = vec![v(140.0, 101.5), v(140.0, 130.0)];
+        let valve = [v(138.0, 58.0), v(142.0, 62.0)];
+        assert!(leader_tips(at, h, 9, &[pipe.clone(), on], &[valve]).is_empty());
+        assert_eq!(leader_tips(at, h, 9, &[pipe], &[valve]), vec![v(140.0, 60.0)], "alone, it starts at the lettering");
         // Hostile values.
         assert!(leader_tips(v(f64::NAN, 0.0), h, 9, std::slice::from_ref(&leader), &[arrow]).is_empty());
         assert!(leader_tips(at, 0.0, 9, &[leader], &[arrow]).is_empty());

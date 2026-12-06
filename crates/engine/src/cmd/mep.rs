@@ -3435,6 +3435,20 @@ fn read_pipes_checked(
             }
             // The tag it was read from, when the run is that tag's system.
             let tag_index = tag_index.filter(|k| pipe_tags.get(*k).is_some_and(|t| t.system == sys_code));
+            // A line its legend types by its own line type takes no size from a tag of another
+            // service (one lettered on the line beside it, or whose leader ends on that line):
+            // that tag sizes its own line. Its size: the nearest tag of its own service within
+            // reach, else its service's (Q6981).
+            let own_tag = match own_tag {
+                Some(t) if legend_sys == Some(sys_code) && t.system != sys_code && t.also != Some(sys_code) => pipe_tags
+                    .iter()
+                    .filter(|o| o.system == sys_code)
+                    .map(|o| (o, chain_dist(o.line, ci)))
+                    .filter(|(_, d)| *d < reach)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(o, _)| o),
+                o => o,
+            };
             // Its own tag's size (a branch is not the size of the main whose tag it took).
             let tag_size = own_tag.and_then(|t| t.size_in);
             // A drainage line printed smaller than any drain is the other service its pen draws
@@ -7767,6 +7781,27 @@ mod printed_plan_tests {
         assert!(!runs.iter().any(|r| r.system == "V" && r.points.iter().any(|q| q[1].abs() < 1.0)), "{runs:#?}");
         let (hw, _) = feet(&runs, "HW");
         assert!(hw > 30.0, "both hot water pieces: {hw} {runs:#?}");
+    }
+
+    /// Q6981: a line its legend types by its own line type takes no size from the size
+    /// lettered on the vent beside it: a hot water return's piece cut off at a valve, with no
+    /// size of its own within reach, is not the vent's 3".
+    #[test]
+    fn a_line_typed_by_its_line_type_takes_no_size_from_its_neighbours_tag() {
+        let mut p = Plan::new();
+        p.screened_background();
+        // The return in two pieces (a valve between them), the right one sized on itself.
+        p.pieces(0.0, 0.0, 200.0, &[36.0, 1.0, 1.0, 1.0], 3.0);
+        p.pieces(0.0, 300.0, 580.0, &[36.0, 1.0, 1.0, 1.0], 3.0).text((420.0, 2.0), "1/2\"").text((520.0, 2.0), "1/2\"");
+        // The vent just under it, its 3" lettered on it by the left piece and again further on.
+        p.dashed(-11.0, 0.0, 580.0, 6.0, 3.0, "PDF-GEOMETRY").text((80.0, -9.0), "3\"").text((420.0, -9.0), "3\"");
+        dotted_legend(&mut p, 900.0, 400.0);
+        let runs = p.read(PlanTitle::default());
+        let left: Vec<&MepRun> = runs.iter().filter(|r| r.system == "HWR" && r.points.iter().all(|q| q[0] <= 201.0)).collect();
+        assert!(!left.is_empty(), "the left piece is the return: {runs:#?}");
+        assert!(left.iter().all(|r| r.size_in[0] < 3.0 && r.size_source != "tag"), "not the vent's size: {left:#?}");
+        let (vent, sizes) = feet(&runs, "V");
+        assert!(vent > 40.0 && sizes == [3.0], "the vent keeps its own: {vent} {runs:#?}");
     }
 
     /// Q6971: on a plan whose pen draws several services by line type, a tagged run is followed
