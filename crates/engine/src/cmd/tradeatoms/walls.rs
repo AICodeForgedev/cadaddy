@@ -1029,6 +1029,8 @@ struct Plans<'a> {
     on_line: &'a HashMap<usize, Vec<(usize, f64, f64)>>,
     meets: &'a [Vec<Meet>],
     near: &'a [Vec<usize>],
+    /// The walls' bodies the walls near each one stand as ([`lay_walls`]).
+    bodies: &'a [Wall],
     storeys: &'a [String],
     k: f64,
 }
@@ -1076,7 +1078,7 @@ impl<'a> Plans<'a> {
             }
         }
         plan.meets = self.meets.get(i).cloned().unwrap_or_default();
-        plan.near = self.near.get(i).map(|v| v.iter().filter_map(|j| self.walls.get(*j)).collect()).unwrap_or_default();
+        plan.near = self.near.get(i).map(|v| v.iter().filter_map(|j| self.bodies.get(*j)).collect()).unwrap_or_default();
         plan.kind = wallpacks::WallKind {
             level: &w.level,
             storey: self.storeys.iter().position(|l| l.eq_ignore_ascii_case(&w.level)).map_or(1, |p| p + 1),
@@ -1285,9 +1287,12 @@ fn frame_joined(
 /// other way round (side 1 towards a room, side 2 towards none) is laid out turned, its exterior
 /// layers away from the rooms.
 fn facing_of(w: &Wall, asm: &Assembly, ctx: &Ctx) -> Facing {
-    let faces_room = |sign: f64| {
-        [0.25, 0.5, 0.75].iter().any(|f| ctx.room_at(&w.level, w.at(w.s0 + (w.s1 - w.s0) * f, sign * (w.t / 2.0 + 1.5 * ctx.upf))).is_some())
-    };
+    facing_by(w, asm, ctx.upf, &|level, p| ctx.room_at(level, p).is_some())
+}
+
+/// [`facing_of`] with the rooms looked up by `room_at` (whether a level has a room at a point).
+pub(super) fn facing_by(w: &Wall, asm: &Assembly, upf: f64, room_at: &dyn Fn(&str, Vec2) -> bool) -> Facing {
+    let faces_room = |sign: f64| [0.25, 0.5, 0.75].iter().any(|f| room_at(&w.level, w.at(w.s0 + (w.s1 - w.s0) * f, sign * (w.t / 2.0 + 1.5 * upf))));
     match (asm.external, faces_room(1.0), faces_room(-1.0)) {
         (true, true, false) => Facing::Turned,
         (true, true, true) => Facing::RoomsBothSides,
@@ -1481,11 +1486,25 @@ fn lay_walls(
     }
     let mut joined_framed: HashMap<usize, Framed> = HashMap::new();
     let mut framed_through = 0usize;
-    // The walls near each one: their bodies part its faces' paint (Q6841).
+    // The walls near each one: their bodies part its faces' paint (Q6841) and stop its faces'
+    // layers at an end against one (Q6970). A wall's body there is as thick as its layers built up
+    // (centred on its line) where they are thicker than its body as drawn.
     let mut near: Vec<Vec<usize>> = vec![Vec::new(); walls.len()];
-    if want("finishes") {
+    let bodies: Vec<Wall> = walls
+        .iter()
+        .map(|w| {
+            let built = sp
+                .wall_types
+                .iter()
+                .find(|t| !w.wall_type.is_empty() && t.name.eq_ignore_ascii_case(&w.wall_type))
+                .and_then(|t| t.assembly.as_ref())
+                .map_or(0.0, |a| a.layers.iter().filter(|l| !l.in_cavity).map(|l| l.thickness_in.max(0.0)).sum::<f64>() * k);
+            Wall { t: if built.is_finite() { w.t.max(built) } else { w.t }, holes: Vec::new(), ..w.clone() }
+        })
+        .collect();
+    if want("finishes") || want("drywall") || want("framing") || want("insulation") {
         for idx in by_level.values() {
-            for (i, v) in near_walls(walls, idx, 1.0 * k) {
+            for (i, v) in near_walls(&bodies, idx, 1.0 * k) {
                 if let Some(slot) = near.get_mut(i) {
                     *slot = v;
                 }
@@ -1500,6 +1519,7 @@ fn lay_walls(
         on_line: &on_line,
         meets: &wall_meets,
         near: &near,
+        bodies: &bodies,
         storeys: &storeys,
         k,
     };
@@ -1905,6 +1925,23 @@ fn lay_wall_planned(
     let layered_out = over_band.then(|| with_unit_openings(drawn, &ctx.units, r, k, false));
     let (w, wf) = (&layered, &layered_f);
     let face_wall = |side: LayerSide| if side == LayerSide::Side1 { layered_out.as_ref().unwrap_or(w) } else { w };
+    // Where each face's layers stop along it (Q6970): at an end stopping against another wall,
+    // that wall's face; each face's layers laid over that stretch only (None: none left).
+    let touch = SPAN_TOUCH_IN * k;
+    let ext: [(f64, f64); 2] = [LayerSide::Side1, LayerSide::Side2].map(|side| {
+        let sign = if side == LayerSide::Side1 { 1.0 } else { -1.0 };
+        face_extent(w, sign, face_zone(&placed, side, w.t, touch), &plan.near, plan.runs_on)
+    });
+    let min_part = MIN_SPAN_IN * k;
+    let face_parts: [Option<Wall>; 2] =
+        [face_part(face_wall(LayerSide::Side1), ext[0], min_part), face_part(face_wall(LayerSide::Side2), ext[1], min_part)];
+    let faced = |side: LayerSide| -> Option<&Wall> {
+        match side {
+            LayerSide::Side1 => face_parts[0].as_ref(),
+            LayerSide::Side2 => face_parts[1].as_ref(),
+            _ => Some(face_wall(side)),
+        }
+    };
     if want("masonry") {
         for pl in placed.iter().filter(|p| p.layer.category == "masonry") {
             masonry(w, pl, r, k, upf, batch, &base, &src);
@@ -1918,7 +1955,9 @@ fn lay_wall_planned(
             } else if !pl.layer.in_cavity {
                 let side = pl.layer.side;
                 let from = batch.pieces.len();
-                sheets(face_wall(side), pl, r, k, upf, batch, &base, &src, "insulation", "board", side, 1, ctx, 0);
+                if let Some(fw) = faced(side) {
+                    sheets(fw, pl, r, k, upf, batch, &base, &src, "insulation", "board", side, 1, ctx, 0);
+                }
                 mark_over_framing(batch, from, w.zt, k, r);
             }
         }
@@ -1939,10 +1978,14 @@ fn lay_wall_planned(
         if want("framing") {
             let from = batch.pieces.len();
             for pl in face_layers(&placed, side, &["sheathing"]) {
-                sheets(face_wall(side), pl, r, k, upf, batch, &base, &src, "framing", "sheathing", side, 1, ctx, 0);
+                if let Some(fw) = faced(side) {
+                    sheets(fw, pl, r, k, upf, batch, &base, &src, "framing", "sheathing", side, 1, ctx, 0);
+                }
             }
             for pl in face_layers(&placed, side, &["furring"]) {
-                furring(face_wall(side), pl, r, k, upf, batch, &base, &src, side, &face_room[si]);
+                if let Some(fw) = faced(side) {
+                    furring(fw, pl, r, k, upf, batch, &base, &src, side, &face_room[si]);
+                }
             }
             mark_over_framing(batch, from, w.zt, k, r);
         }
@@ -1954,7 +1997,13 @@ fn lay_wall_planned(
             // membrane over it, else the wall's head (Q6777).
             let boards = face_layers(&placed, side, &["board"]);
             let n_boards = boards.len();
+            let (lo, hi) = ext.get(si).copied().unwrap_or((w.s0, w.s1));
             for (s0, s1, top) in board_stretches(w, &face_runs[si]) {
+                // Only where the face's layers are (Q6970).
+                let (s0, s1) = (s0.max(lo), s1.min(hi));
+                if s1 - s0 < min_part {
+                    continue;
+                }
                 let lowered = top < w.zt - 1e-6;
                 let part = if lowered || s0 > w.s0 + 1e-6 || s1 < w.s1 - 1e-6 { Some(stretch(w, s0, s1, top)) } else { None };
                 let wb = part.as_ref().unwrap_or(w);
@@ -2013,6 +2062,12 @@ fn lay_wall_planned(
         if !faces_with_board.is_empty() {
             for (end, j) in jn.iter().enumerate() {
                 let s = if end == 0 { w.s0 } else { w.s1 };
+                // Where the faces' layers stop short of the end against another wall (Q6970):
+                // the end stops against it (a tee there unless it is a corner), and its inside
+                // corners are at that wall's face.
+                let stop = if end == 0 { ext[0].0.max(ext[1].0) } else { ext[0].1.min(ext[1].1) };
+                let stopped = (stop - s).abs() > 1e-6;
+                let j = &EndJoin { tee: j.tee || (stopped && !j.corner), ..*j };
                 let (beads, tapes) = match (j.corner, j.tee) {
                     (false, false) => (faces_with_board.len(), 0),
                     (true, _) if corner_mine[end] => (1, 1),
@@ -2033,14 +2088,20 @@ fn lay_wall_planned(
                     let mut p = p.computed("at", if j.corner { "outside corner" } else { "free end" });
                     p.length_ft = height_ft;
                     p.room = face_room.get(faces_with_board.get(b).copied().unwrap_or(0)).cloned().unwrap_or_default();
-                    p.blocks.push(w.block(s - bk / 2.0, s + bk / 2.0, off, bk, w.zf, w.zt));
+                    // On the wall's own side of its end (Q6970): nothing in a wall beyond it.
+                    let (a, b) = if end == 0 { (s, s + bk) } else { (s - bk, s) };
+                    p.blocks.push(w.block(a, b, off, bk, w.zf, w.zt));
                     batch.push(p);
                 }
                 if tapes > 0 {
                     let mut p = base(Piece::new("drywall", "tape", r.text("drywall.tape_item"), &w.level, r.source("drywall.tape_item")));
                     p = p.computed("at", if j.tee { "inside corners against the wall it stops at" } else { "inside corner" });
                     p.length_ft = height_ft * tapes as f64;
-                    p.blocks.push(w.block(s - 1.0 * k, s + 1.0 * k, 0.0, w.t, w.zf, w.zt));
+                    // At its end (or the stop short of it), on the wall's own side: nothing in
+                    // the wall it meets.
+                    let at = if stopped { stop } else { s };
+                    let (a, b) = if end == 0 { (at, at + 2.0 * k) } else { (at - 2.0 * k, at) };
+                    p.blocks.push(w.block(a, b, 0.0, w.t, w.zf, w.zt));
                     batch.push(p);
                 }
             }
@@ -2059,6 +2120,9 @@ fn lay_wall_planned(
             let face_runs = face_runs.get(si).cloned().unwrap_or_default();
             let covers = buried(w, sign, [SPAN_TOUCH_IN * k, SPAN_PROBE_IN * k], &plan.near);
             let (spans, low) = exposed_spans(w, &face_runs, &covers, MIN_SPAN_IN * k);
+            // Only where the face's layers are (Q6970): none past a wall its end stops against.
+            let (lo, hi) = ext.get(si).copied().unwrap_or((w.s0, w.s1));
+            let spans: Vec<(f64, f64)> = spans.into_iter().map(|(a, b)| (a.max(lo), b.min(hi))).filter(|(a, b)| b - a >= MIN_SPAN_IN * k).collect();
             let parted = spans.len() > 1 || spans.iter().any(|(a, b)| *a > w.s0 + 1e-6 || *b < w.s1 - 1e-6);
             let holes: Vec<Hole> = w.holes.iter().copied().chain(low.iter().copied()).take(MAX_PER_WALL).collect();
             let n_spans = spans.len();
@@ -2135,7 +2199,7 @@ fn lay_wall_planned(
     }
     // ── Backing behind what hangs on the wall ──
     if want("framing") && flange > 0.0 {
-        backing(wf, r, ctx, k, upf, batch, &base, &studs, flange);
+        backing(wf, r, ctx, k, upf, batch, &base, &studs, flange, plates_h);
         // Its stud layout kept for the blocking behind what the other trades hang on it, laid
         // once they are (Q6937).
         if !studs.is_empty() && batch.framed.len() < MAX_FRAMED {
@@ -2246,6 +2310,144 @@ fn buried(w: &Wall, sign: f64, eps: [f64; 2], near: &[&Wall]) -> Vec<Hole> {
     }
     out
 }
+
+/// The zone a face's layers fill, as offsets from the face (out from the wall positive; sheet
+/// units): from the inner side of its innermost layer over the framing to just off its outer
+/// layer (`touch` off). A face with no layers is the line `touch` off it.
+fn face_zone(placed: &[Placed], side: LayerSide, t: f64, touch: f64) -> [f64; 2] {
+    let sign = if side == LayerSide::Side1 { 1.0 } else { -1.0 };
+    let (mut inner, mut outer) = (touch, touch);
+    for p in placed.iter().filter(|p| p.layer.side == side && !p.layer.in_cavity) {
+        let (a, b) = (sign * p.off - p.depth / 2.0, sign * p.off + p.depth / 2.0);
+        if a.is_finite() && b.is_finite() {
+            inner = inner.min(a - t / 2.0);
+            outer = outer.max(b - t / 2.0 + touch);
+        }
+    }
+    [outer, inner.max(-t / 2.0)]
+}
+
+/// How wall `w`'s end `p` meets wall `b` (Q6970).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EndMeets {
+    /// It stops against `b`'s face (a tee): both its faces stop there.
+    Tee,
+    /// It meets `b`'s end (a corner): its inside face (towards side 1: 1, side 2: -1, where
+    /// `b` stands) stops at `b`'s inside face; its outside face runs on round the corner.
+    Corner(f64),
+    /// `b` runs on in line from inside `w`'s end: `w`'s faces stop at `b`'s end.
+    InLine,
+}
+
+/// How wall `w`'s end `p` meets wall `b`, if it does (Q6970). Walls crossing at 15° or more,
+/// the end no further off `b`'s line than [`joins`]' reach: a tee where it stands on that line
+/// clear of `b`'s ends by half `w`'s thickness, or at an end of `b` where another wall of `near`
+/// in line with `b` carries the line on past it (a wall read as pieces parted at the tee); a
+/// corner at an end of `b` with nothing carrying on. Walls in line (`b` within a half thickness
+/// of `w`'s line) overlapping past `w`'s end, `w` the thinner (as thick: the later drawn).
+fn end_meets(w: &Wall, p: Vec2, b: &Wall, near: &[&Wall]) -> Option<EndMeets> {
+    let sb = (p - b.o).dot(b.u);
+    let off = (p - b.o).dot(b.n).abs();
+    let (half, tol) = (w.t / 2.0, w.t * 0.05);
+    let cross = (w.u.x * b.u.y - w.u.y * b.u.x).abs();
+    if cross < IN_LINE_SIN {
+        let thinner = w.t < b.t - 1e-6 || ((w.t - b.t).abs() <= 1e-6 && w.handle > b.handle);
+        return (thinner && off < w.t.max(b.t) / 2.0 && sb > b.s0 + tol && sb < b.s1 - tol).then_some(EndMeets::InLine);
+    }
+    if cross <= TEE_MIN_SIN {
+        return None;
+    }
+    let reach = (w.t + b.t) / 2.0 + w.t.max(b.t) * 0.5;
+    if off >= reach || sb < b.s0 - half - tol || sb > b.s1 + half + tol {
+        return None;
+    }
+    if sb > b.s0 + half + tol && sb < b.s1 - half - tol {
+        return Some(EndMeets::Tee);
+    }
+    // At an end of `b`: a tee only where the line runs on past the end in another wall.
+    if line_runs_on(b, sb, half + tol, near, w.handle) {
+        return Some(EndMeets::Tee);
+    }
+    // A corner where `w`'s own line ends too: `b` stands on the side of `w` its far end is.
+    let sw = (p - w.o).dot(w.u);
+    if line_runs_on(w, sw, b.t / 2.0 + tol, near, b.handle) {
+        return None;
+    }
+    let far = if sb - b.s0 < b.s1 - sb { b.at(b.s1, 0.0) } else { b.at(b.s0, 0.0) };
+    let side = (far - p).dot(w.n);
+    (side.abs() > 1e-6).then_some(EndMeets::Corner(side.signum()))
+}
+
+/// Whether the line of wall `l` runs on past `s` along it (by `clear` either way) in `l` and
+/// another wall of `near` in line with it (not `skip`).
+fn line_runs_on(l: &Wall, s: f64, clear: f64, near: &[&Wall], skip: Handle) -> bool {
+    near.iter().any(|c| {
+        c.handle != l.handle
+            && c.handle != skip
+            && (c.u.x * l.u.y - c.u.y * l.u.x).abs() < IN_LINE_SIN
+            && (c.o - l.o).dot(l.n).abs() < l.t.min(c.t) / 4.0
+            && {
+                let (c0, c1) = ((c.at(c.s0, 0.0) - l.o).dot(l.u), (c.at(c.s1, 0.0) - l.o).dot(l.u));
+                let (lo, hi) = (c0.min(c1).min(l.s0), c0.max(c1).max(l.s1));
+                // The two meet or overlap.
+                c0.min(c1) <= l.s1 + clear && c0.max(c1) >= l.s0 - clear && s > lo + clear && s < hi - clear
+            }
+    })
+}
+
+/// Where a face's layers stop along it (Q6970): from, to. At an end of `w` that meets another
+/// wall ([`end_meets`]): at a tee (not where another piece of its own line runs on past it,
+/// `runs_on`) both faces, at a corner its inside face, in line both faces, stop where the face's
+/// zone (`zone`, [`face_zone`]) first runs into the other wall's body: at its face (its end in
+/// line). Nothing of the face is left inside the other wall, nor past it (out through the
+/// building's envelope when it is an exterior wall). Where the met wall's end stops on `w` too
+/// (a tee both ways: two pieces of a line parted at a wall that stops on them), the thicker wall
+/// runs on and the other stops; walls as thick as each other both stop there.
+fn face_extent(w: &Wall, sign: f64, zone: [f64; 2], near: &[&Wall], runs_on: [bool; 2]) -> (f64, f64) {
+    let (mut lo, mut hi) = (w.s0, w.s1);
+    let mid = (w.s0 + w.s1) / 2.0;
+    for (end, p) in w.ends().into_iter().enumerate() {
+        for b in near.iter().filter(|b| b.handle != w.handle && b.zt > w.zf && b.zf < w.zt) {
+            match end_meets(w, p, b, near) {
+                None => continue,
+                Some(EndMeets::Tee) => {
+                    if runs_on.get(end).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    // Both ends on each other: the thicker one runs on.
+                    if w.t > b.t + 1e-9 && b.ends().into_iter().any(|q| end_meets(b, q, w, near) == Some(EndMeets::Tee)) {
+                        continue;
+                    }
+                }
+                Some(EndMeets::Corner(inside)) if inside != sign => continue,
+                Some(_) => {}
+            }
+            for h in buried(w, sign, zone, std::slice::from_ref(b)) {
+                if end == 0 && h.s0 < mid {
+                    lo = lo.max(h.s1);
+                } else if end == 1 && h.s1 > mid {
+                    hi = hi.min(h.s0);
+                }
+            }
+        }
+    }
+    (lo, hi)
+}
+
+/// Wall `w` cut to the stretch `ext` (from, to) along it its face's layers fill (Q6970): itself
+/// when that is all of it; None when less than `min` is left.
+fn face_part(w: &Wall, ext: (f64, f64), min: f64) -> Option<Wall> {
+    let (lo, hi) = (ext.0.max(w.s0), ext.1.min(w.s1));
+    if lo <= w.s0 + 1e-6 && hi >= w.s1 - 1e-6 {
+        return Some(w.clone());
+    }
+    (hi - lo >= min).then(|| stretch(w, lo, hi, w.zt))
+}
+
+/// Least sine of the angle between two walls one stops on the other at (15°).
+const TEE_MIN_SIN: f64 = 0.26;
+/// Most sine of the angle between two walls in line (about 1°).
+const IN_LINE_SIN: f64 = 0.02;
 
 /// A face's exposed spans (along it, from, to): the face parted where a wall's body stands
 /// against it all the way up its paint (`runs` give the paint's top along it), spans shorter than
@@ -2515,7 +2717,7 @@ pub(super) fn paint_system(r: &Rules, substrate: &str, surface: &str) -> (usize,
 
 /// Which way an exterior wall's layers were laid out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Facing {
+pub(super) enum Facing {
     AsDrawn,
     /// Drawn the other way round: side 1 towards a room, side 2 towards none.
     Turned,
@@ -4006,7 +4208,12 @@ fn sheets(
         joints += 2.0 * (h.z1 - h.z0) + if h.z1 < w.zt - 1e-6 { h.s1 - h.s0 } else { 0.0 } + if h.z0 > w.zf + 1e-6 { h.s1 - h.s0 } else { 0.0 };
     }
     let sign = if side == LayerSide::Side1 { 1.0 } else { -1.0 };
-    let marker = |s: f64| w.block(s - 1.0 * k, s + 1.0 * k, sign * (w.t / 2.0 + 0.5 * k), 1.0 * k, w.zf + 4.0 * k, w.zf + 6.0 * k);
+    // Within the stretch laid (Q6970: a short one stops 3" either side of its middle).
+    let marker = |s: f64| {
+        let (a, b) = ((s - 1.0 * k).max(w.s0), (s + 1.0 * k).min(w.s1));
+        let (a, b) = if b - a > 1e-6 { (a, b) } else { (w.s0, w.s1) };
+        w.block(a, b, sign * (w.t / 2.0 + 0.5 * k), 1.0 * k, w.zf + 4.0 * k, w.zf + 6.0 * k)
+    };
     let mid = (w.s0 + w.s1) / 2.0;
     // A panel substrate (plywood under FRP, Q6712) is fastened, never taped and finished.
     let taped = !panel_substrate(r, &material);
@@ -4107,11 +4314,31 @@ fn furring(
 }
 
 /// Backing between the studs behind each device, fixture or casework that needs it.
+///
+/// Only behind a wall face (Q6979): a piece that bears on a door's or window's rough sill (a
+/// window stool or sill, its apron) or hangs in the opening, or whose name its rule's `not_words`
+/// list (`SILL`, `STOOL`), gets none; a strip is cut back to the studs beside an opening and
+/// never stands inside its clear width and height, nor under the top of the bottom plates
+/// (`plates_h`: the bottom and top plates' heights) or over the top ones.
 #[allow(clippy::too_many_arguments)]
-fn backing(w: &Wall, r: &Rules, ctx: &Ctx, k: f64, upf: f64, batch: &mut Batch, base: &dyn Fn(Piece) -> Piece, studs: &[(f64, usize)], f: f64) {
+fn backing(
+    w: &Wall,
+    r: &Rules,
+    ctx: &Ctx,
+    k: f64,
+    upf: f64,
+    batch: &mut Batch,
+    base: &dyn Fn(Piece) -> Piece,
+    studs: &[(f64, usize)],
+    f: f64,
+    plates_h: (f64, f64),
+) {
     let rules = r.list("framing.backing");
-    for (level, kind, c, h) in &ctx.devices {
-        if !level.eq_ignore_ascii_case(&w.level) {
+    let sill_reach = r.num("framing.backing_sill_reach_in", 3.0).clamp(0.0, 12.0) * k;
+    let (floor, head) = (w.zf + plates_h.0.max(0.0), w.zt - plates_h.1.max(0.0));
+    for dv in &ctx.devices {
+        let (kind, c) = (&dv.kind, dv.c);
+        if !dv.level.eq_ignore_ascii_case(&w.level) {
             continue;
         }
         let p2 = Vec2::new(c.x, c.y);
@@ -4125,15 +4352,63 @@ fn backing(w: &Wall, r: &Rules, ctx: &Ctx, k: f64, upf: f64, batch: &mut Batch, 
         }) else {
             continue;
         };
+        // A piece its rule leaves out by name (a window sill, stool or apron).
+        let name = words_upper(&dv.name);
+        let named_out =
+            rule.get("not_words").and_then(Value::as_array).is_some_and(|a| a.iter().filter_map(Value::as_str).any(|nw| has_words(&name, nw)));
+        if named_out {
+            continue;
+        }
+        // A piece over an opening: bearing on its rough sill (a stool, a sill piece), under it (its
+        // apron) or hanging in it. Nothing behind it is a wall face.
+        let (dz0, dz1) = (dv.z0.min(dv.z1), dv.z0.max(dv.z1));
+        if w.holes.iter().any(|hl| {
+            s > hl.s0 && s < hl.s1 && ((dz0 - hl.z0).abs() <= sill_reach || (dz1 - hl.z0).abs() <= sill_reach || (dz0 < hl.z1 && dz1 > hl.z0))
+        }) {
+            continue;
+        }
         let item = rule.get("item").and_then(Value::as_str).unwrap_or("backing").to_string();
         let src = Source::from_doc(SourceKind::Default, rule.get("source").and_then(Value::as_str).unwrap_or("company default"));
         let width = rule.get("width_in").and_then(Value::as_f64).filter(|v| *v > 0.0).unwrap_or(24.0) * k;
         let height = rule.get("height_in").and_then(Value::as_f64).filter(|v| *v > 0.0).unwrap_or(6.0) * k;
         let zc = rule.get("at_aff_in").and_then(Value::as_f64).map_or(c.z, |a| w.zf + a * k);
+        // Between the plates: over the bottom ones, under the top ones.
+        let (mut z0, mut z1) = (zc - height / 2.0, zc + height / 2.0);
+        if z0 < floor {
+            (z0, z1) = (floor, (floor + height).min(head));
+        }
+        if z1 > head {
+            (z0, z1) = ((head - height).max(floor), head);
+        }
+        if z1 - z0 < 1.0 * k {
+            continue;
+        }
         // Between the studs round it.
         let left = studs.iter().rev().find(|(x, _)| *x <= s - width / 2.0 + f).or_else(|| studs.iter().rev().find(|(x, _)| *x <= s));
         let right = studs.iter().find(|(x, _)| *x >= s + width / 2.0 - f).or_else(|| studs.iter().find(|(x, _)| *x >= s));
-        let (a, b) = (left.map_or(s - width / 2.0, |x| x.0 + f / 2.0), right.map_or(s + width / 2.0, |x| x.0 - f / 2.0));
+        let (mut a, mut b) = (left.map_or(s - width / 2.0, |x| x.0 + f / 2.0), right.map_or(s + width / 2.0, |x| x.0 - f / 2.0));
+        // Never in an opening: cut back to the side of it the piece is on.
+        let (mut left, mut right) = (left, right);
+        for hl in &w.holes {
+            if !(hl.z0 < z1 && hl.z1 > z0 && hl.s0 < b && hl.s1 > a) {
+                continue;
+            }
+            if s <= hl.s0 {
+                b = b.min(hl.s0);
+                right = studs.iter().rev().find(|(x, _)| *x <= hl.s0 + f && *x >= s);
+            } else if s >= hl.s1 {
+                a = a.max(hl.s1);
+                left = studs.iter().find(|(x, _)| *x >= hl.s1 - f && *x <= s);
+            } else {
+                b = a;
+            }
+        }
+        if let Some((x, _)) = left {
+            a = a.max(x + f / 2.0);
+        }
+        if let Some((x, _)) = right {
+            b = b.min(x - f / 2.0);
+        }
         if b - a < 1.0 * k {
             continue;
         }
@@ -4141,15 +4416,27 @@ fn backing(w: &Wall, r: &Rules, ctx: &Ctx, k: f64, upf: f64, batch: &mut Batch, 
         let mut p = base(Piece::new("framing", "backing", item, &w.level, src));
         p.length_ft = (b - a) / upf;
         p.room = ctx.room_at(&w.level, w.at(s, side * (w.t / 2.0 + 1.5 * upf))).map(Ctx::room_label).unwrap_or_default();
-        p.size = format!("{}x{}", num_text((b - a) / k), num_text(height / k));
+        p.size = format!("{}x{}", num_text((b - a) / k), num_text((z1 - z0) / k));
         p = p.computed("behind", kind.clone());
-        p.touches.push(*h);
-        p.blocks.push(w.block(a, b, side * w.t / 4.0, w.t / 2.0 - 0.75 * k, zc - height / 2.0, zc + height / 2.0));
+        p.touches.push(dv.h);
+        p.blocks.push(w.block(a, b, side * w.t / 4.0, w.t / 2.0 - 0.75 * k, z0, z1));
         let bi = batch.push(p);
         for (_, si) in [left, right].into_iter().flatten() {
             batch.link(bi, *si);
         }
     }
+}
+
+/// A name's words, upper case (letters and digits).
+fn words_upper(text: &str) -> Vec<String> {
+    text.split(|ch: char| !ch.is_ascii_alphanumeric()).filter(|x| !x.is_empty()).map(str::to_ascii_uppercase).collect()
+}
+
+/// Whether `words` hold `phrase`'s words in a row (a word and its plural: `SILLS` is `SILL`).
+fn has_words(words: &[String], phrase: &str) -> bool {
+    let p = words_upper(phrase);
+    let same = |a: &String, b: &String| a == b || a.strip_suffix('S') == Some(b.as_str());
+    !p.is_empty() && words.windows(p.len()).any(|win| win.iter().zip(&p).all(|(a, b)| same(a, b)))
 }
 
 #[cfg(test)]
@@ -5178,6 +5465,187 @@ mod tests {
             Wall { o: Vec2::new(240.0, h - 0.02), u: Vec2::new(0.02, 1.0).normalized(), n: Vec2::new(-1.0, 0.02).normalized(), ..walls[4].clone() };
         let s1 = spans(&paint(&walls), "side 1");
         assert_eq!(s1.len(), 3, "{s1:?}");
+    }
+
+    /// Q6970: a partition teeing into an exterior wall's inside face stops its finish there. The
+    /// exterior wall: stucco, rigid insulation and sheathing outside 2x6 studs, board inside
+    /// (8 1/4" built up, centred on its line), drawn as thick as that and drawn thinner (its
+    /// layers still stand where they are built); the partition (board both faces) drawn to the
+    /// exterior wall's centreline, to its outer face, and 1 1/2" past it. Every drywall piece
+    /// and paint coat of the partition stays inside the room, clear of every layer of the
+    /// exterior wall: its sheets fill its faces from the exterior wall's inside face on, its
+    /// inside-corner tape is at that face, no corner bead is laid at that end; the exterior
+    /// wall's own board and paint run on behind the partition, as before.
+    #[test]
+    fn a_partitions_finish_stops_at_the_exterior_wall_it_tees_into() {
+        let part_asm = Assembly {
+            tag: "P9".into(),
+            source: "sample legend, mark P9".into(),
+            layers: vec![
+                layer("5/8\" gypsum board", 0.625, LayerSide::Side1, "board", false, None),
+                layer("3 5/8\" 20 ga metal studs", 3.625, LayerSide::Core, "framing", false, Some(16.0)),
+                layer("5/8\" gypsum board", 0.625, LayerSide::Side2, "board", false, None),
+            ],
+            ..Assembly::default()
+        };
+        let built = 0.875 + 0.75 + 0.5 + 5.5 + 0.625;
+        let inner = built / 2.0;
+        let types = vec![
+            cadaddy_walk3d::WallType {
+                name: "P9".into(),
+                height_ft: None,
+                thickness_in: 4.875,
+                from: cadaddy_walk3d::WallFrom::Pairs,
+                assembly: Some(part_asm),
+            },
+            cadaddy_walk3d::WallType {
+                name: "X7".into(),
+                height_ft: None,
+                thickness_in: built,
+                from: cadaddy_walk3d::WallFrom::Pairs,
+                assembly: Some(stucco_wall()),
+            },
+        ];
+        let sp = BuildingSpec { wall_types: types, ..Default::default() };
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)];
+        let room = |n: &str, o: Vec<Vec2>| RoomEl {
+            level: "L1".into(),
+            name: "ROOM".into(),
+            number: n.into(),
+            finish: String::new(),
+            outline: o,
+            z: 0.0,
+            handle: Handle(0x60),
+            guest: false,
+            bare_walls: false,
+        };
+        let rooms = vec![room("R1", rect(0.0, inner, 177.5, 240.0)), room("R2", rect(182.5, inner, 360.0, 240.0))];
+        let ctx = Ctx {
+            upf: 12.0,
+            rooms,
+            devices: Vec::new(),
+            in_wall: InWallIndex::default(),
+            units: InWallIndex::default(),
+            ceilings: Vec::new(),
+            over: Default::default(),
+            focus: None,
+        };
+        let want = |t: &str| matches!(t, "drywall" | "finishes" | "framing" | "insulation");
+        for drawn_t in [built, 6.0] {
+            // The exterior wall along x; its outside (side 1) towards -y, the room towards +y.
+            let ext = Wall { handle: Handle(0x70), wall_type: "X7".into(), n: Vec2::new(0.0, -1.0), t: drawn_t, ..wall(30.0, Vec::new()) };
+            for start in [0.0, -drawn_t / 2.0, -drawn_t / 2.0 - 1.5] {
+                let part = Wall {
+                    handle: Handle(0x71),
+                    o: Vec2::new(180.0, 0.0),
+                    u: Vec2::new(0.0, 1.0),
+                    n: Vec2::new(-1.0, 0.0),
+                    s0: start,
+                    s1: 120.0,
+                    ..wall(10.0, Vec::new())
+                };
+                let mut batch = Batch::default();
+                let overs = heads::Overs::new(&Drawing::default(), &sp, Vec::new(), &BTreeSet::new(), ctx.upf);
+                lay_walls(&[ext.clone(), part.clone()], &sp, &Rules::default(), &ctx, &mut batch, &want, &[], &overs, &Look::default());
+                let p = batch.pieces;
+                let case = format!("exterior drawn {drawn_t}\", partition from y {start}");
+                let of_part: Vec<&Piece> = p.iter().filter(|x| x.host == Some(part.handle) && (x.trade == "drywall" || x.kind == "paint")).collect();
+                assert!(!of_part.is_empty(), "{case}");
+                // Every corner of every body of them on the room's side of the exterior wall's
+                // inside face.
+                for x in &of_part {
+                    for b in &x.blocks {
+                        let d = (b.b - b.a).normalized();
+                        let across = Vec2::new(-d.y, d.x) * (b.t / 2.0);
+                        for q in [b.a + across, b.a - across, b.b + across, b.b - across] {
+                            assert!(
+                                q.y >= inner - 1e-6,
+                                "{case}: {} {} reaches y {:.3} past the exterior wall's inside face {inner}",
+                                x.kind,
+                                x.item,
+                                q.y
+                            );
+                        }
+                    }
+                }
+                // Its sheets fill both faces from that face to its far end, full height.
+                let sheets: f64 = of_part.iter().filter(|x| x.kind == "sheet").map(|x| x.area_sf).sum();
+                assert!((sheets - 2.0 * (120.0 - inner) * 120.0 / 144.0).abs() < 0.01, "{case}: sheets {sheets}");
+                // The inside corners at that face are taped; no bead at that end.
+                let tee: Vec<&&Piece> =
+                    of_part.iter().filter(|x| x.kind == "tape" && has(x, "at", "inside corners against the wall it stops at")).collect();
+                assert_eq!(tee.len(), 1, "{case}");
+                let ys: Vec<f64> = tee.iter().flat_map(|x| x.blocks.iter().flat_map(|b| [b.a.y, b.b.y])).collect();
+                assert!(ys.iter().any(|y| (y - inner).abs() < 1e-6), "{case}: {ys:?}");
+                let beads: Vec<&&Piece> = of_part.iter().filter(|x| x.kind == "corner_bead").collect();
+                assert!(beads.iter().all(|x| x.blocks.iter().all(|b| b.a.y > 60.0)), "{case}: {beads:#?}");
+                // Paint on each face from that face on.
+                let paint: f64 = of_part.iter().filter(|x| x.kind == "paint" && has(x, "coat", "1")).map(|x| x.area_sf).sum();
+                assert!((paint - 2.0 * (120.0 - inner) * 120.0 / 144.0).abs() < 0.01, "{case}: paint {paint}");
+                // The exterior wall's own board runs on behind the partition: its whole length.
+                let ext_board: f64 = p.iter().filter(|x| x.host == Some(ext.handle) && x.kind == "sheet").map(|x| x.area_sf).sum();
+                assert!((ext_board - 360.0 * 120.0 / 144.0).abs() < 0.01, "{case}: exterior board {ext_board}");
+            }
+        }
+        let area_of =
+            |p: &[Piece], h: Handle, kind: &str| -> f64 { p.iter().filter(|x| x.host == Some(h) && x.kind == kind).map(|x| x.area_sf).sum() };
+        let lay = |walls: &[Wall]| -> Vec<Piece> {
+            let mut batch = Batch::default();
+            let overs = heads::Overs::new(&Drawing::default(), &sp, Vec::new(), &BTreeSet::new(), ctx.upf);
+            lay_walls(walls, &sp, &Rules::default(), &ctx, &mut batch, &want, &[], &overs, &Look::default());
+            batch.pieces
+        };
+        // The exterior wall read as two pieces parted at the partition: the partition still stops
+        // at their inside face; their sheathing, insulation board and board run on unbroken.
+        let ext = Wall { handle: Handle(0x72), wall_type: "X7".into(), n: Vec2::new(0.0, -1.0), t: built, s1: 180.0, ..wall(30.0, Vec::new()) };
+        let ext2 = Wall { handle: Handle(0x73), s0: 180.0, s1: 360.0, ..ext.clone() };
+        let part = Wall {
+            handle: Handle(0x71),
+            o: Vec2::new(180.0, 0.0),
+            u: Vec2::new(0.0, 1.0),
+            n: Vec2::new(-1.0, 0.0),
+            s0: -inner,
+            s1: 120.0,
+            ..wall(10.0, Vec::new())
+        };
+        let p = lay(&[ext.clone(), ext2.clone(), part.clone()]);
+        let sheets = area_of(&p, part.handle, "sheet");
+        assert!((sheets - 2.0 * (120.0 - inner) * 120.0 / 144.0).abs() < 0.01, "pieces: partition sheets {sheets}");
+        for kind in ["sheathing", "board", "sheet"] {
+            let a = area_of(&p, ext.handle, kind) + area_of(&p, ext2.handle, kind);
+            assert!((a - 360.0 * 120.0 / 144.0).abs() < 0.01, "pieces: exterior {kind} {a}");
+        }
+        // A corner of two exterior walls drawn to the corner's outside: each one's outside
+        // layers run their whole length (they close the corner), as before; each one's inside
+        // board stops at the other's inside face, not out through the other's outside layers.
+        let a = Wall { handle: Handle(0x74), wall_type: "X7".into(), n: Vec2::new(0.0, -1.0), t: built, s1: 360.0 + inner, ..wall(30.0, Vec::new()) };
+        let b = Wall {
+            handle: Handle(0x75),
+            o: Vec2::new(360.0, 0.0),
+            u: Vec2::new(0.0, 1.0),
+            n: Vec2::new(1.0, 0.0),
+            s0: -inner,
+            s1: 240.0,
+            ..a.clone()
+        };
+        let p = lay(&[a.clone(), b.clone()]);
+        for (w, len, inside) in [(&a, 360.0 + inner, 360.0 - inner), (&b, 240.0 + inner, 240.0 - inner)] {
+            for kind in ["sheathing", "board"] {
+                let got = area_of(&p, w.handle, kind);
+                assert!((got - len * 120.0 / 144.0).abs() < 0.01, "corner: {:?} {kind} {got}", w.handle);
+            }
+            let got = area_of(&p, w.handle, "sheet");
+            assert!((got - inside * 120.0 / 144.0).abs() < 0.01, "corner: {:?} board inside {got}", w.handle);
+        }
+        // Two pieces of one line overlapping, the thinner running 6" into the thicker: the
+        // thinner one's board stops at the thicker one's end; the thicker one's runs on.
+        let thick = Wall { handle: Handle(0x76), wall_type: "X7".into(), t: built, s0: 120.0, s1: 360.0, ..wall(30.0, Vec::new()) };
+        let thin = Wall { handle: Handle(0x77), t: 4.875, s0: 0.0, s1: 126.0, ..wall(30.0, Vec::new()) };
+        let p = lay(&[thick.clone(), thin.clone()]);
+        let got = area_of(&p, thin.handle, "sheet");
+        assert!((got - 2.0 * 120.0 * 120.0 / 144.0).abs() < 0.01, "in line: thinner board {got}");
+        let got = area_of(&p, thick.handle, "sheet");
+        assert!((got - 240.0 * 120.0 / 144.0).abs() < 0.01, "in line: thicker board {got}");
     }
 
     /// Q6777: each face's board stops at what is over that face. Side 1's room: a rated

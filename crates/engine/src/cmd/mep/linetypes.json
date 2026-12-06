@@ -62,8 +62,7 @@
   },
   "below_floor_title_words": ["UNDERGROUND", "BELOW SLAB", "UNDER SLAB", "BELOW GRADE", "UNDERFLOOR", "UNDER FLOOR", "UNDERSLAB"],
   "min_sizes": [
-    {"systems": ["SAN", "ST"], "min_in": 1.25, "below_floor_min_in": 2.0, "rule": "IPC/UPC: no drainage pipe is smaller than a fixture's 1-1/4\" trap arm, and none below a floor or underground is under 2\""},
-    {"systems": ["V"], "min_in": 1.25, "below_floor_min_in": 1.25, "rule": "IPC/UPC: no vent is smaller than 1-1/4\""}
+    {"systems": ["SAN", "ST"], "min_in": 1.25, "below_floor_min_in": 2.0, "rule": "IPC/UPC: no drainage pipe is smaller than a fixture's 1-1/4\" trap arm, and none below a floor or underground is under 2\""}
   ],
   "small_drain_water": {
     "source": "trade practice: a line too small to be drainage is water; below a floor the domestic cold water service is the usual one",

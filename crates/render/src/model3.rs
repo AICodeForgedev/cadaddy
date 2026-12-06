@@ -311,10 +311,17 @@ fn with_model(d: &Drawing, entities: impl Iterator<Item = cadaddy_doc::Entity>) 
 }
 
 /// A simplified copy: corners merged into a grid of `cells` across the bounds, triangles that
-/// collapse dropped.
+/// collapse dropped. A side thinner than a cell (a tile field, a sheet, a paint film) keeps its
+/// two faces apart, and a thin shape the grid would still wear away (a tenth of its surface gone)
+/// is its box instead: a level of detail never erases a thin piece (Q6969).
 pub fn simplify(s: &Scene, bounds: &Aabb, cells: f64) -> Scene {
     let size = bounds.diag().max(1e-12) / cells.max(1.0);
-    let q = |p: Vec3| ((p.x / size).round() as i64, (p.y / size).round() as i64, (p.z / size).round() as i64);
+    let ext = if bounds.is_empty() { Vec3::ZERO } else { bounds.hi - bounds.lo };
+    // Each axis's cell: a side thinner than a cell is one cell deep (its faces stay apart).
+    let along = |e: f64| if e.is_finite() && e < size { e.max(1e-12) } else { size };
+    let (sx, sy, sz) = (along(ext.x), along(ext.y), along(ext.z));
+    let thin = sx < size || sy < size || sz < size;
+    let q = |p: Vec3| ((p.x / sx).round() as i64, (p.y / sy).round() as i64, (p.z / sz).round() as i64);
     // Each cell's corners averaged.
     let mut sums: std::collections::HashMap<(i64, i64, i64), (Vec3, f64)> = std::collections::HashMap::new();
     for t in &s.tris {
@@ -339,7 +346,19 @@ pub fn simplify(s: &Scene, bounds: &Aabb, cells: f64) -> Scene {
         }
         out.tris.push(Tri { p: t.p.map(at), ..*t });
     }
+    // A thin shape that lost part of its surface to the grid: its box (a slab of its extent).
+    if thin && !s.tris.is_empty() && tris_area(&out) < THIN_KEEP * tris_area(s) {
+        return box_of(s, bounds);
+    }
     out
+}
+
+/// Share of a thin shape's surface its simplified level must keep, else it is drawn as its box.
+const THIN_KEEP: f64 = 0.9;
+
+/// The triangles' total area.
+fn tris_area(s: &Scene) -> f64 {
+    s.tris.iter().map(|t| (t.p[1] - t.p[0]).cross(t.p[2] - t.p[0]).len() * 0.5).filter(|a| a.is_finite()).sum()
 }
 
 /// The box of a scene's triangles as 12 triangles, in the colour most of its surface has.
@@ -1165,6 +1184,43 @@ mod tests {
         let bb = bounds_of(&s);
         assert!(simplify(&s, &bb, 12.0).tris.len() < s.tris.len() / 4);
         assert_eq!(box_of(&s, &bb).tris.len(), 12);
+    }
+
+    /// The area a scene's triangles show seen along z (both faces of a slab counted).
+    fn plan_area(s: &Scene) -> f64 {
+        s.tris.iter().map(|t| (t.p[1] - t.p[0]).cross(t.p[2] - t.p[0]).z.abs() * 0.5).sum()
+    }
+
+    #[test]
+    fn a_thin_long_piece_keeps_its_surface_at_the_simplified_level() {
+        // Q6969: a lay-in tile field (a long, 3/4" thick slab cut into 24" squares, top and
+        // bottom) lost every triangle to the simplified level's grid: its corners merged into one
+        // cell across the thickness and along each square. The simplified level keeps its
+        // surface, or is its box.
+        let mut s = Scene::default();
+        let (w, d, t, step) = (2000.0, 48.0, 0.75, 24.0);
+        let grey = Rgb(220, 220, 215);
+        for z in [0.0, t] {
+            let mut x = 0.0;
+            while x < w {
+                let mut y = 0.0;
+                while y < d {
+                    let c = |a: f64, b: f64| Vec3::new(a, b, z);
+                    s.tris.push(Tri::plain([c(x, y), c(x + step, y), c(x + step, y + step)], grey));
+                    s.tris.push(Tri::plain([c(x, y), c(x + step, y + step), c(x, y + step)], grey));
+                    y += step;
+                }
+                x += step;
+            }
+        }
+        let bb = bounds_of(&s);
+        let before = plan_area(&s);
+        let simple = simplify(&s, &bb, 5.0);
+        let after = plan_area(&simple);
+        assert!(!simple.tris.is_empty(), "the thin piece is not simplified to nothing");
+        assert!(after >= 0.9 * before, "the simplified level keeps the piece's surface: {after} of {before}");
+        assert!(simple.tris.len() <= s.tris.len(), "and is no heavier than the full one");
+        // A shape that is not thin still simplifies away its small triangles (above).
     }
 
     #[test]

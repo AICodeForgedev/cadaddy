@@ -77,7 +77,7 @@ const MAX_WALL_FT: f64 = 6.0;
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new(ADD, "Add", run_add).params(concat!(
-            "{family: text (joist, rim, blocking, truss, rafter, header, plate, stud, beam, column, footing, brace, wall, floor, ceiling, roof, soffit, railing, door, window, base_cabinet, wall_cabinet, tall_cabinet, countertop, shelving, casework, bed, desk, table, chair, sofa, dresser, wardrobe, furniture, equipment, device, light, plumbing_fixture, door_hardware (an item of a door's hardware set: hinge, lockset, closer… by `kind`), or any other name: a generic element of that name, taken off by the piece; ducts, pipes, terminals and conduit go in with mep.add / conduit.route), ",
+            "{family: text (joist, rim, blocking, truss, rafter, header, plate, stud, beam, column, footing, brace, wall, floor, ceiling, roof, soffit, railing, door, window, base_cabinet, wall_cabinet, tall_cabinet, countertop, shelving, casework, bed, desk, table, chair, sofa, dresser, wardrobe, furniture, equipment, device, light, plumbing_fixture, door_hardware (an item of a door's hardware set: hinge, lockset, closer… by `kind`), tree, shrub (a plant: a trunk under a round crown of its spread, size_in [spread, spread, height]; `points` its crown's outline on the plan), or any other name: a generic element of that name, taken off by the piece; ducts, pipes, terminals and conduit go in with mep.add / conduit.route), ",
             "level?: name (default the host's), ",
             "start?: [x, y], end?: [x, y] | points?: [[x, y], ...] (a member, wall, railing or cabinet run along a line; a slab, ceiling or roof by its closed outline) | at?: [x, y] (a column, piece, device, door or window; with rotation_deg), unit?: drawing|ft|in (of every plan coordinate; default drawing units), ",
             "holes?: [[[x, y], ...], ...] (an outline's openings, each a closed outline inside it: a pit, a shaft, a stair well, a hatch; its body, area and volume are the outline's less them), cut_by?: [hex] (elements whose plan outline is an opening in it: a shaft, pit, stair or hoistway, a closed polyline drawn round one), ",
@@ -87,11 +87,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "type?: text (type name or what it is bought as), kind?: text (a device's or equipment's kind: receptacle, smoke_detector, ahu…), tag?: text (its mark), type_mark?, material?, spec_section?, circuit?, panel?: text, properties?: object (name → value), ",
             "made?: drawn|derived|inferred (default drawn with a sheet, else inferred), sheet?: text (where it is drawn), basis?: text (why it is there), unsure?: bool, note?: text, by?: user|agent (default the caller), ",
             "repeat?: {count (at most 2000), spacing_in: inches, direction?: [dx, dy] (default square to a line, to its left; a point's +y)}, ",
+            "plant?: {caliper_in?: inches (its trunk; default the family's, a shrub none), clear_trunk_ft?: feet (its branching height over its grade; default a third of its height)} (a tree or shrub), ",
             "truss?: {profile?: mono|common|peak|flat|<truss type words> (default from type, kind and tag: MONO, KICKER, JACK one slope; COMMON, GABLE, SCISSOR a peak; else flat), heel_in?: inches, pitch?: rise per 12, high_end?: start|end (a mono's; default end), top_chord?, bottom_chord?, webs?: nominal lumber (\"2x4\")} (a truss: its size_in vertical is its overall height; a sloped one is built as its chords and webs along its profile, a flat one as its envelope)",
             "} → {element: {handle, family, part, kind, level, type, size_in, bottom_ft, top_ft, length_ft, override}, elements: [handle], count}: a normal model element, kept through every build (an add override, override.list)"
         )),
         CommandSpec::new(EDIT, "Edit", run_edit).params(concat!(
-            "{handle: hex (an element element.add placed), and any of element.add's values to change, type, kind, tag, size, size_in, start, end, points, at, rotation_deg, justify, bottom_ft, top_ft, elevation_ft, level, properties (null removes one), truss, made, sheet, basis, unsure, note, by, unit, holes (all of an outline's openings; [] fills them in), cut_by, add_holes?: [[[x, y], ...], ...] (openings added to the ones it has), remove_holes?: [[x, y], ...] (each opening round one of these points is filled back in)}",
+            "{handle: hex (an element element.add placed), and any of element.add's values to change, type, kind, tag, size, size_in, start, end, points, at, rotation_deg, justify, bottom_ft, top_ft, elevation_ft, level, properties (null removes one), truss, plant, made, sheet, basis, unsure, note, by, unit, holes (all of an outline's openings; [] fills them in), cut_by, add_holes?: [[[x, y], ...], ...] (openings added to the ones it has), remove_holes?: [[x, y], ...] (each opening round one of these points is filled back in)}",
             " → {element}: laid out again from the changed values in place (its handle, properties and takeoff line kept); its other properties stay"
         )),
         CommandSpec::new(MOVE, "Move", run_move).params(concat!(
@@ -136,6 +137,27 @@ struct Family {
     size: String,
     size_in: Vec<f64>,
     z: Z,
+    /// A plant (a tree, a shrub): its body is a trunk under a round crown, not a box.
+    plant: Option<PlantRule>,
+    basis: String,
+}
+
+/// A plant family's trunk by rule (Q6975): its caliper when the schedule gives none (0: no
+/// trunk) and its clear-trunk (branching) height as a share of its height.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(default)]
+struct PlantRule {
+    caliper_in: f64,
+    clear_trunk_ratio: f64,
+}
+
+/// How a plant's body is faceted: its crown's sides round and bands up, its trunk's sides.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct PlantBody {
+    crown_sides: usize,
+    crown_bands: usize,
+    trunk_sides: usize,
     basis: String,
 }
 
@@ -167,6 +189,7 @@ struct Rules {
     hosted_proud_in: f64,
     hosted_proud_basis: String,
     max_repeat: usize,
+    plant_body: PlantBody,
 }
 
 fn rules() -> Rules {
@@ -273,6 +296,17 @@ struct Placement {
     rule_basis: String,
     /// A truss's profile (Q6917): its body is its chords and webs, not its envelope.
     truss: TrussPlace,
+    /// A plant's trunk as given (Q6975); 0 = the family's rule.
+    plant: PlantPlace,
+}
+
+/// A plant's trunk as the planting schedule gives it: its caliper (inches) and its clear-trunk
+/// (branching) height over its grade (feet); 0 = the family's rule.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+struct PlantPlace {
+    caliper_in: f64,
+    clear_trunk_ft: f64,
 }
 
 /// What a truss is laid out from beside its line and size (its overall height is its vertical
@@ -329,6 +363,25 @@ fn truss_profile(pl: &Placement, a: Vec2, b: Vec2, inch: f64) -> Option<super::t
         web: depth(&pl.truss.webs, r.web_in),
         panel: r.panel_ft * 12.0 * inch,
     })
+}
+
+/// The call's `plant` values onto a placement's (an edit changes the ones it gives); only a
+/// plant family takes them.
+fn plant_param(cmd: &str, p: &Value, family: Option<&Family>, t: &mut PlantPlace) -> Result<()> {
+    let Some(v) = p.get("plant").filter(|v| !v.is_null()) else { return Ok(()) };
+    if family.is_none_or(|f| f.plant.is_none()) {
+        return Err(bad(cmd, "`plant` is a tree's or shrub's trunk (family tree or shrub)"));
+    }
+    if !v.is_object() {
+        return Err(bad(cmd, "`plant` is {caliper_in?, clear_trunk_ft?}"));
+    }
+    if let Some(x) = num(cmd, v, "caliper_in", 0.0, 120.0)? {
+        t.caliper_in = x;
+    }
+    if let Some(x) = num(cmd, v, "clear_trunk_ft", 0.0, MAX_SIZE_IN / 12.0)? {
+        t.clear_trunk_ft = x;
+    }
+    Ok(())
 }
 
 /// The call's `truss` values onto a placement's (an edit changes the ones it gives).
@@ -904,11 +957,109 @@ fn body(pl: &Placement, sp: &BuildingSpec) -> Option<Mesh> {
         }
         _ => {
             let at = v2(*pl.points.first()?);
-            let u = Vec2::from_angle(pl.rotation_deg.to_radians()) * (s(0) / 2.0);
-            super::wallgen::add_box(&mut m, at - u, at + u, s(1), z0, z1);
+            match plant_trunk(pl) {
+                // A tree or shrub (Q6975): a trunk under a round crown, not a box.
+                Some((caliper_in, clear_in)) => {
+                    let pb = rules().plant_body;
+                    let clear = (clear_in * inch).clamp(0.0, (z1 - z0) * 0.9);
+                    let axes = (Vec2::from_angle(pl.rotation_deg.to_radians()), s(0) / 2.0, s(1) / 2.0);
+                    if caliper_in > 0.0 && clear > 0.0 {
+                        let r = (caliper_in * inch / 2.0).min(axes.1.min(axes.2));
+                        add_cylinder(&mut m, at, r, z0, z0 + clear, pb.trunk_sides);
+                    }
+                    add_ellipsoid(&mut m, at, axes, z0 + clear, z1, pb.crown_sides, pb.crown_bands);
+                }
+                None => {
+                    let u = Vec2::from_angle(pl.rotation_deg.to_radians()) * (s(0) / 2.0);
+                    super::wallgen::add_box(&mut m, at - u, at + u, s(1), z0, z1);
+                }
+            }
         }
     }
     (!m.faces.is_empty()).then_some(m)
+}
+
+/// A plant's trunk: its caliper and clear-trunk height (inches), the schedule's when given, else
+/// its family's rule; none for an element that is no plant.
+fn plant_trunk(pl: &Placement) -> Option<(f64, f64)> {
+    let rule = rules().family(&pl.family)?.plant?;
+    let height = pl.vertical_in();
+    let caliper = if pl.plant.caliper_in > 0.0 { pl.plant.caliper_in } else { rule.caliper_in.max(0.0) };
+    let clear = if pl.plant.clear_trunk_ft > 0.0 {
+        pl.plant.clear_trunk_ft * 12.0
+    } else if caliper > 0.0 && rule.clear_trunk_ratio.is_finite() {
+        height * rule.clear_trunk_ratio.clamp(0.0, 0.9)
+    } else {
+        0.0
+    };
+    (caliper.is_finite() && clear.is_finite()).then_some((caliper, clear))
+}
+
+/// Faces round a ring of `n` vertices from `base`: `k` the ring's vertex index wrapped.
+fn ring_index(base: u32, n: usize, k: usize) -> u32 {
+    base + u32::try_from(k % n.max(1)).unwrap_or(0)
+}
+
+/// A vertical `n`-sided cylinder of radius `r` about `c` from `z0` up to `z1`, added to `m`.
+fn add_cylinder(m: &mut Mesh, c: Vec2, r: f64, z0: f64, z1: f64, n: usize) {
+    let n = n.clamp(3, 64);
+    if !(r > 1e-9 && z1 > z0) {
+        return;
+    }
+    let base = u32::try_from(m.vertices.len()).unwrap_or(u32::MAX);
+    for z in [z0, z1] {
+        for k in 0..n {
+            let q = c + Vec2::from_angle(std::f64::consts::TAU * k as f64 / n as f64) * r;
+            m.vertices.push(cadaddy_geom::Vec3::new(q.x, q.y, z));
+        }
+    }
+    let top = base + u32::try_from(n).unwrap_or(0);
+    let f = |v: Vec<u32>| cadaddy_doc::MeshFace { v, hidden: 0 };
+    m.faces.push(f((0..n).rev().map(|k| ring_index(base, n, k)).collect()));
+    m.faces.push(f((0..n).map(|k| ring_index(top, n, k)).collect()));
+    for k in 0..n {
+        m.faces.push(f(vec![ring_index(base, n, k), ring_index(base, n, k + 1), ring_index(top, n, k + 1), ring_index(top, n, k)]));
+    }
+}
+
+/// A low-poly ellipsoid added to `m`: about `c` in plan, its plan semi-axes `a` along `u` and `b`
+/// across it (`axes` = (u, a, b)), from `z0` up to `z1`; `n` sides round and `bands` (even, so a
+/// ring lies at its widest) from pole to pole.
+fn add_ellipsoid(m: &mut Mesh, c: Vec2, axes: (Vec2, f64, f64), z0: f64, z1: f64, n: usize, bands: usize) {
+    let (u, a, b) = axes;
+    let n = n.clamp(8, 96);
+    let bands = (bands.clamp(4, 48) / 2) * 2;
+    if !(a > 1e-9 && b > 1e-9 && z1 > z0) {
+        return;
+    }
+    let v = u.perp();
+    let (zc, h) = ((z0 + z1) / 2.0, (z1 - z0) / 2.0);
+    let first = u32::try_from(m.vertices.len()).unwrap_or(u32::MAX);
+    m.vertices.push(cadaddy_geom::Vec3::new(c.x, c.y, z0));
+    // Rings 1..bands-1 from the bottom up.
+    for j in 1..bands {
+        let phi = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * j as f64 / bands as f64;
+        let (cr, sz) = (phi.cos(), phi.sin());
+        for k in 0..n {
+            let t = std::f64::consts::TAU * k as f64 / n as f64;
+            let q = c + u * (a * cr * t.cos()) + v * (b * cr * t.sin());
+            m.vertices.push(cadaddy_geom::Vec3::new(q.x, q.y, zc + h * sz));
+        }
+    }
+    let top = u32::try_from(m.vertices.len()).unwrap_or(u32::MAX);
+    m.vertices.push(cadaddy_geom::Vec3::new(c.x, c.y, z1));
+    let ring = |j: usize| first + 1 + u32::try_from((j - 1) * n).unwrap_or(0);
+    let f = |v: Vec<u32>| cadaddy_doc::MeshFace { v, hidden: 0 };
+    for k in 0..n {
+        m.faces.push(f(vec![first, ring_index(ring(1), n, k + 1), ring_index(ring(1), n, k)]));
+        m.faces.push(f(vec![top, ring_index(ring(bands - 1), n, k), ring_index(ring(bands - 1), n, k + 1)]));
+    }
+    for j in 1..bands - 1 {
+        for k in 0..n {
+            let (lo, hi) = (ring(j), ring(j + 1));
+            m.faces.push(f(vec![ring_index(lo, n, k), ring_index(lo, n, k + 1), ring_index(hi, n, k + 1), ring_index(hi, n, k)]));
+        }
+    }
 }
 
 fn round2(v: f64) -> f64 {
@@ -1102,6 +1253,20 @@ fn props_of(pl: &Placement, sp: &BuildingSpec, mut ps: Props) -> Props {
             ps.set("width", inches(at(0), src("size"), "its width"));
             ps.set("depth", inches(at(1), src("size"), "its depth"));
             ps.set("height", inches(at(2), src("size"), "its height"));
+            // A plant's spread and trunk (Q6975), the schedule's or the family's rule.
+            if let Some((caliper, clear)) = plant_trunk(pl) {
+                let rule = || ruled.clone();
+                ps.set("spread", inches(round2(at(0).max(at(1))), src("size"), "its crown's spread"));
+                ps.set("caliper", inches(round2(caliper), if pl.plant.caliper_in > 0.0 { given.clone() } else { rule() }, "its trunk's caliper"));
+                ps.set(
+                    "clear_trunk_height",
+                    inches(
+                        round2(clear),
+                        if pl.plant.clear_trunk_ft > 0.0 { given.clone() } else { rule() },
+                        "its trunk's height to its crown (branching height)",
+                    ),
+                );
+            }
         }
     }
     let mut b = Prop::new(round2(pl.bottom_ft * 12.0), src("height")).with_unit("in");
@@ -1293,6 +1458,26 @@ fn resolve(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value, mut pl: Placeme
         }
         pl.points = pts;
     }
+    // A plant drawn as its crown's outline (Q6975): it stands at the outline's middle, its spread
+    // the outline's extent (when no size is given).
+    let mut crown_drawn: Option<[f64; 2]> = None;
+    if fam.as_ref().is_some_and(|fm| fm.plant.is_some()) && pl.points.len() >= 3 {
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for q in &pl.points {
+            for k in 0..2 {
+                lo[k] = lo[k].min(q[k]);
+                hi[k] = hi[k].max(q[k]);
+            }
+        }
+        let inch = upf / 12.0;
+        let (w, d) = ((hi[0] - lo[0]) / inch, (hi[1] - lo[1]) / inch);
+        if !(w > 0.0 && d > 0.0 && w.is_finite() && d.is_finite()) {
+            return Err(bad(cmd, "a plant's crown outline encloses no area"));
+        }
+        crown_drawn = Some([w, d]);
+        pl.points = vec![[(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0]];
+        pl.rotation_deg = 0.0;
+    }
     // Shape checks: what the points must be.
     let need = match pl.shape.as_str() {
         "line" => (2, "a line: `start` and `end`, or `points`"),
@@ -1341,6 +1526,7 @@ fn resolve(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value, mut pl: Placeme
     }
     props_param(cmd, p, &mut pl.props)?;
     truss_param(cmd, p, &mut pl.truss)?;
+    plant_param(cmd, p, fam.as_ref(), &mut pl.plant)?;
     // Size: the call's, else the family's, else the generic one's.
     let given = match (text(cmd, p, "size")?.filter(|x| !x.is_empty()), size_in_param(cmd, p)?) {
         (_, Some(v)) => Some((v, String::new())),
@@ -1378,13 +1564,24 @@ fn resolve(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value, mut pl: Placeme
             }
             out
         }
-        None => {
-            if fresh {
-                pl.nominal = fam.as_ref().map(|fm| fm.size.clone()).unwrap_or_default();
-                pl.defaulted.push("size".into());
+        None => match crown_drawn {
+            // The crown's spread as drawn; its height the family's (or the one it had).
+            Some([w, d]) => {
+                pl.defaulted.retain(|x| x != "size");
+                let mut out = base.clone();
+                out.resize(3, 0.0);
+                out[0] = w;
+                out[1] = d;
+                out
             }
-            base
-        }
+            None => {
+                if fresh {
+                    pl.nominal = fam.as_ref().map(|fm| fm.size.clone()).unwrap_or_default();
+                    pl.defaulted.push("size".into());
+                }
+                base
+            }
+        },
     };
     size.resize(3, 0.0);
     // A hosted or point piece against a wall: turned along it, at its face (or in it).
@@ -1512,6 +1709,9 @@ fn resolve(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value, mut pl: Placeme
         ));
     }
     pl.size_in = size;
+    if pl.plant.clear_trunk_ft > 0.0 && pl.plant.clear_trunk_ft * 12.0 >= pl.vertical_in() {
+        return Err(bad(cmd, format!("its clear trunk ({} ft) reaches its top: a plant's crown is above its trunk", pl.plant.clear_trunk_ft)));
+    }
     // Provenance.
     if let Some(sh) = text(cmd, p, "sheet")? {
         pl.sheet = sh;
@@ -1817,7 +2017,12 @@ mod tests {
             assert!(matches!(f.z.from.as_str(), "floor" | "ceiling" | "next_floor"), "{}", f.family);
             assert!(matches!(f.z.anchor.as_str(), "bottom" | "top"), "{}", f.family);
             assert!(!r.is_mep(&f.family), "{}", f.family);
+            if let Some(pr) = f.plant {
+                assert!(f.shape == "point" && pr.caliper_in >= 0.0 && (0.0..0.9).contains(&pr.clear_trunk_ratio), "{}", f.family);
+            }
         }
+        assert!(r.plant_body.crown_sides >= 16 && r.plant_body.crown_bands >= 4 && r.plant_body.trunk_sides >= 6 && !r.plant_body.basis.is_empty());
+        assert_eq!(r.family("Shade Tree").map(|f| f.family.as_str()), Some("tree"));
         assert_eq!(r.family("Floor Joist").map(|f| f.family.as_str()), Some("joist"));
         assert_eq!(r.family("base-cabinet").map(|f| f.family.as_str()), Some("base_cabinet"));
         assert!(r.is_mep("Cable Tray") && r.is_mep("duct"));

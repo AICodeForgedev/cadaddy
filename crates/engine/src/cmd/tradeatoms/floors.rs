@@ -301,6 +301,8 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
     let mut built: HashMap<Handle, super::super::floorasm::Built> = HashMap::new();
     // Each slab floor's thickness as it was built: its pour's.
     let mut slabs: HashMap<Handle, (f64, Source)> = HashMap::new();
+    // Each level's stacking move (its floor element's): its plan's outlines into the model.
+    let mut moves: Vec<(String, Vec2)> = Vec::new();
     // An outdoor room's slab of its own (a patio's) is no storey's floor: never its slab on grade
     // or its framing (Q6943).
     for e in d
@@ -312,6 +314,9 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         let EntityKind::Mesh(m) = &e.kind else { continue };
         if let Some((polys, z)) = floor_top(m) {
             floors.push((super::super::bspec::made_level(e).unwrap_or_default(), e.handle, polys, z));
+        }
+        if let Some(l) = super::super::bspec::made_level(e) {
+            moves.push((l, super::super::bspec::stacked_by(e)));
         }
         if let Some(t) = super::super::floorasm::slab_of(e) {
             slabs.insert(e.handle, t);
@@ -388,16 +393,13 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         let mut framed = 0;
         // The framing layouts the joist documents draw (Q6688).
         let layouts = super::layout::layouts_of(sp);
-        // The stairs and hoistways through the floors (plan boxes): open, where a layout leaves
-        // the floor's area to be framed (Q6742).
-        let openings: Vec<(Vec2, Vec2)> = d
-            .model
-            .iter()
-            .filter(|e| matches!(super::super::wallgen::made_as(e).as_deref(), Some("stair" | "hoistway")))
-            .filter_map(|e| super::super::fieldview::mesh_box(e))
-            .map(|(lo, hi)| (Vec2::new(lo[0], lo[1]), Vec2::new(hi[0], hi[1])))
-            .take(10_000)
-            .collect();
+        // The stairs and hoistways through the floors (plan boxes and the heights they span):
+        // open in each floor they cross, its framing and every layer on it (Q6742, Q6974).
+        let openings = openings_of(d);
+        // The stairs and hoistways each level's plan draws (its circulation), in the model.
+        let order: Vec<(String, Option<Vec2>)> =
+            levels.iter().map(|l| (l.name.clone(), moves.iter().find(|(n, _)| n.eq_ignore_ascii_case(&l.name)).map(|(_, m)| *m))).collect();
+        let drawn_open = plan_openings(&sp.circulation, &order);
         // The stairs as built (Q6864): the members a floor's layout draws over the stair that
         // rises to it are the stair's framing.
         let stair_rule = super::stairframe::Numbers::of_rule();
@@ -455,7 +457,7 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
                     r,
                     upf,
                     drawn.as_ref().map(|(l, p, b)| (*l, p, *b)),
-                    (&openings, &stairs, &stair_rule),
+                    (&openings, drawn_open.get(&lv.to_ascii_lowercase()).map(Vec::as_slice).unwrap_or_default(), &stairs, &stair_rule),
                     batch,
                 );
                 // The sections' typical details along the walls of their condition (Q6789).
@@ -1461,7 +1463,7 @@ fn framed_floor(
     r: &Rules,
     upf: f64,
     drawn: Option<(&super::layout::Layout, &super::layout::Placed, Option<f64>)>,
-    (openings, stairs, stair_rule): (&[(Vec2, Vec2)], &[super::stairframe::Stair], &super::stairframe::Numbers),
+    (openings, drawn_open, stairs, stair_rule): (&[Opening], &[(Vec2, Vec2)], &[super::stairframe::Stair], &super::stairframe::Numbers),
     batch: &mut Batch,
 ) {
     if bounds_of(polys).is_none() {
@@ -1503,6 +1505,14 @@ fn framed_floor(
     let dz = depth / 12.0 * upf;
     let deck_top = top - top_t;
     let (z1, z0) = (deck_top - sub_t, deck_top - sub_t - dz);
+    // The stairs and hoistways through this floor (Q6974): open in its framing and in every
+    // layer laid on it, the subfloor and underlayment cut at their edges.
+    let reach = (top - stair_rule.top_reach_in / 12.0 * upf).min(z0);
+    let mut here = through(openings, polys, z0, reach, upf);
+    if let Some((lo, hi)) = bounds_of(polys) {
+        here.extend(drawn_open.iter().filter(|(a, b)| a.x < hi.x && b.x > lo.x && a.y < hi.y && b.y > lo.y).take(MAX_OPENINGS).copied());
+    }
+    let open = less_openings(polys, &here);
     if let Some((l, placed, below_top)) = drawn {
         // The stair rising to the floor (Q6864): its members laid under its flights and landings,
         // the floor's build-up over its framing their finish.
@@ -1511,13 +1521,21 @@ fn framed_floor(
         // What the layout leaves out of the floor, framed by the engineer's plans (Q6742).
         let members: Vec<(Vec2, Vec2, f64)> = placed.members.iter().map(|m| (m.a, m.b, m.w)).collect();
         let area_members = sp.floor_framing_of(level).map(|f| f.area_members.as_slice()).unwrap_or_default();
-        frame_the_gaps(level, host, polys, &members, openings, area_members, &fj, z1, upf, batch);
+        frame_the_gaps(level, host, polys, &members, &here, area_members, &fj, z1, upf, batch);
     } else {
-        rule_joists(level, host, polys, walls, sp, r, &fj, (z0, z1), upf, batch);
+        rule_joists(level, host, (polys, &open), walls, sp, r, &fj, (z0, z1), upf, batch);
+    }
+    let left_open = (area_of(polys) - area_of(&open)) / (upf * upf);
+    if left_open > 0.5 {
+        batch.notes.push(format!(
+            "{level}: {} stair or hoistway opening(s) through it ({} sf) left open in its framing, subfloor and underlayment, cut at their edges ({OPENING_RULE})",
+            here.len(),
+            left_open.round()
+        ));
     }
     let first = batch.pieces.len();
     panels(
-        polys,
+        &open,
         "framing",
         "sheathing",
         &format!("{} subfloor panel", inches_text(sub_in)),
@@ -1535,15 +1553,201 @@ fn framed_floor(
         }
     }
     if let Some(u) = underlayment {
-        let area = area_of(polys) / (upf * upf);
+        let area = area_of(&open) / (upf * upf);
         let mut p = Piece::new("concrete", "underlayment", format!("{} gypsum cement underlayment", inches_text(u.0)), level, u.1);
         p.host = Some(host);
         p.size = inches_text(u.0);
         p.area_sf = area;
         p.volume_cf = area * u.0 / 12.0;
-        p.custom = Some(prism(polys, deck_top, top));
+        p.custom = Some(prism(&open, deck_top, top));
         batch.push(p);
     }
+}
+
+/// The rule a floor's openings are left open in its layers by (`tradepractice.json`).
+const OPENING_RULE: &str = "S-FLOOR-OPENING-LAYERS";
+/// Most openings read from a model, and cut out of one polygon.
+const MAX_OPENINGS: usize = 10_000;
+const MAX_OPENINGS_PER_POLY: usize = 200;
+
+/// A built element that opens the floors it crosses (a stair, a hoistway): its plan box and the
+/// heights its body spans (sheet units).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Opening {
+    lo: Vec2,
+    hi: Vec2,
+    z0: f64,
+    z1: f64,
+}
+
+/// The model's elements of the opening kinds ([`OPENING_RULE`]'s `kinds`, else stairs and
+/// hoistways), each as its box, and each elevator shaft its pit and overrun give (`shaft_parts`).
+fn openings_of(d: &Drawing) -> Vec<Opening> {
+    let data = super::super::provenance::rule_data(OPENING_RULE);
+    let mut kinds: Vec<String> = data
+        .get("kinds")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).take(50).map(str::to_ascii_lowercase).collect())
+        .unwrap_or_default();
+    if kinds.is_empty() {
+        kinds = vec!["stair".into(), "hoistway".into()];
+    }
+    let part_words = |k: &str, d: &str| -> Vec<String> {
+        data.get("shaft_parts")
+            .and_then(|v| v.get(k))
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).take(20).map(str::to_ascii_lowercase).collect())
+            .unwrap_or_else(|| vec![d.to_string()])
+    };
+    let (bottoms, tops) = (part_words("bottom", "hoistway-pit"), part_words("top", "elevator-overrun"));
+    let boxed = |e: &cadaddy_doc::Entity| {
+        super::super::fieldview::mesh_box(e)
+            .filter(|(lo, hi)| lo.iter().zip(hi).all(|(l, h)| l.is_finite() && h.is_finite() && h >= l))
+            .map(|([x0, y0, z0], [x1, y1, z1])| Opening { lo: Vec2::new(x0, y0), hi: Vec2::new(x1, y1), z0, z1 })
+    };
+    let of = |words: &[String]| -> Vec<Opening> {
+        d.model
+            .iter()
+            .filter(|e| super::super::wallgen::made_as(e).is_some_and(|k| words.iter().any(|w| w.eq_ignore_ascii_case(&k))))
+            .filter_map(|e| boxed(e.as_ref()))
+            .take(MAX_OPENINGS)
+            .collect()
+    };
+    let mut out = of(&kinds);
+    // An elevator's shaft by its pit and overrun: the pit's plan from its floor up to the top of
+    // the overrun over it (all the way up with none); an overrun with no pit under it, its plan
+    // all the way down.
+    let (pits, overruns) = (of(&bottoms), of(&tops));
+    let over = |a: &Opening, b: &Opening| a.lo.x < b.hi.x && a.hi.x > b.lo.x && a.lo.y < b.hi.y && a.hi.y > b.lo.y;
+    for p in &pits {
+        let top = overruns.iter().filter(|o| over(p, o) && o.z1 > p.z1).map(|o| o.z1).fold(f64::NAN, f64::max);
+        out.push(Opening { z1: if top.is_nan() { f64::MAX } else { top }, ..*p });
+    }
+    for o in overruns.iter().filter(|o| !pits.iter().any(|p| over(p, o))) {
+        out.push(Opening { z0: f64::MIN, ..*o });
+    }
+    out.truncate(MAX_OPENINGS);
+    out
+}
+
+/// The stairs and hoistways each level's plan draws (its circulation outlines of
+/// [`OPENING_RULE`]'s `plan_kinds`), by level (lower case), moved into the model by the level's
+/// stacking move (`order`: the levels from the lowest, each with its move; a level with none
+/// built is skipped). A kind in `plan_open_every_level` (a hoistway: a shaft) is open on every
+/// level that draws it; another (a stair) only where the level under draws one over it too: the
+/// flight below rises through that floor.
+fn plan_openings(circulation: &[cadaddy_walk3d::Circulation], order: &[(String, Option<Vec2>)]) -> HashMap<String, Vec<(Vec2, Vec2)>> {
+    let data = super::super::provenance::rule_data(OPENING_RULE);
+    let words = |k: &str, d: &[&str]| -> Vec<String> {
+        data.get(k)
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).take(20).map(str::to_ascii_lowercase).collect())
+            .unwrap_or_else(|| d.iter().map(|w| (*w).to_string()).collect())
+    };
+    let kinds = words("plan_kinds", &["stair", "hoistway"]);
+    let every = words("plan_open_every_level", &["hoistway"]);
+    let kind_of = |c: &cadaddy_walk3d::Circulation| match c.kind {
+        cadaddy_walk3d::CirculationKind::Stair => "stair",
+        cadaddy_walk3d::CirculationKind::Hoistway => "hoistway",
+        cadaddy_walk3d::CirculationKind::Corridor => "corridor",
+    };
+    // Each level's drawn outlines of each kind, in the model.
+    let rects_on = |level: &str, off: Vec2, kind: &str| -> Vec<(Vec2, Vec2)> {
+        circulation
+            .iter()
+            .take(MAX_OPENINGS)
+            .filter(|c| c.level.eq_ignore_ascii_case(level) && kind_of(c) == kind)
+            .flat_map(|c| c.rects.iter().take(MAX_OPENINGS_PER_POLY))
+            .map(|[a, b]| (Vec2::new(a[0].min(b[0]), a[1].min(b[1])) + off, Vec2::new(a[0].max(b[0]), a[1].max(b[1])) + off))
+            .filter(|(a, b)| a.is_finite() && b.is_finite() && b.x > a.x && b.y > a.y)
+            .collect()
+    };
+    let mut out: HashMap<String, Vec<(Vec2, Vec2)>> = HashMap::new();
+    for (i, (level, off)) in order.iter().enumerate() {
+        let Some(off) = off else { continue };
+        let under = i.checked_sub(1).and_then(|j| order.get(j)).and_then(|(n, o)| o.map(|o| (n.as_str(), o)));
+        for kind in &kinds {
+            let mine = rects_on(level, *off, kind);
+            let below = under.map(|(n, o)| rects_on(n, o, kind)).unwrap_or_default();
+            let open = mine
+                .into_iter()
+                .filter(|(a, b)| every.contains(kind) || below.iter().any(|(c, d)| c.x.max(a.x) < d.x.min(b.x) && c.y.max(a.y) < d.y.min(b.y)));
+            out.entry(level.to_ascii_lowercase()).or_default().extend(open);
+        }
+    }
+    out
+}
+
+/// The openings through a floor whose framing's underside is at `z0`: those over its polygons
+/// whose body starts under the framing and reaches up past `reach` (the lower of that underside
+/// and the stair rule's reach under the floor's surface): a stair rising to the floor, a stair or
+/// hoistway running on through it. A stair that starts on the floor is none of its.
+fn through(openings: &[Opening], polys: &[Vec<Vec2>], z0: f64, reach: f64, upf: f64) -> Vec<(Vec2, Vec2)> {
+    let Some((lo, hi)) = bounds_of(polys) else { return Vec::new() };
+    let tol = 0.01 * upf / 12.0;
+    openings
+        .iter()
+        .filter(|o| o.z0 < z0 - tol && o.z1 > reach + tol)
+        .filter(|o| o.hi.x - o.lo.x > tol && o.hi.y - o.lo.y > tol)
+        .filter(|o| o.lo.x < hi.x && o.hi.x > lo.x && o.lo.y < hi.y && o.hi.y > lo.y)
+        .map(|o| (o.lo, o.hi))
+        .collect()
+}
+
+/// Polygons less the plan boxes `openings` (Q6974): each polygon a box reaches is split into
+/// the parts of it outside every box (its extents less the boxes cut into rectangles, row by
+/// row, the polygon clipped to each); a polygon no box reaches is kept whole.
+pub(super) fn less_openings(polys: &[Vec<Vec2>], openings: &[(Vec2, Vec2)]) -> Vec<Vec<Vec2>> {
+    let mut out = Vec::new();
+    for poly in polys.iter().take(10_000) {
+        let Some((lo, hi)) = bounds_of(std::slice::from_ref(poly)) else {
+            out.push(poly.clone());
+            continue;
+        };
+        let hits: Vec<(Vec2, Vec2)> =
+            openings.iter().filter(|(a, b)| a.x < hi.x && b.x > lo.x && a.y < hi.y && b.y > lo.y).take(MAX_OPENINGS_PER_POLY).copied().collect();
+        if hits.is_empty() {
+            out.push(poly.clone());
+            continue;
+        }
+        let cuts = |from: f64, to: f64, at: &dyn Fn(&(Vec2, Vec2)) -> [f64; 2]| {
+            let mut v = vec![from, to];
+            v.extend(hits.iter().flat_map(at).filter(|c| *c > from && *c < to));
+            v.sort_by(f64::total_cmp);
+            v.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+            v
+        };
+        let xs = cuts(lo.x, hi.x, &|(a, b)| [a.x, b.x]);
+        let ys = cuts(lo.y, hi.y, &|(a, b)| [a.y, b.y]);
+        let mut keep = |x0: f64, x1: f64, y0: f64, y1: f64| {
+            let c = clip_box(poly, Vec2::new(x0, y0), Vec2::new(x1, y1));
+            if c.len() >= 3 && cadaddy_geom::shoelace(&c).abs() > 1e-9 {
+                out.push(c);
+            }
+        };
+        for row in ys.windows(2) {
+            let [y0, y1] = row else { continue };
+            let cy = (y0 + y1) / 2.0;
+            let mut start: Option<f64> = None;
+            for col in xs.windows(2) {
+                let [x0, x1] = col else { continue };
+                let cx = (x0 + x1) / 2.0;
+                let open = hits.iter().any(|(a, b)| cx > a.x && cx < b.x && cy > a.y && cy < b.y);
+                match (open, start) {
+                    (false, None) => start = Some(*x0),
+                    (true, Some(s)) => {
+                        keep(s, *x0, *y0, *y1);
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(s) = start {
+                keep(s, hi.x, *y0, *y1);
+            }
+        }
+    }
+    out
 }
 
 /// The longest span between a floor's edges and the bearing lines across `dir` (drawing units).
@@ -1569,7 +1773,7 @@ fn longest_span(polys: &[Vec<Vec2>], dir: Vec2, bearings: &[Bearing]) -> f64 {
 fn rule_joists(
     level: &str,
     host: Handle,
-    polys: &[Vec<Vec2>],
+    (polys, open): (&[Vec<Vec2>], &[Vec<Vec2>]),
     walls: &[&super::walls::Wall],
     sp: &BuildingSpec,
     r: &Rules,
@@ -1641,7 +1845,9 @@ fn rule_joists(
             s.doc.as_deref().unwrap_or_default().chars().take(120).collect::<String>()
         ));
     }
-    for line in lines_across(polys, dir, spacing / 12.0 * upf, w) {
+    // Each joist line over the floor less its openings: a joist stops at a stair or hoistway's
+    // edge (Q6974).
+    for line in lines_across(open, dir, spacing / 12.0 * upf, w) {
         for (a, b) in line {
             let x = a.dot(across);
             for (pa, pb, bears) in joist_spans(a, b, dir, x, &bearings, min_span, end) {
@@ -2607,6 +2813,111 @@ mod tests {
         let mut batch = Batch::default();
         frame_the_gaps("2", Handle(1), &polys, &full, &[], &area, &fj, 100.0, upf, &mut batch);
         assert!(batch.pieces.is_empty(), "{:?}", batch.notes);
+    }
+
+    /// A stair or hoistway opens the floor it rises into or runs through (Q6974), never the
+    /// floor it starts on or one it stays under.
+    #[test]
+    fn a_floor_is_opened_by_what_rises_into_it_not_by_what_starts_on_it() {
+        let upf = 12.0;
+        let floor = vec![vec![Vec2::new(0.0, 0.0), Vec2::new(480.0, 0.0), Vec2::new(480.0, 360.0), Vec2::new(0.0, 360.0)]];
+        // The floor's top at 120", its framing's underside 14" under it.
+        let (top, z0) = (120.0, 106.0);
+        let reach = (top - 12.0f64).min(z0);
+        let o = |x: f64, z0: f64, z1: f64| Opening { lo: Vec2::new(x, 40.0), hi: Vec2::new(x + 92.0, 172.0), z0, z1 };
+        let openings = [
+            // Rises from the floor under it to 7" under this one.
+            o(20.0, 0.0, 113.0),
+            // Starts on this floor and rises to the next.
+            o(140.0, 120.0, 233.0),
+            // A hoistway from the pit to the roof.
+            o(260.0, -48.0, 400.0),
+            // A short stair down into a sunken area of the storey under it.
+            o(380.0, 30.0, 60.0),
+        ];
+        let here = through(&openings, &floor, z0, reach, upf);
+        let xs: Vec<f64> = here.iter().map(|(lo, _)| lo.x).collect();
+        assert_eq!(xs, vec![20.0, 260.0], "{here:?}");
+        // A stair whose top tread is 7" under the floor still opens a floor framed only 6" deep.
+        let shallow = through(&openings, &floor, 113.5, (top - 12.0f64).min(113.5), upf);
+        assert!(shallow.iter().any(|(lo, _)| lo.x == 20.0), "{shallow:?}");
+        // Off the floor's plan: none.
+        assert!(
+            through(&[Opening { lo: Vec2::new(600.0, 0.0), hi: Vec2::new(700.0, 100.0), z0: 0.0, z1: 113.0 }], &floor, z0, reach, upf).is_empty()
+        );
+    }
+
+    /// The stairs and hoistways the plans draw (Q6974): a hoistway opens every level that draws
+    /// it; a stair only a level whose storey under draws one over it; each moved into the model.
+    #[test]
+    fn a_drawn_stair_opens_a_floor_only_over_the_one_below_and_a_hoistway_every_floor() {
+        use cadaddy_walk3d::{Circulation, CirculationKind};
+        let c = |kind: CirculationKind, level: &str, ox: f64, r: [[f64; 2]; 2]| Circulation {
+            kind,
+            level: level.into(),
+            name: "X".into(),
+            at: [0.0, 0.0],
+            rects: vec![[[r[0][0] + ox, r[0][1]], [r[1][0] + ox, r[1][1]]]],
+        };
+        let circ = vec![
+            // A stair drawn on all three plans (each drawn 1000" east of the one under it).
+            c(CirculationKind::Stair, "1", 0.0, [[100.0, 100.0], [208.0, 181.0]]),
+            c(CirculationKind::Stair, "2", 1000.0, [[100.0, 100.0], [208.0, 181.0]]),
+            c(CirculationKind::Stair, "3", 2000.0, [[100.0, 100.0], [208.0, 181.0]]),
+            // A stair only the top plan draws (to the roof): nothing rises to it.
+            c(CirculationKind::Stair, "3", 2000.0, [[400.0, 100.0], [500.0, 180.0]]),
+            // A hoistway the first plan's trace missed: open on every plan that draws it.
+            c(CirculationKind::Hoistway, "2", 1000.0, [[300.0, 100.0], [387.0, 181.0]]),
+            c(CirculationKind::Hoistway, "3", 2000.0, [[300.0, 100.0], [387.0, 181.0]]),
+            c(CirculationKind::Corridor, "2", 1000.0, [[0.0, 200.0], [600.0, 260.0]]),
+        ];
+        let order = vec![
+            ("1".to_string(), Some(Vec2::ZERO)),
+            ("2".to_string(), Some(Vec2::new(-1000.0, 0.0))),
+            ("3".to_string(), Some(Vec2::new(-2000.0, 0.0))),
+        ];
+        let open = plan_openings(&circ, &order);
+        let at = |l: &str| {
+            let mut v: Vec<(f64, f64, f64, f64)> = open.get(l).map(|v| v.iter().map(|(a, b)| (a.x, a.y, b.x, b.y)).collect()).unwrap_or_default();
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            v
+        };
+        assert_eq!(at("1"), vec![], "the lowest level: nothing under it");
+        assert_eq!(at("2"), vec![(100.0, 100.0, 208.0, 181.0), (300.0, 100.0, 387.0, 181.0)]);
+        assert_eq!(at("3"), vec![(100.0, 100.0, 208.0, 181.0), (300.0, 100.0, 387.0, 181.0)]);
+        // A level with no built floor (no move) has none.
+        let order = vec![("1".to_string(), Some(Vec2::ZERO)), ("2".to_string(), None), ("3".to_string(), Some(Vec2::new(-2000.0, 0.0)))];
+        let open = plan_openings(&circ, &order);
+        assert!(open.get("2").is_none_or(Vec::is_empty) && open.get("3").is_some_and(|v| v.len() == 1), "{open:?}");
+    }
+
+    /// A floor less its openings keeps every part of it outside them (Q6974).
+    #[test]
+    fn a_floor_less_its_openings_keeps_the_rest_of_it() {
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)];
+        // An L: 480" x 240" with a 240" x 240" leg, two openings, one across its inside corner.
+        let l = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(480.0, 0.0),
+            Vec2::new(480.0, 240.0),
+            Vec2::new(240.0, 240.0),
+            Vec2::new(240.0, 480.0),
+            Vec2::new(0.0, 480.0),
+        ];
+        let holes = [(Vec2::new(40.0, 40.0), Vec2::new(132.0, 172.0)), (Vec2::new(200.0, 200.0), Vec2::new(300.0, 300.0))];
+        let left = less_openings(std::slice::from_ref(&l), &holes);
+        let a = area_of(&left);
+        // The L's area less the first hole and the part of the second inside the L.
+        let want = area_of(std::slice::from_ref(&l)) - 92.0 * 132.0 - (100.0 * 100.0 - 60.0 * 60.0);
+        assert!((a - want).abs() < 1e-6, "{a} vs {want}");
+        // Nothing left over a hole.
+        for (lo, hi) in &holes {
+            let inside: f64 = left.iter().map(|p| cadaddy_geom::shoelace(&clip_box(p, *lo, *hi)).abs()).sum();
+            assert!(inside < 1e-6, "{inside} left over {lo:?}");
+        }
+        // A polygon no opening reaches is kept as it is.
+        let far = rect(1000.0, 0.0, 1100.0, 100.0);
+        assert_eq!(less_openings(std::slice::from_ref(&far), &holes), vec![far]);
     }
 
     #[test]

@@ -78,6 +78,7 @@ pub(crate) mod shear;
 mod stairframe;
 mod standin;
 mod wallfollow;
+use wallfollow::Relay;
 pub(crate) mod wallnotes;
 mod wallpacks;
 mod walls;
@@ -828,6 +829,9 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<S
     // Each ceiling at the underside of its last board layer as laid, what hangs from it flush
     // with it, their boxes on the boards (Q6806).
     let finish = super::ceilfinish::settle(d, sp);
+    // Each wall device's plate on the finish laid over its face, its box flush with the board
+    // (Q6962).
+    let wall_finish = super::wallfinish::settle(d, sp).json();
     let rows = super::mepatoms::reindex(d);
     let total: usize = emitted.by_trade.values().flat_map(|m| m.values()).sum();
     let mut checks = batch.checks;
@@ -841,6 +845,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<S
     }
     json!({
         "ceilingFinish": finish,
+        "wallDeviceFinish": wall_finish,
         "tradePieces": total,
         "tradePiecesByTrade": emitted.by_trade,
         "tradeNotes": batch.notes.iter().take(40).collect::<Vec<_>>(),
@@ -1060,7 +1065,7 @@ pub(crate) fn relay_walls(d: &mut Drawing, sp: &BuildingSpec, walls: &BTreeMap<H
         }
         ps.get(key::HOST).and_then(|p| hosts.get(p.text().trim()).copied())
     };
-    let r = replace_owned(d, &batch, &of_piece, &of_element, true, upf / 12.0);
+    let r = replace_owned(d, &batch, &of_piece, &of_element, true, upf / 12.0, None);
     // A kept piece is the new type's now.
     for (h, i) in &r.kept {
         let Some(p) = batch.pieces.get(*i) else { continue };
@@ -1079,6 +1084,8 @@ pub(crate) fn relay_walls(d: &mut Drawing, sp: &BuildingSpec, walls: &BTreeMap<H
             e.common.xdata = props::write(&e.common.xdata, &ps).into();
         });
     }
+    // Their devices' plates on the finish laid again, their boxes on the board (Q6962).
+    let wall_finish = super::wallfinish::settle_on(d, sp, Some(&host_set));
     let laid: usize = r.emitted.by_trade.values().flat_map(|m| m.values()).sum();
     let types: BTreeSet<&str> = walls.values().map(String::as_str).collect();
     json!({
@@ -1094,6 +1101,7 @@ pub(crate) fn relay_walls(d: &mut Drawing, sp: &BuildingSpec, walls: &BTreeMap<H
         "personEditsCarried": r.carried,
         "byTrade": r.emitted.by_trade,
         "otherSources": other.json(),
+        "wallDeviceFinish": wall_finish.json(),
         "ms": (started.elapsed().as_secs_f64() * 1000.0).round(),
     })
 }
@@ -1279,6 +1287,10 @@ struct Replaced {
     /// New pieces that took over the properties a person set on the piece they replace.
     carried: usize,
     emitted: Emitted,
+    /// Following a body edit ([`Relay`]): new pieces left out where a member stands in their slot
+    /// already, and new studs stopped under a plate or member over them.
+    filled: usize,
+    stopped: usize,
 }
 
 /// The pieces on `hosts` (of `trade`, or any) replaced by the new layout's on them in `batch`
@@ -1298,7 +1310,7 @@ fn replace_on(d: &mut Drawing, batch: &Batch, hosts: &HashMap<String, Handle>, t
         }
         ps.get(key::HOST).and_then(|p| hosts.get(p.text().trim()).copied())
     };
-    replace_owned(d, batch, &of_piece, &of_element, reindex, inch)
+    replace_owned(d, batch, &of_piece, &of_element, reindex, inch, None)
 }
 
 /// [`replace_on`] over the pieces an owner is found for: `of_piece` for the layout's pieces,
@@ -1311,6 +1323,7 @@ fn replace_owned(
     of_element: &dyn Fn(&cadaddy_doc::Entity, &Props) -> Option<Handle>,
     reindex: bool,
     inch: f64,
+    relay: Option<&Relay>,
 ) -> Replaced {
     let mine: Vec<usize> = (0..batch.pieces.len()).filter(|i| batch.pieces.get(*i).is_some_and(|p| of_piece(*i, p).is_some())).collect();
     let mut gone: Vec<Handle> = Vec::new();
@@ -1376,6 +1389,10 @@ fn replace_owned(
                 kept.push((k.handle, i));
                 stays.push(n);
             }
+            // Following a wall's body edit, a piece a person made or edited is no layout's to
+            // take out (Q6978): it stays where it is, and stands in for what fills its slot
+            // ([`Relay::filled`]).
+            None if relay.is_some() => {}
             None => {
                 hand_gone += 1;
                 gone.push(k.handle);
@@ -1402,8 +1419,14 @@ fn replace_owned(
     }
     let (mut covered, mut cut) = (0usize, 0usize);
     let mut take: Vec<(usize, Option<Piece>)> = Vec::new();
+    let mut filled = 0usize;
     for i in mine {
         let Some(p) = batch.pieces.get(i) else { continue };
+        // A member already standing in its slot (Q6978): kept, none laid beside it.
+        if relay.is_some_and(|r| r.filled(p, inch)) {
+            filled += 1;
+            continue;
+        }
         let near: &[usize] = match of_piece(i, p) {
             Some(h) if !round.is_empty() => round.get(&(h, standin::item_of(&key_of_piece(p)))).map(Vec::as_slice).unwrap_or(&[]),
             _ => &[],
@@ -1438,9 +1461,16 @@ fn replace_owned(
     }
     let at: HashMap<usize, usize> = take.iter().enumerate().map(|(n, (i, _))| (*i, n)).collect();
     let mut sub = Batch::default();
+    let mut filled_cut = 0usize;
     for (i, cut_to) in take {
         let Some(p) = cut_to.or_else(|| batch.pieces.get(i).cloned()) else { continue };
         let mut p = p;
+        // A stud stops under the plate or member it would run into (Q6978).
+        if let Some(r) = relay
+            && r.stop_under(&mut p, inch)
+        {
+            filled_cut += 1;
+        }
         p.links = p.links.iter().filter_map(|j| at.get(j).copied()).collect();
         sub.pieces.push(p);
     }
@@ -1467,7 +1497,7 @@ fn replace_owned(
     if reindex {
         super::mepatoms::reindex(d);
     }
-    Replaced { gone: gone.len(), kept, hand_gone, covered, cut, carried, emitted }
+    Replaced { gone: gone.len(), kept, hand_gone, covered, cut, carried, emitted, filled, stopped: filled_cut }
 }
 
 /// Lay the finishes of the focus's walls, rooms and ceilings again (Q6816): their flooring,
@@ -1484,8 +1514,11 @@ pub(crate) fn relay_finishes(d: &mut Drawing, sp: &BuildingSpec, focus: Focus, r
     let rules = Rules::of(d, sp);
     let only: BTreeSet<String> = ["finishes".to_string()].into_iter().collect();
     let (walls, rooms, ceilings) = (focus.walls.len(), focus.rooms.len(), focus.ceilings.len());
+    let wall_set = focus.walls.clone();
     let (batch, _) = lay_focused(d, sp, &rules, Some(&only), Some(focus));
     let r = replace_on(d, &batch, &hosts, Some("finishes"), reindex, upf_of(sp) / 12.0);
+    // The devices in those walls: their plates on the finish laid again (Q6962).
+    let wall_finish = super::wallfinish::settle_on(d, sp, Some(&wall_set));
     let laid: usize = r.emitted.by_trade.values().flat_map(|m| m.values()).sum();
     json!({
         "walls": walls,
@@ -1497,6 +1530,7 @@ pub(crate) fn relay_finishes(d: &mut Drawing, sp: &BuildingSpec, focus: Focus, r
         "coveredByKept": r.covered,
         "cutRoundKept": r.cut,
         "personEditsCarried": r.carried,
+        "wallDeviceFinish": wall_finish.json(),
         "ms": (started.elapsed().as_secs_f64() * 1000.0).round(),
     })
 }
@@ -1596,14 +1630,30 @@ pub(crate) fn framing_members(d: &Drawing, sp: &BuildingSpec) -> Vec<Member> {
     out
 }
 
+/// A device or a piece of casework a layout looks up (backing behind it, blocking).
+#[derive(Clone, Debug)]
+pub(crate) struct DeviceEl {
+    pub level: String,
+    /// Its kind (`receptacle`; `casework` for every piece of casework).
+    pub kind: String,
+    /// Its body's centre, underside and top (sheet units).
+    pub c: Vec3,
+    pub h: Handle,
+    pub z0: f64,
+    pub z1: f64,
+    /// What it is called (its item, type, family and tag, joined).
+    pub name: String,
+}
+
 /// What every layout looks up: the built walls, rooms, doors and windows by level, the levels'
 /// floors and the electrical and MEP pieces (for crossings).
 pub(crate) struct Ctx {
     pub upf: f64,
     /// Rooms: level, name, outline (sheet units), handle.
     pub rooms: Vec<RoomEl>,
-    /// Devices and casework: level, kind, centre, handle.
-    pub devices: Vec<(String, String, Vec3, Handle)>,
+    /// Devices and casework: level, kind, centre, handle, the underside and top of its body and
+    /// its name (Q6979).
+    pub devices: Vec<DeviceEl>,
     /// What the other trades set inside the walls (boxes, devices, equipment): the stud layout
     /// stands its studs beside them (Q6623).
     pub in_wall: InWallIndex,
@@ -1913,7 +1963,17 @@ impl Ctx {
                         ps.get(key::KIND).map(Prop::text).unwrap_or_default().replace(' ', "_").to_ascii_lowercase()
                     };
                     let c = Vec3::new((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0);
-                    devices.push((level, kind, c, e.handle));
+                    // What it is called: its item, type, family, tag and name (a `WINDOW STOOL`).
+                    let name = ["item", "type", "family", "tag", "name", "description"]
+                        .iter()
+                        .filter_map(|k| ps.get(k).map(Prop::text))
+                        .filter(|t| !t.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(400)
+                        .collect();
+                    devices.push(DeviceEl { level, kind, c, h: e.handle, z0: lo[2], z1: hi[2], name });
                 }
                 _ => {}
             }
@@ -2011,6 +2071,7 @@ fn run_build(s: &mut Session, p: &Value) -> Result<Value> {
         "indexRows": r["tradeIndexRows"],
         "shear_walls": r["shearWalls"],
         "ceiling_finish": r["ceilingFinish"],
+        "wall_device_finish": r["wallDeviceFinish"],
     }))
 }
 

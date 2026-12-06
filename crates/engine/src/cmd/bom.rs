@@ -150,6 +150,9 @@ struct Line {
     /// A trade piece line's pieces (Q6527): their count and every measure they carry, beside
     /// the line's quantity.
     measures: Option<Measures>,
+    /// A pipe line's feet standing up (risers, fixture legs, drops, Q6964); the rest of its
+    /// `net` lies horizontal. Shown on the line as `horizontal_ft` and `vertical_ft`.
+    vertical_ft: Option<f64>,
 }
 
 /// What a line's pieces measure: how many pieces, feet, square feet, cubic yards and pounds.
@@ -663,6 +666,10 @@ fn merge(x: &mut Line, l: Line) {
         }
         (a, b) => a.or(b),
     };
+    x.vertical_ft = match (x.vertical_ft, l.vertical_ft) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
+    };
 }
 
 /// Another trade's element in `by_others`: its party, why, the words that say so, and our part.
@@ -727,6 +734,7 @@ fn rough_in_lines(
                 product: Product::default(),
                 made: "",
                 measures: None,
+                vertical_ft: None,
             },
         );
     }
@@ -912,6 +920,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                             product,
                             made: "",
                             measures: None,
+                            vertical_ft: None,
                         },
                     );
                 }
@@ -977,6 +986,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                             product,
                             made,
                             measures: None,
+                            vertical_ft: None,
                         },
                     );
                     if Kind::text_is_any(kind, &[Kind::Receptacle, Kind::Switch, Kind::DataOutlet]) {
@@ -1023,6 +1033,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                                     product: Product::default(),
                                     made: "",
                                     measures: None,
+                                    vertical_ft: None,
                                 },
                             );
                         }
@@ -1050,6 +1061,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                                 product: Product::default(),
                                 made: "",
                                 measures: None,
+                                vertical_ft: None,
                             },
                         );
                     }
@@ -1079,6 +1091,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                     product: Product::default(),
                     made: "",
                     measures: None,
+                    vertical_ft: None,
                 },
             );
         }
@@ -1135,6 +1148,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                         product: Product::default(),
                         made: "",
                         measures: None,
+                        vertical_ft: None,
                     },
                 );
                 let sticks = (len / STICK_FT).ceil();
@@ -1165,6 +1179,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                             product: Product::default(),
                             made: "",
                             measures: None,
+                            vertical_ft: None,
                         },
                     );
                 }
@@ -1202,6 +1217,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                             product: Product::default(),
                             made: "",
                             measures: None,
+                            vertical_ft: None,
                         },
                     );
                     if large_conductor(&size) && !ground {
@@ -1223,6 +1239,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                                 product: Product::default(),
                                 made: "",
                                 measures: None,
+                                vertical_ft: None,
                             },
                         );
                     }
@@ -1255,6 +1272,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                     product: Product::default(),
                     made: "",
                     measures: None,
+                    vertical_ft: None,
                 },
             );
         }
@@ -1301,6 +1319,7 @@ fn breaker_lines(lines: &mut Vec<Line>, ix: &super::mepatoms::Index, handles: &B
                 product: Product::default(),
                 made: "",
                 measures: None,
+                vertical_ft: None,
             },
         );
     }
@@ -1338,6 +1357,7 @@ fn lv_pathway_lines(s: &Session, lines: &mut Vec<Line>) {
                     product: Product::default(),
                     made: "",
                     measures: None,
+                    vertical_ft: None,
                 },
             );
         }
@@ -1366,6 +1386,7 @@ fn lv_pathway_lines(s: &Session, lines: &mut Vec<Line>) {
                 product: Product::default(),
                 made: "",
                 measures: None,
+                vertical_ft: None,
             },
         );
     }
@@ -1445,6 +1466,7 @@ fn atom_lines(
                 product: Product::default(),
                 made: made_of(&k.made),
                 measures: None,
+                vertical_ft: None,
             },
         );
     }
@@ -1480,6 +1502,7 @@ fn zero_ten_pairs(s: &Session, lines: &mut Vec<Line>) {
                 product: Product::default(),
                 made: "",
                 measures: None,
+                vertical_ft: None,
             },
         );
     }
@@ -1532,6 +1555,7 @@ fn power_packs(s: &Session, lines: &mut Vec<Line>) -> Vec<Value> {
                     product: Product::default(),
                     made: "inferred",
                     measures: None,
+                    vertical_ft: None,
                 },
             );
         }
@@ -2883,6 +2907,7 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
                 level: st(&p, key::LEVEL),
                 made: made(&p),
                 elements: segments(&p),
+                vertical_ft: Some(num(&p, "vertical_ft")),
                 ..Line::default()
             },
         );
@@ -3787,6 +3812,7 @@ fn concrete(s: &Session, lines: &mut Vec<Line>) -> (Vec<Value>, ConcreteTaken) {
                     product: Product::default(),
                     made: "",
                     measures: None,
+                    vertical_ft: None,
                 },
             );
         };
@@ -4010,6 +4036,7 @@ fn trade_piece_lines(
                 waste_qty: waste.map(|f| if unit == "each" { (net * (1.0 + f)).ceil() - net } else { net * f }),
                 made: made_of(&k.made),
                 measures: Some(measures),
+                vertical_ft: None,
                 ..Line::default()
             },
         );
@@ -4255,6 +4282,13 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(m) = &l.measures {
                 v["measures"] = m.json();
+            }
+            // A pipe line's horizontal and vertical feet (Q6964): properties of the line, its net
+            // their sum.
+            if let Some(vf) = l.vertical_ft.filter(|v| v.is_finite()) {
+                let vertical = round(vf.clamp(0.0, l.net.max(0.0)));
+                v["vertical_ft"] = json!(vertical);
+                v["horizontal_ft"] = json!(round(round(l.net) - vertical));
             }
             // Level always included (Q5243 MUST 5).
             v[key::LEVEL] = json!(l.level);

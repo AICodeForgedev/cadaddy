@@ -1000,6 +1000,12 @@ mod tests {
         assert_eq!(r.class(&atom("wire")).0, Tier::Detail);
         assert_eq!(r.class(&atom("conduit")), (Tier::Room, Some(Tier::Floor), r.class(&atom("conduit")).2));
         assert_eq!(r.class(&atom("box")).0, Tier::Room);
+        // A room's finished surfaces draw wherever the ceilings and walls they finish do (Q6969);
+        // the small finish pieces stay up close.
+        for k in ["tile", "paint", "board", "flooring"] {
+            assert_eq!(r.class(&atom(k)).0, Tier::Floor, "{k}");
+        }
+        assert_eq!(r.class(&atom("grid_tee")).0, Tier::Detail);
         // A conduit run as one element (not pieces) is a run: floor.
         assert_eq!(r.class(&Facts { kind: "conduit".into(), trade: "conduit".into(), ..Facts::default() }).0, Tier::Floor);
         let eq = |text: &str, extent: f64| Facts {

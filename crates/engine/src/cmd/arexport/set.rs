@@ -918,7 +918,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let tri_cap = cap_param(p, "max_triangles", set.tri_cap())?;
     let byte_cap = cap_param(p, "max_bytes", if set.max_bytes == 0 { rules.caps.max_bytes } else { set.max_bytes })?;
     let room_caps = (cap_param(p, "max_triangles", rules.caps.max_triangles)?, cap_param(p, "max_bytes", rules.caps.max_bytes)?);
-    let frame = Frame::of_spec(d, &sp);
+    let frame = Frame::of_spec(d, &sp).placing_as_modelled(d);
     let all_rooms = rooms(d, &frame);
     if all_rooms.len() > MAX_SET_ROOMS {
         return Err(bad(CMD, format!("{} rooms: a set writes at most {MAX_SET_ROOMS} room packages", all_rooms.len())));

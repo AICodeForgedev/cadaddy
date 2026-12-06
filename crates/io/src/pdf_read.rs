@@ -325,13 +325,57 @@ fn fingerprint(bytes: &[u8]) -> u64 {
     h
 }
 
+/// What reading a page's pictures gave: the lines read and the report.
+type PictureReading = std::sync::Arc<(Vec<crate::pdf_pictures::PictureText>, crate::pdf_pictures::PictureReport)>;
+
+/// Which page's pictures a reading is of: the file's fingerprint and length, the page, and
+/// whether its images were decoded for drawing too (they share the decode budget).
+type PictureKey = (u64, usize, u32, bool);
+
+/// Page picture readings kept, newest last: a job imports each sheet once per stage, and the
+/// pictures of a page (decoded, put together, read) are the same every time (Q6972).
+static PICTURE_CACHE: std::sync::Mutex<Vec<(PictureKey, PictureReading)>> = std::sync::Mutex::new(Vec::new());
+
+/// Most page picture readings kept, and the most lines read they hold between them.
+const PICTURE_CACHE_PAGES: usize = 512;
+const PICTURE_CACHE_LINES: usize = 400_000;
+
+fn cached_pictures(key: &PictureKey) -> Option<PictureReading> {
+    let cache = PICTURE_CACHE.lock().ok()?;
+    cache.iter().find(|(k, _)| k == key).map(|(_, r)| std::sync::Arc::clone(r))
+}
+
+fn keep_pictures(key: PictureKey, reading: PictureReading) {
+    let Ok(mut cache) = PICTURE_CACHE.lock() else { return };
+    if cache.iter().any(|(k, _)| *k == key) {
+        return;
+    }
+    cache.push((key, reading));
+    while cache.len() > PICTURE_CACHE_PAGES || (cache.len() > 1 && cache.iter().map(|(_, r)| r.0.len()).sum::<usize>() > PICTURE_CACHE_LINES) {
+        cache.remove(0);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Pictures decoded on this thread only to read their tables (tests count them).
+    pub(crate) static PICTURE_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The parsed document of `bytes`: a big file (a merged print set read page by page, by several
 /// threads at once) is parsed once while it stays among the last few read.
 fn load_cached(bytes: &[u8]) -> Result<std::sync::Arc<Document>> {
     if bytes.len() < CACHE_MIN_BYTES {
         return load(bytes).map(std::sync::Arc::new);
     }
-    let key = fingerprint(bytes);
+    load_cached_as(bytes, fingerprint(bytes))
+}
+
+/// [`load_cached`] for a file whose [`fingerprint`] is `key`.
+fn load_cached_as(bytes: &[u8], key: u64) -> Result<std::sync::Arc<Document>> {
+    if bytes.len() < CACHE_MIN_BYTES {
+        return load(bytes).map(std::sync::Arc::new);
+    }
     let slot: DocSlot = {
         let Ok(mut cache) = DOC_CACHE.lock() else { return load(bytes).map(std::sync::Arc::new) };
         if let Some((_, _, slot)) = cache.iter().find(|(k, n, _)| *k == key && *n == bytes.len()) {
@@ -415,6 +459,13 @@ pub fn is_cached(bytes: &[u8]) -> bool {
 /// Forget the parsed files kept for the next pages (their memory is freed once no read uses them).
 pub fn clear_cache() {
     if let Ok(mut cache) = DOC_CACHE.lock() {
+        cache.clear();
+    }
+}
+
+/// Forget the page readings kept for the next reads of the same pages ([`read_json`]).
+pub fn clear_page_cache() {
+    if let Ok(mut cache) = PAGE_CACHE.lock() {
         cache.clear();
     }
 }
@@ -1620,6 +1671,8 @@ impl<'a> Interp<'a> {
             if !self.want_pictures || !crate::pdf_pictures::worth_reading(&gs.ctm.0) {
                 return;
             }
+            #[cfg(test)]
+            PICTURE_DECODES.with(|n| n.set(n.get() + 1));
             if let Ok(raster) = crate::pdf_image::decode(self.doc, dict, raw, resources, rgb8(gs.fill))
                 && self.out.image_bytes.saturating_add(raster.rgba.len()) <= MAX_IMAGE_BYTES
             {
@@ -7640,7 +7693,12 @@ fn find_symbol_instances(
 
 /// Read page `opts.page` as a drawing.
 pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
-    let doc = load_cached(bytes)?;
+    read_as(bytes, fingerprint(bytes), opts)
+}
+
+/// [`read`] for a file whose [`fingerprint`] is `file_key`.
+fn read_as(bytes: &[u8], file_key: u64, opts: &PdfOptions) -> Result<PdfImport> {
+    let doc = load_cached_as(bytes, file_key)?;
     let pages = doc.get_pages();
     let page_total = u32::try_from(pages.len()).unwrap_or(u32::MAX);
     let page_id = *pages.get(&opts.page.max(1)).ok_or_else(|| err(format!("page {} doesn't exist (the file has {page_total})", opts.page)))?;
@@ -7728,10 +7786,16 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
         ocg_names: ocg_names.clone(),
         want_text: opts.text,
         want_images: opts.images,
-        want_pictures: opts.picture_text && opts.text && opts.recover_text,
+        want_pictures: false,
         force_layer: None,
         piece_bytes: CONTENT_PIECE_BYTES,
     };
+    // a page's pictures read before (the job imports each sheet once per stage) aren't decoded
+    // and read again
+    let read_pictures = opts.picture_text && opts.text && opts.recover_text;
+    let picture_key: PictureKey = (file_key, bytes.len(), opts.page.max(1), opts.images);
+    let pictures_read_before = if read_pictures { cached_pictures(&picture_key) } else { None };
+    it.want_pictures = read_pictures && pictures_read_before.is_none();
     it.run(&content, resources, Gs::default(), 0);
     let mut markups = 0usize;
     if opts.markups {
@@ -7948,14 +8012,19 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
     }
 
     // tables printed as pictures, read before the images are cut to the page and stitched
-    let (picture_texts, picture_report) = if opts.picture_text && opts.text && opts.recover_text {
-        let source = if opts.images { &out.images } else { &out.pictures };
-        let placed: Vec<crate::pdf_pictures::Placed> =
-            source.iter().map(|im| crate::pdf_pictures::Placed { m: im.ctm.0, raster: &im.raster }).collect();
-        crate::pdf_pictures::read(&placed)
-    } else {
-        (Vec::new(), crate::pdf_pictures::PictureReport::default())
+    let reading: PictureReading = match pictures_read_before {
+        Some(r) => r,
+        None if read_pictures => {
+            let source = if opts.images { &out.images } else { &out.pictures };
+            let placed: Vec<crate::pdf_pictures::Placed> =
+                source.iter().map(|im| crate::pdf_pictures::Placed { m: im.ctm.0, raster: &im.raster }).collect();
+            let r = std::sync::Arc::new(crate::pdf_pictures::read(&placed));
+            keep_pictures(picture_key, std::sync::Arc::clone(&r));
+            r
+        }
+        None => std::sync::Arc::default(),
     };
+    let (picture_texts, picture_report) = (&reading.0, &reading.1);
     // page clip images: discard raster pieces entirely outside the page box
     let clipped_images: Vec<ImageOut> = out
         .images
@@ -8947,7 +9016,7 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
     // the lines read off the page's pictures, where the pictures print them
     let mut picture_count = 0usize;
     let mut picture_sure = 0.0;
-    for pt in &picture_texts {
+    for pt in picture_texts {
         let (layer, color, lw) = place("picture_text", Pen { rgb: [0, 0, 0], lw: 0, transp: 0 }, &None);
         let p = sp(pt.at.0, pt.at.1);
         let q = sp(pt.at.0 + pt.dir.0 * 10.0, pt.at.1 + pt.dir.1 * 10.0);
@@ -9711,6 +9780,107 @@ fn write_images(_folder: &str, _images: &[(String, std::sync::Arc<cadaddy_render
 /// layer and colour, [`PdfOptions::merge_small_fills`]; `scaleNotes: false`, [`PdfOptions::scale_notes`]). Images are written as PNG files in `imageFolder` (created
 /// when missing) and their pixels handed to the image cache, so they show at once.
 pub fn read_json(bytes: &[u8], p: &serde_json::Value) -> std::result::Result<(Drawing, serde_json::Value), String> {
+    let file_key = fingerprint(bytes);
+    // a page read with no images is the same every time: a step that reads it again takes the
+    // reading kept (Q6972: the build stage read one set's 136 pages 712 times)
+    let pure = !p.get("images").and_then(serde_json::Value::as_bool).unwrap_or(true) && p.get("imageFolder").is_none();
+    let key: PageKey = (file_key, bytes.len(), p.to_string());
+    if pure && let Some(kept) = cached_page(&key) {
+        return Ok((unshared(&kept.0), kept.1.clone()));
+    }
+    let started = web_time::Instant::now();
+    #[cfg(test)]
+    PAGE_READS.with(|n| n.set(n.get() + 1));
+    let read = read_json_as(bytes, file_key, p)?;
+    if pure && started.elapsed() >= PAGE_CACHE_MIN_READ {
+        let read = std::sync::Arc::new(read);
+        keep_page(key, std::sync::Arc::clone(&read));
+        return Ok((unshared(&read.0), read.1.clone()));
+    }
+    Ok(read)
+}
+
+/// A copy of a kept page reading that shares no object, chunk or block with it (or with any
+/// other copy): as a page read again from its file would be. Caches that know a drawing's
+/// chunks by their identity (the selection index reuses an index's chunks and patches its tree)
+/// then see each reader's drawing as its own, and what they give doesn't depend on which reads
+/// were kept.
+fn unshared(d: &Drawing) -> Drawing {
+    fn store(s: &EntityStore) -> EntityStore {
+        let mut out = EntityStore::new();
+        for (_, items) in s.chunk_slices() {
+            out.push_chunk(items.iter().map(|e| Entity::clone(e)).collect());
+        }
+        out
+    }
+    let mut c = d.clone();
+    c.model = store(&d.model);
+    c.blocks =
+        d.blocks.iter().map(|(name, b)| (name.clone(), std::sync::Arc::new(Block { entities: store(&b.entities), ..Block::clone(b) }))).collect();
+    for l in &mut c.layouts {
+        l.entities = store(&l.entities);
+    }
+    c
+}
+
+/// A page read: the file's fingerprint and length, and the options asked (as JSON text).
+type PageKey = (u64, usize, String);
+type PageReading = std::sync::Arc<(Drawing, serde_json::Value)>;
+
+/// Page readings kept for the steps that read a page again, the last used last; let go of at the
+/// end of each job stage ([`clear_page_cache`]).
+static PAGE_CACHE: std::sync::Mutex<Vec<(PageKey, PageReading)>> = std::sync::Mutex::new(Vec::new());
+
+/// Pages read faster than this aren't kept (reading again costs less than holding them).
+#[cfg(not(test))]
+const PAGE_CACHE_MIN_READ: std::time::Duration = std::time::Duration::from_millis(20);
+#[cfg(test)]
+const PAGE_CACHE_MIN_READ: std::time::Duration = std::time::Duration::ZERO;
+
+#[cfg(test)]
+thread_local! {
+    /// Pages read from their file on this thread by [`read_json`] (tests count them).
+    pub(crate) static PAGE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// Most page readings kept, and the most objects they hold between them.
+const PAGE_CACHE_PAGES: usize = 128;
+const PAGE_CACHE_OBJECTS: usize = 1_000_000;
+
+fn page_objects(r: &PageReading) -> usize {
+    r.0.model.len().saturating_add(r.0.blocks.values().map(|b| b.entities.len()).sum::<usize>())
+}
+
+fn cached_page(key: &PageKey) -> Option<PageReading> {
+    let mut cache = PAGE_CACHE.lock().ok()?;
+    let i = cache.iter().position(|(k, _)| k == key)?;
+    // the last used goes last: the first in the list is let go of first
+    let hit = cache.remove(i);
+    let r = std::sync::Arc::clone(&hit.1);
+    cache.push(hit);
+    Some(r)
+}
+
+fn keep_page(key: PageKey, reading: PageReading) {
+    if page_objects(&reading) > PAGE_CACHE_OBJECTS {
+        return;
+    }
+    let Ok(mut cache) = PAGE_CACHE.lock() else { return };
+    if cache.iter().any(|(k, _)| *k == key) {
+        return;
+    }
+    cache.push((key, reading));
+    while cache.len() > PAGE_CACHE_PAGES || (cache.len() > 1 && cache.iter().map(|(_, r)| page_objects(r)).sum::<usize>() > PAGE_CACHE_OBJECTS) {
+        cache.remove(0);
+    }
+}
+
+/// Whether a page reading of `bytes` with options `p` is kept ([`read_json`]).
+pub fn is_page_cached(bytes: &[u8], p: &serde_json::Value) -> bool {
+    let key: PageKey = (fingerprint(bytes), bytes.len(), p.to_string());
+    PAGE_CACHE.lock().is_ok_and(|cache| cache.iter().any(|(k, _)| *k == key))
+}
+
+fn read_json_as(bytes: &[u8], file_key: u64, p: &serde_json::Value) -> std::result::Result<(Drawing, serde_json::Value), String> {
     use serde_json::{Value, json};
     let mut o = PdfOptions::default();
     if let Some(n) = p.get("page").and_then(Value::as_u64) {
@@ -9756,7 +9926,7 @@ pub fn read_json(bytes: &[u8], p: &serde_json::Value) -> std::result::Result<(Dr
             o.image_prefix = clean.trim().to_string();
         }
     }
-    let mut r = read(bytes, &o).map_err(|e| e.to_string())?;
+    let mut r = read_as(bytes, file_key, &o).map_err(|e| e.to_string())?;
     let mut written = 0usize;
     if let Some(folder) = &o.image_folder
         && !r.images.is_empty()
@@ -10201,6 +10371,52 @@ mod tests {
         assert_eq!(joined.len(), 1);
         let c = joined.first().and_then(as_circle);
         assert!(c.is_some_and(|((x, y), r)| (x - 10.0).abs() < 0.01 && (y - 10.0).abs() < 0.01 && (r - 5.0).abs() < 0.05), "{c:?}");
+    }
+
+    /// Q6972: a step that reads a page again (the build stage read one set's pages five times
+    /// each) takes the reading kept: the same drawing and report, the file not read again. Other
+    /// options are another reading; a read that draws images is never kept.
+    #[test]
+    fn a_page_read_again_with_the_same_options_is_not_read_again() {
+        // a page of its own, so no other test has read this file
+        let pdf = pdf_with(b"q 0 0 0 RG 1 w 72 72 m 333 77 l S BT /F1 12 Tf 90 300 Td (KEPT PAGE 7) Tj ET Q");
+        let reads = || PAGE_READS.with(std::cell::Cell::get);
+        let opts = serde_json::json!({"page": 1, "text": true, "images": false});
+        let n = reads();
+        let (first, report) = read_json(&pdf, &opts).expect("read");
+        assert_eq!(reads() - n, 1);
+        assert!(is_page_cached(&pdf, &opts));
+        let (again, report_again) = read_json(&pdf, &opts).expect("read");
+        assert_eq!(reads() - n, 1, "read once");
+        assert_eq!(report_again, report);
+        assert_eq!(again.model.len(), first.model.len());
+        let texts = |d: &Drawing| -> Vec<String> {
+            d.model
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    EntityKind::Text(t) => Some(t.value.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(texts(&again), texts(&first));
+        // each reader's drawing its own: no chunk shared with another reader's
+        assert!(!again.model.same_as(&first.model));
+        let chunks = |d: &Drawing| d.model.chunk_slices().map(|(k, _)| k).collect::<Vec<_>>();
+        assert!(chunks(&again).iter().all(|k| !chunks(&first).contains(k)));
+        let (third, _) = read_json(&pdf, &opts).expect("read");
+        assert!(chunks(&third).iter().all(|k| !chunks(&again).contains(k)));
+        assert_eq!(reads() - n, 1, "still read once");
+        assert!(texts(&first).iter().any(|t| t == "KEPT PAGE 7"), "{:?}", texts(&first));
+        // other options: read
+        let (_, _) = read_json(&pdf, &serde_json::json!({"page": 1, "text": true, "images": false, "recoverText": false})).expect("read");
+        assert_eq!(reads() - n, 2);
+        // images drawn (and maybe written): read each time
+        let with_images = serde_json::json!({"page": 1, "text": true, "images": true});
+        let _ = read_json(&pdf, &with_images).expect("read");
+        let _ = read_json(&pdf, &with_images).expect("read");
+        assert_eq!(reads() - n, 4);
+        assert!(!is_page_cached(&pdf, &with_images));
     }
 
     /// A hand-written one-page PDF: a stroked line, a rectangle, a white mask, text and a scale note.

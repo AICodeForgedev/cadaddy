@@ -28,6 +28,17 @@ fn pline(s: &mut Session, ox: f64, pts: &[[f64; 2]], closed: bool) {
 /// Two storeys of the plan `faces` (each storey's walls as face lines: outside then inside, as
 /// plines through feet), its framed floor notes, built and its framing laid out.
 fn build(faces: &[(Vec<[f64; 2]>, bool)]) -> Session {
+    build_with(faces, None)
+}
+
+/// [`build`] with `stair` (a building spec stair) on the lower storey when given.
+fn build_with(faces: &[(Vec<[f64; 2]>, bool)], stair: Option<serde_json::Value>) -> Session {
+    build_spec(faces, stair, None)
+}
+
+/// [`build_with`], with the spec's `circulation` (each level's drawn stairs and hoistways) when
+/// given.
+fn build_spec(faces: &[(Vec<[f64; 2]>, bool)], stair: Option<serde_json::Value>, circulation: Option<serde_json::Value>) -> Session {
     let mut s = Session::new();
     let mut levels = Vec::new();
     for i in 0..2 {
@@ -42,7 +53,7 @@ fn build(faces: &[(Vec<[f64; 2]>, bool)]) -> Session {
         levels.push(json!({"name": format!("{}", i + 1), "elevation_ft": f64::from(i) * 10.0, "height_ft": 10, "ceiling_ft": 9,
             "region": [ox - 200.0, -200, ox + 2000.0, 1200]}));
     }
-    let spec = json!({
+    let mut spec = json!({
         "version": 1,
         "units_per_foot": 12,
         "stack": true,
@@ -50,6 +61,12 @@ fn build(faces: &[(Vec<[f64; 2]>, bool)]) -> Session {
         "layers": [{"layer": "A-WALL", "role": "wall", "wall_type": "X1"}],
         "wall_types": [{"name": "X1", "thickness_in": T, "from": "pairs"}],
     });
+    if let Some(st) = stair {
+        spec["stairs"] = json!([st]);
+    }
+    if let Some(c) = circulation {
+        spec["circulation"] = c;
+    }
     s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap();
     s.execute("model.build", &json!({})).unwrap();
     s.execute("bim.atoms.build", &json!({"trades": ["framing", "concrete"]})).unwrap();
@@ -179,4 +196,182 @@ fn an_entry_with_no_wall_across_it_is_floored_round_the_walls_not_the_extents() 
     // the strips beside it (above: every point of it inside the building).
     assert!((floor_sf - 100.0 * 52.0).abs() < 2.0, "level 2's floor round the body and the projection: {floor_sf} sf of extents");
     assert!(bad.is_empty(), "{} piece(s) past the exterior walls: {:?}", bad.len(), &bad[..bad.len().min(8)]);
+}
+
+// ─── Q6974: a stair well through a framed floor ─────────────────────────────
+//
+// A made-up 60' x 40' box, its upper floor framed by its note (3/4" gypsum concrete on 3/4"
+// sheathing on I-joists, laid by the rule: no framing layout). A switchback stair on the lower
+// storey rises to the upper floor: two 8-tread runs of 11" side by side, 44" wide, a 44" landing
+// between. The upper floor's joists, its subfloor panels and its topping are all left open over
+// the stair's well, cut at its edges (before: the joists ran across it and the 4x8 panels and the
+// topping covered it whole).
+
+/// The stair, drawing inches on the lower storey's plan: the well 92" x 132" from (242, 120).
+const WELL_STAIR: &str = r#"{"name": "STAIR A", "level": "1", "width_in": 44, "confirmed": true,
+    "runs": [{"from": [264, 120], "to": [264, 208], "treads": 8}, {"from": [312, 208], "to": [312, 120], "treads": 8}]}"#;
+
+/// `poly` clipped to the box `lo`-`hi` (Sutherland-Hodgman), and its area.
+fn clipped_area(poly: &[Vec2], lo: Vec2, hi: Vec2) -> f64 {
+    let mut pts = poly.to_vec();
+    for (n, c) in [(Vec2::new(1.0, 0.0), lo.x), (Vec2::new(-1.0, 0.0), -hi.x), (Vec2::new(0.0, 1.0), lo.y), (Vec2::new(0.0, -1.0), -hi.y)] {
+        let input = std::mem::take(&mut pts);
+        for i in 0..input.len() {
+            let (cur, prev) = (input[i], input[(i + input.len() - 1) % input.len()]);
+            let (dc, dp) = (cur.dot(n) - c, prev.dot(n) - c);
+            if (dc >= 0.0) != (dp >= 0.0) {
+                pts.push(prev + (cur - prev) * (dp / (dp - dc)));
+            }
+            if dc >= 0.0 {
+                pts.push(cur);
+            }
+        }
+    }
+    let n = pts.len();
+    (0..n).map(|i| pts[i].cross(pts[(i + 1) % n])).sum::<f64>().abs() / 2.0
+}
+
+/// The plan area (sq in) of an element's top faces inside the box `lo`-`hi`.
+fn top_area_in(e: &cadaddy_doc::Entity, lo: Vec2, hi: Vec2) -> f64 {
+    let cadaddy_doc::EntityKind::Mesh(m) = &e.kind else { return 0.0 };
+    let top = m.vertices.iter().map(|v| v.z).fold(f64::NEG_INFINITY, f64::max);
+    m.faces
+        .iter()
+        .map(|f| f.v.iter().filter_map(|i| m.vertices.get(*i as usize)).collect::<Vec<_>>())
+        .filter(|v| v.len() >= 3 && v.iter().all(|p| (p.z - top).abs() < 1e-6))
+        .map(|v| clipped_area(&v.iter().map(|p| Vec2::new(p.x, p.y)).collect::<Vec<_>>(), lo, hi))
+        .sum()
+}
+
+/// The built stair's plan box (its body's extents).
+fn stair_box(s: &Session) -> (Vec2, Vec2) {
+    let d = s.doc().unwrap();
+    let e = d.model.iter().find(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("stair")).expect("the stair is built");
+    let pts = points(e);
+    let lo = pts.iter().fold(Vec2::new(f64::INFINITY, f64::INFINITY), |a, p| Vec2::new(a.x.min(p.x), a.y.min(p.y)));
+    let hi = pts.iter().fold(Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY), |a, p| Vec2::new(a.x.max(p.x), a.y.max(p.y)));
+    (lo, hi)
+}
+
+#[test]
+fn a_stair_well_is_left_open_in_the_floors_joists_subfloor_and_topping() {
+    let out = vec![[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [0.0, 40.0]];
+    let t = T / 12.0;
+    let ins = vec![[t, t], [60.0 - t, t], [60.0 - t, 40.0 - t], [t, 40.0 - t]];
+    let s = build_with(&[(out, true), (ins, true)], Some(serde_json::from_str(WELL_STAIR).unwrap()));
+    let (lo, hi) = stair_box(&s);
+    // The well as the stair's plan draws it: 92" x 132" (its flights and mid landing).
+    assert!((hi.x - lo.x - 92.0).abs() < 2.0 && (hi.y - lo.y - 132.0).abs() < 2.0, "the stair's box {lo:?}-{hi:?}");
+    // Inside the well by a quarter inch (a piece cut at its edge may touch it).
+    let (wlo, whi) = (lo + Vec2::new(0.25, 0.25), hi - Vec2::new(0.25, 0.25));
+    let d = s.doc().unwrap();
+    let (mut over, mut panels, mut topping, mut joists) = (Vec::new(), 0, 0, 0);
+    let mut panel_sf = 0.0;
+    for e in d.model.iter().filter(|e| level_of(e) == Some("2")) {
+        let item = item_of(e);
+        let joist = e.common.xdata.iter().any(|t| t.value == "part:atom:joist");
+        let (panel, top) = (item.contains("subfloor panel"), item.contains("underlayment"));
+        if !(panel || top || joist) {
+            continue;
+        }
+        panels += usize::from(panel);
+        topping += usize::from(top);
+        joists += usize::from(joist);
+        if panel {
+            panel_sf += top_area_in(e, Vec2::new(-1e9, -1e9), Vec2::new(1e9, 1e9)) / 144.0;
+        }
+        let a = top_area_in(e, wlo, whi);
+        if a > 1.0 {
+            over.push(format!("{} {} ({:.0} sq in)", if joist { "joist" } else { item.as_str() }, e.handle.hex(), a));
+        }
+    }
+    assert!(
+        panels > 0 && topping > 0 && joists > 0,
+        "level 2's floor laid out ({panels} panels, {topping} topping, {joists} joists): {:?}",
+        holds(&s)
+    );
+    assert!(over.is_empty(), "{} piece(s) over the stair's well: {:?}", over.len(), &over[..over.len().min(8)]);
+    // The rest of the floor is still covered: its panels are the floor element less the well.
+    let floor = d
+        .model
+        .iter()
+        .find(|e| level_of(e) == Some("2") && cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("floor"))
+        .expect("level 2's floor");
+    let big = (Vec2::new(-1e9, -1e9), Vec2::new(1e9, 1e9));
+    let floor_sf = (top_area_in(floor, big.0, big.1) - top_area_in(floor, lo, hi)) / 144.0;
+    assert!((panel_sf - floor_sf).abs() < 0.02 * floor_sf, "the panels cover {panel_sf:.0} sf of the {floor_sf:.0} sf floor less its well");
+}
+
+/// Level 2's floor pieces (subfloor panels, topping, joists) over the box `lo`-`hi` (model
+/// inches, a quarter inch in), as (what, handle, sq in), and how many of each there are.
+fn over_box(s: &Session, lo: Vec2, hi: Vec2) -> (Vec<String>, [usize; 3]) {
+    let (wlo, whi) = (lo + Vec2::new(0.25, 0.25), hi - Vec2::new(0.25, 0.25));
+    let d = s.doc().unwrap();
+    let (mut over, mut n) = (Vec::new(), [0; 3]);
+    for e in d.model.iter().filter(|e| level_of(e) == Some("2")) {
+        let item = item_of(e);
+        let joist = e.common.xdata.iter().any(|t| t.value == "part:atom:joist");
+        let (panel, top) = (item.contains("subfloor panel"), item.contains("underlayment"));
+        if !(panel || top || joist) {
+            continue;
+        }
+        n[0] += usize::from(panel);
+        n[1] += usize::from(top);
+        n[2] += usize::from(joist);
+        let a = top_area_in(e, wlo, whi);
+        if a > 1.0 {
+            over.push(format!("{} {} ({:.0} sq in)", if joist { "joist" } else { item.as_str() }, e.handle.hex(), a));
+        }
+    }
+    (over, n)
+}
+
+#[test]
+fn a_stair_and_a_hoistway_the_plans_draw_are_left_open_with_no_stair_built() {
+    // The plans draw a stair on both storeys and a hoistway on the upper one (each plan's own
+    // coordinates: level 2's is drawn 3000" east), but no stair or hoistway is built: the upper
+    // floor is open over both all the same.
+    let out = vec![[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [0.0, 40.0]];
+    let t = T / 12.0;
+    let ins = vec![[t, t], [60.0 - t, t], [60.0 - t, 40.0 - t], [t, 40.0 - t]];
+    let (stair, shaft) = ([[242.0, 120.0], [334.0, 252.0]], [[480.0, 120.0], [567.0, 201.0]]);
+    let on = |r: [[f64; 2]; 2], ox: f64| json!([[r[0][0] + ox, r[0][1]], [r[1][0] + ox, r[1][1]]]);
+    let circ = json!([
+        {"kind": "stair", "level": "1", "name": "STAIR A", "at": [288, 186], "rects": [on(stair, 0.0)]},
+        {"kind": "stair", "level": "2", "name": "STAIR A", "at": [3288, 186], "rects": [on(stair, 3000.0)]},
+        {"kind": "hoistway", "level": "2", "name": "ELEV", "at": [3523, 160], "rects": [on(shaft, 3000.0)]},
+    ]);
+    let s = build_spec(&[(out, true), (ins, true)], None, Some(circ));
+    // Level 2's plan stacked onto level 1's: its floor's lowest corner on level 1's.
+    let o = origin(&s);
+    let d = s.doc().unwrap();
+    let o1 = d
+        .model
+        .iter()
+        .filter(|e| level_of(e) == Some("1") && cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("floor"))
+        .flat_map(|e| points(e))
+        .fold(Vec2::new(f64::INFINITY, f64::INFINITY), |a, p| Vec2::new(a.x.min(p.x), a.y.min(p.y)));
+    let off = o - o1;
+    let mut boxes: Vec<(&str, Vec2, Vec2)> = [("stair", stair), ("hoistway", shaft)]
+        .iter()
+        .map(|(w, r)| (*w, Vec2::new(r[0][0], r[0][1]) + off, Vec2::new(r[1][0], r[1][1]) + off))
+        .collect();
+    // The hoistway's shaft as built (its pit's plan: the shaft's clear size, wider than the
+    // plan's trace) is open too.
+    let pit = {
+        let d = s.doc().unwrap();
+        d.model.iter().find(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("hoistway-pit")).map(|e| {
+            let pts = points(e);
+            let lo = pts.iter().fold(Vec2::new(f64::INFINITY, f64::INFINITY), |a, p| Vec2::new(a.x.min(p.x), a.y.min(p.y)));
+            let hi = pts.iter().fold(Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY), |a, p| Vec2::new(a.x.max(p.x), a.y.max(p.y)));
+            (lo, hi)
+        })
+    };
+    let (plo, phi) = pit.expect("the hoistway's pit is built");
+    boxes.push(("hoistway's pit", plo, phi));
+    for (what, lo, hi) in boxes {
+        let (over, n) = over_box(&s, lo, hi);
+        assert!(n.iter().all(|k| *k > 0), "level 2's floor laid out {n:?}: {:?}", holds(&s));
+        assert!(over.is_empty(), "{} piece(s) over the {what}: {:?}", over.len(), &over[..over.len().min(8)]);
+    }
 }

@@ -546,3 +546,76 @@ fn an_alias_family_never_overrides_the_kind_or_type_named() {
     let h = r["element"]["handle"].as_str().unwrap_or_default().to_string();
     assert!(s.execute("element.edit", &json!({"handle": h, "kind": "cleanout"})).is_err());
 }
+
+/// Q6975: the body of a tree or shrub (feet): every vertex as (radius from `c` in plan, height).
+fn plant_verts(s: &Session, h: &str, c: [f64; 2]) -> Vec<(f64, f64)> {
+    let e = entity(s, h).unwrap_or_else(|| panic!("{h} is in the model"));
+    let EntityKind::Mesh(m) = &e.kind else { panic!("{h} is a mesh") };
+    m.vertices.iter().map(|v| ((v.x / 12.0 - c[0]).hypot(v.y / 12.0 - c[1]), v.z / 12.0)).collect()
+}
+
+/// The crown's plan outline is a circle of `spread` ft within 5 % (its widest ring all on it,
+/// nothing outside it: a box's corners are 41 % out), its top `top` ft.
+fn crown_is_round(v: &[(f64, f64)], above_ft: f64, spread: f64, top: f64) {
+    let crown: Vec<_> = v.iter().filter(|(_, z)| *z > above_ft + 0.01).collect();
+    let r = spread / 2.0;
+    let widest = crown.iter().map(|(q, _)| *q).fold(0.0, f64::max);
+    assert!((widest - r).abs() <= 0.05 * r, "widest {widest} ft vs spread/2 {r} ft");
+    let at = crown.iter().max_by(|a, b| a.0.total_cmp(&b.0)).map_or(0.0, |(_, z)| *z);
+    let ring: Vec<_> = crown.iter().filter(|(_, z)| (z - at).abs() < 0.01).collect();
+    assert!(ring.len() >= 16, "a round ring at its widest: {} vertices", ring.len());
+    assert!(ring.iter().all(|(q, _)| (q - r).abs() <= 0.05 * r), "every vertex of its widest ring is on the circle");
+    let hi = v.iter().map(|(_, z)| *z).fold(f64::NEG_INFINITY, f64::max);
+    assert!(near(hi, top), "top {hi} ft vs {top} ft");
+}
+
+#[test]
+fn a_tree_from_the_planting_schedule_is_a_trunk_under_a_round_crown_and_a_shrub_a_round_mass() {
+    let mut s = built();
+    // The finding: spread 6 ft, height 12 ft, caliper 3 in, at a point.
+    let r = s
+        .execute(
+            "element.add",
+            &json!({"family": "tree", "level": "L1", "at": [30, 20], "unit": "ft", "size_in": [72, 72, 144], "plant": {"caliper_in": 3}, "sheet": "L1.1", "tag": "T1"}),
+        )
+        .expect("tree");
+    let tree = r["element"]["handle"].as_str().expect("handle").to_string();
+    let v = plant_verts(&s, &tree, [30.0, 20.0]);
+    let lo = v.iter().map(|(_, z)| *z).fold(f64::INFINITY, f64::min);
+    assert!(near(lo, 0.0), "on its grade: {lo}");
+    // The trunk: the scheduled caliper up to a third of its height.
+    let trunk: Vec<_> = v.iter().filter(|(_, z)| *z < 4.0 - 0.01).collect();
+    assert!(trunk.len() >= 6 && trunk.iter().all(|(q, _)| (q - 0.125).abs() < 0.005), "a 3 in trunk: {trunk:?}");
+    crown_is_round(&v, 4.0, 6.0, 12.0);
+    assert!(near(prop(&s, &tree, "caliper").parse::<f64>().unwrap_or(0.0), 3.0), "caliper");
+    assert!(near(prop(&s, &tree, "spread").parse::<f64>().unwrap_or(0.0), 72.0), "spread");
+    assert!((prop(&s, &tree, "clear_trunk_height").parse::<f64>().unwrap_or(0.0) - 48.0).abs() < 0.1, "a third of its height");
+    // The branching height as scheduled, and an edit lays it out again.
+    s.execute("element.edit", &json!({"handle": tree, "plant": {"clear_trunk_ft": 6, "caliper_in": 4}})).expect("edit");
+    let v = plant_verts(&s, &tree, [30.0, 20.0]);
+    assert!(v.iter().filter(|(_, z)| *z < 6.0 - 0.01).all(|(q, _)| (q - 2.0 / 12.0).abs() < 0.005), "a 4 in trunk up to 6 ft");
+    crown_is_round(&v, 6.0, 6.0, 12.0);
+    // A shrub: a round mass of its spread, no trunk.
+    let r =
+        s.execute("element.add", &json!({"family": "shrub", "level": "L1", "at": [35, 20], "unit": "ft", "size_in": [48, 48, 36]})).expect("shrub");
+    let shrub = r["element"]["handle"].as_str().expect("handle").to_string();
+    let v = plant_verts(&s, &shrub, [35.0, 20.0]);
+    assert!(near(v.iter().map(|(_, z)| *z).fold(f64::INFINITY, f64::min), 0.0));
+    crown_is_round(&v, -1.0, 4.0, 3.0);
+    // A tree drawn as its crown's outline stands at its middle, its spread the outline's.
+    let r = s
+        .execute("element.add", &json!({"family": "Shade Tree", "level": "L1", "points": [[40, 0], [50, 0], [50, 10], [40, 10]], "unit": "ft"}))
+        .expect("outline tree");
+    let drawn = r["element"]["handle"].as_str().expect("handle").to_string();
+    let v = plant_verts(&s, &drawn, [45.0, 5.0]);
+    crown_is_round(&v, 20.0 / 3.0, 10.0, 20.0);
+    // A family the rules data does not list as a plant stays a box; bad plant values are refused.
+    for p in [
+        json!({"family": "bed", "level": "L1", "at": [1, 1], "plant": {"caliper_in": 3}}),
+        json!({"family": "tree", "level": "L1", "at": [1, 1], "plant": {"caliper_in": -3}}),
+        json!({"family": "tree", "level": "L1", "at": [1, 1], "size_in": [72, 72, 144], "plant": {"clear_trunk_ft": 12}}),
+        json!({"family": "tree", "level": "L1", "points": [[0, 0], [0, 5], [0, 9]], "unit": "ft"}),
+    ] {
+        assert!(s.execute("element.add", &p).is_err(), "refused: {p}");
+    }
+}
