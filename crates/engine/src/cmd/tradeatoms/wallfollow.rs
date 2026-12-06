@@ -131,7 +131,7 @@ impl Relay {
             }
             // The framing pieces, and the structure's beams (a flush beam over a wall).
             let beam = super::super::wallgen::made_as(e).as_deref() == Some("beam");
-            if !beam && !(is_trade_piece(e) && trade_of(e).is_some_and(|t| trade_eq("framing", &t))) {
+            if !(beam || (is_trade_piece(e) && trade_of(e).is_some_and(|t| trade_eq("framing", &t)))) {
                 continue;
             }
             let ps = props::read(&e.common.xdata);
