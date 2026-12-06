@@ -62,6 +62,9 @@ pub(crate) struct Piece {
     pub run: String,
     /// Its length, feet.
     pub length_ft: f64,
+    /// Of its length, what stands up rather than lying along the floor (Q6964): a riser's, a
+    /// fixture leg's or a drop's height, feet; the rest of `length_ft` is horizontal.
+    pub vertical_ft: f64,
     /// Its straight pieces along the floor (hangers): plan length, feet, and its top, sheet units.
     pub hung: Vec<(f64, f64)>,
 }
@@ -193,18 +196,22 @@ fn piece(e: &Entity, upf: f64) -> Option<Piece> {
     let part = made_tag(e, "part").unwrap_or_default().to_ascii_lowercase();
     let kind = kind_of(made_tag(e, key::KIND).unwrap_or_default())?;
     let size_in = made_tag(e, "size").and_then(size_of).unwrap_or([0.0, 0.0]);
-    let (length_ft, hung) = match (part.as_str(), &e.kind) {
+    let (length_ft, vertical_ft, hung) = match (part.as_str(), &e.kind) {
         ("segment", EntityKind::Mesh(m)) => {
             let ls = legs(m);
             let len: f64 = ls.iter().map(Leg::len).sum();
+            // Its straight pieces standing up (a riser, a fixture's leg), whole (Q6964).
+            let up: f64 = ls.iter().filter(|l| !l.level_run()).map(Leg::len).sum();
             // Its top: the centreline's height and half the section's depth.
             let half = if size_in[1] > 0.0 { size_in[1] } else { size_in[0] } / 24.0 * upf;
             let top = |l: &Leg| l.a.z.max(l.b.z) + half;
-            (len / upf, ls.iter().filter(|l| l.level_run()).map(|l| (l.plan() / upf, top(l))).collect())
+            (len / upf, up / upf, ls.iter().filter(|l| l.level_run()).map(|l| (l.plan() / upf, top(l))).collect())
         }
         ("fitting:drop", EntityKind::Mesh(m)) => {
             let depth = if size_in[1] > 0.0 { size_in[1] } else { size_in[0] } / 12.0 * upf;
-            (rise(m, depth) / upf, Vec::new())
+            // A drop is all rise.
+            let r = rise(m, depth) / upf;
+            (r, r, Vec::new())
         }
         ("atom:conduit" | "atom:cable", _) => {
             let ps = cadaddy_doc::props::read(&e.common.xdata);
@@ -215,12 +222,14 @@ fn piece(e: &Entity, upf: f64) -> Option<Piece> {
                 .unwrap_or(0.0);
             // A straight stick along the floor hangs from its straps' supports, as a run does.
             let half = size_in[0] / 24.0 * upf;
-            let hung = super::super::mepatoms::build::stick_ends(&ps)
-                .map(|(a, b)| Leg { a, b })
+            let ends = super::super::mepatoms::build::stick_ends(&ps).map(|(a, b)| Leg { a, b });
+            // A stick standing up is vertical, all of it (Q6964).
+            let vertical = if ends.is_some_and(|l| !l.level_run()) { ft } else { 0.0 };
+            let hung = ends
                 .filter(|l| part == "atom:conduit" && l.level_run() && l.plan() > 0.0)
                 .map(|l| vec![(l.plan() / upf, l.a.z.max(l.b.z) + half)])
                 .unwrap_or_default();
-            (ft, hung)
+            (ft, vertical, hung)
         }
         _ => return None,
     };
@@ -234,6 +243,7 @@ fn piece(e: &Entity, upf: f64) -> Option<Piece> {
         made,
         run: id.rsplit_once('/').map_or(id, |(b, _)| b).to_string(),
         length_ft: if length_ft.is_finite() { length_ft } else { 0.0 },
+        vertical_ft: if vertical_ft.is_finite() && length_ft.is_finite() { vertical_ft.clamp(0.0, length_ft.max(0.0)) } else { 0.0 },
         hung,
     })
 }
