@@ -933,3 +933,52 @@ fn the_small_building_kinds_are_told_by_title_tag_or_description() {
         ]
     );
 }
+
+/// Q6983: a plumbing fixture schedule's rows naming in-line devices (a water valve, a
+/// thermostatic mixing valve, a backflow preventer, a water meter) are equipment of their kind,
+/// not fixtures: hung in their pipe, sized as the device, joined to pipes only. A row naming a
+/// fixture with such a device as its part (`HOSE BIBB WITH BACKFLOW PREVENTER`) and a fixture's own
+/// valve (a trap primer's) stay fixtures. Before the fix all six were fixtures.
+#[test]
+fn a_fixture_schedules_in_line_device_rows_are_equipment_in_their_pipe() {
+    use cadaddy_mepfix::equip_reader::{Table, fixture_tags, hangs, in_line_kind, rule_size};
+    let table = |title: &str, columns: &[&str], rows: &[&[&str]]| Table {
+        sheet: "Q-0".into(),
+        title: title.into(),
+        columns: columns.iter().map(|c| c.to_string()).collect(),
+        rows: rows.iter().map(|r| columns.iter().zip(r.iter()).map(|(c, v)| (c.to_string(), v.to_string())).collect()).collect(),
+    };
+    let named = table(
+        "PLUMBING FIXTURE SCHEDULE",
+        &["MARK", "FIXTURE", "DESCRIPTION"],
+        &[
+            &["XV", "WATER VALVE", "BALL VALVE, FULL PORT"],
+            &["MV-2", "THERMOSTATIC MIXING VALVE", "DIGITAL MIXING VALVE WITH CHECK STOPS"],
+            &["TQ", "TRAP PRIMER", "PRIMER VALVE, TWO DRAINS"],
+            &["C-1", "WATER CLOSET", "FLOOR MOUNTED, FLUSH VALVE"],
+        ],
+    );
+    // No name column: the description names each row.
+    let described = table(
+        "PLUMBING FIXTURE SCHEDULE",
+        &["TAG", "DESCRIPTION"],
+        &[
+            &["RPZ-1", "REDUCED PRESSURE BACKFLOW PREVENTER, 3 IN."],
+            &["M-9", "WATER METER BY UTILITY"],
+            &["H-2", "WALL HYDRANT WITH BACKFLOW PREVENTER"],
+        ],
+    );
+    let tables = vec![named, described];
+    let got: Vec<(String, String)> = scheduled(&tables).into_iter().map(|x| (x.tag, x.kind)).collect();
+    let want = [("XV", "water_valve"), ("MV-2", "mixing_valve"), ("RPZ-1", "backflow_preventer"), ("M-9", "water_meter")];
+    assert_eq!(got, want.iter().map(|(t, k)| (t.to_string(), k.to_string())).collect::<Vec<_>>());
+    let fixtures: Vec<String> = fixture_tags(&tables).into_iter().collect();
+    assert_eq!(fixtures, ["C-1", "H-2", "TQ"].map(String::from).to_vec());
+    for x in scheduled(&tables) {
+        assert!(in_line_kind(&x.kind) && hangs(&x), "{} hangs in its pipe", x.tag);
+        let size = rule_size(&x.kind);
+        assert!(size.iter().all(|v| *v > 0.0 && *v <= 2.0) && size != [2.0, 2.0, 2.0], "{} sized as its device: {size:?}", x.tag);
+    }
+    // Equipment that stands on its own is none.
+    assert!(!in_line_kind("water_heater") && !in_line_kind("pump"));
+}

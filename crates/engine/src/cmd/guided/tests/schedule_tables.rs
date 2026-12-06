@@ -1537,3 +1537,59 @@ fn a_panel_schedule_read_off_a_picture_says_so() {
     assert_eq!((picture, sure), (all, 0));
     assert!(values.contains("WATER HEATER WH-2"));
 }
+
+/// Q6983: a plumbing fixture schedule's row naming equipment (`equipment.kind_by_row_words`: a
+/// water valve) whose tag the scheduled equipment built is that equipment, set in its pipe: no
+/// plumbing fixture besides it where the plumbing plan letters its tag (before: a fixture too,
+/// hung on a wall with a fixture's waste and vent). A row naming equipment no plan placed (none
+/// built by its tag) keeps its fixture, all the model has of it; a fixture's row is a fixture.
+#[test]
+fn a_schedule_row_naming_built_equipment_is_no_plumbing_fixture() {
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    let lo = s.doc().unwrap().handseed;
+    for (tag, x) in [("XV", 100.0), ("C-1", 300.0), ("BQ-1", 500.0)] {
+        s.execute("text", &json!({"at": [x, 100.0], "text": tag, "height": 2.0})).unwrap();
+    }
+    let hi = s.doc().unwrap().handseed;
+    job.sheet_spans = vec![SheetSpan { sheet: "P-2".into(), lo, hi }];
+    job.sheets = Some(json!({"sheets": [{"number": "P-2", "title": "FIRST FLOOR PLUMBING PLAN", "discipline": "P", "type": "plan"}]}));
+    let mut sp = cadaddy_walk3d::BuildingSpec { units_per_foot: 12.0, ..Default::default() };
+    sp.mep.equipment.push(cadaddy_walk3d::MepEquipment {
+        tag: "XV".into(),
+        kind: "water_valve".into(),
+        level: "Level 1".into(),
+        min: [99.0, 99.0],
+        max: [105.0, 103.0],
+        title: "PLUMBING FIXTURE SCHEDULE".into(),
+        ..Default::default()
+    });
+    s.doc_mut().unwrap().building_spec = Some(sp.to_json()).into();
+    let row = |tag: &str, fixture: &str| cadaddy_mepfix::fixture_schedule::ScheduledFixture {
+        tag: tag.into(),
+        fixture: fixture.into(),
+        ..Default::default()
+    };
+    let rows = vec![row("XV", "WATER VALVE"), row("C-1", "WATER CLOSET"), row("BQ-1", "BOOSTER PUMP")];
+    let sch = cadaddy_mepfix::fixture_schedule::FixtureSchedule { rows, extent: [0.0; 4], ..Default::default() };
+    assert_eq!(equipment_rows_built(&s, &sch), BTreeMap::from([("XV".to_string(), "water_valve")]));
+    let mut schedule = Some(sch);
+    let (mut all, mut by_mark, mut read) = (Vec::new(), BTreeMap::new(), String::new());
+    plumbing_fixtures_from_schedule(
+        &mut s,
+        &mut job,
+        &mut schedule,
+        &mut all,
+        &mut by_mark,
+        &mut read,
+        true,
+        &SheetViews::default(),
+        &None,
+        &TagPrefixRows::default(),
+        1,
+    )
+    .unwrap();
+    let mut fixtures: Vec<&str> = all.iter().filter(|d| d.kind == cadaddy_mepfix::kind::Kind::PlumbingFixtureWords).map(|d| d.tag.as_str()).collect();
+    fixtures.sort_unstable();
+    assert_eq!(fixtures, ["BQ-1", "C-1"], "{all:?}");
+}
