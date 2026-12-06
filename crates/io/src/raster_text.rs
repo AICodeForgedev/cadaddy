@@ -1074,6 +1074,47 @@ fn best_score(ink: &Ink, comps: &[Comp], c: &Char, l: &Line) -> f64 {
 
 /// Cuts a line's wide blobs that read badly into the letters they are made of: at the thinnest
 /// columns, keeping a cut when both halves read clearly better than the whole.
+/// Lines handed to a thread at a time by [`split_touching_all`], and the most threads.
+const SPLIT_LINES_AT_ONCE: usize = 4;
+const SPLIT_THREADS: usize = 8;
+
+/// [`split_touching`] on every line. Each line's cuts depend on that line alone (the region's ink
+/// and blobs are only read), so the lines are cut on several threads, a few at a time, with the
+/// same result as one after another (Q6972: a picture of a sheet of tables has thousands of
+/// lines, most of them linework read as wide blobs, each scored a dozen times).
+fn split_touching_all(ink: &Ink, comps: &[Comp], ls: &mut [Line]) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, SPLIT_THREADS).min(ls.len().div_ceil(SPLIT_LINES_AT_ONCE));
+        if threads >= 2 {
+            let work = std::sync::Mutex::new(ls.chunks_mut(SPLIT_LINES_AT_ONCE));
+            std::thread::scope(|scope| {
+                let run = || {
+                    loop {
+                        // the guard goes at the end of this statement: the lines are cut unlocked
+                        let next = work.lock().ok().and_then(|mut w| w.next());
+                        let Some(lines) = next else { break };
+                        for l in lines {
+                            split_touching(ink, comps, l);
+                        }
+                    }
+                };
+                for _ in 1..threads {
+                    if std::thread::Builder::new().name("picture-lines".into()).spawn_scoped(scope, run).is_err() {
+                        break;
+                    }
+                }
+                // this thread too; the rest, if a thread couldn't be made, here
+                run();
+            });
+            return;
+        }
+    }
+    for l in ls.iter_mut() {
+        split_touching(ink, comps, l);
+    }
+}
+
 fn split_touching(ink: &Ink, comps: &[Comp], l: &mut Line) {
     let wide = |c: &Char| c.hi - c.lo > 0.95 * l.cap + l.pen;
     if !l.chars.iter().any(wide) {
@@ -1290,9 +1331,7 @@ pub fn read_tables(ink: &Ink) -> PictureRead {
     // touching letters (`TT`, `/T`) are one blob: cut where the cut halves read better
     for (ls, up, _, _) in all.iter_mut() {
         let (comps, _) = components(up);
-        for l in ls.iter_mut() {
-            split_touching(up, &comps, l);
-        }
+        split_touching_all(up, &comps, ls);
     }
     for (ls, up, _, _) in all.iter_mut() {
         for l in ls.iter_mut() {
@@ -1650,6 +1689,32 @@ pub(crate) mod tests {
             }
         }
         d
+    }
+
+    /// Q6972: the lines' touching letters are cut the same on several threads as on one (each
+    /// line's cuts depend on that line alone).
+    #[test]
+    fn touching_letters_cut_alike_on_threads_and_on_one() {
+        let (w, h) = (1000usize, 34 * 16);
+        let mut ink = Ink { w, h, on: vec![false; w * h] };
+        for k in 0..16 {
+            // a wide pen: neighbouring letters run into one another
+            letter(&mut ink, "TTWMHXTTAVWTMM", 10.0, 26.0 + 34.0 * k as f64, 20.0, 5.0);
+        }
+        let mask = Ink { w, h, on: vec![false; w * h] };
+        let (comps, _) = components(&ink);
+        let cand: Vec<usize> = (0..comps.len()).filter(|&i| comps.get(i).is_some_and(|c| c.n >= 3)).collect();
+        let ls: Vec<Line> = lines(&comps, &cand, &mask).iter().filter_map(|g| make_line(&ink, &comps, g)).collect();
+        assert!(ls.len() >= 8, "lines: {}", ls.len());
+        assert!(ls.iter().any(|l| l.chars.iter().any(|c| c.hi - c.lo > 0.95 * l.cap + l.pen)), "blobs wide enough to try cutting");
+        let mut one = ls.clone();
+        for l in one.iter_mut() {
+            split_touching(&ink, &comps, l);
+        }
+        let mut many = ls.clone();
+        split_touching_all(&ink, &comps, &mut many);
+        assert_eq!(format!("{one:?}"), format!("{many:?}"));
+        assert!(one.iter().zip(&ls).any(|(a, b)| a.chars.len() > b.chars.len()), "some blob was cut");
     }
 
     /// Q6972: the distance field read straight off a bordered copy is the same, to the bit, as

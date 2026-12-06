@@ -9786,7 +9786,7 @@ pub fn read_json(bytes: &[u8], p: &serde_json::Value) -> std::result::Result<(Dr
     let pure = !p.get("images").and_then(serde_json::Value::as_bool).unwrap_or(true) && p.get("imageFolder").is_none();
     let key: PageKey = (file_key, bytes.len(), p.to_string());
     if pure && let Some(kept) = cached_page(&key) {
-        return Ok((kept.0.clone(), kept.1.clone()));
+        return Ok((unshared(&kept.0), kept.1.clone()));
     }
     let started = std::time::Instant::now();
     #[cfg(test)]
@@ -9795,9 +9795,32 @@ pub fn read_json(bytes: &[u8], p: &serde_json::Value) -> std::result::Result<(Dr
     if pure && started.elapsed() >= PAGE_CACHE_MIN_READ {
         let read = std::sync::Arc::new(read);
         keep_page(key, std::sync::Arc::clone(&read));
-        return Ok((read.0.clone(), read.1.clone()));
+        return Ok((unshared(&read.0), read.1.clone()));
     }
     Ok(read)
+}
+
+/// A copy of a kept page reading that shares no object, chunk or block with it (or with any
+/// other copy): as a page read again from its file would be. Caches that know a drawing's
+/// chunks by their identity (the selection index reuses an index's chunks and patches its tree)
+/// then see each reader's drawing as its own, and what they give doesn't depend on which reads
+/// were kept.
+fn unshared(d: &Drawing) -> Drawing {
+    fn store(s: &EntityStore) -> EntityStore {
+        let mut out = EntityStore::new();
+        for (_, items) in s.chunk_slices() {
+            out.push_chunk(items.iter().map(|e| Entity::clone(e)).collect());
+        }
+        out
+    }
+    let mut c = d.clone();
+    c.model = store(&d.model);
+    c.blocks =
+        d.blocks.iter().map(|(name, b)| (name.clone(), std::sync::Arc::new(Block { entities: store(&b.entities), ..Block::clone(b) }))).collect();
+    for l in &mut c.layouts {
+        l.entities = store(&l.entities);
+    }
+    c
 }
 
 /// A page read: the file's fingerprint and length, and the options asked (as JSON text).
@@ -10377,6 +10400,13 @@ mod tests {
                 .collect()
         };
         assert_eq!(texts(&again), texts(&first));
+        // each reader's drawing its own: no chunk shared with another reader's
+        assert!(!again.model.same_as(&first.model));
+        let chunks = |d: &Drawing| d.model.chunk_slices().map(|(k, _)| k).collect::<Vec<_>>();
+        assert!(chunks(&again).iter().all(|k| !chunks(&first).contains(k)));
+        let (third, _) = read_json(&pdf, &opts).expect("read");
+        assert!(chunks(&third).iter().all(|k| !chunks(&again).contains(k)));
+        assert_eq!(reads() - n, 1, "still read once");
         assert!(texts(&first).iter().any(|t| t == "KEPT PAGE 7"), "{:?}", texts(&first));
         // other options: read
         let (_, _) = read_json(&pdf, &serde_json::json!({"page": 1, "text": true, "images": false, "recoverText": false})).expect("read");
