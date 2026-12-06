@@ -70,7 +70,7 @@ use super::{
     civilsvc, coderules, concrete, conduitroute, crossdisc, dampers, dimreader, dimspot, doc_objects, doccheck, docsource, doorside, ductcaps,
     ductflex, elemprops, equipdisc, equipsize, equipsub, exchange, exhaustrisers, exterior, famatrix, fashop, fieldview, file, fillin, finishsched,
     fixturefit, fixturetags, floorasm, floorcheck, floortypes, forms, fpsupervise, gearbuild, gearspace, grids, gridtable, hoistway, identity,
-    inventory, jobtemp, keynotes, labelspot, lighting, lightsched, loadcalc, loosesym, manifolds, memstat, mep, mepatoms, modify, mountlist,
+    inline, inventory, jobtemp, keynotes, labelspot, lighting, lightsched, loadcalc, loosesym, manifolds, memstat, mep, mepatoms, modify, mountlist,
     onelinegear, panelsched, perceive, planscale, plumbing, plumbproducts, powerpacks, printcond, printfp, printmep, printset, products, propfill,
     propuse, provenance, reach, readers, recess, requirements, revcurrency, rooms3d, runtidy, schedequip, schedules, scope, sheetanswers, sheetcheck,
     sheetreg, sitegrade, sitereg, sitework, spec_import, spelled, stackfit, stairs, strokesheets, submittals, symbolshape, symtable, throughwall,
