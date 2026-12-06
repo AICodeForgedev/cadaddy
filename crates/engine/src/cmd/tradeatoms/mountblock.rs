@@ -353,7 +353,7 @@ fn mounts(d: &Drawing, r: &Rules, ctx: &Ctx, batch: &Batch, classes: &[MountClas
         .flatten()
         .filter_map(|k| k.as_str().map(str::to_ascii_lowercase))
         .collect();
-    for (level, kind, _, h) in ctx.devices.iter().take(MAX_MOUNTS) {
+    for DeviceEl { level, kind, h, .. } in ctx.devices.iter().take(MAX_MOUNTS) {
         if out.len() >= MAX_MOUNTS {
             break;
         }

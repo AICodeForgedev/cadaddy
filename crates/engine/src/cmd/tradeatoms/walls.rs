@@ -2199,7 +2199,7 @@ fn lay_wall_planned(
     }
     // ── Backing behind what hangs on the wall ──
     if want("framing") && flange > 0.0 {
-        backing(wf, r, ctx, k, upf, batch, &base, &studs, flange);
+        backing(wf, r, ctx, k, upf, batch, &base, &studs, flange, plates_h);
         // Its stud layout kept for the blocking behind what the other trades hang on it, laid
         // once they are (Q6937).
         if !studs.is_empty() && batch.framed.len() < MAX_FRAMED {
@@ -4314,11 +4314,31 @@ fn furring(
 }
 
 /// Backing between the studs behind each device, fixture or casework that needs it.
+///
+/// Only behind a wall face (Q6979): a piece that bears on a door's or window's rough sill (a
+/// window stool or sill, its apron) or hangs in the opening, or whose name its rule's `not_words`
+/// list (`SILL`, `STOOL`), gets none; a strip is cut back to the studs beside an opening and
+/// never stands inside its clear width and height, nor under the top of the bottom plates
+/// (`plates_h`: the bottom and top plates' heights) or over the top ones.
 #[allow(clippy::too_many_arguments)]
-fn backing(w: &Wall, r: &Rules, ctx: &Ctx, k: f64, upf: f64, batch: &mut Batch, base: &dyn Fn(Piece) -> Piece, studs: &[(f64, usize)], f: f64) {
+fn backing(
+    w: &Wall,
+    r: &Rules,
+    ctx: &Ctx,
+    k: f64,
+    upf: f64,
+    batch: &mut Batch,
+    base: &dyn Fn(Piece) -> Piece,
+    studs: &[(f64, usize)],
+    f: f64,
+    plates_h: (f64, f64),
+) {
     let rules = r.list("framing.backing");
-    for (level, kind, c, h) in &ctx.devices {
-        if !level.eq_ignore_ascii_case(&w.level) {
+    let sill_reach = r.num("framing.backing_sill_reach_in", 3.0).clamp(0.0, 12.0) * k;
+    let (floor, head) = (w.zf + plates_h.0.max(0.0), w.zt - plates_h.1.max(0.0));
+    for dv in &ctx.devices {
+        let (kind, c) = (&dv.kind, dv.c);
+        if !dv.level.eq_ignore_ascii_case(&w.level) {
             continue;
         }
         let p2 = Vec2::new(c.x, c.y);
@@ -4332,15 +4352,63 @@ fn backing(w: &Wall, r: &Rules, ctx: &Ctx, k: f64, upf: f64, batch: &mut Batch, 
         }) else {
             continue;
         };
+        // A piece its rule leaves out by name (a window sill, stool or apron).
+        let name = words_upper(&dv.name);
+        let named_out =
+            rule.get("not_words").and_then(Value::as_array).is_some_and(|a| a.iter().filter_map(Value::as_str).any(|nw| has_words(&name, nw)));
+        if named_out {
+            continue;
+        }
+        // A piece over an opening: bearing on its rough sill (a stool, a sill piece), under it (its
+        // apron) or hanging in it. Nothing behind it is a wall face.
+        let (dz0, dz1) = (dv.z0.min(dv.z1), dv.z0.max(dv.z1));
+        if w.holes.iter().any(|hl| {
+            s > hl.s0 && s < hl.s1 && ((dz0 - hl.z0).abs() <= sill_reach || (dz1 - hl.z0).abs() <= sill_reach || (dz0 < hl.z1 && dz1 > hl.z0))
+        }) {
+            continue;
+        }
         let item = rule.get("item").and_then(Value::as_str).unwrap_or("backing").to_string();
         let src = Source::from_doc(SourceKind::Default, rule.get("source").and_then(Value::as_str).unwrap_or("company default"));
         let width = rule.get("width_in").and_then(Value::as_f64).filter(|v| *v > 0.0).unwrap_or(24.0) * k;
         let height = rule.get("height_in").and_then(Value::as_f64).filter(|v| *v > 0.0).unwrap_or(6.0) * k;
         let zc = rule.get("at_aff_in").and_then(Value::as_f64).map_or(c.z, |a| w.zf + a * k);
+        // Between the plates: over the bottom ones, under the top ones.
+        let (mut z0, mut z1) = (zc - height / 2.0, zc + height / 2.0);
+        if z0 < floor {
+            (z0, z1) = (floor, (floor + height).min(head));
+        }
+        if z1 > head {
+            (z0, z1) = ((head - height).max(floor), head);
+        }
+        if z1 - z0 < 1.0 * k {
+            continue;
+        }
         // Between the studs round it.
         let left = studs.iter().rev().find(|(x, _)| *x <= s - width / 2.0 + f).or_else(|| studs.iter().rev().find(|(x, _)| *x <= s));
         let right = studs.iter().find(|(x, _)| *x >= s + width / 2.0 - f).or_else(|| studs.iter().find(|(x, _)| *x >= s));
-        let (a, b) = (left.map_or(s - width / 2.0, |x| x.0 + f / 2.0), right.map_or(s + width / 2.0, |x| x.0 - f / 2.0));
+        let (mut a, mut b) = (left.map_or(s - width / 2.0, |x| x.0 + f / 2.0), right.map_or(s + width / 2.0, |x| x.0 - f / 2.0));
+        // Never in an opening: cut back to the side of it the piece is on.
+        let (mut left, mut right) = (left, right);
+        for hl in &w.holes {
+            if !(hl.z0 < z1 && hl.z1 > z0 && hl.s0 < b && hl.s1 > a) {
+                continue;
+            }
+            if s <= hl.s0 {
+                b = b.min(hl.s0);
+                right = studs.iter().rev().find(|(x, _)| *x <= hl.s0 + f && *x >= s);
+            } else if s >= hl.s1 {
+                a = a.max(hl.s1);
+                left = studs.iter().find(|(x, _)| *x >= hl.s1 - f && *x <= s);
+            } else {
+                b = a;
+            }
+        }
+        if let Some((x, _)) = left {
+            a = a.max(x + f / 2.0);
+        }
+        if let Some((x, _)) = right {
+            b = b.min(x - f / 2.0);
+        }
         if b - a < 1.0 * k {
             continue;
         }
@@ -4348,15 +4416,27 @@ fn backing(w: &Wall, r: &Rules, ctx: &Ctx, k: f64, upf: f64, batch: &mut Batch, 
         let mut p = base(Piece::new("framing", "backing", item, &w.level, src));
         p.length_ft = (b - a) / upf;
         p.room = ctx.room_at(&w.level, w.at(s, side * (w.t / 2.0 + 1.5 * upf))).map(Ctx::room_label).unwrap_or_default();
-        p.size = format!("{}x{}", num_text((b - a) / k), num_text(height / k));
+        p.size = format!("{}x{}", num_text((b - a) / k), num_text((z1 - z0) / k));
         p = p.computed("behind", kind.clone());
-        p.touches.push(*h);
-        p.blocks.push(w.block(a, b, side * w.t / 4.0, w.t / 2.0 - 0.75 * k, zc - height / 2.0, zc + height / 2.0));
+        p.touches.push(dv.h);
+        p.blocks.push(w.block(a, b, side * w.t / 4.0, w.t / 2.0 - 0.75 * k, z0, z1));
         let bi = batch.push(p);
         for (_, si) in [left, right].into_iter().flatten() {
             batch.link(bi, *si);
         }
     }
+}
+
+/// A name's words, upper case (letters and digits).
+fn words_upper(text: &str) -> Vec<String> {
+    text.split(|ch: char| !ch.is_ascii_alphanumeric()).filter(|x| !x.is_empty()).map(str::to_ascii_uppercase).collect()
+}
+
+/// Whether `words` hold `phrase`'s words in a row (a word and its plural: `SILLS` is `SILL`).
+fn has_words(words: &[String], phrase: &str) -> bool {
+    let p = words_upper(phrase);
+    let same = |a: &String, b: &String| a == b || a.strip_suffix('S') == Some(b.as_str());
+    !p.is_empty() && words.windows(p.len()).any(|win| win.iter().zip(&p).all(|(a, b)| same(a, b)))
 }
 
 #[cfg(test)]
