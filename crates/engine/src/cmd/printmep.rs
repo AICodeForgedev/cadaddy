@@ -805,7 +805,8 @@ fn read_sheet_with(
             // are still no source of runs (Q6896); a sheet read in its plan's view has them cut.
             let diagrams = if sh.view.is_none() { diagram_regions(&sub) } else { Vec::new() };
             // (A plan of drainage alone, a sanitary plan, draws no valves: Q6982.)
-            let drainage_plan = title.system.is_some_and(super::pictvalves::no_valves_on);
+            let drainage_plan = title.system.is_some_and(super::pictvalves::no_valves_on)
+                || title.family.is_some_and(|f| !f.systems.is_empty() && f.systems.iter().all(|y| super::pictvalves::no_valves_on(y)));
             let mut t = Session::empty();
             t.open_drawing(sub, &sh.number, None);
             match super::mep::read_with_marks(&t, &spec, None, title) {

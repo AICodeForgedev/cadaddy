@@ -324,7 +324,6 @@ fn pipe_systems(sp: &BuildingSpec) -> BTreeSet<String> {
 pub(crate) fn host_all(sp: &mut BuildingSpec, only: Option<&BTreeSet<String>>) -> Value {
     let r = rules();
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
-    let reach = r.reach_in / 12.0 * upf;
     let pipes = pipe_systems(sp);
     let mut on = 0usize;
     let mut moved = 0usize;
@@ -350,7 +349,11 @@ pub(crate) fn host_all(sp: &mut BuildingSpec, only: Option<&BTreeSet<String>>) -
             continue;
         }
         let want = wanted_systems(e);
-        let found = pipe_for(&sp.mep.runs, &pipes, &e.level, centre, &want, reach);
+        // A device its documents draw as its body on its pipe (Q6982) is in the pipe through its
+        // own body, never one beside it: its own reach (`PIPE_REACH_IN`) when nearer.
+        let own_in = e.properties.get("PIPE_REACH_IN").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0);
+        let reach_in = own_in.map_or(r.reach_in, |v| v.min(r.reach_in));
+        let found = pipe_for(&sp.mep.runs, &pipes, &e.level, centre, &want, reach_in / 12.0 * upf);
         let label = found
             .as_ref()
             .and_then(|f| sp.mep.runs.get(f.run))
@@ -362,7 +365,7 @@ pub(crate) fn host_all(sp: &mut BuildingSpec, only: Option<&BTreeSet<String>>) -
                 "REVIEW".into(),
                 format!(
                     "an in-line device in no pipe: no pressure pipe of its level within {} in of where it is drawn; left there",
-                    trim_num(r.reach_in)
+                    trim_num(reach_in)
                 ),
             );
             if no_pipe.len() < MAX_LISTED {
@@ -525,6 +528,23 @@ mod tests {
         assert_eq!(sp.mep.equipment[0].min, v.min);
         assert!(sp.mep.equipment[0].properties.contains_key("REVIEW"));
         assert_eq!(sp.mep.equipment[1], b);
+    }
+
+    /// Q6982: a valve its documents draw as its body on its pipe is set only in a pipe through
+    /// its own body (`PIPE_REACH_IN`): a pipe 10 in off is not its pipe; without
+    /// that, the rules' reach takes it.
+    #[test]
+    fn a_valve_drawn_on_its_pipe_is_set_only_in_a_pipe_through_its_body() {
+        let runs = vec![run("CW", &[[10.0, 0.0], [10.0, 200.0]], 1.0, 9.0)];
+        let mut v = device("V-1", "valve", "valve (kind not shown)", [0.0, 50.0], 4.0, 8.0);
+        v.properties.insert("PIPE_REACH_IN".into(), "2.5".into());
+        let mut sp = spec(runs.clone(), vec![v.clone()]);
+        let rep = host_all(&mut sp, None);
+        assert_eq!((rep["on_pipe"].as_u64(), rep["in_no_pipe"].as_u64()), (Some(0), Some(1)), "{rep}");
+        assert_eq!(sp.mep.equipment[0].min, v.min);
+        v.properties.remove("PIPE_REACH_IN");
+        let mut sp = spec(runs, vec![v]);
+        assert_eq!(host_all(&mut sp, None)["on_pipe"], 1);
     }
 
     /// A valve on a diagonal pipe is turned to it: its long side along the pipe; a valve whose
