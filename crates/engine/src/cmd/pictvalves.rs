@@ -756,7 +756,8 @@ pub(crate) fn equipment(valves: &[Valve], runs: &[MepRun], level: &str, sheet: &
             }
         };
         out.push(MepEquipment {
-            tag: format!("V-{sheet}-{}", k + 1),
+            // (One sheet's views are of several levels: its level in the tag keeps each one's own.)
+            tag: format!("V-{sheet}-{}-{}", level.split_whitespace().collect::<Vec<_>>().join(""), k + 1),
             kind: v.kind.clone(),
             level: level.to_string(),
             min: [lo.x, lo.y],

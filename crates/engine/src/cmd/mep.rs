@@ -3565,7 +3565,7 @@ fn read_pipes_checked(
             !untyped.get(k - 1).copied().unwrap_or(false)
         });
     }
-    let unmarked_marks = Marks { untyped_ft, ..unmarked.marks };
+    let unmarked_marks = Marks { untyped_ft, double_line: twin, ..unmarked.marks };
     // A run that turns one way only round three sides of a small box, meeting no other pipe at
     // either end, is a shape's outline under a tag (a tub's or a box's edges), not a pipe.
     let ends_free = |i: usize, r: &MepRun| {

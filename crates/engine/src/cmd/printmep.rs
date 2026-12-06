@@ -804,13 +804,6 @@ fn read_sheet_with(
             // A sheet read whole (its plan view not isolated): its riser and isometric diagrams
             // are still no source of runs (Q6896); a sheet read in its plan's view has them cut.
             let diagrams = if sh.view.is_none() { diagram_regions(&sub) } else { Vec::new() };
-            // The valves it draws pictorially on double-line pipe (an enlarged plan's, a
-            // detail's, Q6982): their bodies across the pipe, read off its linework before the
-            // pipe reader takes it. (None in a diagram.)
-            let pictorial: Vec<super::pictvalves::Valve> = super::pictvalves::find(&sub, sheet_upf, &super::mep::pipe_codes())
-                .into_iter()
-                .filter(|v| !diagrams.iter().any(|r| v.at.x >= r[0] && v.at.x <= r[2] && v.at.y >= r[1] && v.at.y <= r[3]))
-                .collect();
             let mut t = Session::empty();
             t.open_drawing(sub, &sh.number, None);
             match super::mep::read_with_marks(&t, &spec, None, title) {
@@ -867,8 +860,18 @@ fn read_sheet_with(
                     }
                     // Each drawn manifold bar and its valve, the pipe feeding it joined to it.
                     m.equipment.extend(super::manifolds::equipment(bars, &mut m.runs, &level, &sh.number, sheet_upf));
-                    // Each valve drawn on its double-line pipe: its size and system the pipe's (Q6982).
-                    m.equipment.extend(super::pictvalves::equipment(&pictorial, &m.runs, &level, &sh.number, sheet_upf));
+                    // The valves a plan that draws its pipe double (to scale: an enlarged plan, a
+                    // detail) draws as their bodies across the pipe (Q6982), its size and system
+                    // the pipe's. (Never a single-line plan's symbols; none in a diagram.)
+                    if marks.double_line
+                        && let Ok(drawn) = t.doc()
+                    {
+                        let pictorial: Vec<super::pictvalves::Valve> = super::pictvalves::find(drawn, sheet_upf, &super::mep::pipe_codes())
+                            .into_iter()
+                            .filter(|v| !diagrams.iter().any(|r| v.at.x >= r[0] && v.at.x <= r[2] && v.at.y >= r[1] && v.at.y <= r[3]))
+                            .collect();
+                        m.equipment.extend(super::pictvalves::equipment(&pictorial, &m.runs, &level, &sh.number, sheet_upf));
+                    }
                     // An invert is a drain's: one by a drainage run (within reach of its text or
                     // of its leader's end) is kept, at its point nearest the drain.
                     let reach = INVERT_REACH_FT * sheet_upf;
@@ -2265,6 +2268,7 @@ mod tests {
         let (mep, read) = read_sheet(&d, &sh, MepKind::Pipe, 12.0);
         let valves: Vec<&cadaddy_walk3d::MepEquipment> =
             mep.equipment.iter().filter(|e| e.properties.get("READ_BY").is_some_and(|v| v == super::super::pictvalves::READ_BY)).collect();
+        assert!(read.marks.double_line, "{read:?}");
         assert_eq!(valves.len(), 1, "{read:?} {:#?} {:#?}", mep.equipment, mep.runs);
         let v = valves[0];
         assert!(((v.min[0] + v.max[0]) / 2.0 - 100.0).abs() < 1e-6 && ((v.min[1] + v.max[1]) / 2.0 - 100.0).abs() < 1e-6, "{v:#?}");
@@ -2272,6 +2276,29 @@ mod tests {
         assert_eq!(v.properties.get("SIZE_IN").map(String::as_str), Some("3"));
         assert_eq!((v.kind.as_str(), v.properties.get("PROVENANCE").map(String::as_str)), ("valve", Some("inferred")));
         assert_eq!(v.properties.get("NAME").map(String::as_str), Some("valve (kind not shown)"));
+    }
+
+    /// Q6982: a floor plan drawing its pipe as single lines draws no valve bodies: a round
+    /// fixture body between a chase's two wall lines (broken round it, as alike as a pipe's
+    /// edges) is no valve there.
+    #[test]
+    fn a_single_line_plan_builds_no_pictorial_valve_between_two_wall_lines() {
+        let mut s = Session::new();
+        s.execute("line", &json!({"points": [[0.0, 300.0], [200.0, 300.0]]})).expect("pipe");
+        s.execute("text", &json!({"at": [30.0, 301.0], "text": "1\" CW", "height": 2})).expect("tag");
+        s.execute("text", &json!({"at": [150.0, 301.0], "text": "1\" CW", "height": 2})).expect("tag");
+        for (a, b) in [(0.0, 96.0), (104.0, 200.0)] {
+            s.execute("line", &json!({"points": [[a, 258.25], [b, 258.25]]})).expect("wall");
+            s.execute("line", &json!({"points": [[a, 261.75], [b, 261.75]]})).expect("wall");
+        }
+        s.execute("circle", &json!({"center": [100.0, 260.0], "radius": 2.5})).expect("fixture");
+        let d = s.doc().expect("doc").clone();
+        let sh = SheetRef { rect: [-20.0, 200.0, 220.0, 340.0], ..sheet("P-101", "P", "1", 0.0) };
+        let (mep, read) = read_sheet(&d, &sh, MepKind::Pipe, 12.0);
+        assert!(mep.runs.iter().any(|r| r.system == "CW"), "{read:?} {:#?}", mep.runs);
+        assert!(!read.marks.double_line, "{read:?}");
+        let valves = mep.equipment.iter().filter(|e| e.properties.get("READ_BY").is_some_and(|v| v == super::super::pictvalves::READ_BY)).count();
+        assert_eq!(valves, 0, "{:#?}", mep.equipment);
     }
 
     /// Two manifold stations on a water plan (fix-manifolds-not-from-plan-symbols): each an HW bar

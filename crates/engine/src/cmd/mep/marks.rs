@@ -102,6 +102,9 @@ pub(crate) struct Marks {
     /// they can be (a line typed vent but sized smaller than any vent, with no tag of a service
     /// that size allows, Q6963), left untyped and reported. Not in [`Marks::total_ft`].
     pub untyped_ft: f64,
+    /// Not a mark either: the plan's pipe was read as drawn double (its two lines, to scale), so
+    /// what it draws on its pipe is drawn as it is built (Q6982: valves drawn as their bodies).
+    pub double_line: bool,
 }
 
 impl Marks {
@@ -119,6 +122,7 @@ impl Marks {
             outlines_ft: self.outlines_ft + o.outlines_ft,
             hatch_ft: self.hatch_ft + o.hatch_ft,
             untyped_ft: self.untyped_ft + o.untyped_ft,
+            double_line: self.double_line || o.double_line,
         }
     }
 }
