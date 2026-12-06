@@ -276,8 +276,63 @@ struct DuctRow {
 #[derive(Default)]
 struct LenRow {
     length_ft: f64,
+    /// Of `length_ft`, the part standing up (Q6964): risers, fixture legs, drops.
+    vertical_ft: f64,
     runs: Vec<usize>,
 }
+
+/// A length row's horizontal and vertical feet, each rounded to the hundredth so the two sum to
+/// its rounded length exactly (Q6964).
+fn split_ft(r: &LenRow) -> (f64, f64) {
+    let total = r2(r.length_ft);
+    let vertical = r2(r.vertical_ft.clamp(0.0, r.length_ft.max(0.0))).min(total);
+    (r2(total - vertical), vertical)
+}
+
+/// One pipe system's feet by part (Q6964): see [`Takeoff::pipe_by_system`].
+#[derive(Default)]
+struct PipeSplit {
+    drawn: f64,
+    drawn_vertical: f64,
+    derived: f64,
+    inferred_horizontal: f64,
+    vertical: f64,
+}
+
+impl PipeSplit {
+    fn json(&self) -> Value {
+        let (d, i, v) = (r2(self.drawn), r2(self.inferred_horizontal), r2(self.vertical));
+        json!({
+            "drawn_ft": d, "drawn_vertical_ft": r2(self.drawn_vertical), "derived_ft": r2(self.derived), "inferred_horizontal_ft": i,
+            "vertical_ft": v, "horizontal_ft": r2(d + i), "total_ft": r2(d + i + v),
+        })
+    }
+}
+
+/// The pipe-by-system split as one line of the job's log (Q6964).
+fn pipe_split_line(by: &Value) -> String {
+    let f = |x: &Value, k: &str| x[k].as_f64().unwrap_or(0.0);
+    let parts: Vec<String> = by
+        .as_object()
+        .into_iter()
+        .flatten()
+        .take(MAX_SYSTEMS_LOGGED)
+        .map(|(sys, x)| {
+            format!(
+                "{sys} {} ft = {} drawn + {} inferred horizontal + {} vertical legs (horizontal {})",
+                f(x, "total_ft"),
+                f(x, "drawn_ft"),
+                f(x, "inferred_horizontal_ft"),
+                f(x, "vertical_ft"),
+                f(x, "horizontal_ft")
+            )
+        })
+        .collect();
+    format!("Pipe by system, horizontal and vertical: {}.", parts.join("; "))
+}
+
+/// Systems [`pipe_split_line`] names, at most.
+const MAX_SYSTEMS_LOGGED: usize = 60;
 
 #[derive(Default)]
 struct HangerRow {
@@ -603,6 +658,7 @@ fn laid_runs(sp: &BuildingSpec, st: &Settings, ps: &[built::Piece], upf: f64, t:
             MepKind::Pipe | MepKind::Conduit | MepKind::Tray | MepKind::Cable => {
                 let row = t.pipes.entry((lk.clone(), sk.clone(), kind_str(p.kind), size.clone())).or_default();
                 row.length_ft += p.length_ft;
+                row.vertical_ft += p.vertical_ft;
                 push_runs(&mut row.runs, p);
             }
         }
@@ -710,6 +766,8 @@ fn takeoff(sp: &BuildingSpec, st: &Settings, types: &cadaddy_doc::bimspec::BimTy
             MepKind::Pipe | MepKind::Conduit | MepKind::Tray | MepKind::Cable => {
                 let row = t.pipes.entry((lk.clone(), sk.clone(), kind_str(sy.kind), size.clone())).or_default();
                 row.length_ft += length;
+                // Its drops and a riser's height stand up; along its plan it lies (Q6964).
+                row.vertical_ft += rise_ft + riser_ft;
                 row.runs.push(id);
             }
         }
@@ -821,7 +879,11 @@ impl Takeoff {
         let pipes: Vec<Value> = self
             .pipes
             .iter()
-            .map(|((l, s, k, size), r)| json!({key::LEVEL: l, key::SYSTEM: s, key::KIND: k, "size": size, "length_ft": r2(r.length_ft), "runs": r.runs}))
+            .map(|((l, s, k, size), r)| {
+                let (horizontal, vertical) = split_ft(r);
+                json!({key::LEVEL: l, key::SYSTEM: s, key::KIND: k, "size": size, "length_ft": r2(r.length_ft),
+                    "horizontal_ft": horizontal, "vertical_ft": vertical, "runs": r.runs})
+            })
             .collect();
         let fittings: Vec<Value> =
             self.fittings.iter().map(|((l, s, ty, size), n)| json!({key::LEVEL: l, key::SYSTEM: s, "type": ty, "size": size, "count": n})).collect();
@@ -890,7 +952,44 @@ impl Takeoff {
             "gauge_table": {"rectangular": gauge_json(&st.rect), "round": gauge_json(&st.round), "allowance_pct": st.allowance * 100.0},
         });
         out["totals"]["by_made"] = Value::Object(by_made);
+        out["totals"]["pipe_by_system"] = self.pipe_by_system();
         out
+    }
+
+    /// Each pipe system's feet in the parts a plan-measured check compares (Q6964): `drawn_ft`
+    /// (the pipe the plans draw, a typical floor's copies, `derived_ft`, among it; of it,
+    /// `drawn_vertical_ft` stands up: a drawn riser or stack), `inferred_horizontal_ft` (the
+    /// arms, stub-outs, branches and mains no plan draws) and `vertical_ft` (the vertical pipe no
+    /// plan draws: fixture legs, inferred risers and stacks, drops); `horizontal_ft` is drawn
+    /// plus inferred horizontal, and the three parts sum to `total_ft`, the system's pipe on the
+    /// takeoff's lines.
+    fn pipe_by_system(&self) -> Value {
+        let mut by: BTreeMap<String, PipeSplit> = BTreeMap::new();
+        for ((_, sk, kind, _), r) in &self.pipes {
+            if *kind != "pipe" {
+                continue;
+            }
+            let (system, made) = match sk.trim_end().rsplit_once(" (") {
+                Some((b, m)) if m.ends_with(')') => (b.trim_end(), m.trim_end_matches(')')),
+                _ => (sk.trim_end(), "drawn"),
+            };
+            let (horizontal, vertical) = split_ft(r);
+            let x = by.entry(system.to_string()).or_default();
+            match made {
+                "inferred" => {
+                    x.inferred_horizontal += horizontal;
+                    x.vertical += vertical;
+                }
+                m => {
+                    x.drawn += horizontal + vertical;
+                    x.drawn_vertical += vertical;
+                    if m == "derived" {
+                        x.derived += horizontal + vertical;
+                    }
+                }
+            }
+        }
+        Value::Object(by.into_iter().map(|(k, x)| (k, x.json())).collect())
     }
 
     /// The takeoff as one flat table (header first), the part asked for: what a spreadsheet,
@@ -1310,6 +1409,10 @@ fn run_qty(s: &mut Session, p: &Value) -> Result<Value> {
         out["totals"]["equipment"],
         out["totals"]["hangers"]
     ));
+    // The pipe a plan-measured check compares apart from the vertical legs (Q6964).
+    if out["totals"]["pipe_by_system"].as_object().is_some_and(|o| !o.is_empty()) {
+        s.echo(pipe_split_line(&out["totals"]["pipe_by_system"]));
+    }
     Ok(out)
 }
 
