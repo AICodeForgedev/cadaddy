@@ -805,12 +805,11 @@ fn read_sheet_with(
             // are still no source of runs (Q6896); a sheet read in its plan's view has them cut.
             let diagrams = if sh.view.is_none() { diagram_regions(&sub) } else { Vec::new() };
             // (A plan of drainage alone, a sanitary plan, draws no valves: Q6982.)
-            // (Its family by the plan's own titles, else by the job's title for its view.)
+            // (By the plan's own titles: the job's title for a view can be a neighbouring view's,
+            // an enlarged detail read with the plan it is drawn beside.)
             let drains_only =
                 |f: &super::mep::linetypes::Family| !f.systems.is_empty() && f.systems.iter().all(|y| super::pictvalves::no_valves_on(y));
-            let drainage_plan = title.system.is_some_and(super::pictvalves::no_valves_on)
-                || title.family.is_some_and(drains_only)
-                || super::mep::linetypes::title_family(std::slice::from_ref(&sh.title)).is_some_and(drains_only);
+            let drainage_plan = title.system.is_some_and(super::pictvalves::no_valves_on) || title.family.is_some_and(drains_only);
             let mut t = Session::empty();
             t.open_drawing(sub, &sh.number, None);
             match super::mep::read_with_marks(&t, &spec, None, title) {
@@ -2281,17 +2280,6 @@ mod tests {
         let sh = SheetRef { rect: [-20.0, 50.0, 220.0, 220.0], ..sheet("P-501", "P", "1", 0.0) };
         let (mep, read) = read_sheet(&d, &sh, MepKind::Pipe, 12.0);
         assert!(mep.runs.iter().any(|r| r.system == "SAN"), "{read:?} {:#?}", mep.runs);
-        let valves = mep.equipment.iter().filter(|e| e.properties.get("READ_BY").is_some_and(|v| v == super::super::pictvalves::READ_BY)).count();
-        assert_eq!(valves, 0, "{:#?}", mep.equipment);
-    }
-
-    /// Q6982: a view the job titles a drainage plan (`... - SANITARY`) draws no valves, whatever
-    /// its pipe's tags.
-    #[test]
-    fn a_view_titled_sanitary_draws_no_valves() {
-        let d = double_line_bodies("3\" HW");
-        let sh = SheetRef { rect: [-20.0, 50.0, 220.0, 220.0], title: "PLUMBING 2ND FLOOR - SANITARY".into(), ..sheet("P-501", "P", "1", 0.0) };
-        let (mep, _) = read_sheet(&d, &sh, MepKind::Pipe, 12.0);
         let valves = mep.equipment.iter().filter(|e| e.properties.get("READ_BY").is_some_and(|v| v == super::super::pictvalves::READ_BY)).count();
         assert_eq!(valves, 0, "{:#?}", mep.equipment);
     }
