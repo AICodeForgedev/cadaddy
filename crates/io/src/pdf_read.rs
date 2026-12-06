@@ -9788,7 +9788,7 @@ pub fn read_json(bytes: &[u8], p: &serde_json::Value) -> std::result::Result<(Dr
     if pure && let Some(kept) = cached_page(&key) {
         return Ok((unshared(&kept.0), kept.1.clone()));
     }
-    let started = std::time::Instant::now();
+    let started = web_time::Instant::now();
     #[cfg(test)]
     PAGE_READS.with(|n| n.set(n.get() + 1));
     let read = read_json_as(bytes, file_key, p)?;
