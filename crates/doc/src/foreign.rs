@@ -75,13 +75,17 @@ pub struct Foreign {
     /// surfaces, which from 2013 on those entities don't carry themselves: each `ACDSRECORD`
     /// names its entity with a 320 handle (see [`Foreign::data_store_entities`]).
     pub data_store: Vec<RawTag>,
+    /// The `$ACADVER` of the file all this was read from: its groups are in that version's form.
+    /// The drawing's own `$ACADVER` is the version it is saved as, which SAVEAS changes, so a
+    /// later save must not take it for this one.
+    pub version: Option<String>,
 }
 
 /// The very same kept data (a drawing and the copy a command took for writing share it) is equal
 /// without a walk of it: a file's data store can hold every solid's geometry (Q6330).
 impl PartialEq for Foreign {
     fn eq(&self, other: &Self) -> bool {
-        let Foreign { classes, objects, dictionary, entities, records, targets, class_order, data_store } = self;
+        let Foreign { classes, objects, dictionary, entities, records, targets, class_order, data_store, version } = self;
         std::ptr::eq(self, other)
             || (*classes == other.classes
                 && *objects == other.objects
@@ -90,7 +94,8 @@ impl PartialEq for Foreign {
                 && *records == other.records
                 && *targets == other.targets
                 && *class_order == other.class_order
-                && *data_store == other.data_store)
+                && *data_store == other.data_store
+                && *version == other.version)
     }
 }
 

@@ -2715,6 +2715,17 @@ pub(crate) fn bridge_job(dwg: Version) -> crate::dxf_post::Job {
     crate::dxf_post::Job { version: Version::R2000, target: dwg, dwg: true, bridge: true }
 }
 
+/// The version the DWG bridge reads the drawing's kept objects as: the version of the file they
+/// were read from ([`cadaddy_doc::foreign::Foreign::version`]) when it is newer than the bridge's
+/// R2000. Several of them (render settings, fields) are read differently by version: read as
+/// R2000, a 2013 or later file's mental ray render settings came out a class version too high
+/// (the ODA File Converter then refuses the whole DWG), RapidRT settings from a 2013 file a
+/// version too low, and a field lost its flags and cached value. The bridge's text is ASCII
+/// (other characters as `\U+XXXX`), which every version reads alike. `None`: read as R2000.
+pub(crate) fn bridge_kept_version(d: &Drawing) -> Option<Version> {
+    d.foreign.version.as_deref().and_then(Version::for_acadver).filter(|v| *v > Version::R2000)
+}
+
 /// The DXF the DWG bridge converts to a `dwg` version DWG ([`dwg_bridge_from`]).
 pub(crate) fn dwg_bridge(d: &Drawing, dwg: Version) -> (Vec<u8>, Vec<String>, usize) {
     let views = Views::of(d);
@@ -2747,10 +2758,20 @@ pub(crate) fn dwg_bridge_from(d: &Drawing, plan: &mut crate::dxf_post::Plan, dwg
     let mut names_done = false;
     let mut in_ltype = false;
     let mut in_mtext = false;
+    let kept = bridge_kept_version(d);
+    let mut acadver_next = false;
     // The LTYPE table's names, then the groups as the bridge reads them: subclass markers it
-    // spells otherwise, and (binary) MTEXT carets decoded.
+    // spells otherwise, (binary) MTEXT carets decoded, and `$ACADVER` the kept objects' version
+    // ([`bridge_kept_version`]).
     let mut each = |t: &Tag| -> Option<Tag> {
+        if std::mem::take(&mut acadver_next)
+            && t.code == 1
+            && let Some(v) = kept
+        {
+            return Some(Tag::s(1, v.code()));
+        }
         match t.code {
+            9 => acadver_next = kept.is_some() && t.str() == "$ACADVER",
             0 => {
                 let s = t.str();
                 // The LTYPE table ends: no more names (the rest is not read).

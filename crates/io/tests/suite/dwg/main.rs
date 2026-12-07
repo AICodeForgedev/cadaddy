@@ -20,6 +20,8 @@ mod dwg_dim_value;
 mod dwg_hatch_assoc_keep;
 mod dwg_header_vars;
 mod dwg_interop;
+#[cfg(not(target_arch = "wasm32"))]
+mod dwg_kept_object_versions;
 mod dwg_keeps_custom_records;
 mod dwg_keeps_read_as;
 mod dwg_layout_owner;
