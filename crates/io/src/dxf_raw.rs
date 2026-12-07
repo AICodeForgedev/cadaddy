@@ -359,7 +359,13 @@ pub(crate) fn read(secs: &[Section], d: &mut Drawing) {
     }
     let root = objects.first().filter(|(k, _, _)| is_dictionary(k)).and_then(|(_, _, t)| head(t).handle);
     let root_entries = objects.first().filter(|(k, _, _)| is_dictionary(k)).map(|(_, _, t)| entries(t)).unwrap_or_default();
-    let root_key = |h: &str| root_entries.iter().find(|(_, eh)| eh == h).map(|(k, _)| k.clone());
+    // The root dictionary's key for each entry handle (the first key when several name one),
+    // built once: a lookup per object scanning the entries made a large dictionary quadratic.
+    let mut root_keys: HashMap<&str, &str> = HashMap::with_capacity(root_entries.len());
+    for (k, h) in &root_entries {
+        root_keys.entry(h.as_str()).or_insert(k.as_str());
+    }
+    let root_key = |h: &str| root_keys.get(h).map(|k| (*k).to_string());
     // An extension dictionary of an entity or record (not of another object).
     let is_xdict = |k: usize| {
         let Some((_, _, t)) = objects.get(k) else { return false };

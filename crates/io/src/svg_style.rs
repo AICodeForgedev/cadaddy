@@ -75,9 +75,11 @@ impl Dom {
 
 fn node_of(e: &BytesStart) -> Node {
     let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+    // Up to the first malformed attribute: skipping errors resumed the parser's duplicate check,
+    // which rescans the attributes before it each time, so many duplicates were quadratic.
     let attrs = e
         .attributes()
-        .flatten()
+        .map_while(|a| a.ok())
         .filter_map(|a| {
             let k = String::from_utf8_lossy(a.key.as_ref()).into_owned();
             a.normalized_value(XmlVersion::Explicit1_0).ok().map(|v| (k, v.into_owned()))
