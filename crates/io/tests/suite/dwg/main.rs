@@ -20,10 +20,10 @@ mod dwg_dim_value;
 mod dwg_hatch_assoc_keep;
 mod dwg_header_vars;
 mod dwg_interop;
-#[cfg(not(target_arch = "wasm32"))]
-mod dwg_kept_object_versions;
 mod dwg_keeps_custom_records;
 mod dwg_keeps_read_as;
+#[cfg(not(target_arch = "wasm32"))]
+mod dwg_kept_object_versions;
 mod dwg_layout_owner;
 mod dwg_native_common_data;
 mod dwg_native_entities;
@@ -44,4 +44,6 @@ mod hard_owned_objects_kept;
 mod low_handseed;
 mod ole2frame_roundtrip;
 mod q249_native_objects;
+#[cfg(not(target_arch = "wasm32"))]
+mod registered_proxy;
 mod savefuzz_repros;

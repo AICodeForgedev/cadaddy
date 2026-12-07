@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cadaddy_doc::foreign::{Foreign, ForeignExtra, ForeignKey, ForeignObject};
+use cadaddy_doc::foreign::{Foreign, ForeignExtra, ForeignKey, ForeignObject, class_group, class_index, class_number};
 use cadaddy_doc::{Drawing, Entity, EntityKind, Handle, RawTag, Unknown};
 use cadaddy_dxf::{Section, Tag};
 
@@ -408,8 +408,8 @@ pub(crate) fn read(secs: &[Section], d: &mut Drawing) {
                 let Some(h) = hd.handle else { break false };
                 let Some(o) = owner_of(hd.owner, &h, &hard, kept) else { break false };
                 if by_handle.get(&h) != Some(&cur) {
-                break false;
-            }
+                    break false;
+                }
                 if Some(&o) == root.as_ref() {
                     break root_key(&h).is_some_and(|k| !modelled_key(&k));
                 }
@@ -501,10 +501,13 @@ pub(crate) fn read(secs: &[Section], d: &mut Drawing) {
         }
     }
     if proxies {
+        // The whole CLASSES in its order: a proxy's class is its place there, also where two
+        // classes share a name.
+        f.complete_class_table = class_order.len() < MAX_OBJECTS;
         f.class_order = class_order;
     }
     for (kind, _, t) in &classes {
-        if kind == "CLASS" && val(t, 1).is_some_and(|n| types.contains(&up(&n))) && f.classes.len() < MAX_OBJECTS {
+        if kind == "CLASS" && (f.complete_class_table || val(t, 1).is_some_and(|n| types.contains(&up(&n)))) && f.classes.len() < MAX_OBJECTS {
             f.classes.push(t.iter().map(raw).collect());
         }
     }
@@ -555,7 +558,10 @@ fn file_version(secs: &[Section]) -> Option<String> {
 /// object goes with its first hard owner; while one of its other hard owners is kept and that
 /// one is not, the next pass moves it there. A file where no object has two hard owners takes
 /// one pass; otherwise it stops when a pass changes nothing, after at most [`MAX_DEPTH`] more.
-fn settle<K: Eq + std::hash::Hash>(hard: &HashMap<String, Vec<String>>, mut pass: impl FnMut(&HashMap<K, bool>) -> HashMap<K, bool>) -> HashMap<K, bool> {
+fn settle<K: Eq + std::hash::Hash>(
+    hard: &HashMap<String, Vec<String>>,
+    mut pass: impl FnMut(&HashMap<K, bool>) -> HashMap<K, bool>,
+) -> HashMap<K, bool> {
     let mut kept = pass(&HashMap::new());
     if hard.values().all(|owners| owners.len() < 2) {
         return kept;
@@ -616,30 +622,15 @@ fn dxf_proxy<S: AsRef<str>>(kind: &str, groups: impl IntoIterator<Item = (i32, S
     is_proxy(kind) && !groups.into_iter().any(|(code, v)| code == 100 && v.as_ref().trim() == cadaddy_dwgcodec::entities::RAW_SUBCLASS)
 }
 
-/// Where a proxy's class number is: its first group 91 outside the `102 {NAME` … `102 }` groups
-/// (an application's can hold a 91 of its own) and before any xdata.
-fn class_group<S: AsRef<str>>(groups: impl IntoIterator<Item = (i32, S)>) -> Option<usize> {
-    let mut in_group = false;
-    for (i, (code, value)) in groups.into_iter().enumerate() {
-        match code {
-            1000.. => return None,
-            102 => in_group = value.as_ref().trim().starts_with('{'),
-            91 if !in_group => return Some(i),
-            _ => {}
-        }
+/// A kept proxy's class number in the written CLASSES: with a complete class table (written first)
+/// the number it had, when it names one of those classes; otherwise its class's place among the
+/// written classes, by name (`numbers`).
+fn proxy_class_number(f: &Foreign, numbers: &HashMap<String, i64>, old: Option<i64>) -> Option<i64> {
+    if f.complete_class_table {
+        class_index(old).filter(|&i| i < f.classes.len()).and(old)
+    } else {
+        class_index(old).and_then(|i| f.class_order.get(i)).and_then(|n| numbers.get(n).copied())
     }
-    None
-}
-
-/// A proxy's class number (see [`class_group`]).
-fn class_number<S: AsRef<str>>(groups: impl IntoIterator<Item = (i32, S)> + Clone) -> Option<i64> {
-    let i = class_group(groups.clone())?;
-    groups.into_iter().nth(i).and_then(|(_, v)| v.as_ref().trim().parse().ok())
-}
-
-/// The place in CLASSES a class number names (500 is the first class).
-fn class_index(number: Option<i64>) -> Option<usize> {
-    usize::try_from(number?.checked_sub(500)?).ok()
 }
 
 /// Set a proxy's class number (see [`class_group`]).
@@ -755,6 +746,9 @@ pub(crate) fn unknown_entity(u: &Unknown, e: &Entity, owner: &str, paper: bool) 
                 owner_seen = true;
                 continue;
             }
+            // After a subclass marker a 330 is the entity's own data (a proxy's object
+            // reference), not its owner, even where the source had no owner group.
+            100 => owner_seen = true,
             8 => {
                 layer = true;
                 out.push(Tag::s(8, e.common.layer.clone()));
@@ -1097,6 +1091,8 @@ pub(crate) struct Finisher<'d> {
     /// Reactors the writer planned for sources it doesn't write (a DIMASSOC on an entity of a
     /// type CADaddy doesn't model): written handles, by the source.
     reactors: HashMap<Handle, Vec<String>>,
+    /// The writer's own CLASS records, held back while a complete class table goes first.
+    own_classes: Vec<Vec<Tag>>,
 }
 
 impl<'d> Finisher<'d> {
@@ -1124,7 +1120,7 @@ impl<'d> Finisher<'d> {
         for (i, n) in scan.classes.iter().cloned().chain(appended).enumerate() {
             numbers.entry(n).or_insert(500_i64.saturating_add(i64::try_from(i).unwrap_or(i64::MAX)));
         }
-        let renumber = |old: Option<i64>| class_index(old).and_then(|i| f.class_order.get(i)).and_then(|n| numbers.get(n).copied());
+        let renumber = |old: Option<i64>| proxy_class_number(f, &numbers, old);
         // Entities of types CADaddy doesn't model, placed among the written ones.
         let mut planned = plan_unknown(d, &scan, &roles, modern);
         for list in planned.values_mut() {
@@ -1249,7 +1245,7 @@ impl<'d> Finisher<'d> {
         let entities: HashSet<u64> = all_entities(d).map(|e| e.handle.0).filter(|h| written.contains(h)).collect();
         let map = Map { f, alive, raw: objs.keys().cloned().collect(), roles, entities };
         let left = planned.clone();
-        Finisher { f, xd, map, numbers, class_names, planned, left, place: Place::default(), reactors }
+        Finisher { f, xd, map, numbers, class_names, planned, left, place: Place::default(), reactors, own_classes: Vec::new() }
     }
 
     /// Start another pass over the records.
@@ -1259,7 +1255,7 @@ impl<'d> Finisher<'d> {
     }
 
     fn renumber(&self, old: Option<i64>) -> Option<i64> {
-        class_index(old).and_then(|i| self.f.class_order.get(i)).and_then(|n| self.numbers.get(n).copied())
+        proxy_class_number(self.f, &self.numbers, old)
     }
 
     /// One written record (its `0` group first) with what goes with it into `out`: the kept
@@ -1272,10 +1268,29 @@ impl<'d> Finisher<'d> {
         let (sec, first_object) = self.place.next(&kind, b);
         let f = self.f;
         let map = &self.map;
+        // A complete class table goes first, in the file's order, so its proxies keep their
+        // numbers; the writer's own classes that it lacks follow.
+        if f.complete_class_table && sec == "CLASSES" && kind == "CLASS" {
+            self.own_classes.push(rec.to_vec());
+            return;
+        }
         if kind == "ENDSEC" && sec == "CLASSES" {
-            for c in f.classes.iter().filter(|c| c.iter().find(|t| t.code == 1).is_some_and(|n| !self.class_names.contains(&up(&n.value)))) {
-                out.push(Tag::s(0, "CLASS"));
-                out.extend(c.iter().map(tag));
+            if f.complete_class_table {
+                for c in &f.classes {
+                    out.push(Tag::s(0, "CLASS"));
+                    out.extend(c.iter().map(tag));
+                }
+                let source: HashSet<String> = f.classes.iter().filter_map(|c| c.iter().find(|t| t.code == 1)).map(|t| up(&t.value)).collect();
+                for c in self.own_classes.drain(..) {
+                    if val(c.get(1..).unwrap_or(&[]), 1).is_some_and(|n| !source.contains(&up(&n))) {
+                        out.extend(c);
+                    }
+                }
+            } else {
+                for c in f.classes.iter().filter(|c| c.iter().find(|t| t.code == 1).is_some_and(|n| !self.class_names.contains(&up(&n.value)))) {
+                    out.push(Tag::s(0, "CLASS"));
+                    out.extend(c.iter().map(tag));
+                }
             }
         }
         if kind == "ENDSEC" && sec == "OBJECTS" {

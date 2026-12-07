@@ -2746,7 +2746,10 @@ pub(crate) fn dwg_bridge_from(d: &Drawing, plan: &mut crate::dxf_post::Plan, dwg
     let uses_materials = !d.materials.is_empty()
         || d.layers.iter().any(|l| l.material.is_some())
         || d.model.iter().chain(d.layouts.iter().flat_map(|l| l.entities.iter())).any(|e| e.common.material.is_some());
-    let encoder = || if uses_materials { cadaddy_dxf::Encoder::ascii(false) } else { cadaddy_dxf::Encoder::binary(false, true) };
+    // A drawing with other programs' proxies goes as text too: the bridge reads the DXF's CLASS
+    // records, by which each proxy names its class, from the text (`cadaddy_dwg`).
+    let as_text = uses_materials || has_proxies(d);
+    let encoder = || if as_text { cadaddy_dxf::Encoder::ascii(false) } else { cadaddy_dxf::Encoder::binary(false, true) };
     let write = |tags: &[Tag]| {
         let mut enc = encoder();
         let mut out = Vec::with_capacity(tags.len() * 12);
@@ -2780,13 +2783,20 @@ pub(crate) fn dwg_bridge_from(d: &Drawing, plan: &mut crate::dxf_post::Plan, dwg
                 }
                 in_ltype = !names_done && s == "LTYPE";
                 in_mtext = s == "MTEXT";
+                // Proxy type names as the bridge reader spells them (it matches them exactly);
+                // an ordinary DXF keeps the source's spelling.
+                for name in ["ACAD_PROXY_ENTITY", "ACAD_PROXY_OBJECT"] {
+                    if s != name && s.trim().eq_ignore_ascii_case(name) {
+                        return Some(Tag::s(0, name));
+                    }
+                }
             }
             2 if in_ltype => {
                 names.push(t.str());
                 in_ltype = false;
             }
             100 => return bridge_marker(t),
-            1 | 3 if in_mtext && !uses_materials => return mtext_carets_decoded(t),
+            1 | 3 if in_mtext && !as_text => return mtext_carets_decoded(t),
             _ => {}
         }
         None
@@ -2886,6 +2896,17 @@ fn mtext_carets_decoded(t: &Tag) -> Option<Tag> {
 /// spells it (`None`: any other). AutoCAD writes a dynamic block lookup parameter's as
 /// `AcDbBlockLookUpParameter`, the bridge reads `AcDbBlockLookupParameter`; otherwise the
 /// parameter loses its name and its lookup action in the DWG, and AutoCAD's lookups stop working.
+/// Whether `d` holds other programs' proxy objects or entities (ACAD_PROXY_OBJECT,
+/// ACAD_PROXY_ENTITY).
+fn has_proxies(d: &Drawing) -> bool {
+    let proxy = |k: &str| ["ACAD_PROXY_ENTITY", "ACAD_PROXY_OBJECT"].iter().any(|n| k.trim().eq_ignore_ascii_case(n));
+    let store = |s: &cadaddy_doc::EntityStore| s.iter().any(|e| matches!(&e.kind, EntityKind::Unknown(u) if proxy(&u.dxf_type)));
+    d.foreign.objects.iter().any(|o| proxy(&o.kind))
+        || store(&d.model)
+        || d.layouts.iter().any(|l| store(&l.entities))
+        || d.blocks.values().any(|b| store(&b.entities))
+}
+
 fn bridge_marker(t: &Tag) -> Option<Tag> {
     t.str().trim().eq_ignore_ascii_case("AcDbBlockLookupParameter").then(|| Tag::s(100, "AcDbBlockLookupParameter"))
 }
