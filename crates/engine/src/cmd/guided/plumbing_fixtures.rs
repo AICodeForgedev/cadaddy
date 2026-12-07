@@ -541,15 +541,23 @@ pub(super) fn plumbing_fixtures_in(
             diagrams.entry(sheet_key(&r.number)).or_default().extend(found_here);
         }
     }
+    // A view titled as an isometric or a diagram is one though its title says PLAN as well
+    // (`sheets.diagram_not_plan_words`, Q6945: `SANITARY ISOMETRIC PLAN`): it tags the plan's
+    // fixtures again, never more of them (Q6984: its tags, laid on the floor by its own fit, were
+    // built as a second toilet, hydrant and pump beside the plan's).
+    let over_plan = cadaddy_mepfix::wordrules::words("sheets.diagram_not_plan_words");
+    let diagram_titled = |t: &str| cadaddy_mepfix::sheet_reader::title_names(t, over_plan);
     found.retain(|(tag, at, h, sheet, handle)| {
         let Some(rect) = rects.get(&sheet_key(sheet)).and_then(|rs| rs.iter().find(|r| inside(r, at))) else { return true };
         let (plans, others) = sheet_views.entry(rect.map(f64::to_bits)).or_insert_with(|| own_views_titled(views, d, rect));
+        let in_plan = plans.iter().any(|(r, t)| inside(r, at) && !diagram_titled(t));
+        let in_diagram_view = plans.iter().any(|(r, t)| inside(r, at) && diagram_titled(t));
         // An isometric's tag stands beside the symbol it labels, past the diagram's linework (a
         // trench drain's grate is a fill, Q6896): within reach of the diagram it is the diagram's.
         let reach = DIAGRAM_TAG_REACH * h.max(0.0);
         let near = |g: &[f64; 4]| inside(&[g[0] - reach, g[1] - reach, g[2] + reach, g[3] + reach], at);
         let in_diagram = diagrams.get(&sheet_key(sheet)).is_some_and(|gs| gs.iter().any(near));
-        if plans.iter().any(|(r, _)| inside(r, at)) || !(in_diagram || others.iter().any(|r| inside(r, at))) {
+        if in_plan || !(in_diagram || in_diagram_view || others.iter().any(|r| inside(r, at))) {
             return true;
         }
         left.push((

@@ -96,6 +96,13 @@ const OFF_SCALE_POLISH: f64 = 0.15;
 const OFF_SCALE_SUSPECT: f64 = 0.015;
 /// Scales whose fit is this close to the best one's are among the best.
 const PLATEAU: f64 = 0.02;
+/// An off-scale fit's peak is weighed against the scales this many steps (of a percent) or more
+/// outside its run of best scales (a fit's foot is about a percent: the next scale out still
+/// shares most of its lines)...
+const PEAK_AWAY: usize = 2;
+/// ...and is clear when its best leads theirs by this much (Q6984: a whole sheet's fit flat over
+/// scales led them by 3 points).
+const PEAK_LEAD: f64 = 0.05;
 
 /// Most blocks of a too-wide sheet's lines tried as its plan.
 const MAX_BLOCKS_TRIED: usize = 3;
@@ -206,6 +213,23 @@ pub(crate) struct LineworkFit {
     /// Placed at the scale its linework is drawn at, this share of the ratio its printed scale
     /// gives (its drawing a few percent off its scale note); `None` at the ratio.
     pub off_scale: Option<f64>,
+    /// For a fit placed off the ratio: the run of scales that fit as well as its best (within
+    /// [`PLATEAU`]), lowest and highest, as shares of the ratio (Q6984)...
+    pub plateau: Option<(f64, f64)>,
+    /// ...and how far its best leads the best of the scales [`PEAK_AWAY`] or more outside that
+    /// run (`None`: none weighed there). Under [`PEAK_LEAD`] the fit is flat over scales: no
+    /// clear peak says the scale the sheet is drawn at ([`LineworkFit::flat_over_scales`]).
+    pub lead: Option<f64>,
+}
+
+impl LineworkFit {
+    /// A fit placed off its printed scale whose scores are about as high well away from the
+    /// scale it chose (Q6984: a plumbing plan's whole sheet, its schedules and notes beside the
+    /// plan, fit 89-93% from 0.93 to 0.99 of its scale, best at 0.965): not decisive of its scale
+    /// or place. A view's own fit with a clear peak wins over it.
+    pub(crate) fn flat_over_scales(&self) -> bool {
+        self.off_scale.is_some() && self.lead.is_some_and(|l| l < PEAK_LEAD)
+    }
 }
 
 impl SheetLines {
@@ -594,7 +618,7 @@ impl SheetLines {
         let placed = fit.filter(|f| holds(f) && (f.0 / r - 1.0).abs() <= 0.025).and_then(|(s, t, score, margin)| {
             let mid = src.iter().fold(Vec2::new(0.0, 0.0), |a, q| a + *q) * (1.0 / src.len().max(1) as f64);
             let sim = Sim::scale_offset(r, [t.x + mid.x * (s - r), t.y + mid.y * (s - r)]);
-            sim.is_finite().then_some((LineworkFit { sim, score, margin, off_scale: None }, s))
+            sim.is_finite().then_some((LineworkFit { sim, score, margin, off_scale: None, plateau: None, lead: None }, s))
         });
         (placed, weighed)
     }
@@ -656,7 +680,14 @@ impl SheetLines {
         if !sim.is_finite() {
             return Err("drawn off its scale: no finite placement".into());
         }
-        Ok(LineworkFit { sim, score, margin, off_scale: Some(s / r) })
+        // The best's lead over the scales well outside the run (Q6984).
+        let away = profile
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| *k + PEAK_AWAY <= first || *k >= last + PEAK_AWAY)
+            .map(|(_, p)| p.1)
+            .fold(None, |m: Option<f64>, f| Some(m.map_or(f, |m| m.max(f))));
+        Ok(LineworkFit { sim, score, margin, off_scale: Some(s / r), plateau: Some((lo.0 / r, hi.0 / r)), lead: away.map(|a| best - a) })
     }
 }
 
@@ -1158,6 +1189,8 @@ mod tests {
             // (to the fit's steps of a percent)
             assert!((f.sim.scale() / drawn - 1.0).abs() <= 0.02, "placed at the scale it is drawn at: {} for {drawn}", f.sim.scale());
             assert!(f.off_scale.is_some_and(|k| (k / drawn - 1.0).abs() <= 0.02), "{:?}", f.off_scale);
+            // Its fit peaks clearly at the scale it is drawn at (Q6984): not flat over scales.
+            assert!(f.lead.is_some_and(|l| l >= PEAK_LEAD) && !f.flat_over_scales(), "drawn at {drawn}: lead {:?}", f.lead);
             // The trade sheet's corner of the floor lands on the plan's.
             let q = f.sim.apply([5200.0, 100.0]);
             assert!((q[0] - 100.0).abs() <= 18.0 && (q[1] - 50.0).abs() <= 18.0, "{q:?}");
@@ -1172,6 +1205,25 @@ mod tests {
             summary: Vec::new(),
         };
         assert!(lines.fit(1, &plan, 1.0).is_some_and(|f| f.off_scale.is_none()));
+    }
+
+    /// Q6984: a fit placed off its printed scale whose best leads the scales well away from it by
+    /// a few points is flat over scales (no clear peak), not decisive; at its printed scale, or
+    /// with a clear lead, it is.
+    #[test]
+    fn an_off_scale_fit_with_no_clear_peak_is_flat_over_scales() {
+        let fit = |off: Option<f64>, lead: Option<f64>| LineworkFit {
+            sim: Sim::scale_offset(off.unwrap_or(1.0), [0.0, 0.0]),
+            score: 0.92,
+            margin: 0.92,
+            off_scale: off,
+            plateau: off.map(|k| (k - 0.005, k + 0.005)),
+            lead,
+        };
+        assert!(fit(Some(0.965), Some(0.03)).flat_over_scales());
+        assert!(!fit(Some(0.965), Some(0.2)).flat_over_scales());
+        assert!(!fit(None, Some(0.03)).flat_over_scales());
+        assert!(!fit(Some(0.965), None).flat_over_scales());
     }
 
     /// Q6566: a sheet that fits nowhere is weighed once. The placer's fits say why (the best

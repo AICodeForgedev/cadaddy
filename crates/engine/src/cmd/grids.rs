@@ -3019,6 +3019,15 @@ impl ViewFit {
             ViewFit::Uncertain { .. } => None,
         }
     }
+
+    /// A near tie over every scale whose fit about the printed scale (`ratio`) was polished out
+    /// past [`PRINTED_SCALE_BAND`]: flat over scales, placed at a scale the sheet doesn't print
+    /// (Q6984: a plumbing plan's background at 1.036 where its view's own fit is crisp at one to
+    /// one). Used where nothing better places the view; a view's fit that holds wins over it.
+    pub(crate) fn settled_off_scale(&self, ratio: f64) -> bool {
+        let r = if ratio.is_finite() && ratio > 0.0 { ratio } else { 1.0 };
+        matches!(self, ViewFit::PrintedScale { fit, .. } if (fit.scale / r - 1.0).abs() > PRINTED_SCALE_BAND + 1e-9)
+    }
 }
 
 /// The fit of a whole view's linework `src` on a floor plan's `tgt` (`k` units per inch), the
@@ -3949,6 +3958,23 @@ mod tests {
         let half: Vec<Vec2> = view.iter().map(|p| *p * 0.5).collect();
         let at_two = whole_view_fit(&half, &plan, 1.0, 2.0, 0.9, 0.03).fit().expect("a fit at ratio 2");
         assert!(at_two.scale == 2.0 && (off * 0.5 * at_two.scale + at_two.offset).dist(Vec2::new(0.0, 0.0)) < 18.0, "{at_two:?}");
+    }
+
+    #[test]
+    fn a_near_tie_whose_fit_at_the_printed_scale_is_drawn_off_it_is_settled_off_its_scale() {
+        // Q6984: a near tie over every scale (the plan sheet's key plan at 73%) for a view drawn a
+        // few percent smaller than its printed scale: the fit about the printed scale lands
+        // past its band, settled off the scale the sheet prints (a view's fit that holds wins).
+        let mut plan_segs = varied_floor(Vec2::new(0.0, 0.0), 1.0);
+        plan_segs.extend(varied_floor(Vec2::new(200.0, -900.0), 0.73));
+        let plan = sampled(&plan_segs);
+        let off = Vec2::new(60_000.0, -300.0);
+        for (drawn, off_scale) in [(1.0, false), (1.0 / 1.045, true)] {
+            let view: Vec<Vec2> = sampled(&varied_floor(Vec2::new(0.0, 0.0), drawn)).into_iter().map(|p| p + off).collect();
+            let got = whole_view_fit(&view, &plan, 1.0, 1.0, 0.9, 0.03);
+            assert!(matches!(got, ViewFit::PrintedScale { .. }), "drawn at {drawn}: {got:?}");
+            assert_eq!(got.settled_off_scale(1.0), off_scale, "drawn at {drawn}: {got:?}");
+        }
     }
 
     #[test]

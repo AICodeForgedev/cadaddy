@@ -1606,6 +1606,17 @@ pub(super) fn devices_once_each(
     // the wall they share is not this unit's second).
     let before_dupes = out.len();
     let digits = |l: &str| l.chars().filter(char::is_ascii_digit).collect::<String>();
+    // Read on its trade's own floor plan: a plumbing sheet's plan view, not an enlarged plan's
+    // (`sheets.enlarged_view_words`); that copy is the one kept, at its place (Q6984).
+    let enlarged = cadaddy_mepfix::wordrules::words("sheets.enlarged_view_words");
+    let own_plan = |dv: &super::readers::ReadDevice| {
+        let number = dv.sheet.split('/').next().unwrap_or(&dv.sheet);
+        job.sheet_regions
+            .iter()
+            .find(|r| r.number.eq_ignore_ascii_case(number))
+            .map_or_else(|| cadaddy_mepfix::sheet_facts::discipline_of(number).eq_ignore_ascii_case("P"), |r| r.discipline.eq_ignore_ascii_case("P"))
+            && !cadaddy_mepfix::sheet_reader::title_names(&dv.read_in, enlarged)
+    };
     let copies: Vec<Option<crate::cmd::fixturecopies::FixtureCopy>> = out
         .iter()
         .map(|dv| {
@@ -1616,6 +1627,7 @@ pub(super) fn devices_once_each(
                 sheet: dv.sheet.clone(),
                 view: dv.read_in.clone(),
                 room: dv.room.clone(),
+                own: own_plan(dv),
             })
         })
         .collect();
