@@ -943,6 +943,77 @@ fn riser_diagram_tags_and_keynote_markers_are_no_more_plumbing_fixtures() {
     assert!(left.iter().any(|(_, why)| why.contains("keynote 1")), "{left:?}");
 }
 
+/// Q6984: a plumbing sheet whose isometrics are titled as plans (`... ISOMETRIC PLAN`) over a
+/// printed scale, beside its floor plan: they tag the plan's fixtures again, no more fixtures,
+/// though their titles say PLAN. The floor plan's tags stay.
+#[test]
+fn isometric_views_titled_as_plans_tag_no_more_plumbing_fixtures() {
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    let lo = s.doc().unwrap().handseed;
+    {
+        let d = s.doc_mut().unwrap_or_else(|e| panic!("{e}"));
+        let common = || Common { layer: "PDF".into(), ..Common::default() };
+        let seg = |d: &mut cadaddy_doc::Drawing, a: [f64; 2], b: [f64; 2]| {
+            let (a, b) = (cadaddy_geom::Vec3::new(a[0], a[1], 0.0), cadaddy_geom::Vec3::new(b[0], b[1], 0.0));
+            d.add(&Space::Model, common(), EntityKind::Line(cadaddy_doc::Line { a, b })).ok();
+        };
+        for (a, b) in [([0.0, 0.0], [1400.0, 0.0]), ([1400.0, 0.0], [1400.0, 800.0]), ([1400.0, 800.0], [0.0, 800.0]), ([0.0, 800.0], [0.0, 0.0])] {
+            seg(d, a, b);
+        }
+        for (v, title) in
+            [([100.0, 120.0], "LEVEL 1 PLUMBING PLAN"), ([500.0, 120.0], "SANITARY ISOMETRIC PLAN"), ([900.0, 120.0], "DOMESTIC WATER ISO PLAN")]
+        {
+            for k in 0..4 {
+                let y = v[1] + 40.0 + 60.0 * f64::from(k);
+                seg(d, [v[0], y], [v[0] + 200.0, y]);
+                seg(d, [v[0] + 50.0 * f64::from(k), v[1] + 40.0], [v[0] + 50.0 * f64::from(k), v[1] + 220.0]);
+            }
+            d.add(&Space::Model, common(), EntityKind::Text(text(title, v[0], v[1] - 19.0, 7.4))).ok();
+            d.add(&Space::Model, common(), EntityKind::Text(text("SCALE: 1/4\" = 1'-0\"", v[0], v[1] - 28.0, 4.6))).ok();
+        }
+        let mut put = |v: &str, x: f64, y: f64| {
+            d.add(&Space::Model, common(), EntityKind::Text(text(v, x, y, 4.6))).ok();
+        };
+        // The plan: a water closet and a wall hydrant.
+        put("ZZ-1", 125.0, 245.0);
+        put("ZZ-15", 175.0, 305.0);
+        // The isometrics tag them again, the water closet twice.
+        put("ZZ-1", 525.0, 245.0);
+        put("ZZ-1", 535.0, 250.0);
+        put("ZZ-15", 925.0, 305.0);
+    }
+    let hi = s.doc().unwrap().handseed;
+    job.sheet_regions = vec![SheetRegion {
+        number: "P-201".into(),
+        level: "1".into(),
+        discipline: "P".into(),
+        kind: "plan".into(),
+        rect: [0.0, 0.0, 1400.0, 800.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    }];
+    job.sheet_spans = vec![SheetSpan { sheet: "P-201".into(), lo, hi }];
+    let row = |tag: &str, fixture: &str| cadaddy_mepfix::fixture_schedule::ScheduledFixture {
+        tag: tag.into(),
+        fixture: fixture.into(),
+        ..Default::default()
+    };
+    let schedule = cadaddy_mepfix::fixture_schedule::FixtureSchedule {
+        rows: vec![row("ZZ-1", "WATER CLOSET"), row("ZZ-15", "WALL HYDRANT")],
+        extent: [0.0; 4],
+        ..Default::default()
+    };
+    let (found, left) = plumbing_fixtures_in(s.doc().unwrap(), &job, &schedule, &SheetViews::default(), None);
+    let mut got: Vec<(&str, [i64; 2])> = found.iter().map(|f| (f.tag.as_str(), [f.at[0].round() as i64, f.at[1].round() as i64])).collect();
+    got.sort();
+    assert_eq!(got, [("ZZ-1", [125, 245]), ("ZZ-15", [175, 305])], "left out: {left:?}");
+    assert_eq!(left.iter().filter(|(_, why)| why.contains("no plan")).count(), 3, "{left:?}");
+}
+
 /// Q6755: a plumbing sheet with its plan (titled over a scale line) and a riser diagram above
 /// it titled on an underline with no scale line (drawn to no scale): the diagram's tag is no
 /// more fixture. Bare-number marks: fixture marks in boxes, the plan notes' markers in

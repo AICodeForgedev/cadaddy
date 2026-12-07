@@ -5514,6 +5514,13 @@
     "SCHEMATIC"
    ]
   },
+  "sheets.enlarged_view_words": {
+   "source": "drafting convention (Q6984): view-title words of an enlarged plan (a few rooms drawn again at a larger scale): a fixture its floor plan and an enlarged plan both tag is one, kept at the floor plan's place",
+   "words": [
+    "ENLARGED",
+    "ENLARGEMENT"
+   ]
+  },
   "sheets.diagram_not_plan_words": {
    "source": "drafting convention (Q6945): view-title words that make a view a diagram of the piping even where its title says PLAN as well (`SANITARY ISOMETRIC PLAN`, `WATER RISER DIAGRAM PLAN`): an isometric or a diagram draws the plan's piping again, its lengths foreshortened or to no scale, so it is never laid on the floor as pipe; RISER alone stays a plan's word (`RISER ROOM PLAN`)",
    "words": [
