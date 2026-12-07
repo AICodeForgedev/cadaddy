@@ -805,6 +805,19 @@ fn remote_presents_the_control_token_first() {
     }
 }
 
+/// The control token goes only to the app's own address, 127.0.0.1 and the port: never to a
+/// listener on another loopback address (`::1`) or another port.
+#[test]
+fn the_control_token_goes_only_to_the_apps_address() {
+    use crate::backend::is_app_peer;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    assert!(is_app_peer(Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 47123))), 47123));
+    assert!(!is_app_peer(Some(SocketAddr::from((Ipv6Addr::LOCALHOST, 47123))), 47123));
+    assert!(!is_app_peer(Some(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 47123))), 47123));
+    assert!(!is_app_peer(Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 47124))), 47123));
+    assert!(!is_app_peer(None, 47123));
+}
+
 /// B4-032: a tool call with an argument the tool doesn't have still runs, and says so.
 #[test]
 fn unknown_tool_arguments_are_warned_about() {

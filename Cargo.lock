@@ -729,6 +729,7 @@ dependencies = [
  "chrono",
  "craft-docpath",
  "image",
+ "libc",
  "log",
  "miniz_oxide 0.8.9",
  "nix",
