@@ -396,7 +396,7 @@ fn a_tag_the_schedule_placed_is_not_built_twice_and_its_pump_goes_into_its_pipe(
     assert_eq!(result["doc_objects_inline"]["on_pipe"], json!(1), "{:#}", result["doc_objects_inline"]);
 }
 
-/// Q6983: the plan's `SP` tag, the legend calling `SP` a sump pump; the fixture schedule's
+/// Q6983: the plan's `SQ` tag, the legend calling `SQ` a sump pump; the fixture schedule's
 /// `SUMP PUMP` row already built that pump by the tag, 5 1/2 ft from where this step reads it
 /// (each reader puts a tag's unit within its reach of the tag). The tag is that unit: no second
 /// pump is built (before: none was built only while a plumbing fixture of the same row stood
@@ -409,8 +409,8 @@ fn a_tag_the_schedule_built_apart_from_its_mark_is_not_built_twice() {
         let mut add = |kind: EntityKind| {
             let _ = d.add(&Space::Model, Common { layer: "P-TEXT".into(), ..Common::default() }, kind);
         };
-        add(EntityKind::Text(text("ELEVATOR PIT SUMP PUMP (SP)", 12_600.0, 4_600.0, 9.0)));
-        add(EntityKind::Text(text("SP", 10_200.0, 3_418.0, 9.0)));
+        add(EntityKind::Text(text("SUMP PUMP (SQ)", 12_600.0, 4_600.0, 9.0)));
+        add(EntityKind::Text(text("SQ", 10_200.0, 3_418.0, 9.0)));
     }
     let mut sp = cadaddy_walk3d::BuildingSpec { units_per_foot: 12.0, ..Default::default() };
     let level: cadaddy_walk3d::Level = serde_json::from_value(
@@ -419,7 +419,7 @@ fn a_tag_the_schedule_built_apart_from_its_mark_is_not_built_twice() {
     .unwrap_or_else(|e| panic!("{e}"));
     sp.levels = vec![level];
     let mut pump = cadaddy_walk3d::MepEquipment {
-        tag: "SP".into(),
+        tag: "SQ".into(),
         kind: "pump".into(),
         level: "Level 1".into(),
         min: [10_257.0, 3_415.0],
@@ -431,7 +431,7 @@ fn a_tag_the_schedule_built_apart_from_its_mark_is_not_built_twice() {
         ..Default::default()
     };
     pump.properties.insert("FIXTURE".into(), "SUMP PUMP".into());
-    pump.properties.insert("TAG".into(), "SP".into());
+    pump.properties.insert("TAG".into(), "SQ".into());
     sp.mep.equipment.push(pump);
     s.doc_mut().unwrap_or_else(|e| panic!("{e}")).building_spec = Some(sp.to_json()).into();
     s.execute("model.build", &json!({"echo": false})).unwrap_or_else(|e| panic!("{e}"));
@@ -454,7 +454,7 @@ fn a_tag_the_schedule_built_apart_from_its_mark_is_not_built_twice() {
     assert!(result.get("doc_objects_error").is_none(), "{result:#}");
     let (sp, _) = super::super::bspec::current(&s, "test").unwrap_or_else(|e| panic!("{e}"));
     let pumps: Vec<(&str, &str)> = sp.mep.equipment.iter().filter(|e| e.kind.contains("pump")).map(|e| (e.tag.as_str(), e.kind.as_str())).collect();
-    assert_eq!(pumps, [("SP", "pump")], "{:#}", result["doc_objects"]);
+    assert_eq!(pumps, [("SQ", "pump")], "{:#}", result["doc_objects"]);
 }
 
 /// fix-note-device-per-instance: a general note on a low-voltage page placing a device at each

@@ -953,8 +953,8 @@ fn a_fixture_schedules_in_line_device_rows_are_equipment_in_their_pipe() {
         &["MARK", "FIXTURE", "DESCRIPTION"],
         &[
             &["XV", "WATER VALVE", "BALL VALVE, FULL PORT"],
-            &["MV-2", "THERMOSTATIC MIXING VALVE", "DIGITAL MIXING VALVE WITH CHECK STOPS"],
-            &["TQ", "TRAP PRIMER", "PRIMER VALVE, TWO DRAINS"],
+            &["MV-2", "THERMOSTATIC MIXING VALVE", "LEAD FREE BODY WITH CHECK VALVES"],
+            &["TQ", "TRAP PRIMER", "PRESSURE DROP PRIMER"],
             &["C-1", "WATER CLOSET", "FLOOR MOUNTED, FLUSH VALVE"],
         ],
     );

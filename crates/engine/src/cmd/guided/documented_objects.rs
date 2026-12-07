@@ -532,7 +532,7 @@ pub(super) fn doc_objects_placed_once(
         .collect();
     // The scheduled equipment's tags (a unit's own, never a type's shared mark): a plan's tag read
     // here that the schedule's unit already carries is that unit, though the two readers put it
-    // apart, each within the tag's reach of it (Q6983: a sump pump's `SP` placed by the schedule's
+    // apart, each within the tag's reach of it (Q6983: a sump pump's tag placed by the schedule's
     // reader 5 ft from where this one reads it).
     let unit_tags: BTreeSet<String> = equipment_words.keys().map(|t| super::schedequip::tag_key(t)).filter(|t| !t.is_empty()).collect();
     // Each existing element's own unit tag, by its place in `existing` (empty: none).
