@@ -18,6 +18,8 @@ pub(super) struct DocObjectSheet {
 pub(super) struct DocObjects {
     /// The building spec the objects go into.
     sp: cadaddy_walk3d::BuildingSpec,
+    /// The in-line objects set in their pipes ([`super::inline::host_all`]).
+    inline: Value,
     /// Drawing units per foot.
     upf: f64,
     /// The objects found on the sheets.
@@ -146,6 +148,9 @@ pub(super) fn doc_objects_step(
     doc_objects_built(s, result, r, &mut st)?;
     doc_objects_typical_and_hosts(s, job, r, &mut st)?;
     doc_objects_findings(job, result, &mut st)?;
+    if !st.inline.is_null() {
+        result["doc_objects_inline"] = std::mem::take(&mut st.inline);
+    }
     Ok(())
 }
 
@@ -511,14 +516,19 @@ pub(super) fn doc_objects_placed_once(
         .map(|t| (t.tag.trim().to_ascii_uppercase(), format!("{} {}", t.description, t.installation)))
         .collect();
     // The spec's equipment by its tag: its kind and title (a site plan's charger is built as
-    // `equipment`; its spec row says it is an `ev_charger`, `EV CHARGER`).
+    // `equipment`; its spec row says it is an `ev_charger`, `EV CHARGER`), and the name its
+    // schedule row gives it (a plumbing fixture schedule's circulator row: `RECIRCULATION PUMP`, its
+    // kind only `pump`): a tag the schedule already placed is not built twice (Q6967).
     let equipment_words: BTreeMap<String, String> = sp
         .mep
         .equipment
         .iter()
         .take(200_000)
         .filter(|e| !e.tag.trim().is_empty())
-        .map(|e| (e.tag.trim().to_ascii_uppercase(), format!("{} {}", e.kind.replace('_', " "), e.title)))
+        .map(|e| {
+            let named = e.properties.get("FIXTURE").map(String::as_str).unwrap_or_default();
+            (e.tag.trim().to_ascii_uppercase(), format!("{} {} {named}", e.kind.replace('_', " "), e.title))
+        })
         .collect();
     *existing = {
         let d = s.doc()?;
@@ -1721,7 +1731,7 @@ pub(super) fn doc_objects_typical_and_hosts(
 ) -> Result<()> {
     use super::doc_objects::{self as dob};
 
-    let DocObjects { sp, found, host_calls, no_host, new_equipment, receptacle_fixes, site_tags, loads, load_checks, typical_built, .. } = st;
+    let DocObjects { sp, found, host_calls, no_host, new_equipment, receptacle_fixes, site_tags, loads, load_checks, typical_built, inline, .. } = st;
     // How many the load calculation's per-unit lines count (`RANGE CONNECTION (2,400VA/SUITE)`),
     // against how many the typical rooms' keynotes built: a difference is a finding (Q6547).
     *typical_built = BTreeMap::new();
@@ -1764,6 +1774,9 @@ pub(super) fn doc_objects_typical_and_hosts(
             load_checks.push(json!({key::KIND: kind, "built": n, "load_calculation": counted, "agrees": agrees, "lines": lines}));
         }
     }
+    // An in-line object (a recirculation pump a tag names) is set in its pipe before it is
+    // built: centred on the pipe's axis at its height, its drawn place kept (Q6967).
+    *inline = super::inline::host_all(sp, Some(new_equipment));
     let made = build_new_mep(s, std::mem::take(sp), Vec::new(), new_equipment)?;
     // Each drawn receptacle a typical room's keynote makes an object's: the note's rating on it
     // (the drawn value kept beside it), the object it feeds, the note's mounting (Q6547).
