@@ -38,6 +38,7 @@ mod dwg_table_cell_height;
 mod dwg_write_native;
 mod dwt_template;
 mod embedded_project_data;
+mod hard_owned_objects_kept;
 mod low_handseed;
 mod ole2frame_roundtrip;
 mod q249_native_objects;

@@ -374,45 +374,58 @@ pub(crate) fn read(secs: &[Section], d: &mut Drawing) {
     let mut is_xdict = |k: usize| *xdict_memo.entry(k).or_insert_with(|| is_xdict(k));
     // Which objects to keep: those under a named object dictionary entry CADaddy doesn't model,
     // under the extension dictionary of an entity or record (minus modelled entries; one left
-    // empty goes), or owned by an entity of a type CADaddy doesn't model. Memoized along each
-    // ownership chain; cycles and over-long chains are not kept.
-    let mut memo: HashMap<usize, bool> = HashMap::new();
-    for i in 0..objects.len() {
-        let mut path: Vec<usize> = Vec::new();
-        let mut cur = i;
-        let verdict = loop {
-            if let Some(&v) = memo.get(&cur) {
-                break v;
-            }
-            if path.contains(&cur) || path.len() >= MAX_DEPTH {
-                break false;
-            }
-            path.push(cur);
-            let Some((_, _, t)) = objects.get(cur) else { break false };
-            let hd = head(t);
-            let (Some(h), Some(o)) = (hd.handle, hd.owner) else { break false };
-            if by_handle.get(&h) != Some(&cur) {
-                break false;
-            }
-            if Some(&o) == root.as_ref() {
-                break root_key(&h).is_some_and(|k| !modelled_key(&k));
-            }
-            if let Some(&j) = by_handle.get(&o) {
-                if is_xdict(j) && objects.get(j).is_some_and(|p| modelled_entry(p.2, &h)) {
+    // empty goes), or owned by an entity of a type CADaddy doesn't model. An object whose owner
+    // is null (another application's proxy that another proxy holds) goes with an object that
+    // holds it by a hard owner reference. Memoized along each ownership chain; cycles and
+    // over-long chains are not kept.
+    let hard = hard_owners(objects.iter().filter_map(|(_, _, t)| Some((head(t).handle?, held(t)))));
+    // One pass with `kept` the objects an earlier pass kept: a null-owner object goes with the
+    // first of its hard owners that is kept.
+    let mut pass = |kept: &HashMap<usize, bool>| {
+        // Objects kept already have a proved path to a kept owner: seeded before the walk, so
+        // mutual hard owners can't hide it from their children.
+        let mut memo: HashMap<usize, bool> = kept.iter().filter(|(_, live)| **live).map(|(&i, &live)| (i, live)).collect();
+        let kept = |h: &str| by_handle.get(h).and_then(|i| kept.get(i)) == Some(&true);
+        for i in 0..objects.len() {
+            let mut path: Vec<usize> = Vec::new();
+            let mut cur = i;
+            let verdict = loop {
+                if let Some(&v) = memo.get(&cur) {
+                    break v;
+                }
+                if path.contains(&cur) || path.len() >= MAX_DEPTH {
                     break false;
                 }
-                cur = j;
-                continue;
+                path.push(cur);
+                let Some((_, _, t)) = objects.get(cur) else { break false };
+                let hd = head(t);
+                let Some(h) = hd.handle else { break false };
+                let Some(o) = owner_of(hd.owner, &h, &hard, kept) else { break false };
+                if by_handle.get(&h) != Some(&cur) {
+                break false;
             }
-            if is_xdict(cur) {
-                break entries(t).iter().any(|(k, _)| !MODELLED_XDICT_KEYS.contains(&up(k).as_str()));
+                if Some(&o) == root.as_ref() {
+                    break root_key(&h).is_some_and(|k| !modelled_key(&k));
+                }
+                if let Some(&j) = by_handle.get(&o) {
+                    if is_xdict(j) && objects.get(j).is_some_and(|p| modelled_entry(p.2, &h)) {
+                        break false;
+                    }
+                    cur = j;
+                    continue;
+                }
+                if is_xdict(cur) {
+                    break entries(t).iter().any(|(k, _)| !MODELLED_XDICT_KEYS.contains(&up(k).as_str()));
+                }
+                break ents.get(&o) == Some(&true);
+            };
+            for p in path {
+                memo.insert(p, verdict);
             }
-            break ents.get(&o) == Some(&true);
-        };
-        for p in path {
-            memo.insert(p, verdict);
         }
-    }
+        memo
+    };
+    let memo = settle(&hard, &mut pass);
     let mut f = Foreign::default();
     let mut kept: HashSet<String> = HashSet::new();
     for (i, (kind, _, t)) in objects.iter().enumerate() {
@@ -519,6 +532,57 @@ pub(crate) fn read(secs: &[Section], d: &mut Drawing) {
     if !f.is_empty() {
         d.foreign = Arc::new(f);
     }
+}
+
+/// Run `pass` until what it keeps settles. The first pass sees nothing kept, so a null-owner
+/// object goes with its first hard owner; while one of its other hard owners is kept and that
+/// one is not, the next pass moves it there. A file where no object has two hard owners takes
+/// one pass; otherwise it stops when a pass changes nothing, after at most [`MAX_DEPTH`] more.
+fn settle<K: Eq + std::hash::Hash>(hard: &HashMap<String, Vec<String>>, mut pass: impl FnMut(&HashMap<K, bool>) -> HashMap<K, bool>) -> HashMap<K, bool> {
+    let mut kept = pass(&HashMap::new());
+    if hard.values().all(|owners| owners.len() < 2) {
+        return kept;
+    }
+    for _ in 0..MAX_DEPTH {
+        let next = pass(&kept);
+        if next == kept {
+            break;
+        }
+        kept = next;
+    }
+    kept
+}
+
+/// The handles an object names by a hard owner reference (group 360).
+fn held(tags: &[Tag]) -> impl Iterator<Item = String> + '_ {
+    tags.iter().take_while(|g| g.code < 1000).filter(|g| g.code == 360).map(|g| g.str())
+}
+
+/// The objects that own each object by a hard owner reference (group 360), in file order:
+/// `child handle → owner handles`.
+fn hard_owners<S: AsRef<str>>(objects: impl Iterator<Item = (String, impl Iterator<Item = S>)>) -> HashMap<String, Vec<String>> {
+    // Membership is hashed while the list keeps file order: a long list of distinct holders of
+    // one child must not scan all earlier holders once per reference.
+    let mut out: HashMap<String, (Vec<String>, HashSet<String>)> = HashMap::new();
+    for (h, children) in objects {
+        for c in children {
+            let (owners, seen) = out.entry(norm(c.as_ref())).or_default();
+            if seen.insert(h.clone()) {
+                owners.push(h.clone());
+            }
+        }
+    }
+    out.into_iter().map(|(child, (owners, _))| (child, owners)).collect()
+}
+
+/// An object's owner: its group 330, or for one whose owner is null (another application's
+/// proxy that another proxy holds) the object that hard-owns it ([`hard_owners`]): the first
+/// one that is `kept`, or else the first one.
+fn owner_of(owner: Option<String>, handle: &str, hard: &HashMap<String, Vec<String>>, kept: impl Fn(&str) -> bool) -> Option<String> {
+    owner.filter(|o| o != "0").or_else(|| {
+        let owners = hard.get(handle)?;
+        owners.iter().find(|o| kept(o)).or_else(|| owners.first()).cloned()
+    })
 }
 
 /// Proxy records (DXF Reference, ACAD_PROXY_OBJECT and ACAD_PROXY_ENTITY): another application's
@@ -1087,45 +1151,58 @@ impl<'d> Finisher<'d> {
         let objs: HashMap<String, &ForeignObject> = f.objects.iter().map(|o| (o.handle.hex(), o)).collect();
         let dict_entries: HashMap<String, &str> = f.dictionary.iter().map(|(k, h)| (h.hex(), k.as_str())).collect();
         let nod = f.targets.iter().filter(|(_, k)| k.0 == "NOD" && k.1.is_empty()).map(|(h, _)| h.hex()).collect::<HashSet<_>>();
-        let owners: HashMap<String, String> = f
+        let hard = hard_owners(
+            f.objects.iter().map(|o| (o.handle.hex(), o.tags.iter().take_while(|t| t.code < 1000).filter(|t| t.code == 360).map(|t| t.value.trim()))),
+        );
+        // Each kept object's own owner (group 330); one whose owner is null goes with an object
+        // that holds it by a hard owner reference (as on reading).
+        let own: HashMap<String, Option<String>> = f
             .objects
             .iter()
-            .filter_map(|o| Some((o.handle.hex(), head(&o.tags.iter().take_while(|t| t.code < 1000).map(tag).collect::<Vec<_>>()).owner?)))
+            .map(|o| (o.handle.hex(), head(&o.tags.iter().take_while(|t| t.code < 1000).map(tag).collect::<Vec<_>>()).owner))
             .collect();
-        let mut alive_memo: HashMap<String, bool> = HashMap::new();
         let proxy = |o: &ForeignObject| dxf_proxy(&o.kind, o.tags.iter().map(|r| (r.code, r.value.as_str())));
-        for o in f.objects.iter().filter(|o| proxy(o) && renumber(class_number(o.tags.iter().map(|r| (r.code, r.value.as_str())))).is_none()) {
-            alive_memo.insert(o.handle.hex(), false);
-        }
         let is_written = |h: &str| handle(h).is_some_and(|h| written.contains(&h.0));
-        for o in &f.objects {
-            let mut path: Vec<String> = Vec::new();
-            let mut cur = o.handle.hex();
-            let verdict = loop {
-                if let Some(&v) = alive_memo.get(&cur) {
-                    break v;
-                }
-                if path.contains(&cur) || path.len() >= MAX_DEPTH {
-                    break false;
-                }
-                path.push(cur.clone());
-                let Some(owner) = owners.get(&cur).cloned() else { break false };
-                if objs.contains_key(&owner) {
-                    cur = owner;
-                    continue;
-                }
-                if nod.contains(&owner) {
-                    break dict_entries.get(&cur).is_some_and(|k| !root_keys.contains(&up(k))) && root.is_some();
-                }
-                if attached.contains(&cur) {
-                    break true;
-                }
-                break unknown.contains(&owner) && is_written(&owner);
-            };
-            for p in path {
-                alive_memo.insert(p, verdict);
+        let alive_memo = settle(&hard, |kept: &HashMap<String, bool>| {
+            let kept = |h: &str| kept.get(h) == Some(&true);
+            // Objects alive already keep their proved path for their children in this pass.
+            let mut alive_memo: HashMap<String, bool> = HashMap::new();
+            for o in f.objects.iter().filter(|o| proxy(o) && renumber(class_number(o.tags.iter().map(|r| (r.code, r.value.as_str())))).is_none()) {
+                alive_memo.insert(o.handle.hex(), false);
             }
-        }
+            for o in f.objects.iter().filter(|o| kept(&o.handle.hex())) {
+                alive_memo.entry(o.handle.hex()).or_insert(true);
+            }
+            for o in &f.objects {
+                let mut path: Vec<String> = Vec::new();
+                let mut cur = o.handle.hex();
+                let verdict = loop {
+                    if let Some(&v) = alive_memo.get(&cur) {
+                        break v;
+                    }
+                    if path.contains(&cur) || path.len() >= MAX_DEPTH {
+                        break false;
+                    }
+                    path.push(cur.clone());
+                    let Some(owner) = owner_of(own.get(&cur).cloned().flatten(), &cur, &hard, kept) else { break false };
+                    if objs.contains_key(&owner) {
+                        cur = owner;
+                        continue;
+                    }
+                    if nod.contains(&owner) {
+                        break dict_entries.get(&cur).is_some_and(|k| !root_keys.contains(&up(k))) && root.is_some();
+                    }
+                    if attached.contains(&cur) {
+                        break true;
+                    }
+                    break unknown.contains(&owner) && is_written(&owner);
+                };
+                for p in path {
+                    alive_memo.insert(p, verdict);
+                }
+            }
+            alive_memo
+        });
         // New handles for the written kept objects, above every written handle and the seed.
         let top = scan.max_handle.max(seed);
         let mut next = seed.max(top.saturating_add(1));
@@ -1409,6 +1486,31 @@ fn xdata(map: &Map, x: &ForeignExtra, own: &HashSet<String>, out: &mut Vec<Tag>)
         }
         if !skip {
             out.push(map.group(r));
+        }
+    }
+}
+
+#[cfg(test)]
+mod hard_owner_tests {
+    use super::hard_owners;
+
+    #[test]
+    fn holders_are_unique_in_first_seen_order() {
+        let objects =
+            [("10".to_string(), ["00a", "A"].into_iter()), ("20".to_string(), ["A", "00A"].into_iter()), ("10".to_string(), ["A", "A"].into_iter())];
+        let owners = hard_owners(objects.into_iter());
+        assert_eq!(owners.get("A").unwrap(), &["10", "20"]);
+        assert_eq!(owners.len(), 1);
+    }
+
+    #[test]
+    fn many_distinct_holders_keep_file_order() {
+        let count = 10_000;
+        let owners = hard_owners((0..count).map(|i| (format!("{i:X}"), ["FFFF", "FFFF"].into_iter())));
+        let holders = owners.get("FFFF").unwrap();
+        assert_eq!(holders.len(), count);
+        for (i, holder) in holders.iter().enumerate() {
+            assert_eq!(holder, &format!("{i:X}"));
         }
     }
 }
