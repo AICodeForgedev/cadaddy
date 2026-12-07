@@ -62,6 +62,7 @@ mod ceilboard;
 pub(crate) mod corners;
 pub(crate) mod details;
 mod docs;
+mod finishcolour;
 mod finishfollow;
 mod firestopfollow;
 mod floors;
@@ -440,6 +441,8 @@ pub(crate) struct Piece {
     /// The stacking move of the level it was laid on, for a piece with no host laid in a model
     /// already stacked (a riser's floor firestop): recorded as its host's would be.
     pub stacked: Option<Vec2>,
+    /// Its render colour and where it came from (a finish's, Q6980); None: its layer's.
+    pub colour: Option<([u8; 3], Source)>,
 }
 
 impl Piece {
@@ -660,7 +663,12 @@ pub(crate) fn emit(d: &mut Drawing, batch: &Batch) -> Emitted {
         }
         let ps = piece_props(p);
         let xdata = props::write(&tags, &ps);
-        match d.add(&Space::Model, Common { layer: layer.into(), xdata: xdata.into(), ..Common::default() }, EntityKind::Mesh(mesh)) {
+        // Its own colour where it has one (a finish's, Q6980), else its layer's.
+        let color = p
+            .colour
+            .as_ref()
+            .map_or(cadaddy_doc::color::Color::ByLayer, |(c, _)| cadaddy_doc::color::Color::True(cadaddy_color::Rgb(c[0], c[1], c[2])));
+        match d.add(&Space::Model, Common { layer: layer.into(), color, xdata: xdata.into(), ..Common::default() }, EntityKind::Mesh(mesh)) {
             Ok(h) => {
                 *by_trade.entry(p.trade).or_default().entry(p.kind).or_default() += 1;
                 handles.push(Some(h));
@@ -717,6 +725,9 @@ fn piece_props(p: &Piece) -> Props {
     }
     if p.qty > 0.0 && p.qty.is_finite() && (p.qty - 1.0).abs() > 1e-9 {
         ps.set("qty", Prop::new(num_text(p.qty), c()));
+    }
+    if let Some((rgb, src)) = &p.colour {
+        ps.set(finishcolour::PROP, Prop::new(finishcolour::hex(*rgb), src.clone()));
     }
     if !p.room.is_empty() {
         ps.set(key::ROOM, Prop::new(p.room.clone(), c()));
@@ -912,6 +923,8 @@ fn lay_focused(d: &mut Drawing, sp: &BuildingSpec, rules: &Rules, only: Option<&
     }
     // What the legends and typical details say of the layers, over the type's defaults (Q6780).
     details::apply(d, sp, rules, &ctx, &mut batch, &want);
+    // The finishes in their finish's colour (Q6980), whoever lays them.
+    finishcolour::apply(sp, rules, &mut batch);
     (batch, shear_walls)
 }
 
@@ -1291,6 +1304,8 @@ struct Replaced {
     /// already, and new studs stopped under a plate or member over them.
     filled: usize,
     stopped: usize,
+    /// New pieces given the colour of the piece they replace (Q6980).
+    recoloured: usize,
 }
 
 /// The pieces on `hosts` (of `trade`, or any) replaced by the new layout's on them in `batch`
@@ -1313,6 +1328,51 @@ fn replace_on(d: &mut Drawing, batch: &Batch, hosts: &HashMap<String, Handle>, t
     replace_owned(d, batch, &of_piece, &of_element, reindex, inch, None)
 }
 
+/// The rule a re-laid piece's colour cites (Q6980).
+const RECOLOUR_RULE: &str = "a piece laid again takes the colour of the piece it replaces (Q6980)";
+
+/// A piece's owner, what it is (trade, kind, item, face) and its type (a coat): the old piece a
+/// new one replaces, for its colour.
+type ColourKey = (Handle, PieceKey, String);
+
+fn colour_key(owner: Handle, key: PieceKey, ty: String) -> ColourKey {
+    (owner, key, ty.trim().to_ascii_lowercase())
+}
+
+/// The colour an old piece showed in: its own colour, material and the property recording it.
+#[derive(Clone)]
+struct WasColour {
+    color: cadaddy_doc::color::Color,
+    material: Option<String>,
+    prop: Option<Prop>,
+}
+
+/// A piece's own colour or material (None: it shows its layer's).
+fn was_colour_of(e: &cadaddy_doc::Entity, ps: &Props) -> Option<WasColour> {
+    let material = e.common.material.as_deref().map(str::trim).filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("BYLAYER")).map(str::to_string);
+    if matches!(e.common.color, cadaddy_doc::color::Color::ByLayer) && material.is_none() {
+        return None;
+    }
+    // The property is the colour's record only while it is still that colour.
+    let prop = ps.get(finishcolour::PROP).filter(|p| match e.common.color {
+        cadaddy_doc::color::Color::True(rgb) => p.text().trim().eq_ignore_ascii_case(&finishcolour::hex([rgb.0, rgb.1, rgb.2])),
+        _ => false,
+    });
+    Some(WasColour { color: e.common.color, material, prop: prop.cloned() })
+}
+
+/// The colour most of `list` showed in (the first of the most).
+fn most_common(list: &[WasColour]) -> Option<WasColour> {
+    let mut best: Option<(&WasColour, usize)> = None;
+    for c in list {
+        let n = list.iter().filter(|x| x.color == c.color && x.material == c.material).count();
+        if best.is_none_or(|(_, m)| n > m) {
+            best = Some((c, n));
+        }
+    }
+    best.map(|(c, _)| c.clone())
+}
+
 /// [`replace_on`] over the pieces an owner is found for: `of_piece` for the layout's pieces,
 /// `of_element` for the model's (the element they are laid for: their host, or the wall a piece
 /// on another host bears on). Pieces with no owner are left alone.
@@ -1331,9 +1391,14 @@ fn replace_owned(
     // Pieces laid by a layout whose properties a person set (a quantity corrected, a note): they
     // go, and their like new piece takes those properties over.
     let mut edited: Vec<(standin::Kept, Props)> = Vec::new();
+    // The colours the pieces had (Q6980): a piece laid again takes its like old piece's.
+    let mut was_colour: HashMap<ColourKey, Vec<WasColour>> = HashMap::new();
     for e in d.model.iter().filter(|e| is_trade_piece(e)).take(MAX_ELEMENTS) {
         let ps = props::read(&e.common.xdata);
         let Some(host) = of_element(e, &ps) else { continue };
+        if let Some(c) = was_colour_of(e, &ps) {
+            was_colour.entry(colour_key(host, key_of_element(e, &ps), ps.get("type").map(|p| p.text()).unwrap_or_default())).or_default().push(c);
+        }
         if super::overrides::hand_edited(e) {
             keep.push(standin::kept(e, &ps, host));
         } else {
@@ -1494,10 +1559,51 @@ fn replace_owned(
             carried += 1;
         }
     }
+    // Each new piece in the colour its like old piece had (Q6980): a colour a person, an agent or
+    // the finish's schedule gave it is not lost to the re-lay.
+    let mut recoloured = 0usize;
+    for (i, n) in &at {
+        let Some(p) = batch.pieces.get(*i) else { continue };
+        let Some(owner) = of_piece(*i, p) else { continue };
+        let Some(was) = was_colour.get(&colour_key(owner, key_of_piece(p), p.ty.clone())).and_then(|l| most_common(l)) else { continue };
+        let Some(h) = emitted.each.get(*n).copied().flatten() else { continue };
+        let same = d
+            .model
+            .get(h)
+            .is_some_and(|e| e.common.color == was.color && (was.material.is_none() || e.common.material.as_deref() == was.material.as_deref()));
+        if same {
+            continue;
+        }
+        let ok = d.modify_entity(h, |e| {
+            e.common.color = was.color;
+            if let Some(m) = &was.material {
+                e.common.material = Some(m.clone()).into();
+            }
+            let mut ps = props::read(&e.common.xdata);
+            match (&was.color, &was.prop) {
+                (_, Some(prop)) => {
+                    ps.set(finishcolour::PROP, prop.clone());
+                }
+                (cadaddy_doc::color::Color::True(rgb), None) => {
+                    ps.set(
+                        finishcolour::PROP,
+                        Prop::new(finishcolour::hex([rgb.0, rgb.1, rgb.2]), Source::from_doc(SourceKind::Rule, RECOLOUR_RULE)),
+                    );
+                }
+                _ => {
+                    ps.remove(finishcolour::PROP);
+                }
+            }
+            e.common.xdata = props::write(&e.common.xdata, &ps).into();
+        });
+        if ok.is_ok() {
+            recoloured += 1;
+        }
+    }
     if reindex {
         super::mepatoms::reindex(d);
     }
-    Replaced { gone: gone.len(), kept, hand_gone, covered, cut, carried, emitted, filled, stopped: filled_cut }
+    Replaced { gone: gone.len(), kept, hand_gone, covered, cut, carried, emitted, filled, stopped: filled_cut, recoloured }
 }
 
 /// Lay the finishes of the focus's walls, rooms and ceilings again (Q6816): their flooring,
@@ -1530,6 +1636,7 @@ pub(crate) fn relay_finishes(d: &mut Drawing, sp: &BuildingSpec, focus: Focus, r
         "coveredByKept": r.covered,
         "cutRoundKept": r.cut,
         "personEditsCarried": r.carried,
+        "coloursKept": r.recoloured,
         "wallDeviceFinish": wall_finish.json(),
         "ms": (started.elapsed().as_secs_f64() * 1000.0).round(),
     })

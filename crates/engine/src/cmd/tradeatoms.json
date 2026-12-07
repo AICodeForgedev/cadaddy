@@ -419,7 +419,42 @@
     "grid_main_spacing_ft": 4,
     "grid_source": "ASTM C635 / company default: main runners 4' o.c., cross tees between, wall angle round the room",
     "grid_main_stock_ft": 12,
-    "wall_angle_stock_ft": 12
+    "wall_angle_stock_ft": 12,
+    "colour_words": [
+      {"words": ["OFF WHITE", "BRIGHT WHITE", "WHITE"], "rgb": [244, 242, 236]},
+      {"words": ["IVORY", "CREAM", "ECRU", "BONE", "LINEN", "ANTIQUE WHITE"], "rgb": [236, 228, 208]},
+      {"words": ["CHARCOAL", "GRAPHITE", "SLATE"], "rgb": [70, 72, 76]},
+      {"words": ["LIGHT GRAY", "LIGHT GREY", "SILVER", "DOVE"], "rgb": [196, 196, 192]},
+      {"words": ["DARK GRAY", "DARK GREY", "PEWTER"], "rgb": [104, 106, 108]},
+      {"words": ["GRAY", "GREY", "GREIGE"], "rgb": [150, 150, 146]},
+      {"words": ["BLACK", "EBONY", "ONYX"], "rgb": [34, 34, 36]},
+      {"words": ["BEIGE", "SAND", "KHAKI", "BUFF", "WHEAT"], "rgb": [214, 196, 166]},
+      {"words": ["TAUPE", "MUSHROOM", "FAWN"], "rgb": [160, 144, 128]},
+      {"words": ["TAN", "CAMEL"], "rgb": [196, 164, 124]},
+      {"words": ["WALNUT", "ESPRESSO", "MOCHA", "CHOCOLATE", "DARK BROWN"], "rgb": [92, 64, 46]},
+      {"words": ["BROWN", "COCOA", "UMBER", "COFFEE"], "rgb": [128, 88, 60]},
+      {"words": ["OAK", "HONEY", "MAPLE", "NATURAL", "BIRCH", "ASH"], "rgb": [196, 156, 108]},
+      {"words": ["CHERRY", "MAHOGANY"], "rgb": [140, 72, 52]},
+      {"words": ["NAVY"], "rgb": [36, 50, 84]},
+      {"words": ["BLUE"], "rgb": [76, 110, 160]},
+      {"words": ["GREEN", "SAGE", "OLIVE"], "rgb": [116, 136, 104]},
+      {"words": ["RED", "BRICK", "BURGUNDY", "MAROON"], "rgb": [150, 56, 48]},
+      {"words": ["ORANGE", "TERRACOTTA", "TERRA COTTA", "RUST"], "rgb": [190, 104, 64]},
+      {"words": ["YELLOW", "GOLD"], "rgb": [222, 190, 84]}
+    ],
+    "colour_words_source": "trade practice: a finish the room finish schedule or its legend names by colour (`PT-1 EGGSHELL WHITE`, `CPT-2 CHARCOAL`) is installed in that colour; the first colour named, a phrase before the single words in it",
+    "colour_materials": [
+      {"words": ["CARPET", "CPT", "BROADLOOM", "CARPET TILE"], "rgb": [112, 110, 106], "kinds": ["flooring"]},
+      {"words": ["LUXURY VINYL", "LVT", "LVP", "VINYL PLANK", "WOOD", "HARDWOOD", "LAMINATE", "ENGINEERED"], "rgb": [168, 128, 88], "kinds": ["flooring", "base"]},
+      {"words": ["VCT", "VINYL COMPOSITION", "SHEET VINYL", "SV", "VINYL"], "rgb": [208, 204, 194], "kinds": ["flooring", "base"]},
+      {"words": ["SEALED CONCRETE", "POLISHED CONCRETE", "EXPOSED CONCRETE", "CONCRETE", "SC", "EPOXY"], "rgb": [168, 166, 160], "kinds": ["flooring"]},
+      {"words": ["PORCELAIN", "CERAMIC", "QUARRY", "TILE", "CT", "STONE", "TERRAZZO"], "rgb": [214, 210, 200], "kinds": ["flooring", "base"]},
+      {"words": ["RUBBER", "RB", "RESILIENT"], "rgb": [58, 58, 60], "kinds": ["base", "flooring"]}
+    ],
+    "colour_materials_source": "trade practice: where the documents name no colour, a finish takes its material's usual colour (carpet a mid grey, wood-look vinyl a wood tone, sealed concrete grey, rubber base dark)",
+    "colour_kinds": {"paint": [242, 240, 234], "flooring": [176, 170, 160], "base": [58, 58, 60], "tile": [240, 240, 236], "grid_main": [246, 246, 244], "grid_tee": [246, 246, 244], "wall_angle": [246, 246, 244]},
+    "colour_kinds_source": "company default: where the documents name no colour or material, interior paint is white, ceiling tile and grid white, base a dark rubber and flooring a neutral grey",
+    "colour_default": [200, 198, 192]
   },
   "firestopping": {
     "item": "firestop system",
