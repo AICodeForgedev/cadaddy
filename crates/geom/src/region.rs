@@ -17,6 +17,12 @@ use crate::{Bounds2, Line, Vec2, line_line, point_in_polygon, shoelace};
 /// Upper bound on input segments (keeps the quadratic split bounded on hostile input).
 pub const MAX_SEGMENTS: usize = 60_000;
 
+/// Most candidate pairs visited in the crossing search: every visit counts, also a pair skipped
+/// because its boxes don't meet or because it is tested in another cell. Many segments crowded
+/// into one grid cell (a dense detail far from the rest of a drawing) are otherwise visited
+/// pair by pair without a test being counted (CWE-407).
+const MAX_PAIR_VISITS: u64 = 60_000_000;
+
 /// Upper bound on islands reported for one boundary (hostile input with many tiny shapes).
 pub const MAX_ISLANDS: usize = 4096;
 
@@ -170,9 +176,14 @@ fn build_r(polys: &[Vec<Vec2>], tol: f64) -> Result<Graph, Fail> {
     let lowest: Vec<(usize, usize)> = segs.iter().map(|(a, b)| cell(a.min(*b))).collect();
     let mut tested = std::collections::HashSet::new();
     let mut tests = 0usize;
+    let mut visits = 0u64;
     for (&here, list) in &grid {
         for (k, &i) in list.iter().enumerate() {
             for &j in list.iter().skip(k + 1) {
+                visits += 1;
+                if visits > MAX_PAIR_VISITS {
+                    return Err(Fail::Complex);
+                }
                 if i == j {
                     continue;
                 }
@@ -876,6 +887,19 @@ pub fn interior_point(poly: &[Vec2]) -> Option<Vec2> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Thousands of small segments that don't touch, crowded into one grid cell by one far
+    /// segment, are visited pair by pair: the search stops at its visit budget instead of
+    /// visiting tens of millions of pairs it never tests (upstream #2436).
+    #[test]
+    fn crowded_disjoint_segments_stop_at_the_visit_budget() {
+        let mut polys: Vec<Vec<Vec2>> = (0..12_000)
+            .map(|i| (i % 110, i / 110))
+            .map(|(x, y)| vec![Vec2::new(f64::from(x) * 0.01, f64::from(y) * 0.01), Vec2::new(f64::from(x) * 0.01 + 0.004, f64::from(y) * 0.01)])
+            .collect();
+        polys.push(vec![Vec2::new(1.0e6, 1.0e6), Vec2::new(1.0e6 + 1.0, 1.0e6)]);
+        assert!(matches!(build_r(&polys, 1e-9), Err(Fail::Complex)));
+    }
 
     fn square(x0: f64, y0: f64, s: f64) -> Vec<Vec2> {
         vec![Vec2::new(x0, y0), Vec2::new(x0 + s, y0), Vec2::new(x0 + s, y0 + s), Vec2::new(x0, y0 + s), Vec2::new(x0, y0)]
