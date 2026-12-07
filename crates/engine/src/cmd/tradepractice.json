@@ -293,6 +293,12 @@
       "default_size_in": 2.0
     },
     {
+      "id": "P-STACK-HEIGHT",
+      "trade": "plumbing",
+      "fills": "the length of a waste or vent stack a plumbing plan letters at a point (VENT UP, VTR, DN) with no floors named",
+      "basis": "trade practice: a plan draws a stack as a point and letters its size; how far it runs is not drawn: it stands through the storey it is lettered on (from its floor up through the storey, or down to the storey below for one lettered down), and its ends are where the code joins it (its drain at its foot, IPC chapter 9; through the roof, IPC 903.1)"
+    },
+    {
       "id": "P-BRANCH-VENT",
       "trade": "plumbing",
       "fills": "a fixture's vent no plan joins to a vent line or stack of its floor",

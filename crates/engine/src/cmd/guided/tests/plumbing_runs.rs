@@ -175,6 +175,47 @@ fn a_keynoted_riser_stands_at_the_symbol_its_bubble_marks_and_reaches_the_floors
     assert!(sp.check().iter().all(|i| !i.path.starts_with("mep.runs")), "{:?}", sp.check());
 }
 
+/// Q6981: a plan draws a stack as a point and letters its size. A stack whose note names no
+/// floors gets its length from the build (through its storey), so it is inferred, with the rule
+/// as its basis, and the takeoff never counts it as pipe the plans draw. A riser whose note names
+/// the floors it reaches stays drawn.
+#[test]
+fn a_stack_lettered_at_a_point_is_inferred_pipe_unless_its_note_names_its_floors() {
+    let mut sp: cadaddy_walk3d::BuildingSpec = serde_json::from_value(json!({
+        "units_per_foot": 12.0,
+        "levels": [
+            {"name": "Level 1", "elevation_ft": 0.0, "height_ft": 12.0, "ceiling_ft": 9.0},
+            {"name": "Level 3", "elevation_ft": 24.0, "height_ft": 10.0, "ceiling_ft": 8.0}
+        ],
+        "mep": {"systems": [
+            {"name": "V", "kind": "pipe", "layer": "P-V", "size_in": [2.0, 0.0], "bottom_ft": 10.0},
+            {"name": "HW", "kind": "pipe", "layer": "P-HW", "size_in": [1.0, 0.0], "bottom_ft": 9.0}
+        ]}
+    }))
+    .unwrap();
+    let stack = |tag: &str, leg: &str, at: [f64; 2]| super::super::readers::ReadDevice {
+        tag: tag.into(),
+        at,
+        sheet: "P-1".into(),
+        level: "Level 1".into(),
+        leg: leg.into(),
+        kind: cadaddy_mepfix::kind::Kind::PlumbingStackWords,
+        ..Default::default()
+    };
+    let placed =
+        vec![stack("3\" VENT UP (3\")", "V", [100.0, 100.0]), stack("2\" HOT WATER RISER UP TO THE 3RD FLOOR CEILING (2\")", "HW", [300.0, 100.0])];
+    assert_eq!(stacks_as_risers(&mut sp, &placed), 2);
+    let vent = sp.mep.runs.iter().find(|r| r.system == "V").unwrap();
+    assert_eq!((vent.size_in[0], vent.top_ft), (3.0, Some(12.0)), "through its storey: {vent:?}");
+    let (made, basis) = super::super::super::provenance::of_run(vent);
+    assert_eq!(made, cadaddy_walk3d::Made::Inferred, "its length is the build's, not the plan's: {vent:?}");
+    assert!(basis.starts_with(STACK_RULE) && basis.contains("lettered at a point on P-1"), "{basis}");
+    let riser = sp.mep.runs.iter().find(|r| r.system == "HW").unwrap();
+    assert_eq!(riser.top_ft, Some(32.0), "to the third floor's ceiling (24 + 8): {riser:?}");
+    assert_eq!(super::super::super::provenance::made_of_run(riser), cadaddy_walk3d::Made::Drawn, "its note names its floors: {riser:?}");
+    assert!(!super::super::super::provenance::rule(STACK_RULE).basis.is_empty(), "the rule is in the rules data");
+}
+
 /// Q6705: a bare number the fit leaves at its tag (no fixture of its family drawn within
 /// reach) on a level whose plans draw the fixtures is a note's number; a lettered tag left so
 /// stays, and so does a bare number on a level where nothing was fitted.
