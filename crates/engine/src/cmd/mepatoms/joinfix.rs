@@ -5,7 +5,17 @@
 //! over a model laid out before this:
 //!
 //! - **An end with its own fitting near** (the connector, bushing or coupling it was cut with,
-//!   within a few feet) was left there by mistake: it is laid again to that fitting, square.
+//!   within a few feet) was left there by mistake: it is laid again to that fitting, square. A
+//!   fitting is the end's own only when one of the stick's ends stood at it before the command
+//!   (the command moved the end off it, or moved it off the end) and it holds neither of the
+//!   stick's ends now: a `connects` entry naming a fitting the stick never stood at (a run-level
+//!   list a later route left behind, a copy's source's fittings) is no reason to lay the stick to
+//!   it (Q6988).
+//! - **A stick laid again, moved or made keeps only the links it has** ([`untouched_links`]): its
+//!   `connects` stops naming a connector, bushing or coupling none of its ends stands at, nor
+//!   stood at before the command, and the fitting stops naming it (Q6988). A fitting the command
+//!   took an end off (a stick cut shorter, an end left behind) is still the stick's: the gap is
+//!   the raceway's, and the end may go back to it.
 //! - **A bare end** is a branch: the run is cut where the branch meets it and a junction box
 //!   (the rules' `junction`) joins the three there, each with its connector and locknut, the run's
 //!   far piece a stick of its own. The box is inferred, says what was drawn (`design:join`) and
@@ -26,6 +36,13 @@ pub(crate) const RULE: &str = "a raceway joins another at a box, a conduit body 
 const OWN_FITTING_FT: f64 = 3.0;
 /// Most joins corrected in one command (hostile models).
 const MAX_JOINS: usize = 20_000;
+/// How near (feet) a fitting's middle stands to a stick's end for the end to be at it (the reach
+/// a raceway end counts as fitted within).
+const AT_FITTING_FT: f64 = 0.5;
+/// The fittings a stick's end is cut with: an end stands at them, or they are not its own.
+const END_FITTINGS: [&str; 3] = ["connector", "bushing", "coupling"];
+/// Most sticks whose links are looked at in one command (hostile models).
+const MAX_LINKED: usize = 200_000;
 
 /// A raceway end inside another raceway's stick: the stick, the end, the host stick.
 #[derive(Clone, Copy, Debug)]
@@ -87,9 +104,10 @@ fn feet(v: f64) -> String {
     format!("{v:.4}").trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// Correct each end found inside another's stick (module doc). Returns what was done and the
-/// sticks laid again or made (their raceways' supports follow).
-pub(crate) fn fix(d: &mut Drawing, found: &[Inside], upf: f64) -> (Joined, Vec<Handle>) {
+/// Correct each end found inside another's stick (module doc); `before` is the drawing before
+/// the command (`None`: no record of it, any fitting the stick names may be its own). Returns
+/// what was done and the sticks laid again or made (their raceways' supports follow).
+pub(crate) fn fix(d: &mut Drawing, found: &[Inside], upf: f64, before: Option<&Drawing>) -> (Joined, Vec<Handle>) {
     let mut done = Joined::default();
     let mut changed: Vec<Handle> = Vec::new();
     // A host cut before: the pieces it became, to find the one an end is in now.
@@ -97,7 +115,7 @@ pub(crate) fn fix(d: &mut Drawing, found: &[Inside], upf: f64) -> (Joined, Vec<H
     // The boxes made: each, its middle and half width.
     let mut made: Vec<(Handle, Vec3, f64)> = Vec::new();
     for f in found.iter().take(MAX_JOINS) {
-        if relay_to_own(d, f, upf) {
+        if relay_to_own(d, f, upf, before) {
             done.ends_relaid += 1;
             changed.push(f.stick);
             continue;
@@ -134,21 +152,53 @@ fn inside(d: &Drawing, h: Handle, p: Vec3, upf: f64) -> Option<(usize, f64)> {
     })
 }
 
-/// An end with its own fitting near: laid again to it, square. Whether it was.
-fn relay_to_own(d: &mut Drawing, f: &Inside, upf: f64) -> bool {
-    let Some(e) = d.model.get(f.stick) else { return false };
-    let Some((segs, r, sides)) = mesh_of(e).and_then(segments) else { return false };
+/// A stick's two ends (its path's first and last points).
+fn ends_of(e: &Entity) -> Option<[Vec3; 2]> {
+    let (segs, ..) = segments(mesh_of(e)?)?;
+    Some([segs.first()?.0, segs.last()?.1])
+}
+
+/// Whether fitting `c` stands at one of `ends` (its middle within [`AT_FITTING_FT`]).
+fn at_ends(c: &Entity, ends: &[Vec3; 2], upf: f64) -> bool {
+    middle(c).is_some_and(|q| ends.iter().any(|p| (q - *p).len() <= AT_FITTING_FT * upf))
+}
+
+fn fitting_kind(e: &Entity) -> bool {
+    END_FITTINGS.contains(&text(&props::read(&e.common.xdata), ATOM_KEY).as_str())
+}
+
+/// The fitting end `f.at` of its stick was cut with (module doc): named by the stick, near the
+/// end, holding neither of the stick's ends now, and (with `before`) one an end of the stick
+/// stood at before the command. Its middle.
+fn own_fitting(d: &Drawing, f: &Inside, upf: f64, before: Option<&Drawing>) -> Option<Vec3> {
+    let e = d.model.get(f.stick)?;
+    let now = ends_of(e)?;
+    let was: Option<[Vec3; 2]> = match before {
+        Some(b) => Some(b.model.get(f.stick).and_then(|x| ends_of(x))?),
+        None => None,
+    };
     let ps = props::read(&e.common.xdata);
-    let own: Option<Vec3> = handles(&text(&ps, key::CONNECTS))
+    handles(&text(&ps, key::CONNECTS))
         .into_iter()
-        .filter_map(|c| d.model.get(c))
-        .filter(|c| matches!(text(&props::read(&c.common.xdata), ATOM_KEY).as_str(), "connector" | "bushing" | "coupling"))
-        .filter_map(|c| middle(c))
+        .filter_map(|c| d.model.get(c).map(|x| (c, x)))
+        .filter(|(_, c)| fitting_kind(c) && !at_ends(c, &now, upf))
+        .filter(|(h, _)| match (before, &was) {
+            (Some(b), Some(w)) => b.model.get(*h).is_some_and(|c| at_ends(c, w, upf)),
+            _ => true,
+        })
+        .filter_map(|(_, c)| middle(c))
         .map(|q| ((q - f.at).len(), q))
         .filter(|(x, _)| *x > upf / 2.0 && *x <= OWN_FITTING_FT * upf)
         .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|x| x.1);
-    let Some(to) = own else { return false };
+        .map(|x| x.1)
+}
+
+/// An end with its own fitting near: laid again to it, square. Whether it was.
+fn relay_to_own(d: &mut Drawing, f: &Inside, upf: f64, before: Option<&Drawing>) -> bool {
+    let Some(to) = own_fitting(d, f, upf, before) else { return false };
+    let Some(e) = d.model.get(f.stick) else { return false };
+    let Some((segs, r, sides)) = mesh_of(e).and_then(segments) else { return false };
+    let ps = props::read(&e.common.xdata);
     let eps = upf / 12.0 / 32.0;
     let (Some(first), Some(last)) = (segs.first().map(|s| s.0), segs.last().map(|s| s.1)) else { return false };
     let mut out = segs.clone();
@@ -400,4 +450,164 @@ fn into_box(d: &mut Drawing, branch: Handle, at: Vec3, bx: Handle, upf: f64) -> 
         e.common.xdata = x.into();
     });
     true
+}
+
+/// The links of the sticks `sticks` (laid again, moved or made by a command; `before`: the
+/// drawing before it) to fittings none of their ends stands at, nor stood at before (module doc):
+/// (stick, fitting) pairs, read only.
+pub(crate) fn untouched_links(d: &Drawing, before: &Drawing, sticks: &[Handle], upf: f64) -> Vec<(Handle, Handle)> {
+    let mut cut: Vec<(Handle, Handle)> = Vec::new();
+    for h in sticks.iter().take(MAX_LINKED) {
+        let Some(e) = d.model.get(*h) else { continue };
+        let ps = props::read(&e.common.xdata);
+        if text(&ps, ATOM_KEY) != "conduit" {
+            continue;
+        }
+        let Some(ends) = ends_of(e) else { continue };
+        let was = before.model.get(*h).and_then(|x| ends_of(x));
+        for c in handles(&text(&ps, key::CONNECTS)) {
+            let stale = d.model.get(c).is_some_and(|x| fitting_kind(x) && !at_ends(x, &ends, upf));
+            let stood = was.is_some_and(|w| before.model.get(c).is_some_and(|x| at_ends(x, &w, upf)));
+            if stale && !stood && !cut.contains(&(*h, c)) {
+                cut.push((*h, c));
+            }
+        }
+    }
+    cut
+}
+
+/// Take the links [`untouched_links`] found off both sides: the stick stops naming the fitting
+/// and the fitting the stick.
+pub(crate) fn drop_links(d: &mut Drawing, cut: &[(Handle, Handle)]) {
+    for (h, c) in cut {
+        relink(d, *h, &[], &[*c]);
+        if d.model.get(*c).is_some_and(|x| handles(&text(&props::read(&x.common.xdata), key::CONNECTS)).contains(h)) {
+            relink(d, *c, &[], &[*h]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn v(x: f64, y: f64, z: f64) -> Vec3 {
+        Vec3::new(x, y, z)
+    }
+
+    /// A built piece of kind `kind` of run `R#0`, its body tubes along `path` (inches).
+    fn piece(d: &mut Drawing, kind: &str, path: &[Vec3]) -> Handle {
+        let t = |code: i32, v: &str| cadaddy_doc::RawTag { code, value: v.to_string() };
+        let tags =
+            vec![t(1001, super::super::super::wallgen::APP), t(1000, "mep"), t(1000, "L1"), t(1000, "0"), t(1000, &format!("part:atom:{kind}"))];
+        let mut ps = Props::default();
+        ps.set(ATOM_KEY, Prop::new(kind, Source::computed()));
+        ps.set("run", Prop::new("R#0", Source::computed()));
+        ps.set("type", Prop::new("EMT", Source::computed()));
+        let segs: Vec<(Vec3, Vec3)> = path.windows(2).map(|w| (w[0], w[1])).collect();
+        if kind == "conduit" {
+            ps.set("start", Prop::new("", Source::computed()));
+            restate_ends(&mut ps, &segs, 12.0);
+            ps.set("length_ft", Prop::new(feet(path_len(&segs) / 12.0), Source::computed()).with_unit("ft"));
+        }
+        let common = cadaddy_doc::Common { xdata: props::write(&tags, &ps).into(), ..Default::default() };
+        let m = tubes(&segs, 0.35, 8);
+        d.add(&cadaddy_doc::Space::Model, common, EntityKind::Mesh(m)).expect("add")
+    }
+
+    fn join(d: &mut Drawing, h: Handle, to: &[Handle]) {
+        d.modify_entity(h, |e| {
+            let mut ps = props::read(&e.common.xdata);
+            ps.set(key::CONNECTS, Prop::new(hexes(to), Source::computed()));
+            e.common.xdata = props::write(&e.common.xdata, &ps).into();
+        })
+        .expect("join");
+    }
+
+    fn path_of(s: &crate::Session, h: Handle) -> Vec<(Vec3, Vec3)> {
+        s.doc().ok().and_then(|d| d.model.get(h)).and_then(|e| mesh_of(e).and_then(segments)).map(|x| x.0).unwrap_or_default()
+    }
+
+    fn links(s: &crate::Session, h: Handle) -> Vec<Handle> {
+        s.doc().ok().and_then(|d| d.model.get(h)).map(|e| handles(&text(&props::read(&e.common.xdata), key::CONNECTS))).unwrap_or_default()
+    }
+
+    /// A run's stick X along x at 100 in up (a raceway of its own); a connector C beside it; a
+    /// riser R1 standing 20 in off X, naming C. `at_top`: C stands at R1's top (its own fitting),
+    /// else 15 in off any end R1 ever had (a run-level link a later route left behind). `built`:
+    /// the supports already follow their sticks.
+    fn riser_by_a_run(at_top: bool, built: bool) -> (crate::Session, [Handle; 3]) {
+        let mut s = crate::Session::new();
+        let d = s.doc_mut().expect("doc");
+        let x = piece(d, "conduit", &[v(0.0, 0.0, 100.0), v(120.0, 0.0, 100.0)]);
+        let c = if at_top {
+            piece(d, "connector", &[v(60.0, 20.0, 100.5), v(60.0, 20.0, 101.5)])
+        } else {
+            piece(d, "connector", &[v(60.0, 15.0, 95.5), v(60.0, 15.0, 96.5)])
+        };
+        let r1 = piece(d, "conduit", &[v(60.0, 20.0, 60.0), v(60.0, 20.0, 100.0)]);
+        join(d, c, &[r1]);
+        join(d, r1, &[c]);
+        if built {
+            super::super::supportfollow::mark_built(d);
+        }
+        (s, [x, c, r1])
+    }
+
+    #[test]
+    fn an_end_moved_into_a_stick_is_never_laid_to_a_fitting_it_never_stood_at() {
+        let (mut s, [_x, c, r1]) = riser_by_a_run(false, true);
+        // The riser moved so its top stands inside X's stick, C 15.5 in from it.
+        let r = s.execute("3dmove", &json!({"handles": [r1.hex()], "delta": [0.0, -20.0, 0.0]})).expect("move");
+        let p = path_of(&s, r1);
+        assert_eq!(p.len(), 1, "the riser stays straight, not laid to a connector it never stood at: {p:?}");
+        assert!((p[0].0 - v(60.0, 0.0, 60.0)).len() < 1e-6 && (p[0].1 - v(60.0, 0.0, 100.0)).len() < 1e-6, "{p:?}");
+        // It joins X at a junction box (the branch rule), said in the command's result.
+        let j = &r["raceway_joins"];
+        assert_eq!(j["ends_relaid"], json!(0), "{r}");
+        assert_eq!(j["junction_boxes"], json!(1), "{r}");
+        // The link to the connector it does not touch is gone, both ways.
+        assert!(!links(&s, r1).contains(&c), "{:?}", links(&s, r1));
+        assert!(!links(&s, c).contains(&r1), "{:?}", links(&s, c));
+        assert!(j["stale_links_dropped"].as_u64().is_some_and(|n| n >= 1), "{r}");
+        // Its ends given again in the other order (the same two points): nothing laid again.
+        let r = s
+            .execute("bim.props.set", &json!({"handle": r1.hex(), "props": {"start": "60.0000,0.0000,100.0000", "end": "60.0000,0.0000,60.0000"}}))
+            .expect("set");
+        assert!(r.get("raceway_joins").is_none(), "{r}");
+        assert_eq!(path_of(&s, r1), p);
+    }
+
+    #[test]
+    fn an_end_moved_off_its_own_fitting_into_a_stick_is_laid_back_to_it() {
+        let (mut s, [_x, c, r1]) = riser_by_a_run(true, true);
+        let r = s.execute("3dmove", &json!({"handles": [r1.hex()], "delta": [0.0, -20.0, 0.0]})).expect("move");
+        assert_eq!(r["raceway_joins"]["ends_relaid"], json!(1), "{r}");
+        assert_eq!(r["raceway_joins"]["sticks"], json!([r1.hex()]), "{r}");
+        let p = path_of(&s, r1);
+        assert!(p.len() > 1, "laid again to its connector: {p:?}");
+        let end = p.last().map(|x| x.1).expect("end");
+        assert!((end - v(60.0, 20.0, 101.0)).len() <= 1.0, "it ends at its connector: {end:?}");
+        // It stands at that connector again: the link stays.
+        assert!(links(&s, r1).contains(&c));
+        assert!(links(&s, c).contains(&r1));
+    }
+
+    #[test]
+    fn erasing_a_stick_never_lays_a_neighbour_to_a_fitting_it_does_not_stand_at() {
+        // A model laid out before the supports followed (the first look takes in all of it): a
+        // run H ends inside X's stick, H and the riser R1 both naming C, which H never stood at.
+        let (mut s, [x, c, r1]) = riser_by_a_run(false, false);
+        let d = s.doc_mut().expect("doc");
+        let h = piece(d, "conduit", &[v(60.0, -130.0, 100.0), v(60.0, 0.0, 100.0)]);
+        join(d, h, &[c]);
+        join(d, c, &[r1, h]);
+        let before = path_of(&s, h);
+        let r = s.execute("erase", &json!({"handles": [r1.hex()]})).expect("erase");
+        let p = path_of(&s, h);
+        assert_eq!(p, before, "the neighbour is not laid to a connector it does not touch: {r}");
+        assert_eq!(r["raceway_joins"]["ends_relaid"], json!(0), "{r}");
+        assert!(s.doc().expect("doc").model.get(x).is_some());
+    }
 }
