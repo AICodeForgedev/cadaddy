@@ -223,3 +223,29 @@ fn ordinary_values_are_not_placeholders() {
     assert!(saved.contains("last and {last}"), "the text is stored literally");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Q6987: after an `element.add` with `repeat`, `{last}` is the last copy it made (it answers the
+/// first under `element` and every copy under `elements`), `{last:1}` the first, and `{all}`
+/// every copy; each copy carries its own `repeat.properties` value.
+#[test]
+fn last_after_a_repeated_add_is_the_last_copy() {
+    let spec = r#"bspec.set {"replace":true,"spec":{"version":1,"units_per_foot":12,"levels":[{"name":"L1","elevation_ft":0,"height_ft":10,"ceiling_ft":9,"base":[0,0]}]}}"#;
+    let add = r#"element.add {"family":"interior paint","level":"L1","start":[0,0],"end":[24,0],"size_in":[0.02,84],"elevation_ft":0,"repeat":{"count":2,"spacing_in":0.02,"direction":[0,1],"properties":{"coat":[1,2]}}}"#;
+    let ids = |placeholder: &str| -> Vec<String> {
+        let get = format!(r#"bim.props.get {{"handles":["{placeholder}"]}}"#);
+        let out = run(&["run", "--cmd", spec, "--cmd", add, "--cmd", &get]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "exit {:?}\nstdout: {stdout}\nstderr: {}", out.status, String::from_utf8_lossy(&out.stderr));
+        let r = last_json(&stdout);
+        r["elements"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|e| format!("{}:{}", e["handle"].as_str().unwrap_or("?"), e["props"]["coat"]["value"]))
+            .collect()
+    };
+    assert_eq!(ids("{last}"), ["101:2"], "the second copy, not the first");
+    assert_eq!(ids("{last:1}"), ["100:1"]);
+    assert_eq!(ids("{last:-1}"), ["101:2"]);
+    assert_eq!(ids("{all}"), ["100:1", "101:2"]);
+}

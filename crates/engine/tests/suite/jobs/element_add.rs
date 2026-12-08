@@ -338,6 +338,47 @@ fn more_families_hosts_repeats_and_the_ar_export() {
     }
 }
 
+/// Q6987: layered pieces made in one repeated add (primer, coat 2, coat 3) each carry their own
+/// value: `repeat.properties` gives a property one value per copy, in order, over `properties`.
+#[test]
+fn a_repeated_add_gives_each_copy_its_own_value() {
+    let _g = serial();
+    let mut s = built();
+    let r = s
+        .execute(
+            "element.add",
+            &json!({"family": "interior paint", "level": "L1", "start": [1, 1], "end": [3, 1], "unit": "ft", "size_in": [0.02, 84],
+                    "properties": {"coat": 1, "finish": "eggshell"},
+                    "repeat": {"count": 3, "spacing_in": 0.02, "direction": [0, 1], "properties": {"coat": [1, 2, 3], "film": ["primer", "finish", "finish"]}}}),
+        )
+        .expect("repeat with values per copy");
+    let hs: Vec<String> = r["elements"].as_array().unwrap().iter().map(|h| h.as_str().unwrap().to_string()).collect();
+    assert_eq!(hs.len(), 3, "{r}");
+    let coats: Vec<String> = hs.iter().map(|h| prop(&s, h, "coat")).collect();
+    assert_eq!(coats, ["1", "2", "3"], "each copy its own coat: {r}");
+    let films: Vec<String> = hs.iter().map(|h| prop(&s, h, "film")).collect();
+    assert_eq!(films, ["primer", "finish", "finish"]);
+    assert!(hs.iter().all(|h| prop(&s, h, "finish") == "eggshell"), "the add's own properties stay on every copy");
+    // The copies step along the direction: the last one is the farthest out.
+    let (lo0, _) = body_ft(&s, &hs[0]);
+    let (lo2, _) = body_ft(&s, &hs[2]);
+    assert!(lo2[1] > lo0[1], "{lo0:?} {lo2:?}");
+    // A list that does not give every copy one value, a nested value or a reserved name is
+    // refused before anything is placed.
+    let before = s.doc().unwrap().model.iter().count();
+    for rp in [
+        json!({"count": 3, "spacing_in": 1, "properties": {"coat": [1, 2]}}),
+        json!({"count": 2, "spacing_in": 1, "properties": {"coat": 1}}),
+        json!({"count": 2, "spacing_in": 1, "properties": {"coat": [1, {"x": 1}]}}),
+        json!({"count": 2, "spacing_in": 1, "properties": {"_upf": [1, 2]}}),
+        json!({"count": 2, "spacing_in": 1, "properties": [1, 2]}),
+    ] {
+        let p = json!({"family": "interior paint", "level": "L1", "start": [1, 1], "end": [3, 1], "unit": "ft", "size_in": [0.02, 84], "repeat": rp});
+        assert!(s.execute("element.add", &p).is_err(), "refused: {p}");
+    }
+    assert_eq!(s.doc().unwrap().model.iter().count(), before, "nothing placed by a refused add");
+}
+
 #[test]
 fn bad_input_is_refused_with_an_error() {
     let mut s = built();
