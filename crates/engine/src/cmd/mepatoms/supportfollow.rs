@@ -1351,7 +1351,7 @@ fn plan_ways(d: &Drawing, net: &Net, ways: &[Vec<Handle>], hand: &HashSet<Handle
 pub(crate) fn relay_all(d: &mut Drawing) -> (Relaid, super::joinfix::Joined) {
     let net = Net::of(d);
     let found = inside_all(&net);
-    let (joined, _) = super::joinfix::fix(d, &found, net.upf);
+    let (joined, _) = super::joinfix::fix(d, &found, net.upf, None);
     let net = if joined.any() { Net::of(d) } else { net };
     let ways = net.raceways();
     let plan = plan_ways(d, &net, &ways, &HashSet::new(), &HashSet::new(), true);
@@ -1516,16 +1516,45 @@ pub(crate) fn after_command(s: &mut crate::Session, before: &Drawing, hand: &Has
         inside_around(&d, &seeds, upf)
     };
     let mut joined = super::joinfix::Joined::default();
+    let mut relaid: Vec<Handle> = Vec::new();
     let d = if found.is_empty() {
         d
     } else {
         let Ok(dm) = s.doc_mut() else { return };
-        let (j, changed) = super::joinfix::fix(dm, &found, upf);
+        let (j, changed) = super::joinfix::fix(dm, &found, upf, Some(before));
         joined = j;
+        relaid.extend(changed.iter().copied());
         seeds.extend(changed);
         let Ok(st) = s.state() else { return };
         st.doc.clone()
     };
+    // Then the sticks laid again, moved or made keep only the links they have (Q6988): a
+    // fitting none of their ends stands at, nor stood at before, is no longer theirs.
+    let stale = super::joinfix::untouched_links(&d, before, &seeds, upf);
+    let d = if stale.is_empty() {
+        d
+    } else {
+        let Ok(dm) = s.doc_mut() else { return };
+        super::joinfix::drop_links(dm, &stale);
+        let Ok(st) = s.state() else { return };
+        st.doc.clone()
+    };
+    if joined.any() || !stale.is_empty() {
+        let mut hs: Vec<String> = relaid.iter().map(|h| h.hex()).collect();
+        hs.sort();
+        hs.dedup();
+        s.follow_report.insert(
+            "raceway_joins".into(),
+            json!({
+                "ends_relaid": joined.ends_relaid,
+                "junction_boxes": joined.junctions,
+                "into_those_boxes": joined.junctions_joined,
+                "sticks": hs.into_iter().take(MAX_SAMPLES).collect::<Vec<_>>(),
+                "stale_links_dropped": stale.len(),
+                "rule": super::joinfix::RULE,
+            }),
+        );
+    }
     let seeded: HashSet<Handle> = seeds.iter().copied().collect();
     let plan = if first {
         // A model laid out before the supports followed: every raceway looked at once.

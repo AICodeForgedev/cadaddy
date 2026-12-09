@@ -2239,6 +2239,9 @@ pub struct Session {
     /// it resumes when that command ends. One level, as in AutoCAD.
     pub suspended: Option<Running>,
     pub log: Vec<String>,
+    /// What the follow-ups after the command just run did on their own (a raceway end laid again,
+    /// a junction box made: Q6988), by name: put into that command's result.
+    pub(crate) follow_report: serde_json::Map<String, Value>,
     /// The session as a script ([`journal`]): each command started, each input and each JSON call
     /// made from outside, one per line, so replaying it with SCRIPT redoes the work.
     pub journal: journal::Journal,
@@ -2479,6 +2482,7 @@ impl Session {
             secureload_once: Default::default(),
             suspended: None,
             log: Vec::new(),
+            follow_report: serde_json::Map::new(),
             journal: journal::Journal::default(),
             actions: cmd::actions::Actions::default(),
             last_command: None,
@@ -3053,11 +3057,22 @@ impl Session {
         // and redo restore a drawing as it was, already consistent: the follow-ups (associative
         // dimensions, groups, tables…) would take the restored objects for moved ones and "fix"
         // them (redo dropped an associative dimension's links: undofuzz).
-        if self.state().is_ok_and(|s| s.block_edit.is_some()) == editing && !moves_through_history(spec.id) {
+        let result = if self.state().is_ok_and(|s| s.block_edit.is_some()) == editing && !moves_through_history(spec.id) {
             self.after_command(before.as_ref().map(|b| &b.0), before.as_ref().map(|b| b.2), spec.undoable && result.is_ok());
+            // What the follow-ups did on their own goes into the command's result (Q6988).
+            match result {
+                Ok(Value::Object(mut o)) if !self.follow_report.is_empty() => {
+                    for (k, v) in std::mem::take(&mut self.follow_report) {
+                        o.entry(k).or_insert(v);
+                    }
+                    Ok(Value::Object(o))
+                }
+                r => r,
+            }
         } else {
             cmd::wallgen::touch(self);
-        }
+            result
+        };
         let result = match (result, &before) {
             (Ok(v), Some((doc, sel, uid))) if spec.undoable => self.refuse_non_finite(Some(*uid), doc, sel, spec.id).map(|()| v),
             (r, _) => r,
@@ -3816,6 +3831,7 @@ impl Session {
         // doubled (and so marked it changed), and a large model's open spent seconds comparing
         // two unrelated drawings (Q6569). The drawing now open had no state before the command.
         let before = before.filter(|_| uid.is_none_or(|u| self.state().is_ok_and(|st| st.uid == u)));
+        self.follow_report.clear();
         cmd::groups::after_command(self, before);
         cmd::constraints::after_command(self, before, ok);
         assoc::after_command(self, before, uid);
