@@ -30,22 +30,28 @@ fn building(rows: Value, elevations: Value) -> (Session, Value) {
 
 /// [`building`], its storey `height_ft` high.
 fn building_high(rows: Value, elevations: Value, height_ft: f64) -> (Session, Value) {
+    building_box(rows, elevations, height_ft, 14.0)
+}
+
+/// [`building_high`], the building `depth_ft` deep (north to south) instead of 14'.
+fn building_box(rows: Value, elevations: Value, height_ft: f64, depth_ft: f64) -> (Session, Value) {
+    let n = depth_ft;
     let mut d = Drawing::new_imperial();
     // The north wall's faces, broken at the service window.
-    for y in [14.0, 13.5] {
-        let (x0, x1) = if y == 14.0 { (0.0, 30.0) } else { (0.5, 29.5) };
+    for y in [n, n - 0.5] {
+        let (x0, x1) = if y == n { (0.0, 30.0) } else { (0.5, 29.5) };
         line(&mut d, (x0, y), (14.0, y));
         line(&mut d, (18.0, y), (x1, y));
     }
-    line(&mut d, (14.0, 13.5), (14.0, 14.0));
-    line(&mut d, (18.0, 13.5), (18.0, 14.0));
-    for (a, b) in [((0., 14.), (0., 0.)), ((0., 0.), (30., 0.)), ((30., 0.), (30., 14.))] {
+    line(&mut d, (14.0, n - 0.5), (14.0, n));
+    line(&mut d, (18.0, n - 0.5), (18.0, n));
+    for (a, b) in [((0., n), (0., 0.)), ((0., 0.), (30., 0.)), ((30., 0.), (30., n))] {
         line(&mut d, a, b);
     }
-    for (a, b) in [((0.5, 13.5), (0.5, 0.5)), ((0.5, 0.5), (29.5, 0.5)), ((29.5, 0.5), (29.5, 13.5))] {
+    for (a, b) in [((0.5, n - 0.5), (0.5, 0.5)), ((0.5, 0.5), (29.5, 0.5)), ((29.5, 0.5), (29.5, n - 0.5))] {
         line(&mut d, a, b);
     }
-    for y in [13.7, 13.8] {
+    for y in [n - 0.3, n - 0.2] {
         let h = Handle(d.handseed.max(0x100));
         d.handseed = h.0 + 1;
         let mut e = Entity::new(h, EntityKind::Line(Line { a: Vec3 { x: 168.0, y: y * 12.0, z: 0.0 }, b: Vec3 { x: 216.0, y: y * 12.0, z: 0.0 } }));
@@ -55,7 +61,7 @@ fn building_high(rows: Value, elevations: Value, height_ft: f64) -> (Session, Va
     let mut s = Session::empty();
     s.open_drawing(d, "Sample Floor Plan", None);
     s.execute("layer.new", &json!({"name": "A-ANNO", "current": true})).expect("layer");
-    s.execute("text", &json!({"at": [190.0, 182.0], "text": "S1", "height": 6})).expect("tag");
+    s.execute("text", &json!({"at": [190.0, n * 12.0 + 14.0], "text": "S1", "height": 6})).expect("tag");
     let spec = json!({
         "version": 1, "units_per_foot": 12,
         "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": height_ft, "ceiling_ft": 10, "base": [0, 0]}],
@@ -227,4 +233,26 @@ fn a_window_rising_over_the_walls_top_is_built_where_the_facade_stands_over_it()
     assert_eq!(windows(&mut s).len(), 1, "{built}");
     let notes = built["notes"].as_array().expect("notes").iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
     assert!(notes.contains("stands over the wall's top"), "{notes}");
+}
+
+/// A building 16' deep: its east and west walls are outside runs as long as the clerestory is
+/// wide, with no opening in them. The type the north elevation draws is still cut where the
+/// elevation draws it (the north wall over the service window), never set in a side wall by its
+/// width alone (Q6955's rule for types no document places).
+#[test]
+fn a_type_an_elevation_draws_is_not_set_in_a_wall_of_its_width() {
+    let (mut s, built) = building_box(rows(), clerestory(30.0), 14.0, 16.0);
+    assert_eq!(windows(&mut s).len(), 2, "{built}");
+    let row = &built["elevation_windows"][0];
+    assert_eq!((row["mark"].clone(), row["facade"].clone(), row["placed"].clone()), (json!("C4"), json!("north"), json!("cut")), "{built}");
+    let w = s
+        .doc()
+        .unwrap()
+        .model
+        .iter()
+        .find(|e| made_as(e).as_deref() == Some("window") && cadaddy_engine::doc::entity_bounds(s.doc().unwrap(), e, 0).width() > 150.0)
+        .map(|e| cadaddy_engine::doc::entity_bounds(s.doc().unwrap(), e, 0))
+        .expect("the clerestory's body in the north wall");
+    assert!(w.min.y > 184.0 && w.max.y < 196.0, "in the north wall: y {} - {}", w.min.y, w.max.y);
+    assert_eq!(built["window_types_short"], json!([]), "{built}");
 }

@@ -88,6 +88,16 @@
       "top_reach_in": 12.0
     },
     {
+      "id": "S-FLOOR-OPENING-LAYERS",
+      "trade": "structural",
+      "fills": "the openings through a framed floor (Q6974): the plan box of each built element of the opening kinds (kinds: a stair, a hoistway) whose body crosses the floor's framing, rising into it from below or running on through it, is open (an elevator's shaft, built as its pit and overrun, shaft_parts: the pit's plan from its floor up to the top of the overrun over it, an overrun with no pit under it all the way down) in every layer laid on that floor, and so is each stair or hoistway the floor's own plan draws (plan_kinds, its circulation outlines: a hoistway on every level that draws it, plan_open_every_level; a stair only where the level under draws one over it too, the flight below rising through the deck): the area its framing layout leaves to be framed, the joists the rule lays, the subfloor (sheathing) panels and the underlayment (topping) are all cut at the opening's edges; a panel that would cross an opening is trimmed at its edge and bears only on the framing round it",
+      "basis": "trade practice: a floor opening (a stair well, an elevator hoistway) is framed round with headers and trimmers and every layer laid on the framing (subfloor sheathing, underlayment, finish) is cut back to the opening's edge; nothing is laid across it, so the stair keeps its clear headroom (IBC 1011.3) and the hoistway its clear shaft",
+      "kinds": ["stair", "hoistway"],
+      "plan_kinds": ["stair", "hoistway"],
+      "plan_open_every_level": ["hoistway"],
+      "shaft_parts": {"bottom": ["hoistway-pit"], "top": ["elevator-overrun"]}
+    },
+    {
       "id": "A-STAIR-OPEN-STRINGER",
       "trade": "architectural",
       "fills": "the pieces of a stair the documents build on stringers (a note at the stair naming its stringers, or construction open_stringer from stairs.edit; Q6923): each tread a board tread_in thick at its step's height, a riser board riser_in thick under each nosing and under the landing's or floor's at a flight's head, stringer_in thick stringers stringer_depth_in deep square to their slope under each flight (the two at its sides and as many between as keep them at most stringer_spacing_in apart, unless the documents give the count), their tops on the line under the treads' backs, seat-cut on the floor or landing at the foot; a turning landing is its tread_in deck (its framing is the floor framing's, S-STAIR-FRAMING); open under the flights, or a soffit_in board under the stringers where a note boards the underside",
@@ -281,6 +291,12 @@
         {"words": ["LAVATORY", "LAV", "DRINKING FOUNTAIN", "EWC"], "size_in": 1.25}
       ],
       "default_size_in": 2.0
+    },
+    {
+      "id": "P-STACK-HEIGHT",
+      "trade": "plumbing",
+      "fills": "the length of a waste or vent stack a plumbing plan letters at a point (VENT UP, VTR, DN) with no floors named",
+      "basis": "trade practice: a plan draws a stack as a point and letters its size; how far it runs is not drawn: it stands through the storey it is lettered on (from its floor up through the storey, or down to the storey below for one lettered down), and its ends are where the code joins it (its drain at its foot, IPC chapter 9; through the roof, IPC 903.1)"
     },
     {
       "id": "P-BRANCH-VENT",
@@ -648,6 +664,18 @@
       "skip_from": ["equipment", "site_work", "ceiling", "floor", "hoistway"]
     },
     {
+      "id": "E-WALL-DEVICE-ON-FACE",
+      "trade": "electrical",
+      "fills": "where a wall-mounted device goes when its plan symbol stands off every wall face (a shop drawing's schematic stack of modules beside its panel, a glyph drawn clear of its wall line for legibility, a symbol drawn in a hoistway): its back on the nearest face of the room or space its symbol is drawn in (a device only ever on a wall, its documents mounting it on one or its kind on a wall by its type, kinds: past the build's usual reach; a receptacle drawn out in a room may be a floor box or furniture feed and is left for review), seen from the symbol (never through a wall or a door opening into another room), at its drawn height (one drawn further into its room than room_reach_ft from every face is left where drawn, for review: a floor box, a furniture feed or a column the documents may mean); a symbol drawn inside a hoistway or shaft goes on the face of the shaft's wall outside it (its lobby or the room past it), unless the documents put the device in the shaft's pit or at its top; a device set more than report_in from its symbol is counted and reported; one whose symbol was not drawn against a wall (more than unsure_in off it, a plan symbol's size at the usual scales) or that is set on a face further than the build's usual reach is marked unsure with its offset, its symbol's place kept beside its own (numbers: room_reach_ft, how far from its symbol a face of its room is looked for once no wall is within the build's reach; report_in, how far it may move before it is reported; unsure_in, how far it may move before its place on the wall is unsure; words: kinds, the kinds a device is on a wall by its type when no document says its mounting, shaft_words and shaft_except_words, the room or space names that are a hoistway or shaft)",
+      "basis": "trade practice: a wall-mounted device (a pull station, a door holder, a fire alarm module or relay, an end-of-line resistor's box, a switch or receptacle) is installed in or on a wall, its back on the wall's face; a shop drawing or plan shows where in the room it goes, and the installer sets it on the nearest wall of that room, never standing in the room's air; elevator recall and shunt relays are set outside the hoistway (ASME A17.1 2.8.1: only the elevator's own equipment in the hoistway), on the lobby side or at the controller; alternative: a pedestal, column or casework the documents name, which the engineer may call for instead",
+      "room_reach_ft": 10.0,
+      "report_in": 4.0,
+      "unsure_in": 12.0,
+      "kinds": ["door holder", "door_holder", "mag_door_holder", "pull station", "pull_station", "monitor_module", "relay_module", "fa_control_module", "fa_monitor_module"],
+      "shaft_words": ["HOISTWAY", "SHAFT", "CHASE", "ELEV", "ELEVATOR", "ELEVATORS"],
+      "shaft_except_words": ["LOBBY", "MACHINE", "CONTROL", "EQUIP", "VESTIBULE", "CORRIDOR", "HALL", "ROOM"]
+    },
+    {
       "id": "E-RECESS-CAVITY",
       "trade": "electrical",
       "fills": "a cabinet whose mounting sets it into its wall (a recessed or flush panel) where the wall can't hold it: its front is flush with the room face's finish and its back no deeper than the far face's board, so the wall holds its type's framing depth plus the near face's layers, else its built thickness less the far face's layers (a type with no framing), else less one board; a cabinet deeper than that is mounted on the wall's face instead, the design mounting kept beside it (numbers: face_board_in, the board on the far face of a wall whose type gives no layers; tol_in, how much deeper than the wall holds a cabinet may be and still go in; on_face, the mounting it is corrected to)",
@@ -655,6 +683,15 @@
       "face_board_in": 0.625,
       "tol_in": 0.125,
       "on_face": "surface, on the wall's face"
+    },
+    {
+      "id": "E-WALL-DEVICE-FINISH",
+      "trade": "electrical",
+      "fills": "where a wall device's face and its box stand against the finished wall: the box in the wall, its front flush with the face of the board (or sheathing) on the side the device serves; the device and its plate on the finished surface, its face proud of the outermost finish laid on that face (paint coats, tile, panel finish, plaster, siding) by the plate's depth, so no finish covers it (numbers: plate_in, the plate's depth off the finished surface; reach_in, the farthest a device found behind the finished face is brought forward, one deeper is left where it is for review; box_tol_in, how far a box's front may stand off the board face and be left)",
+      "basis": "trade practice: the electrician sets the box with its front edge flush with the face of the board (NEC 314.20: in a combustible wall the box is flush with the finished surface or projects from it; in a noncombustible one it is set back no more than 1/4 in), the wall is finished, and the device and its plate are trimmed out last, the plate seated on the finished surface over the box's opening, so the finish never covers the device; the painter paints before the trim-out; alternative: an extension ring where the finish is thicker than the box's allowance",
+      "plate_in": 0.125,
+      "reach_in": 3.0,
+      "box_tol_in": 0.125
     },
     {
       "id": "E-JBOX-ACCESS",

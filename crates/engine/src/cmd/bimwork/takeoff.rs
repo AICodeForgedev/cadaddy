@@ -367,6 +367,10 @@ fn lines_of(s: &mut Session, group_by: &str, filter: &Value, others: bool) -> Re
                 }
             }
         }
+        // A pipe line's feet standing up (Q6964), summed beside its quantity.
+        if let Some(v) = l["vertical_ft"].as_f64().filter(|v| v.is_finite()) {
+            entry["vertical_ft"] = json!(entry["vertical_ft"].as_f64().unwrap_or(0.0) + v);
+        }
         entry["elements_unresolved"] = json!(entry["elements_unresolved"].as_u64().unwrap_or(0) + unresolved as u64);
         if let Some(a) = entry["elements"].as_array_mut() {
             let have = have_of.entry(key).or_default();
@@ -404,6 +408,12 @@ fn lines_of(s: &mut Session, group_by: &str, filter: &Value, others: bool) -> Re
                     }
                 }
             }
+            // Its horizontal and vertical feet (Q6964): the quantity is their sum.
+            if let Some(v) = l["vertical_ft"].as_f64() {
+                let v = r3(v.clamp(0.0, q.max(0.0)));
+                l["vertical_ft"] = json!(v);
+                l["horizontal_ft"] = json!(r3(r3(q) - v));
+            }
             l["element_count"] = json!(l["elements"].as_array().map_or(0, Vec::len));
             // The named elements the model has none of, counted; none: no field.
             if l["elements_unresolved"].as_u64() == Some(0)
@@ -415,6 +425,62 @@ fn lines_of(s: &mut Session, group_by: &str, filter: &Value, others: bool) -> Re
         })
         .collect();
     Ok((lines, devices))
+}
+
+/// Each system's pipe feet on the takeoff's lines in the parts a plan-measured check compares
+/// (Q6964): `drawn_ft` (the pipe the plans draw, `derived_ft` a typical floor's copies among it,
+/// `drawn_vertical_ft` of it standing up: a drawn riser or stack), `inferred_horizontal_ft`
+/// (arms, stub-outs, branches no plan draws), `vertical_ft` (the vertical pipe no plan draws:
+/// fixture legs, inferred risers and stacks, drops); `horizontal_ft` = drawn + inferred
+/// horizontal; the three parts sum to `total_ft`, the system's pipe lines' quantity. A line's own
+/// `horizontal_ft` and `vertical_ft` are its pieces' lie, whatever drew them.
+fn pipe_by_system(lines: &[&Value]) -> Value {
+    let mut by: BTreeMap<String, [f64; 5]> = BTreeMap::new();
+    for l in lines.iter().filter(|l| l["category"] == "pipe" && l["unit"] == "ft") {
+        let q = l["qty"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let v = l["vertical_ft"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let h = l["horizontal_ft"].as_f64().filter(|v| v.is_finite()).unwrap_or(q - v);
+        let x = by.entry(pipe_system(l)).or_default();
+        // [drawn, derived, inferred horizontal, vertical legs, drawn vertical]
+        match l["made"].as_str().unwrap_or("drawn") {
+            "inferred" => {
+                x[2] += h;
+                x[3] += v;
+            }
+            m => {
+                x[0] += h + v;
+                x[4] += v;
+                if m == "derived" {
+                    x[1] += h + v;
+                }
+            }
+        }
+    }
+    Value::Object(
+        by.into_iter()
+            .map(|(k, [d, dv, i, v, du])| {
+                let (d, i, v) = (r3(d), r3(i), r3(v));
+                (
+                    k,
+                    json!({"drawn_ft": d, "drawn_vertical_ft": r3(du), "derived_ft": r3(dv), "inferred_horizontal_ft": i, "vertical_ft": v,
+                        "horizontal_ft": r3(d + i), "total_ft": r3(d + i + v)}),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// A pipe line's system: its elements', else (a takeoff of the spec, nothing built: the line's
+/// system is its category) the one its item names (`CW (inferred) pipe` is CW's).
+fn pipe_system(l: &Value) -> String {
+    let sys = l[key::SYSTEM].as_str().unwrap_or_default().trim();
+    if !sys.is_empty() && sys != "pipe" {
+        return sys.to_string();
+    }
+    let item = l["item"].as_str().unwrap_or_default().trim();
+    let named = item.strip_suffix(" pipe").unwrap_or(item).trim_end();
+    let named = named.rsplit_once(" (").filter(|(_, t)| t.ends_with(')')).map_or(named, |(b, _)| b.trim_end());
+    if named.is_empty() { sys.to_string() } else { named.to_string() }
 }
 
 /// Built devices a takeoff names as on no line, at most.
@@ -623,6 +689,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         by_made.insert(made.to_string(), t);
     }
     totals["by_made"] = Value::Object(by_made);
+    totals["pipe_by_system"] = pipe_by_system(&ours);
     let levels: BTreeSet<String> =
         lines.iter().flat_map(|l| l["levels"].as_array().cloned().unwrap_or_default()).filter_map(|v| v.as_str().map(str::to_string)).collect();
     let now = qty_map(&lines);

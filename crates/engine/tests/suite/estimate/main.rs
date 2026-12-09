@@ -22,6 +22,7 @@ mod finishes_takeoff;
 mod jobbom;
 mod loadcalc;
 mod mepqty;
+mod pipe_horizontal_vertical;
 mod procure;
 mod pubcost;
 mod pulllist;

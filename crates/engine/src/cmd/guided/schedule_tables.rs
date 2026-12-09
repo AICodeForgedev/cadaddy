@@ -1953,6 +1953,7 @@ pub(crate) fn panel_pages(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<(Str
         .collect();
     let rank = |_number: &str, disc: &str, kind: &str, title: &str| super::panelsched::schedule_sheet_rank(disc, kind, title);
     pages.extend(sheet_pages_ranked(job, &rank, true, MAX_PANEL_SHEETS, &seen));
+    tables_read_again(job, &mut pages);
     pages
 }
 

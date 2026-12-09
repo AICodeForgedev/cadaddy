@@ -329,12 +329,16 @@ fn dimensions(texts: &[Txt], segs: &[(Vec2, Vec2)]) -> Vec<Dim> {
 }
 
 /// The boxes an across dimension (just above or below) and an up dimension (just beside) bound,
-/// each dimension on the side of the box its extension lines run toward.
-fn type_boxes(dims: &[Dim]) -> Vec<TypeBox> {
+/// each dimension on the side of the box its extension lines run toward. An across dimension no
+/// up one bounds (Q6931: a storefront elevation dimensioned only across, its height the same as
+/// its neighbours') bounds the outline whose jambs stand at its two ends, its height measured at
+/// the scale the dimension itself gives ([`measured_box`]).
+fn type_boxes(dims: &[Dim], segs: &[(Vec2, Vec2)]) -> Vec<TypeBox> {
     let mut out = Vec::new();
     let across: Vec<&Dim> = dims.iter().filter(|d| d.across).collect();
     let up: Vec<&Dim> = dims.iter().filter(|d| !d.across).collect();
     for h in &across {
+        let before = out.len();
         let (x0, x1, yh) = (h.a.x.min(h.b.x), h.a.x.max(h.b.x), 0.5 * (h.a.y + h.b.y));
         let w = x1 - x0;
         for v in &up {
@@ -350,11 +354,68 @@ fn type_boxes(dims: &[Dim]) -> Vec<TypeBox> {
                 out.push(TypeBox { x0, x1, y0, y1, width_in: h.value, height_in: v.value, text_h: h.text_h.max(v.text_h), sill_in: None, up_x: xv });
             }
         }
+        if out.len() == before
+            && let Some(b) = measured_box(h, segs)
+        {
+            out.push(b);
+        }
         if out.len() >= MAX_DIMS * 4 {
             break;
         }
     }
     out
+}
+
+/// A jamb under an across dimension stands within this share of its length of the dimension's end.
+const JAMB_END_SHARE: f64 = 0.02;
+/// The two jambs of one outline are as long as each other within this share.
+const JAMB_MATCH: f64 = 0.05;
+/// A jamb starts within this many of the dimension's letter heights of its line, at most
+/// (its extension lines between).
+const JAMB_REACH_TEXT: f64 = 15.0;
+
+/// The outline an across dimension `h` bounds with no up dimension of its own (Q6931): the
+/// longest line running up the sheet, on the side its extension lines run toward, at each of its
+/// ends; both as long within [`JAMB_MATCH`], the height theirs at the dimension's own scale
+/// (its line's length over its figure). None when either end has no such line.
+fn measured_box(h: &Dim, segs: &[(Vec2, Vec2)]) -> Option<TypeBox> {
+    let (x0, x1, yh) = (h.a.x.min(h.b.x), h.a.x.max(h.b.x), 0.5 * (h.a.y + h.b.y));
+    let w = x1 - x0;
+    let per_in = w / h.value;
+    if !(per_in.is_finite() && per_in > 0.0 && w > 0.0) {
+        return None;
+    }
+    let side = if h.toward.y < 0.0 {
+        -1.0
+    } else if h.toward.y > 0.0 {
+        1.0
+    } else {
+        return None;
+    };
+    let reach = JAMB_REACH_TEXT * h.text_h;
+    // The longest up line at `x`: its near end (to the dimension) and far end, as heights.
+    let jamb = |x: f64| -> Option<(f64, f64)> {
+        segs.iter()
+            .filter(|(a, b)| (a.x - b.x).abs() <= 1e-6 * w.max(1.0) + 0.01 * h.text_h && (0.5 * (a.x + b.x) - x).abs() <= JAMB_END_SHARE * w)
+            .map(|(a, b)| {
+                let (n, f) = if side < 0.0 { (a.y.max(b.y), a.y.min(b.y)) } else { (a.y.min(b.y), a.y.max(b.y)) };
+                (n, f)
+            })
+            .filter(|(n, f)| (side * (n - yh)) >= -0.5 * h.text_h && side * (n - yh) <= reach && side * (f - n) > 0.0)
+            .max_by(|a, b| (a.1 - a.0).abs().total_cmp(&(b.1 - b.0).abs()))
+    };
+    let (l, r) = (jamb(x0)?, jamb(x1)?);
+    let (ll, rl) = ((l.1 - l.0).abs(), (r.1 - r.0).abs());
+    if ll.min(rl) <= 0.0 || (ll - rl).abs() > JAMB_MATCH * ll.max(rl) {
+        return None;
+    }
+    let ht = ll.min(rl);
+    let height_in = ht / per_in;
+    if !(MIN_TYPE_IN..=MAX_TYPE_IN).contains(&height_in) {
+        return None;
+    }
+    let (near, far) = if ll <= rl { l } else { r };
+    Some(TypeBox { x0, x1, y0: near.min(far), y1: near.max(far), width_in: h.value, height_in, text_h: h.text_h, sill_in: None, up_x: x0 })
 }
 
 /// A type mark a title names: `WINDOW TYPE 3` → `3` (rule data `openings.type_title_words`).
@@ -501,8 +562,28 @@ fn polyline_symbol(p: &cadaddy_doc::LwPolyline) -> Option<String> {
         return None;
     }
     let n = if shut { pts.len() - 1 } else { pts.len() };
+    // Four sides (Q6930): not alike, a box longer than it is high (a room number's, a wall
+    // type's); alike and slanting across the sheet's lettering, a diamond (a window type's); else
+    // a square (a keynote's).
+    if n == 4 {
+        let sides: Vec<Vec2> = (0..4).filter_map(|i| Some(*pts.get((i + 1) % 4)? - *pts.get(i)?)).collect();
+        let (lo, hi) = sides.iter().fold((f64::INFINITY, 0.0f64), |(lo, hi), s| (lo.min(s.len()), hi.max(s.len())));
+        if sides.len() == 4 && hi > OBLONG_SIDES * lo {
+            return Some("oblong".into());
+        }
+        let slanting = |v: &Vec2| (v.x.abs() - v.y.abs()).abs() <= DIAMOND_SLANT * v.len();
+        if sides.len() == 4 && sides.iter().all(slanting) {
+            return Some("diamond".into());
+        }
+    }
     (n >= 3).then(|| format!("sides:{n}"))
 }
+
+/// Four sides this much longer than the shortest is a box, not a diamond or square.
+const OBLONG_SIDES: f64 = 1.25;
+/// A side this close to 45° across the sheet's lettering (|dx| − |dy| over its length) slants as
+/// a diamond's.
+const DIAMOND_SLANT: f64 = 0.25;
 
 /// The tag symbol a block draws: its largest closed outline's shape ([`polyline_symbol`], a
 /// circle's `circle`); the lettering and fills in it are smaller.
@@ -625,6 +706,45 @@ impl TagShapes {
         self.round(at, h, value, max_r).is_some_and(|(_, _, s)| s.as_deref() == Some(symbol))
     }
 }
+
+/// The tag symbol a plan draws its window marks in, read off the plan's own objects `ents`
+/// (Q6930: a set whose schedule names none): of the outlines its lettering stands in, the shape
+/// whose lettering is window marks (`is_mark`) [`WINDOW_SYMBOL_SHARE`] of the time or more, two
+/// different marks at least, the most different marks. A shape keynotes, sections' sheet numbers
+/// or doors' numbers stand in is another symbol's. None when no shape is, or two tie.
+pub(crate) fn plan_window_symbol(d: &Drawing, ents: &[&std::sync::Arc<cadaddy_doc::Entity>], is_mark: &dyn Fn(&str) -> bool) -> Option<String> {
+    let shapes = TagShapes::of(d, ents);
+    // Each shape's different marks, the marks it holds and the other lettering it holds.
+    let mut by_symbol: std::collections::BTreeMap<String, (std::collections::BTreeSet<String>, usize, usize)> = std::collections::BTreeMap::new();
+    for (_, text, at, h) in super::perceive::texts(ents).into_iter().take(MAX_SHAPES) {
+        let text = text.trim().to_ascii_uppercase();
+        if text.is_empty() || !(h.is_finite() && h > 0.0) {
+            continue;
+        }
+        let Some((_, _, Some(sym))) = shapes.round(at, h, &text, 0.0) else { continue };
+        let entry = by_symbol.entry(sym.clone()).or_default();
+        if is_mark(&text) {
+            entry.0.insert(text);
+            entry.1 += 1;
+        } else {
+            entry.2 += 1;
+        }
+    }
+    let held: Vec<(&String, usize)> = by_symbol
+        .iter()
+        .filter(|(_, (marks, n, other))| marks.len() >= 2 && *n as f64 >= WINDOW_SYMBOL_SHARE * (*n + *other) as f64)
+        .map(|(s, (m, ..))| (s, m.len()))
+        .collect();
+    let most = held.iter().map(|(_, n)| *n).max()?;
+    let mut best = held.into_iter().filter(|(_, n)| *n == most);
+    match (best.next(), best.next()) {
+        (Some((s, _)), None) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// The share of a shape's lettering that window marks are when it is the window tag symbol.
+const WINDOW_SYMBOL_SHARE: f64 = 0.75;
 
 /// The symbol a block insert draws (its largest closed outline's shape), for a tag given by its
 /// attribute.
@@ -954,6 +1074,23 @@ pub(crate) fn elevation_types_tagged(d: &Drawing, title: &str) -> (Vec<ScheduleR
     (rows, symbol)
 }
 
+/// How far (mark heights) a type's `QTY` label stands from its mark, at most.
+const QTY_REACH: f64 = 10.0;
+
+/// A quantity label's count (`QTY: 2`, `QTY. 2`, `QUANTITY = 2`; `openings.quantity_words`).
+fn qty_label(t: &str) -> Option<u32> {
+    let u = t.trim().to_ascii_uppercase();
+    wordrules::words("openings.quantity_words").iter().find_map(|w| {
+        let rest = u.strip_prefix(&w.to_ascii_uppercase())?;
+        // The word whole: `QTY` not the start of a longer word.
+        if rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+            return None;
+        }
+        let rest = rest.trim_start_matches(|c: char| c == ':' || c == '.' || c == '=' || c.is_whitespace());
+        super::schedules::quantity(rest.split_whitespace().next()?)
+    })
+}
+
 /// The window types drawn in one titled region (its texts and lines).
 fn region_types(
     d: &Drawing,
@@ -964,7 +1101,7 @@ fn region_types(
     title: &str,
 ) -> Vec<(ScheduleRow, Option<String>)> {
     let dims = dimensions(texts, segs);
-    let all_boxes = type_boxes(&dims);
+    let all_boxes = type_boxes(&dims, segs);
     if all_boxes.is_empty() {
         return Vec::new();
     }
@@ -1037,6 +1174,17 @@ fn region_types(
             .filter(|t| t.upright() && t.mid().dist(*at) <= 6.0 * t.h)
             .find_map(|t| says_storefront(&t.value))
             .or_else(|| sheet_storefront.clone());
+        // Its quantity: a `QTY: 2` label by its mark (within ten mark heights, or the type's own
+        // height), the mark nearest the label.
+        let reach = (QTY_REACH * marks.get(mi).map_or(0.0, |m| m.2)).max(b.y1 - b.y0);
+        let qty = texts
+            .iter()
+            .filter(|t| t.upright())
+            .filter_map(|t| Some((qty_label(&t.value)?, t.mid())))
+            .filter(|(_, p)| p.dist(*at) <= reach)
+            .filter(|(_, p)| !marks.iter().enumerate().any(|(mj, m)| mj != mi && m.1.dist(*p) < at.dist(*p)))
+            .min_by(|a, c| a.1.dist(*at).total_cmp(&c.1.dist(*at)))
+            .map(|(q, _)| q);
         rows.push((
             ScheduleRow {
                 kind: FamilyKind::Window,
@@ -1049,6 +1197,7 @@ fn region_types(
                 frame: label,
                 fire_rating: None,
                 hardware: None,
+                qty,
             },
             symbol.clone(),
         ));
@@ -1060,6 +1209,42 @@ fn region_types(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Q6931: a type dimensioned only across (its height its neighbours', left off) bounds the
+    /// outline whose jambs stand at the dimension's ends, its height theirs at the dimension's
+    /// own scale; with an up dimension beside it, that one gives the height; with a jamb missing
+    /// or the two jambs unlike, no box.
+    #[test]
+    fn a_type_dimensioned_only_across_takes_its_jambs_height() {
+        let v = |x: f64, y: f64| Vec2::new(x, y);
+        // 200" across drawn 100 long (0.5 a inch), its extension lines running down to the frame.
+        let across = Dim { value: 200.0, a: v(0.0, 110.0), b: v(100.0, 110.0), across: true, text_h: 2.0, toward: v(0.0, -1.0) };
+        let jambs =
+            vec![(v(0.0, 108.0), v(0.0, 101.0)), (v(0.0, 100.0), v(0.0, 40.0)), (v(100.0, 40.0), v(100.0, 100.0)), (v(50.0, 100.0), v(50.0, 40.0))];
+        let boxes = type_boxes(std::slice::from_ref(&across), &jambs);
+        let got: Vec<(f64, f64, f64, f64)> = boxes.iter().map(|b| (b.width_in, b.height_in.round(), b.y0, b.y1)).collect();
+        assert_eq!(got, vec![(200.0, 120.0, 40.0, 100.0)]);
+        // One jamb missing, or the two unlike: no box.
+        assert!(type_boxes(std::slice::from_ref(&across), &jambs[..2]).is_empty());
+        let unlike = vec![(v(0.0, 100.0), v(0.0, 40.0)), (v(100.0, 100.0), v(100.0, 70.0))];
+        assert!(type_boxes(std::slice::from_ref(&across), &unlike).is_empty());
+        // An up dimension beside it gives the height, not the jambs.
+        let up = Dim { value: 96.0, a: v(-8.0, 40.0), b: v(-8.0, 100.0), across: false, text_h: 2.0, toward: v(1.0, 0.0) };
+        let got: Vec<f64> = type_boxes(&[across, up], &jambs).iter().map(|b| b.height_in).collect();
+        assert_eq!(got, vec![96.0]);
+    }
+
+    /// Q6955: a type's quantity label: the word whole, then its count.
+    #[test]
+    fn quantity_labels() {
+        assert_eq!(qty_label("QTY: 2"), Some(2));
+        assert_eq!(qty_label("qty. 1"), Some(1));
+        assert_eq!(qty_label("QUANTITY = 4"), Some(4));
+        assert_eq!(qty_label("QTY 3 REQ'D"), Some(3));
+        assert_eq!(qty_label("QTYS: 2"), None);
+        assert_eq!(qty_label("QTY: TWO"), None);
+        assert_eq!(qty_label("W-2"), None);
+    }
 
     #[test]
     fn dimension_figures() {
@@ -1119,7 +1304,12 @@ mod tests {
         back.push(hex[0]);
         assert_eq!(polyline_symbol(&poly(&hex, true, 0.0)).as_deref(), Some("sides:6"));
         assert_eq!(polyline_symbol(&poly(&back, false, 0.0)).as_deref(), Some("sides:6"));
-        assert_eq!(polyline_symbol(&poly(&[(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)], true, 0.0)).as_deref(), Some("sides:4"));
+        // Four sides alike: a diamond slants across the lettering, a square stands with it; a box
+        // longer than it is high is another symbol, however it is turned (Q6930).
+        assert_eq!(polyline_symbol(&poly(&[(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)], true, 0.0)).as_deref(), Some("diamond"));
+        assert_eq!(polyline_symbol(&poly(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)], true, 0.0)).as_deref(), Some("sides:4"));
+        assert_eq!(polyline_symbol(&poly(&[(0.0, 0.0), (3.0, 0.0), (3.0, 1.0), (0.0, 1.0)], true, 0.0)).as_deref(), Some("oblong"));
+        assert_eq!(polyline_symbol(&poly(&[(0.0, 0.0), (2.0, 2.0), (1.5, 2.5), (-0.5, 0.5)], true, 0.0)).as_deref(), Some("oblong"));
         assert_eq!(polyline_symbol(&poly(&[(0.0, 0.0), (1.0, 0.0)], true, 1.0)).as_deref(), Some("circle"));
         assert_eq!(polyline_symbol(&poly(&hex, false, 0.0)), None, "an open outline is no tag's");
     }

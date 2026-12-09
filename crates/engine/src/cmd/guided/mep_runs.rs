@@ -8,7 +8,7 @@ use cadaddy_mepfix::key;
 /// [`crate::cmd::linelegend`]): read off its plumbing sheets, the plans in the job's drawing and the
 /// others read again from their files. None for a set with no plumbing plan.
 pub(crate) fn plumbing_line_legend(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> crate::cmd::linelegend::LineLegend {
-    if !job_sheet_refs(job).iter().any(|r| r.trade() == Some(cadaddy_walk3d::MepKind::Pipe)) {
+    if !job_sheet_refs(job).iter().any(|r| r.reads(cadaddy_walk3d::MepKind::Pipe)) {
         return crate::cmd::linelegend::LineLegend::default();
     }
     let legend = crate::cmd::linelegend::read_pages(&discipline_pages(d, job, "P"));
@@ -18,6 +18,29 @@ pub(crate) fn plumbing_line_legend(d: &cadaddy_doc::Drawing, job: &GuidedJob) ->
     legend
 }
 
+/// The piping legend line types ([`super::mep::linetypes::read_legend`]) of the set's plumbing
+/// and combined MEP sheets that aren't plans and that the job's drawing doesn't hold (a legend
+/// sheet: `PLUMBING SYMBOLS LEGEND`), each read again from its page (Q6891).
+pub(crate) fn set_pipe_legend(job: &GuidedJob) -> Vec<super::mep::linetypes::LegendLine> {
+    let loaded: BTreeSet<String> = job_sheet_refs(job).iter().map(|r| r.number.split('/').next().unwrap_or("").trim().to_ascii_uppercase()).collect();
+    let piping = |number: &str, discipline: &str, kind: &str, title: &str| {
+        !loaded.contains(&number.trim().to_ascii_uppercase())
+            && !kind.contains("plan")
+            && (discipline.eq_ignore_ascii_case("P")
+                || cadaddy_mepfix::sheet_facts::combined_mech_plumbing(number, title)
+                || cadaddy_mepfix::sheet_facts::combined_mech_plumbing(discipline, ""))
+    };
+    let mut out: Vec<super::mep::linetypes::LegendLine> = Vec::new();
+    for (_, d) in pages_where(job, &piping) {
+        for l in super::mep::linetypes::legend_of(&d) {
+            if !out.contains(&l) {
+                out.push(l);
+            }
+        }
+    }
+    out
+}
+
 /// Run the MEP read stage: ducts on each mechanical plan and pipes on each plumbing plan of
 /// the set (never on the other sheets), each on its sheet's level; a per-trade summary and a
 /// question for each plan that read nothing.
@@ -25,9 +48,12 @@ pub(super) fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result
     ensure_sheets_loaded(s, job)?;
     let refs = job_sheet_refs(job);
     let upf = job_units_per_foot(s);
-    // The line types the set's plumbing legend letters (Q6872: `—— D —— CONDENSATE LINE (D)`).
+    // The line types the set's plumbing legend letters (Q6872: `—— D —— CONDENSATE LINE (D)`),
+    // and the piping legend line types of the set's plumbing (and combined MEP) sheets the job
+    // doesn't load (Q6891): a plan whose lines carry only sizes is typed by them.
     let legend = plumbing_line_legend(s.doc()?, job);
-    let read = super::printmep::read_sheets_with(s.doc()?, &refs, upf, None, &legend, None);
+    let line_types = set_pipe_legend(job);
+    let read = super::printmep::read_sheets_with(s.doc()?, &refs, upf, None, &legend, &line_types, None);
     // The plans' drainage read too small to be drainage, built as what it is (Q6872): the log
     // says so, each run keeping what was read beside it.
     for w in
@@ -130,6 +156,12 @@ pub(super) fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result
             marks.hatch_ft
         ));
     }
+    if marks.untyped_ft > 0.0 {
+        progress_line(&format!(
+            "  plumbing plans' lines no line type, tag or rule could give a service they can be, left untyped: {:.1} ft",
+            marks.untyped_ft
+        ));
+    }
     let duct_ft = read.length_ft("duct");
     let pipe_ft = read.length_ft("pipe");
     let (duct_runs, pipe_runs) = (read.runs("duct"), read.runs("pipe"));
@@ -216,8 +248,18 @@ pub(super) fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result
         );
     }
 
-    // Each plan that read nothing: a question with the sheet.
-    for r in read.sheets.iter().filter(|r| r.runs == 0).take(MAX_QUESTIONS_PER_STAGE) {
+    // Each plan that read nothing: a question with the sheet. A combined plan read for both
+    // trades (Q6947) is one plan: no question when it read either trade (an MEP roof plan's gas
+    // and no duct), one when it read neither.
+    let read_some = |r: &super::printmep::SheetRead| read.sheets.iter().any(|o| o.sheet == r.sheet && o.level == r.level && o.runs > 0);
+    let mut asked: Vec<(&str, &str)> = Vec::new();
+    let empty = read.sheets.iter().filter(|r| r.runs == 0 && !read_some(r)).filter(|r| {
+        let key = (r.sheet.as_str(), r.level.as_str());
+        let first = !asked.contains(&key);
+        asked.push(key);
+        first
+    });
+    for r in empty.take(MAX_QUESTIONS_PER_STAGE) {
         let qid = job.next_qid(StageName::MepRead);
         let q = Question {
             id: qid,

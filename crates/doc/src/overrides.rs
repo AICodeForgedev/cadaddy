@@ -112,11 +112,14 @@ pub enum Change {
     Add { entity: Box<Entity> },
     /// Properties set by a person ([`crate::props`], source `user`): put back on the element
     /// after every rebuild. `before`: what each key held when first set (none: no value), to put
-    /// back on revert.
+    /// back on revert. `unset`: keys a person took off the element (Q6936), taken off again
+    /// after every rebuild.
     Props {
         props: Vec<crate::props::Entry>,
         #[serde(default)]
         before: Vec<(String, Option<crate::props::Prop>)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unset: Vec<String>,
     },
 }
 

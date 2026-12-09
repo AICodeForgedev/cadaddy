@@ -98,6 +98,12 @@ pub(crate) struct Marks {
     pub leaders_ft: f64,
     pub outlines_ft: f64,
     pub hatch_ft: f64,
+    /// Not a mark: the lines read as pipe that no line type, tag or rule could give a service
+    /// they can be, left untyped and reported: a line typed vent but sized smaller than any vent,
+    /// with no tag of a service that size allows (Q6963), and the lines of a plan typed by its
+    /// legend's line types that show no line type of the legend and carry no tag of their own (a
+    /// dash-dot line's piece cut short at a valve, Q6971). Not in [`Marks::total_ft`].
+    pub untyped_ft: f64,
 }
 
 impl Marks {
@@ -114,6 +120,7 @@ impl Marks {
             leaders_ft: self.leaders_ft + o.leaders_ft,
             outlines_ft: self.outlines_ft + o.outlines_ft,
             hatch_ft: self.hatch_ft + o.hatch_ft,
+            untyped_ft: self.untyped_ft + o.untyped_ft,
         }
     }
 }
@@ -747,6 +754,9 @@ pub(super) struct Stripped {
     pub marks: Marks,
     /// Where each label's own leader points (by its index in the lettering), when it has one.
     pub tips: Vec<Option<Vec2>>,
+    /// The boxes of the rings round lettering ([`rings`]): a fixture tag's pill, a box round a
+    /// drain's mark and size.
+    pub rings: Vec<[Vec2; 2]>,
 }
 
 /// The plan's linework (`linework`) without its marks (see the module), what was taken out, and
@@ -757,7 +767,7 @@ pub(super) fn strip(linework: &[&Arc<Entity>], lettering: &[([Vec2; 2], f64, usi
     let mut marks = Marks::default();
     let mut tips: Vec<Option<Vec2>> = vec![None; lettering.len()];
     if !(upf.is_finite() && upf > 0.0) {
-        return Stripped { linework: linework.iter().map(|e| Arc::clone(e)).collect(), marks, tips };
+        return Stripped { linework: linework.iter().map(|e| Arc::clone(e)).collect(), marks, tips, rings: Vec::new() };
     }
     let chord = CURVE_CHORD_FT * upf;
     let mut paths: Vec<Option<Path>> = Vec::with_capacity(linework.len());
@@ -1009,7 +1019,7 @@ pub(super) fn strip(linework: &[&Arc<Entity>], lettering: &[([Vec2; 2], f64, usi
             out.push(Arc::new(piece));
         }
     }
-    Stripped { linework: out, marks, tips }
+    Stripped { linework: out, marks, tips, rings: boxes.iter().map(|(b, _)| *b).collect() }
 }
 
 #[cfg(test)]

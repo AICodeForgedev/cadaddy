@@ -485,6 +485,18 @@ fn floor_plan_words() -> &'static [&'static str] {
     crate::wordrules::words("sheets.floor_plan_title_words")
 }
 
+/// Whether title `a` is a part of title `b`: its words (letters and digits) all in `b`, in
+/// order, and `b` has more.
+fn title_part_of(a: &str, b: &str) -> bool {
+    let words = |t: &str| -> Vec<String> { t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_uppercase).collect() };
+    let (wa, wb) = (words(a), words(b));
+    if wa.is_empty() || wa.len() >= wb.len() {
+        return false;
+    }
+    let mut it = wb.iter();
+    wa.iter().all(|w| it.any(|x| x == w))
+}
+
 /// Classify a sheet's type from its title and number.
 ///
 /// A title that lists parts (`FLOOR PLAN/ DETAILS/ SCHEDULES`, `ROOF PLAN & DETAILS`) names
@@ -1257,7 +1269,16 @@ pub fn run_classify_prints(
                     rec.number = id.number.clone();
                 }
                 // A title block's address or phone line read as its title is no title (Q6582).
-                if !id.title.is_empty() && !view && !crate::sheet_facts::is_address_line(&id.title) {
+                // A title read by the looser rules of a title block lettered in strokes (Q6905)
+                // takes the sheet reader's place only where the reader's names no kind of sheet,
+                // or no plan where it names one, and never when it is a part of the reader's (its
+                // words in order, fewer of them: a line of the title read alone).
+                let part = id.loose
+                    && (title_part_of(&id.title, &rec.title) || {
+                        let (mine, reader) = (classify_sheet_type(&id.number, &id.title), classify_sheet_type(&id.number, &rec.title));
+                        !(rec.title.trim().is_empty() || reader == "unknown" || (is_plan_type(&mine) && !is_plan_type(&reader)))
+                    });
+                if !id.title.is_empty() && !view && !part && !crate::sheet_facts::is_address_line(&id.title) {
                     rec.title = id.title.clone();
                 }
                 if !id.discipline.is_empty() {
@@ -1332,7 +1353,17 @@ pub fn run_classify_prints(
                 e.levels = levels;
                 // A sheet printing the floor plan beside the roof plan is the floor's plan: its
                 // title naming the roof doesn't put it on the roof.
-                if e.level == "R" && std::iter::once(&e.title).chain(&facts.view_titles).any(|t| sheet_reader::title_names(t, floor_plan_words())) {
+                // So is one whose other plan view names no level (`MECHANICAL ROOF PLAN` beside
+                // `MECHANICAL PLAN`, Q6905): that one is the floor's.
+                let floor_beside = facts.view_titles.iter().any(|t| {
+                    !is_key_plan(t)
+                        && !sheet_reader::names_no_plan(t)
+                        && sheet_reader::detect_levels(t).is_empty()
+                        && is_plan_type(&classify_sheet_type("", t))
+                });
+                if e.level == "R"
+                    && (floor_beside || std::iter::once(&e.title).chain(&facts.view_titles).any(|t| sheet_reader::title_names(t, floor_plan_words())))
+                {
                     e.level.clear();
                     e.levels.clear();
                 }
@@ -1693,7 +1724,7 @@ struct PageFacts {
 
 impl PageFacts {
     fn read_texts(d: &cadaddy_doc::Drawing, texts: &[crate::sheet_facts::TextItem]) -> PageFacts {
-        let ident = crate::sheet_facts::identify_sheet(texts);
+        let ident = crate::sheet_facts::identify_sheet_in(texts, &crate::sheet_facts::ocr_lettering(d));
         let views = crate::sheet_facts::view_titles(d, texts);
         let content = crate::sheet_facts::page_content(d, texts, &views);
         let view_titles = views.into_iter().map(|v| v.title).collect();
@@ -2013,8 +2044,13 @@ fn set_numbers(pages: &mut [ClassifyPage]) {
             None => format!("sheet number {} read at the set's sheet-number spot", c.value),
         };
         let title = r.facts.ident.as_ref().map(|id| id.title.clone()).unwrap_or_default();
-        r.facts.ident =
-            Some(sheet_facts::SheetIdent { discipline: sheet_facts::discipline_of(&c.value), number: c.value, title, source: "set_position".into() });
+        r.facts.ident = Some(sheet_facts::SheetIdent {
+            discipline: sheet_facts::discipline_of(&c.value),
+            number: c.value,
+            title,
+            source: "set_position".into(),
+            loose: false,
+        });
     }
     let picks: Vec<(String, [f64; 2], f64)> = pages
         .iter()
@@ -2051,8 +2087,13 @@ fn set_numbers(pages: &mut [ClassifyPage]) {
                     Some(_) => String::new(),
                     None => format!("sheet number {n} read at the set's sheet-number spot"),
                 };
-                r.facts.ident =
-                    Some(sheet_facts::SheetIdent { discipline: sheet_facts::discipline_of(&n), number: n, title, source: "set_position".into() });
+                r.facts.ident = Some(sheet_facts::SheetIdent {
+                    discipline: sheet_facts::discipline_of(&n),
+                    number: n,
+                    title,
+                    source: "set_position".into(),
+                    loose: false,
+                });
             }
             (None, Some((was, strength))) if strength < 2 && !designated(&was) => {
                 r.note = format!("no sheet number found: {was} names no discipline and is not where the set prints its numbers (a tag on the sheet)");
@@ -3624,6 +3665,19 @@ impl PrintSetProject {
 #[cfg(test)]
 mod classify_tests {
     use super::{SheetEntry, canonical_discipline, classify_sheet_type, level_by_number, set_series};
+
+    /// Q6905: a title block's title read a line short on a page lettered in strokes is a part of
+    /// the sheet reader's title, which then stays; another title is no part of it.
+    #[test]
+    fn a_title_read_a_line_short_is_a_part_of_the_whole() {
+        use super::title_part_of as p;
+        assert!(p("PLUMBING WASTE AND", "PLUMBING WASTE AND VENT PLANS"));
+        assert!(p("INTERIOR ELEVATIONS", "INTERIOR ELEVATIONS (KITCHEN)"));
+        assert!(!p("LIGHTING PLAN", "CEILING"));
+        assert!(!p("POWER PLAN", "POWER PLAN"), "the same title is no part");
+        assert!(!p("PLAN POWER", "POWER PLAN DETAILS"), "out of order");
+        assert!(!p("", "PLAN"));
+    }
 
     /// fix-lv-plan-devices-not-read: a set numbering its low-voltage sheets in a site series
     /// (`L-7` notes, `L-8` plans; `V-2`) files them as the low-voltage trade's by their titles, so

@@ -88,6 +88,16 @@ pub(super) fn arch_placer(
         placer_views_and_grid(inside, mid, lap, level_key, d, sp, &sheets, &plans, &others, sheet_views, upf);
     let (k_in0, lines, other_level, trade_views, view_rects_v, beside_views, targets) =
         placer_sheet_linework(inside, mid, lap, d, &others, &plans, sheet_views, &sheets, &view_rects);
+    let outlines = std::sync::Arc::new(LevelOutlines::new(
+        d,
+        &sheets,
+        &others,
+        &lines,
+        &plans,
+        &shells.iter().map(|(l, r)| (level_key(l), r.clone())).collect::<Vec<_>>(),
+        upf,
+    ));
+    lap("outlines drawn");
     // Each sheet's plans in drawing units per foot (Q6396), as its import read them (`None`: a
     // sheet of one scale, read at it: the job's units per foot). A sheet whose plans came in at
     // another scale than its level's plan is fitted onto it at the ratio of the two, never one to
@@ -146,7 +156,7 @@ pub(super) fn arch_placer(
     // A level's view (one of `level_views`) laid on its level's plan by its whole linework; once
     // per view.
     let level_view_fit = level_view_fit_of(&level_views, view_fits, plan_lines_v, k_in);
-    let fits: std::sync::Mutex<std::collections::HashMap<(i64, i64, String), Option<cadaddy_mepfix::tagid::Sim>>> = Default::default();
+    let fits: std::sync::Mutex<std::collections::HashMap<(i64, i64, String), Option<(cadaddy_mepfix::tagid::Sim, bool)>>> = Default::default();
     let sheet_fits: std::sync::Mutex<std::collections::HashMap<(usize, String), Option<cadaddy_mepfix::tagid::Sim>>> = Default::default();
     let sheet_names: Vec<String> = super::identity::sheets_of(Some(sp)).into_iter().map(|b| b.number).collect();
     let log_p = log.clone();
@@ -157,6 +167,80 @@ pub(super) fn arch_placer(
         let (plan_upf, plan_sheet) = (plan_upf.clone(), plan_sheet.clone());
         move |i: usize, key: &str| {
             super::sheetreg::scale_ratio(plan_sheet(key).and_then(|j| plan_upf.get(j).copied().flatten()), plan_upf.get(i).copied().flatten(), upf)
+        }
+    };
+    // Each trade sheet's plan outline and each level's (Q6933): a roof or low-voltage plan
+    // registers to its level's outline (the roof plan's edge and parapet, the floor's exterior
+    // walls) when its own lines can't tell where it goes, or tell it wrong.
+    let outline_fits: std::sync::Mutex<std::collections::HashMap<(usize, String), Option<super::super::outline::OutlineFit>>> = Default::default();
+    let outline_said: std::sync::Mutex<BTreeSet<(usize, String)>> = Default::default();
+    let (log_o, names_o, plan_upf_o, plan_sheet_o) = (log.clone(), sheet_names.clone(), plan_upf.clone(), plan_sheet.clone());
+    // Sheet `i`'s placement onto `key`'s outline by its own outline, when that is decisive.
+    let outline_fit = {
+        let outlines = outlines.clone();
+        move |i: usize, level: &str, key: &str| -> Option<super::super::outline::OutlineFit> {
+            let id = (i, key.to_string());
+            if let Some(f) = outline_fits.lock().ok()?.get(&id) {
+                return *f;
+            }
+            let ratio = super::sheetreg::scale_ratio(
+                plan_sheet_o(key).and_then(|j| plan_upf_o.get(j).copied().flatten()),
+                plan_upf_o.get(i).copied().flatten(),
+                upf,
+            );
+            let got = outlines.fit(i, key, ratio);
+            if let Some(f) = &got {
+                let number = names_o.get(i).cloned().unwrap_or_default();
+                progress_line(&format!(
+                    "  placer: {number} on {level} by its outline on the level's ({}): offset [{:.0}, {:.0}], {:.0}% of its outline on the level's, {:.0} points over the next best",
+                    outlines.what(key),
+                    f.sim.tx,
+                    f.sim.ty,
+                    f.score * 100.0,
+                    f.margin * 100.0
+                ));
+            }
+            if let Ok(mut c) = outline_fits.lock() {
+                c.insert(id, got);
+            }
+            got
+        }
+    };
+    // A point's placement whose sheet's outline lands well off its level's, while the sheet's own
+    // outline lies decisively on it: the outline's (said once per sheet and level).
+    let by_outline = {
+        let outlines = outlines.clone();
+        let names_o = sheet_names.clone();
+        let (parts_o, plan_of_o) = (parts.clone(), plan_sheet.clone());
+        move |i: usize, level: &str, lk: &str, used: &cadaddy_mepfix::tagid::Sim, p: [f64; 2]| -> Option<cadaddy_mepfix::tagid::Sim> {
+            // A sheet of another part of the site is never laid on this one's outline (the units
+            // of one type draw one outline).
+            let other = plan_of_o(lk).is_some_and(
+                |j| matches!((parts_o.get(i), parts_o.get(j)), (Some(a), Some(b)) if i != j && super::sheetreg::other_parts(a, b).is_some()),
+            );
+            if other {
+                return None;
+            }
+            let f = outline_fit(i, level, lk)?;
+            let u = outlines.share(i, lk, used);
+            let (a, b) = (used.apply(p), f.sim.apply(p));
+            if u + OUTLINE_GAIN > f.score || (a[0] - b[0]).hypot(a[1] - b[1]) < OUTLINE_MIN_MOVE_FT * upf {
+                return None;
+            }
+            if outline_said.lock().is_ok_and(|mut s| s.len() < MAX_PLACER_MEMO && s.insert((i, lk.to_string()))) {
+                let number = names_o.get(i).cloned().unwrap_or_default();
+                progress_line(&format!(
+                    "  placer: {number} on {level} by its outline: its placement puts {:.0}% of its outline on the level's, its own outline {:.0}%: used",
+                    u * 100.0,
+                    f.score * 100.0
+                ));
+                log_sheet(
+                    &log_o,
+                    json!({"sheet": number, key::LEVEL: level, "method": "outline", "transform": {"a": f.sim.a, "b": f.sim.b, "tx": f.sim.tx, "ty": f.sim.ty},
+                        "score": f.score, "margin": f.margin, "other_on_outline": u, "used": true}),
+                );
+            }
+            Some(f.sim)
         }
     };
     // Architecture is the rule, the building's shell first: a placed point lands inside its
@@ -183,7 +267,18 @@ pub(super) fn arch_placer(
     let (target_v, plan_sheet_v, plan_upf_v, parts_v) = (target.clone(), plan_sheet.clone(), plan_upf.clone(), parts.clone());
     // A sheet's own linework laid on its level's plan (Q6284: a trade plan whose tags are few or
     // disagree draws the floor plan's walls all the same); once per sheet and level.
-    let own_fit = own_fit_of(plan_sheet, target, parts, plan_upf, sheet_fits, &lines, &log_p, &sheet_names, upf);
+    // A whole sheet's fit flat over scales gives way to its one view's fit on the level (Q6984).
+    let one_view_fit = {
+        let (level_views, level_view_fit) = (level_views.clone(), level_view_fit.clone());
+        let boxes: Vec<[f64; 4]> = sheet_rects.iter().map(|(_, r)| *r).collect();
+        move |i: usize, level: &str, key: &str| -> Option<cadaddy_mepfix::tagid::Sim> {
+            let b = boxes.get(i)?;
+            let mut views = (0..level_views.len()).filter(|v| level_views.get(*v).is_some_and(|(k, r, _)| k == key && inside(b, mid(r))));
+            let (Some(v), None) = (views.next(), views.next()) else { return None };
+            level_view_fit(v, level)
+        }
+    };
+    let own_fit = own_fit_of(plan_sheet, target, parts, plan_upf, sheet_fits, &lines, &log_p, &sheet_names, upf, one_view_fit);
     // Each trade sheet cut into its views ([`sheet_cut`]), once per sheet: for fitting a view on
     // its own, and for what the views' titles say of the levels the sheet draws (Q6887).
     let trade_views = std::sync::Arc::new(trade_views);
@@ -301,8 +396,21 @@ pub(super) fn arch_placer(
     // A point in a view titled for another level is never placed onto this one; on a sheet of
     // this level's view beside another level's plan, the view's own fit alone places it, and
     // nothing else on that sheet goes onto this level (Q6887, [`view_level`]).
-    let placed =
-        placed_on_plans(inside, level_key, lands_at, on_plan_at, place, view_fit, view_level_of, enlarged, grid_v, lines_pl, sheet_rects, shelled);
+    let placed = placed_on_plans(
+        inside,
+        level_key,
+        lands_at,
+        on_plan_at,
+        place,
+        view_fit,
+        by_outline,
+        view_level_of,
+        enlarged,
+        grid_v,
+        lines_pl,
+        sheet_rects,
+        shelled,
+    );
     // A point is placed once: the build asks again (to place it, to say why not, to stamp).
     let memo: std::sync::Mutex<std::collections::HashMap<(u64, u64, String), Option<cadaddy_mepfix::tagid::Sim>>> = Default::default();
     let place = move |p: [f64; 2], level: &str| {
@@ -486,8 +594,17 @@ where
 {
     // Each sheet's linework, its border and title block left out, and each level's plan's: to
     // check a placement by the frame and to fit a sheet nothing else places (Q6284).
+    // A sheet's plan views are its drawing, never the template its size group shares (Q6966):
+    // each sheet's titled plan views, every sheet read (those the placer read before are kept).
     let k_in0 = super::perceive::units_per_inch(d);
-    let lines = std::sync::Arc::new(super::sheetreg::SheetLines::new(d, &sheets.iter().map(|b| b.rect).collect::<Vec<_>>(), k_in0));
+    let rects: Vec<[f64; 4]> = sheets.iter().map(|b| b.rect).collect();
+    let plan_views: Vec<Vec<[f64; 4]>> = sheet_views
+        .of(d, &rects)
+        .iter()
+        .map(|v| v.iter().filter(|(title, _)| !cadaddy_mepfix::sheet_reader::names_no_plan(title)).map(|(_, r)| *r).collect())
+        .collect();
+    let lines = std::sync::Arc::new(super::sheetreg::SheetLines::with_views(d, &rects, k_in0, &plan_views));
+    lap(&format!("sheet templates ({})", lines.templates()));
     // A level's plan linework leaves out what its sheet's other views draw (an elevation or a
     // detail beside the plan, Q6396: a trade's roof plan fitted onto the roof sheet's elevation
     // of a screen wall), each sheet's views read off it alone. A point in a plan view stays.
@@ -802,13 +919,14 @@ where
     }
 }
 
-fn placed_on_plans<I, K, D, O, P, F, W>(
+fn placed_on_plans<I, K, D, O, P, F, B, W>(
     inside: I,
     level_key: K,
     lands_at: std::sync::Arc<D>,
     on_plan_at: O,
     place: P,
     view_fit: F,
+    by_outline: B,
     view_level_of: std::sync::Arc<W>,
     enlarged: Vec<EnlargedFit>,
     grid_v: std::sync::Arc<super::grids::GridPlacer>,
@@ -823,17 +941,36 @@ where
     O: Fn(&str, [f64; 2]) -> bool,
     P: Fn([f64; 2], &str, &dyn Fn(&cadaddy_mepfix::tagid::Sim) -> bool) -> Option<cadaddy_mepfix::tagid::Sim>,
     F: Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::Sim>,
+    B: Fn(usize, &str, &str, &cadaddy_mepfix::tagid::Sim, [f64; 2]) -> Option<cadaddy_mepfix::tagid::Sim>,
     W: Fn(usize, Option<[f64; 2]>, &str) -> ViewLevel,
 {
     move |p: [f64; 2], level: &str| {
         let key = level_key(level);
-        let rule = lines_pl.sheet_at(p).map_or(ViewLevel::Free, |i| view_level_of(i, Some(p), level));
-        if rule == ViewLevel::Never {
-            return None;
-        }
-        let whole_sheet = rule == ViewLevel::Free;
         let lands = |m: &cadaddy_mepfix::tagid::Sim| lands_at(&key, m.apply(p));
         let on_plan = |m: &cadaddy_mepfix::tagid::Sim| on_plan_at(&key, m.apply(p));
+        // The registered enlarged view holding the point, and its placement: onto its overall plan
+        // by the sheet map's fit, then from there as that plan's points go.
+        let sheet = sheet_rects.iter().find(|(_, r)| inside(r, p)).map(|(n, _)| n.as_str());
+        let view_here = |e: &&EnlargedFit| {
+            sheet.is_some_and(|sh| cadaddy_mepfix::printlinks::norm_sheet(&e.sheet) == sh)
+                && inside(&e.reach, p)
+                && !e.inner.iter().any(|r| inside(r, p))
+        };
+        let by_view = |e: &EnlargedFit, lands: &dyn Fn(&cadaddy_mepfix::tagid::Sim) -> bool| {
+            let q = e.fit.apply(p);
+            let lands_q = |m: &cadaddy_mepfix::tagid::Sim| lands(&e.fit.then(m));
+            place(q, level, &lands_q).map(|m| e.fit.then(&m))
+        };
+        let rule = lines_pl.sheet_at(p).map_or(ViewLevel::Free, |i| view_level_of(i, Some(p), level));
+        if rule == ViewLevel::Never {
+            // A view of this level the sheet map registered (its callout drawn on this level's
+            // plan), beside the sheet's views titled for other levels (an equipment room's
+            // enlarged plan among every floor's room views, Q6958): placed by that
+            // registration alone. Anything else on such a sheet is another level's.
+            let e = enlarged.iter().filter(view_here).find(|e| !e.level.is_empty() && level_key(&e.level) == key)?;
+            return by_view(e, &lands).or_else(|| if shelled.contains(&key) { by_view(e, &on_plan) } else { None });
+        }
+        let whole_sheet = rule == ViewLevel::Free;
         let ways = |lands: &dyn Fn(&cadaddy_mepfix::tagid::Sim) -> bool| {
             whole_sheet
                 .then(|| place(p, level, lands))
@@ -849,19 +986,25 @@ where
                 .or_else(|| {
                     // An enlarged view the sheet map registered on its overall plan (by the box drawn
                     // round its part of the floor): onto that plan, then from there as its points go.
-                    let sheet = sheet_rects.iter().find(|(_, r)| inside(r, p)).map(|(n, _)| n.as_str())?;
-                    let e = enlarged.iter().find(|e| {
-                        cadaddy_mepfix::printlinks::norm_sheet(&e.sheet) == sheet && inside(&e.reach, p) && !e.inner.iter().any(|r| inside(r, p))
-                    })?;
-                    let q = e.fit.apply(p);
-                    let lands_q = |m: &cadaddy_mepfix::tagid::Sim| lands(&e.fit.then(m));
-                    place(q, level, &lands_q).map(|m| e.fit.then(&m))
+                    enlarged.iter().find(view_here).and_then(|e| by_view(e, lands))
                 })
                 // Else the plan view holding it, on its own (Q6640): last, after the enlarged views the
                 // sheet map registered (its registration of a view is the job's, by the box round it).
                 .or_else(|| view_fit(p, level).filter(|m| lands(m)))
         };
-        ways(&lands).or_else(|| if shelled.contains(&key) { ways(&on_plan) } else { None })
+        let got = ways(&lands).or_else(|| if shelled.contains(&key) { ways(&on_plan) } else { None });
+        // A trade plan whose placement lays its outline well off its level's, while its own outline
+        // lies decisively on the level's: by its outline (Q6933). Never a point no way places (a
+        // sheet left out stays out: another building's plan draws the same outline).
+        if whole_sheet
+            && let Some(used) = got.as_ref()
+            && let Some(i) = lines_pl.sheet_at(p)
+            && let Some(o) = by_outline(i, level, &key, used, p)
+            && (lands(&o) || (shelled.contains(&key) && on_plan(&o)))
+        {
+            return Some(o);
+        }
+        got
     }
 }
 
@@ -934,7 +1077,7 @@ fn level_view_fit_of(
     }
 }
 
-fn own_fit_of<P, T>(
+fn own_fit_of<P, T, V>(
     plan_sheet: P,
     target: T,
     parts: std::sync::Arc<Vec<BTreeSet<(String, String)>>>,
@@ -944,10 +1087,12 @@ fn own_fit_of<P, T>(
     log_p: &PlacerLog,
     sheet_names: &[String],
     upf: f64,
-) -> impl Fn(usize, &str, &str) -> Option<cadaddy_mepfix::tagid::Sim> + use<P, T>
+    one_view_fit: V,
+) -> impl Fn(usize, &str, &str) -> Option<cadaddy_mepfix::tagid::Sim> + use<P, T, V>
 where
     P: Fn(&str) -> Option<usize>,
     T: Fn(&str) -> Vec<cadaddy_geom::Vec2>,
+    V: Fn(usize, &str, &str) -> Option<cadaddy_mepfix::tagid::Sim>,
 {
     {
         let lines = lines.clone();
@@ -978,6 +1123,11 @@ where
                     Err(why) => (None, why),
                 },
             };
+            // A fit flat over scales is not decisive of the sheet's scale or place: where the
+            // sheet's one view of the level fits on its own, at its printed scale, that fit wins
+            // (Q6984: a plumbing plan placed 3.5% small, its fixtures' tags landing feet from
+            // the same fixtures' tags on the water plan, each built twice).
+            let view = fit.as_ref().filter(|f| f.flat_over_scales()).and_then(|_| one_view_fit(i, level, key));
             let number = sheet_names.get(i).cloned().unwrap_or_default();
             progress_line(&format!(
                 "  placer: {number} on {level} by its linework at {ratio:.3} of its plan: {} ({:.1} s)",
@@ -993,9 +1143,10 @@ where
                         f.score * 100.0,
                         f.margin * 100.0,
                         f.off_scale.map_or_else(String::new, |k| format!(
-                            "; drawn {:.1}% {} than its printed scale (placed at the scale it is drawn at)",
+                            "; drawn {:.1}% {} than its printed scale (placed at the scale it is drawn at{})",
                             (k - 1.0).abs() * 100.0,
-                            if k < 1.0 { "smaller" } else { "larger" }
+                            if k < 1.0 { "smaller" } else { "larger" },
+                            f.plateau.map_or_else(String::new, |(lo, hi)| format!("; it fits as well from {lo:.2} to {hi:.2} of it"))
                         ))
                     )
                 ),
@@ -1006,7 +1157,7 @@ where
                 match &fit {
                     Some(f) => {
                         json!({"sheet": number, key::LEVEL: level, "method": "linework", "transform": {"a": f.sim.a, "b": f.sim.b, "tx": f.sim.tx, "ty": f.sim.ty},
-                        "scale": f.sim.scale(), "ratio": ratio, "score": f.score, "margin": f.margin, "drawn_off_scale": f.off_scale, "used": true})
+                        "scale": f.sim.scale(), "ratio": ratio, "score": f.score, "margin": f.margin, "drawn_off_scale": f.off_scale, "lead": f.lead, "used": view.is_none()})
                     }
                     None => json!({"sheet": number, key::LEVEL: level, "method": "none", "used": false, "ratio": ratio,
                     "linework": (!why.is_empty()).then_some(&why),
@@ -1019,7 +1170,24 @@ where
                     }}),
                 },
             );
-            let got = fit.map(|f| f.sim);
+            if let (Some(f), Some(m)) = (&fit, &view) {
+                progress_line(&format!(
+                    "  placer: {number} on {level} by its view's fit (scale {:.3}, offset [{:.0}, {:.0}]): its whole sheet's fit is flat over scales ({:.0}% at {:.3}, {:.0} points over the scales away from it): not decisive",
+                    m.scale(),
+                    m.tx,
+                    m.ty,
+                    f.score * 100.0,
+                    f.sim.scale(),
+                    f.lead.unwrap_or(0.0) * 100.0
+                ));
+                log_sheet(
+                    &log_p,
+                    json!({"sheet": number, key::LEVEL: level, "method": "level view", "transform": {"a": m.a, "b": m.b, "tx": m.tx, "ty": m.ty}, "used": true,
+                        "whole_sheet_fit": {"scale": f.sim.scale(), "score": f.score, "lead": f.lead, "used": false,
+                            "why_not": "flat over scales: no clear peak says the scale it is drawn at"}}),
+                );
+            }
+            let got = view.or_else(|| fit.map(|f| f.sim));
             sheet_fits.lock().ok()?.insert(id, got);
             got
         }
@@ -1215,17 +1383,17 @@ fn background_fit_of<K, R>(
     ratio_bg: R,
     backgrounds: std::sync::Arc<super::grids::Backgrounds>,
     bases: Vec<(String, [f64; 2])>,
-    fits: std::sync::Mutex<std::collections::HashMap<(i64, i64, String), Option<cadaddy_mepfix::tagid::Sim>>>,
+    fits: std::sync::Mutex<std::collections::HashMap<(i64, i64, String), Option<(cadaddy_mepfix::tagid::Sim, bool)>>>,
     k_in: f64,
     lines: std::sync::Arc<super::sheetreg::SheetLines>,
     log_bg: PlacerLog,
     plan_lines: Vec<(String, Vec<cadaddy_geom::Vec2>)>,
-) -> impl Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::Sim>
+) -> impl Fn([f64; 2], &str) -> Option<(cadaddy_mepfix::tagid::Sim, bool)>
 where
     K: Fn(&str) -> String,
     R: Fn(usize, &str) -> f64,
 {
-    move |p: [f64; 2], level: &str| -> Option<cadaddy_mepfix::tagid::Sim> {
+    move |p: [f64; 2], level: &str| -> Option<(cadaddy_mepfix::tagid::Sim, bool)> {
         let bg = backgrounds.around(p)?;
         let key = level_key(level);
         let id = (bg.min.x.round() as i64, bg.min.y.round() as i64, key.clone());
@@ -1239,7 +1407,7 @@ where
         if let Some((k, f)) = fitted
             && let (Some(from), Some(to)) = (base(&k), base(&key))
         {
-            let got = f.map(|m| cadaddy_mepfix::tagid::Sim { tx: m.tx + to[0] - from[0], ty: m.ty + to[1] - from[1], ..m });
+            let got = f.map(|(m, flat)| (cadaddy_mepfix::tagid::Sim { tx: m.tx + to[0] - from[0], ty: m.ty + to[1] - from[1], ..m }, flat));
             fits.lock().ok()?.insert(id, got);
             return got;
         }
@@ -1298,9 +1466,12 @@ where
         // A part of the floor fitted a few percent off one to one: its sampling's error (a
         // few rooms can't tell 3% apart), so one to one about the view's middle.
         let mid = pts.iter().fold(cadaddy_geom::Vec2::new(0.0, 0.0), |a, q| a + *q) * (1.0 / pts.len().max(1) as f64);
+        // A near tie over every scale settled off the scale its sheet prints is flat over scales
+        // (Q6984): a view's own fit that holds wins over it ([`later_ways_of`]).
+        let flat = whole.settled_off_scale(ratio);
         let got = fit.filter(|f| (f.2 >= 0.9 || (f.2 >= LEVEL_VIEW_F1 && part)) && f.3 >= 0.03).map(|(s, t, _, _)| {
             let (s, t) = if part && (s - 1.0).abs() < 0.05 { (1.0, t + mid * (s - 1.0)) } else { (s, t) };
-            cadaddy_mepfix::tagid::Sim::scale_offset(s, [t.x, t.y])
+            (cadaddy_mepfix::tagid::Sim::scale_offset(s, [t.x, t.y]), flat)
         });
         fits.lock().ok()?.insert(id, got);
         got
@@ -1324,7 +1495,7 @@ where
     I: Fn(&[f64; 4], [f64; 2]) -> bool,
     M: Fn(&[f64; 4]) -> [f64; 2],
     K: Fn(&str) -> String,
-    B: Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::Sim>,
+    B: Fn([f64; 2], &str) -> Option<(cadaddy_mepfix::tagid::Sim, bool)>,
     V: Fn(usize, &str) -> Option<cadaddy_mepfix::tagid::Sim>,
     S: Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::Sim>,
     F: Fn(usize, &str, &str) -> Option<cadaddy_mepfix::tagid::Sim>,
@@ -1334,7 +1505,9 @@ where
         if ways_of == Ways::Sheet {
             let (rect, outlines) = backgrounds_w.outlines_at(p, MAX_WEIGHED_BACKGROUNDS).unwrap_or(([p[0], p[1], p[0], p[1]], Vec::new()));
             let mut got: Vec<(&'static str, cadaddy_mepfix::tagid::Sim)> = Vec::new();
-            got.extend(outlines.iter().filter_map(|b| background_fit([b.center().x, b.center().y], level)).map(|m| ("its view's background fit", m)));
+            got.extend(
+                outlines.iter().filter_map(|b| background_fit([b.center().x, b.center().y], level)).map(|(m, _)| ("its view's background fit", m)),
+            );
             got.extend(
                 (0..level_views.len())
                     .filter(|v| level_views.get(*v).is_some_and(|(k, r, _)| *k == key && inside(&rect, mid(r))))
@@ -1346,11 +1519,16 @@ where
             return got;
         }
         let all = ways_of == Ways::All;
+        // A level's view on a sheet of several levels' plans: its whole linework laid on the
+        // level's plan.
+        let level_view = || level_view_fit(level_views.iter().position(|(k, r, _)| *k == key && inside(r, p))?, level);
         let ways: [(&'static str, &dyn Fn() -> Option<cadaddy_mepfix::tagid::Sim>); 4] = [
-            ("its view's background fit", &|| background_fit(p, level)),
-            // A level's view on a sheet of several levels' plans: its whole linework laid on the
-            // level's plan.
-            ("its level view's fit", &|| level_view_fit(level_views.iter().position(|(k, r, _)| *k == key && inside(r, p))?, level)),
+            // A background fit flat over scales gives way to the level view's fit, where that
+            // holds and lands the point (Q6984).
+            ("its view's background fit", &|| {
+                background_fit(p, level).filter(|(_, flat)| !flat || level_view().is_none_or(|m| !lands(&m))).map(|(m, _)| m)
+            }),
+            ("its level view's fit", &level_view),
             // Another plan view of the floor beside the plan on its own sheet (Q6641).
             ("its plan view's fit beside the plan", &|| beside_fit(p, level)),
             // The sheet's own linework laid on its level's plan (Q6284: a trade plan whose tags
@@ -1747,6 +1925,158 @@ pub(super) fn tag_fit_why_not(matched: usize, scale: f64, turn_deg: f64) -> Opti
 /// Whether a sheet's fit by its tags places it ([`tag_fit_why_not`]).
 pub(super) fn tag_fit_holds(matched: usize, scale: f64, turn_deg: f64) -> bool {
     tag_fit_why_not(matched, scale, turn_deg).is_none()
+}
+
+/// Outline cells, in feet (Q6933).
+const OUTLINE_CELL_FT: f64 = 0.25;
+/// A trade plan's outline fit places it when this share of its outline lies on its level's...
+const OUTLINE_F1: f64 = 0.3;
+/// ...and this much over the best placement 10' or more away (a plan's outline slid along its
+/// own long walls lies partly on them all the same).
+const OUTLINE_MARGIN: f64 = 0.1;
+/// A placement whose sheet's outline lies this much less on its level's than the sheet's own
+/// outline fit gives way to it (Q6933: a low-voltage plan laid 8' off its floor both ways by its
+/// interior lines, 1% of its outline on the floor's walls against 42%; a roof power plan laid
+/// point by point by three background fits, 8-10% against 63%). Placements a few inches apart
+/// lie within a few points of each other.
+const OUTLINE_GAIN: f64 = 0.15;
+/// A placement the outline fit moves a point less than this (feet) stays: the sheet's own fit
+/// weighs finer lines than the outline's cells (Q6933: a roof power plan's background fit a foot
+/// off its outline's).
+const OUTLINE_MIN_MOVE_FT: f64 = 3.0;
+/// A trade plan's outline is its level's whole outline drawn again when it is this share of its
+/// size each way at least (a part of the floor, an enlarged view, is not)...
+const OUTLINE_MIN_SPAN: f64 = 0.8;
+/// ...and this much at most (its tags, leaders and title rule round it).
+const OUTLINE_MAX_SPAN: f64 = 1.6;
+
+/// Each trade sheet's plan outline and each level's (Q6933, [`super::super::outline`]): a level
+/// with a shell, its exterior walls; else (the roof) its plan's edge.
+struct LevelOutlines {
+    sheets: Vec<Option<super::super::outline::Outline>>,
+    levels: Vec<(String, super::super::outline::Target, bool)>,
+    upf: f64,
+}
+
+impl LevelOutlines {
+    fn new(
+        d: &cadaddy_doc::Drawing,
+        sheets: &[super::identity::SheetBox],
+        others: &[[f64; 4]],
+        lines: &super::sheetreg::SheetLines,
+        plans: &[(String, [f64; 4])],
+        shells: &[(String, Vec<[cadaddy_geom::Vec2; 2]>)],
+        upf: f64,
+    ) -> Self {
+        use super::super::outline::{Outline, Raster, Target};
+        let cell = OUTLINE_CELL_FT * upf;
+        // Each trade sheet's plan: its biggest block of lines (its legend, notes and title stand
+        // apart), a foot round; and each level with no shell's plan.
+        let mut rects: Vec<([f64; 4], Option<usize>, Option<String>)> = Vec::new();
+        for (i, b) in sheets.iter().enumerate() {
+            if !others.contains(&b.rect) {
+                continue;
+            }
+            if let Some(r) = lines.plan_block(i) {
+                rects.push(([r[0] - upf, r[1] - upf, r[2] + upf, r[3] + upf], Some(i), None));
+            }
+        }
+        for (k, r) in plans {
+            if !shells.iter().any(|(s, _)| s == k) && !rects.iter().any(|(_, _, l)| l.as_ref() == Some(k)) {
+                rects.push((*r, None, Some(k.clone())));
+            }
+        }
+        let mut rasters: Vec<Option<Raster>> = rects.iter().map(|(r, _, _)| Raster::new(*r, cell)).collect();
+        // One walk of the drawing, each line into the rasters holding its middle.
+        let mut order: Vec<usize> = (0..rects.len()).collect();
+        order.sort_by(|a, b| rects[*a].0[0].total_cmp(&rects[*b].0[0]));
+        let lefts: Vec<f64> = order.iter().filter_map(|i| rects.get(*i).map(|r| r.0[0])).collect();
+        for e in super::bspec::plan_objects(d) {
+            let segs: Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2)> = match &e.kind {
+                cadaddy_doc::EntityKind::Line(l) => vec![(l.a.xy(), l.b.xy())],
+                cadaddy_doc::EntityKind::LwPolyline(pl) => {
+                    let mut v: Vec<_> = pl.vertices.windows(2).filter_map(|w| Some((w.first()?.p, w.get(1)?.p))).collect();
+                    if pl.closed
+                        && pl.vertices.len() > 2
+                        && let (Some(a), Some(b)) = (pl.vertices.last(), pl.vertices.first())
+                    {
+                        v.push((a.p, b.p));
+                    }
+                    v
+                }
+                _ => continue,
+            };
+            let Some(c) = super::bspec::centre(d, e) else { continue };
+            let upto = lefts.partition_point(|x| *x <= c.x);
+            for &j in order.iter().take(upto).rev().take(64) {
+                let Some((r, _, _)) = rects.get(j) else { continue };
+                if c.x >= r[0]
+                    && c.x <= r[2]
+                    && c.y >= r[1]
+                    && c.y <= r[3]
+                    && let Some(Some(ra)) = rasters.get_mut(j)
+                {
+                    for (a, b) in &segs {
+                        ra.mark_segment(*a, *b);
+                    }
+                }
+            }
+        }
+        let mut out = LevelOutlines { sheets: vec![None; sheets.len()], levels: Vec::new(), upf };
+        for ((_, i, level), ra) in rects.iter().zip(rasters.iter_mut()) {
+            let Some(ra) = ra.take() else { continue };
+            let o = ra.outline();
+            if o.pts.is_empty() {
+                continue;
+            }
+            match (i, level) {
+                (Some(i), _) => {
+                    if let Some(s) = out.sheets.get_mut(*i) {
+                        *s = Some(o);
+                    }
+                }
+                (None, Some(k)) => {
+                    if let Some(t) = Target::new(o) {
+                        out.levels.push((k.clone(), t, false));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (k, r) in shells {
+            if let Some(t) = Outline::of_rects(r, cell).and_then(Target::new) {
+                out.levels.push((k.clone(), t, true));
+            }
+        }
+        out
+    }
+
+    /// Sheet `i` laid on level `key`'s outline by its own at `ratio`, when that is decisive and its
+    /// outline draws the level's whole.
+    fn fit(&self, i: usize, key: &str, ratio: f64) -> Option<super::super::outline::OutlineFit> {
+        let src = self.sheets.get(i)?.as_ref()?;
+        let (_, tgt, _) = self.levels.iter().find(|(k, _, _)| k == key)?;
+        if !super::super::outline::spans_alike(src, &tgt.outline, ratio, OUTLINE_MIN_SPAN, OUTLINE_MAX_SPAN) {
+            return None;
+        }
+        super::super::outline::fit(src, tgt, ratio, self.upf).filter(|f| f.score >= OUTLINE_F1 && f.margin >= OUTLINE_MARGIN)
+    }
+
+    /// The share of sheet `i`'s outline that `m` lays on level `key`'s.
+    fn share(&self, i: usize, key: &str, m: &cadaddy_mepfix::tagid::Sim) -> f64 {
+        match (self.sheets.get(i).and_then(Option::as_ref), self.levels.iter().find(|(k, _, _)| k == key)) {
+            (Some(src), Some((_, tgt, _))) => tgt.share(src, m),
+            _ => 0.0,
+        }
+    }
+
+    /// What level `key`'s outline is, for the log.
+    fn what(&self, key: &str) -> &'static str {
+        match self.levels.iter().find(|(k, _, _)| k == key) {
+            Some((_, _, true)) => "its exterior walls",
+            _ => "its plan's edge",
+        }
+    }
 }
 
 /// A level's key for the placer: its name's digits, and whether it is the roof.

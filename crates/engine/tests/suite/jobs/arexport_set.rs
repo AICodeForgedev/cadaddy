@@ -941,3 +941,115 @@ fn a_floor_over_the_shipped_cap_keeps_every_part() {
     assert_eq!(kept, n, "every part is in the floor's packages");
     assert!(held.values().all(|c| *c == 1), "each element in one part only");
 }
+
+/// A box (inches) built on `level` as a build tags its elements, with the stacking move the build
+/// recorded on it (`stacked`, drawing units), if any.
+fn laid_box(s: &mut Session, level: &str, stacked: Option<[f64; 2]>, tags: &[&str], lo: [f64; 3], hi: [f64; 3]) -> Handle {
+    built_box(s, "mep", tags, lo, hi);
+    let d = s.doc_mut().unwrap();
+    let h = Handle(d.handseed - 1);
+    d.modify_entity(h, |e| {
+        let mut x: Vec<RawTag> = e.common.xdata.iter().cloned().collect();
+        if let Some(t) = x.iter_mut().find(|t| t.code == 1000 && t.value == "L1") {
+            t.value = level.into();
+        }
+        if let Some([dx, dy]) = stacked {
+            x.push(RawTag { code: 1000, value: format!("stacked:{dx},{dy}") });
+        }
+        e.common.xdata = x.into();
+    })
+    .unwrap();
+    h
+}
+
+/// Each package's spread (inches) of the offset between where it places an element and where the
+/// model has it: the low plan corner of the element's node against its mesh's (x east, y north
+/// as −z), over every element of the package (and how many). One frame per package means a
+/// spread near zero.
+fn frame_spread(s: &Session, dir: &Path, level: &str) -> Vec<(String, f64, usize)> {
+    let d = s.doc().unwrap();
+    let (names, _) = level_parts(dir, level);
+    let mut out = Vec::new();
+    for n in names {
+        let (_, els, _) = package(dir, &n);
+        let mut ks: Vec<[f64; 2]> = Vec::new();
+        for el in &els {
+            let Some(id) = el["id"].as_str() else { continue };
+            let Some(e) = d.model.iter().find(|e| e.handle.hex() == id) else { continue };
+            let EntityKind::Mesh(m) = &e.kind else { continue };
+            // A level package cuts its walls, doors, windows (the shipped `cut_parts`) 4 ft above
+            // the floor (`level_cut_ft`): those as drawn below it, unless drawn as their box.
+            let t = tags(e);
+            let cut = el["simplified"] != "box"
+                && ["wall", "door", "window", "glass", "curtainwall", "railing", "column"].contains(&t.first().map_or("", String::as_str));
+            let floor_in = if t.get(1).map(String::as_str) == Some("L2") { 120.0 } else { 0.0 };
+            let shown: Vec<&Vec3> = m.vertices.iter().filter(|v| !cut || v.z <= floor_in + 48.0 + 1e-6).collect();
+            let lo_x = shown.iter().map(|v| v.x).fold(f64::INFINITY, f64::min);
+            let hi_y = shown.iter().map(|v| v.y).fold(f64::NEG_INFINITY, f64::max);
+            let pos = el["position"].as_array().unwrap();
+            let (px, pz) = (pos[0].as_f64().unwrap(), pos[2].as_f64().unwrap());
+            ks.push([px / 0.0254 - lo_x, pz / 0.0254 + hi_y]);
+        }
+        let Some(k0) = ks.first().copied() else { continue };
+        let spread = ks.iter().map(|k| (k[0] - k0[0]).abs().max((k[1] - k0[1]).abs())).fold(0.0, f64::max);
+        out.push((n, spread, ks.len()));
+    }
+    out
+}
+
+/// Q6977: every element of a level package, and of each part of a split level, is placed in the
+/// one frame the package declares (position = model point − anchor) whatever build laid it:
+/// pieces the shell's build stacked with the level, pieces a later build laid where the stacked
+/// model has the level (no move recorded), and site pieces laid on another level's plan and
+/// moved with that level's stacking move. The export checks it itself (0.1 in).
+#[test]
+fn every_element_of_a_level_part_is_in_the_parts_one_frame() {
+    let _g = serial();
+    let mut s = built();
+    // L2's stacking move, as the build recorded it on L2's walls.
+    let l2_move = s
+        .doc()
+        .unwrap()
+        .model
+        .iter()
+        .find_map(|e| {
+            let t = tags(e);
+            (t.first().map(String::as_str) == Some("wall") && t.get(1).map(String::as_str) == Some("L2"))
+                .then(|| tag(&t, "stacked").map(str::to_string))?
+        })
+        .expect("L2 was stacked");
+    let (mx, my) = l2_move.split_once(',').unwrap();
+    let mv = [mx.parse::<f64>().unwrap(), my.parse::<f64>().unwrap()];
+    assert!(mv[0].abs() > 100.0, "L2 moved by {mv:?}");
+    let pipe = ["system:SAN", "kind:pipe", "part:segment"];
+    // Site pieces west of the building: laid on L2's plan and moved with L2's move, tagged L1.
+    for (i, y) in [100.0, 160.0, 220.0].into_iter().enumerate() {
+        let x = -360.0 - 24.0 * i as f64;
+        laid_box(&mut s, "L1", Some(mv), &pipe, [x, y, -36.0], [x + 12.0, y + 12.0, -30.0]);
+    }
+    // L2: a pipe a later build laid where the stacked model has L2 (no move recorded), one the
+    // shell's build stacked with the level.
+    laid_box(&mut s, "L2", None, &pipe, [300.0, 60.0, 216.0], [304.0, 200.0, 220.0]);
+    laid_box(&mut s, "L2", Some(mv), &pipe, [320.0, 60.0, 216.0], [324.0, 200.0, 220.0]);
+
+    let whole = dir("frames-whole");
+    s.execute("bim.export.ar", &json!({"set": true, "dir": whole.to_string_lossy(), "formats": ["glb"], "small": true})).expect("set");
+    let mut spreads = Vec::new();
+    for lv in ["L1", "L2"] {
+        spreads.extend(frame_spread(&s, &whole, lv));
+    }
+    // Split into parts of the plan as well.
+    let (_, parts) = level_parts(&whole, "L1");
+    let tris = parts[0].1["counts"]["triangles"].as_u64().unwrap();
+    job_ar_rules(&mut s, json!({"caps": {"max_triangles": tris / 4}}));
+    let split = dir("frames-split");
+    s.execute("bim.export.ar", &json!({"set": true, "dir": split.to_string_lossy(), "formats": ["glb"], "small": true})).expect("split");
+    let split_spreads = frame_spread(&s, &split, "L1");
+    assert!(split_spreads.len() >= 2, "{split_spreads:?}");
+    spreads.extend(split_spreads);
+    eprintln!("Q6977 frame spread (in) per package: {spreads:?}");
+    for (n, spread, count) in &spreads {
+        assert!(*count >= 2, "{n}: {count} elements");
+        assert!(*spread < 0.1, "{n}: its elements are in frames {spread:.1} in apart");
+    }
+}

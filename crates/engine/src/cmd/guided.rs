@@ -68,9 +68,9 @@ mod walls_rooms;
 use super::{
     accsched, appvent, archauthority, autospec, bimlook, bimwork, branchfeed, breakers, bspec, buildings, buildrec, caseworklights, ceilheight,
     civilsvc, coderules, concrete, conduitroute, crossdisc, dampers, dimreader, dimspot, doc_objects, doccheck, docsource, doorside, ductcaps,
-    elemprops, elevwindows, equipdisc, equipsize, equipsub, exchange, exhaustrisers, exterior, famatrix, fashop, fieldview, file, fillin,
+    ductflex, elemprops, elevwindows, equipdisc, equipsize, equipsub, exchange, exhaustrisers, exterior, famatrix, fashop, fieldview, file, fillin,
     finishsched, fixturefit, fixturetags, floorasm, floorcheck, floortypes, forms, fpsupervise, gearbuild, gearspace, grids, gridtable, hoistway,
-    identity, inventory, jobtemp, keynotes, labelspot, lighting, lightsched, loadcalc, loosesym, manifolds, memstat, mep, mepatoms, modify,
+    identity, inline, inventory, jobtemp, keynotes, labelspot, lighting, lightsched, loadcalc, loosesym, manifolds, memstat, mep, mepatoms, modify,
     mountlist, onelinegear, panelsched, perceive, planscale, plumbing, plumbproducts, powerpacks, printcond, printfp, printmep, printset, products,
     propfill, propuse, provenance, reach, readers, recess, requirements, revcurrency, rooms3d, runtidy, schedequip, schedules, scope, sheetanswers,
     sheetcheck, sheetreg, sitegrade, sitereg, sitework, spec_import, spelled, stackfit, stairs, strokesheets, submittals, symbolshape, symtable,
@@ -1511,6 +1511,9 @@ fn advance_stages(s: &mut Session, job: &mut GuidedJob) -> Result<()> {
         }
         super::perceive::geometry::settle_rooms(s, None);
         release_stage_caches();
+        // the page readings the stage's steps shared (a build step reads a sheet's page again
+        // after another step read it: kept for the stage, Q6972)
+        cadaddy_io::pdf_read::clear_page_cache();
         // The firestops at the crossings of the runs and walls the stage added, moved or removed
         // (Q6781), before its checkpoint.
         super::tradeatoms::firestops_after_step(s);

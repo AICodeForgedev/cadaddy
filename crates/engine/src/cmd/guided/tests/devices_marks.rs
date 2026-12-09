@@ -2085,3 +2085,107 @@ fn a_circuit_label_on_a_lighting_plan_is_no_receptacle() {
     assert_eq!(by_sheet["E-2"]["receptacle"], 1, "{r:#}");
     assert_eq!(by_sheet["E-3"]["receptacle"], 1, "{r:#}");
 }
+
+/// Q6881: an OCR reading the PDF import kept for review (a lone letter misread off a hatch or a
+/// corner) is no device mark. Two lone downlight marks `H` over their circuits: the one drawn is
+/// a luminaire, the one on the review layer is none.
+#[test]
+fn an_ocr_reading_kept_for_review_is_no_devices_mark() {
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheets = Some(json!({"sheets": [{"number": "E-1", "sheet_type": "plan"}]}));
+    job.sheets_loaded = true;
+    job.luminaire_types = vec!["H".into()];
+    let lo = s.doc().map_or(0, |d| d.handseed);
+    add_sheet(&mut s, &[("H", 300.0, 506.0, 4.0), ("G-1,a", 300.0, 494.0, 4.0), ("G-2,a", 700.0, 494.0, 4.0)], &[]);
+    if let Ok(d) = s.doc_mut() {
+        let common = Common { layer: cadaddy_io::pdf_read::OCR_REVIEW_LAYER.into(), ..Common::default() };
+        d.add(&Space::Model, common, EntityKind::Text(text("H", 700.0, 506.0, 4.0))).ok();
+    }
+    let hi = s.doc().map_or(0, |d| d.handseed);
+    job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
+    job.sheet_regions.push(SheetRegion {
+        number: "E-1".into(),
+        level: "1".into(),
+        discipline: "E".into(),
+        kind: "plan".into(),
+        rect: [0.0, 0.0, 2000.0, 1000.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    });
+    let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
+    let lights: Vec<(String, String)> = job.devices.iter().filter(|d| d.tag == "H").map(|d| (d.tag.clone(), d.circuit.clone())).collect();
+    assert_eq!(lights, [("H".to_string(), "G-1,a".to_string())], "{r:#}");
+}
+
+/// Q6952: a plan drawn once for each of two buildings built alike (`POWER PLAN S. BLDG`, `POWER
+/// PLAN N. BLDG`) shows two places, however alike: the junction box each draws at the same spot
+/// is two boxes. Untitled, the two plans are one place shown twice, and the box is one.
+#[test]
+fn alike_plans_of_two_named_buildings_keep_each_ones_devices() {
+    let count = |titles: [&str; 2]| {
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        job.sheets = Some(json!({"sheets": [
+            {"number": "A-1", "discipline": "A", "sheet_type": "plan", "level": "1", "title": "FLOOR PLAN"},
+            {"number": "E-1", "discipline": "E", "sheet_type": "plan", "level": "1", "title": titles[0]},
+            {"number": "E-2", "discipline": "E", "sheet_type": "plan", "level": "1", "title": titles[1]},
+        ]}));
+        job.sheets_loaded = true;
+        let rooms = [("101", 100.0, 100.0), ("102", 300.0, 100.0), ("103", 300.0, 300.0), ("104", 100.0, 300.0), ("105", 200.0, 420.0)];
+        for (i, sheet) in ["A-1", "E-1", "E-2"].into_iter().enumerate() {
+            let dx = 2000.0 * i as f64;
+            let lo = s.doc().map_or(0, |d| d.handseed);
+            let texts: Vec<(&str, f64, f64, f64)> = rooms.iter().map(|(n, x, y)| (*n, x + dx, *y, 6.0)).collect();
+            let symbols: Vec<(&str, f64, f64)> = if i == 0 { Vec::new() } else { vec![("J", 180.0 + dx, 220.0)] };
+            add_sheet(&mut s, &texts, &symbols);
+            let hi = s.doc().map_or(0, |d| d.handseed);
+            job.sheet_spans.push(SheetSpan { sheet: sheet.into(), lo, hi });
+            job.sheet_regions.push(SheetRegion {
+                number: sheet.into(),
+                level: "1".into(),
+                discipline: if i == 0 { "A" } else { "E" }.into(),
+                kind: "plan".into(),
+                rect: [dx, 0.0, dx + 1000.0, 600.0],
+                area: None,
+                title_block: None,
+                not_built: String::new(),
+                levels: Vec::new(),
+                view: None,
+            });
+        }
+        let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
+        let mut sheets: Vec<String> = job.devices.iter().filter(|d| d.tag == "J").map(|d| d.sheet.clone()).collect();
+        sheets.sort();
+        (sheets, r)
+    };
+    let (one, r) = count(["POWER PLAN", "POWER PLAN"]);
+    assert_eq!(one.len(), 1, "one place shown twice: {one:?} {r:#}");
+    let (two, r) = count(["POWER PLAN S. BLDG", "POWER PLAN N. BLDG"]);
+    assert_eq!(two, ["E-1", "E-2"], "{r:#}");
+}
+
+/// Q6952: the legends on the sheets not loaded are read for every mark the plans print that no
+/// loaded legend or schedule lists, a mark counted already (a plumbing plan's `FW` read by its
+/// symbol) as much as an unlisted one; a mark a loaded legend lists asks for nothing. Before,
+/// only an unlisted, stray or unread mark asked, so `FW` waited on a junk mark to send for it.
+#[test]
+fn a_counted_mark_no_loaded_legend_lists_sends_for_the_unloaded_legends() {
+    let mut c = DeviceCensus::default();
+    c.by_type.insert("FW".into(), 12);
+    c.by_type.insert("j".into(), 7);
+    c.legend_types.insert("J".into());
+    let (plan_tags, asking) = marks_asking_unloaded(&c);
+    assert_eq!(plan_tags.into_iter().collect::<Vec<_>>(), ["FW", "J"]);
+    assert_eq!(asking.into_iter().collect::<Vec<_>>(), ["FW"]);
+    // A mark the loaded sheets list as no device (a casework schedule's row) asks for nothing.
+    c.listed_marks.insert("FW".into());
+    assert!(marks_asking_unloaded(&c).1.is_empty());
+    // Unread lettering asks once printed often enough.
+    c.unread_marks.insert("LA-1".into(), MIN_UNREAD_MARK_REPEATS);
+    c.unread_marks.insert("X9".into(), 1);
+    assert_eq!(marks_asking_unloaded(&c).1.into_iter().collect::<Vec<_>>(), ["LA-1"]);
+}

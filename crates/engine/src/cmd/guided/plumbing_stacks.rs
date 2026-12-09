@@ -685,7 +685,7 @@ pub(super) fn stacks_as_risers(sp: &mut cadaddy_walk3d::BuildingSpec, stacks: &[
         };
         let main_height = main_end.map(|(.., b)| b).filter(|b| b.is_finite() && *b >= 0.0 && *b < top);
         let snapped = if at == st.at { String::new() } else { format!(", at the end of the {} main drawn into its symbol", st.leg) };
-        let (bottom, top, how) = match &tag {
+        let (bottom, top, how, noted) = match &tag {
             // Arriving from a floor below (`UP FROM THE 2ND FLOOR`): that floor's riser,
             // standing here at this plan's symbol; else a riser up from that floor's ceiling.
             Some(t) if !t.down && t.to_floors.is_empty() && t.from_floor.is_some() => {
@@ -714,6 +714,7 @@ pub(super) fn stacks_as_risers(sp: &mut cadaddy_walk3d::BuildingSpec, stacks: &[
                     from_elev - elevation + from_ceiling,
                     ceiling_of(lv),
                     format!("riser up from the {from_name} ceiling, as its note says ({}){snapped}", st.sheet),
+                    true,
                 )
             }
             // Up to the floors it names (`UP TO 5TH AND 6TH`): to the highest one's ceiling.
@@ -729,8 +730,9 @@ pub(super) fn stacks_as_risers(sp: &mut cadaddy_walk3d::BuildingSpec, stacks: &[
                         main_height.unwrap_or(0.0),
                         l.elevation_ft - elevation + ceiling_of(l),
                         format!("riser up to the {} ceiling, as its note says ({}){snapped}", l.name, st.sheet),
+                        true,
                     ),
-                    None => (0.0, top, "stack through the storey".to_string()),
+                    None => (0.0, top, "stack through the storey".to_string(), false),
                 }
             }
             // Down to the floor it names: to that floor's ceiling.
@@ -746,29 +748,44 @@ pub(super) fn stacks_as_risers(sp: &mut cadaddy_walk3d::BuildingSpec, stacks: &[
                         l.elevation_ft - elevation + ceiling_of(l),
                         main_height.unwrap_or(0.0).max(0.0),
                         format!("riser down to the {} ceiling, as its note says ({}){snapped}", l.name, st.sheet),
+                        true,
                     ),
-                    None if below.is_finite() && below > 0.0 => (-below, 0.0, "riser down to the storey below".to_string()),
-                    None => (0.0, top, "stack through the storey".to_string()),
+                    None if below.is_finite() && below > 0.0 => (-below, 0.0, "riser down to the storey below".to_string(), false),
+                    None => (0.0, top, "stack through the storey".to_string(), false),
                 }
             }
-            Some(t) if t.down && below.is_finite() && below > 0.0 => (-below, 0.0, "riser down to the storey below".to_string()),
-            _ => (0.0, top, "stack through the storey".to_string()),
+            Some(t) if t.down && below.is_finite() && below > 0.0 => (-below, 0.0, "riser down to the storey below".to_string(), false),
+            _ => (0.0, top, "stack through the storey".to_string(), false),
         };
         if !(top.is_finite() && bottom.is_finite() && top > bottom) {
             continue;
         }
-        let Ok(run) = serde_json::from_value::<cadaddy_walk3d::MepRun>(json!({
+        let Ok(mut run) = serde_json::from_value::<cadaddy_walk3d::MepRun>(json!({
             key::SYSTEM: st.leg, key::LEVEL: name, "points": [at], "size_in": [size, 0.0], "bottoms_ft": [bottom], "top_ft": top,
             "height_source": how, "size_source": "tag", "source_sheet": st.sheet,
         })) else {
             continue;
         };
+        // The plan draws the stack as a point and letters its size: how far it goes is drawn
+        // only where its note names the floors. Else its length is the build's, inferred with
+        // its reason, never counted as pipe the plans draw (Q6981).
+        if !noted {
+            let lettered = format!("{size}\" {} lettered at a point on {} ({how})", st.leg, st.sheet);
+            super::super::provenance::set_run(
+                &mut run,
+                cadaddy_walk3d::Made::Inferred,
+                super::super::provenance::rule(STACK_RULE).basis_for(&lettered),
+            );
+        }
         sp.mep.runs.push(run);
         n += 1;
     }
     n
 }
 
+/// The rules data's rule for the height of a stack a plan letters at a point
+/// (`tradepractice.json`).
+pub(super) const STACK_RULE: &str = "P-STACK-HEIGHT";
 /// How far (feet) from a riser the main it turns up or down from may end.
 pub(super) const RISER_MAIN_REACH_FT: f64 = 3.0;
 /// How far (feet) from the symbol a riser a note sends to other floors is placed at the main of

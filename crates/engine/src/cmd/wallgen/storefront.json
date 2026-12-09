@@ -9,5 +9,7 @@
   "mullion_basis": "drafting convention: a storefront's pane lines stop at each mullion (a break no wider than a mullion, or a tick drawn across the frame there), not dashes (breaks as long as a dash)",
   "type_width_tol_in": 6.0,
   "type_width_basis": "a glazed opening with no tag of its own is the scheduled type whose width is nearest its plan width, within 6 in (the plan's rough opening against the type's frame size)",
+  "untagged_type_run_tol_in": 12.0,
+  "untagged_type_basis": "inferred from the schedule by width, not tagged on plan: a scheduled storefront type (its type or frame says so, a storefront mark, or wider than 8'-0\") no plan tags anywhere is set in the outside wall run (wall pieces end to end, no other opening in it) whose length matches its width within 1'-0\", nearest first, each run once; review its place against the elevations",
   "frame_basis": "frame lf = the assembly's perimeter (head, sill, two jambs) and one vertical mullion its height tall for each mullion the plan draws"
 }

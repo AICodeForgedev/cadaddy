@@ -1011,3 +1011,78 @@ fn a_stair_s_stringers_slope_along_its_flights_and_its_landing_is_framed_at_its_
     assert!(tags.iter().all(|t| t.contains("status:derived") && t.contains("Sample I-Joist Layout")), "{tags:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ─── Q6974: the stair's well left open in the floor's subfloor ──────────────
+//
+// The layout leaves the stair's well open (its joists stop at it and it draws the stair's own
+// framing in it). The upper floor's subfloor panels are cut at the well's edges, never laid
+// across it (before: the 4x8 panels covered the well whole).
+
+/// The plan area (sq in) of a mesh element's top faces inside the box `lo`-`hi`.
+fn top_area_in_box(e: &cadaddy_engine::doc::Entity, lo: [f64; 2], hi: [f64; 2]) -> f64 {
+    let cadaddy_engine::doc::EntityKind::Mesh(m) = &e.kind else { return 0.0 };
+    let top = m.vertices.iter().map(|v| v.z).fold(f64::NEG_INFINITY, f64::max);
+    let mut sum = 0.0;
+    for f in &m.faces {
+        let v: Vec<Vec2> =
+            f.v.iter().filter_map(|i| m.vertices.get(*i as usize)).filter(|p| (p.z - top).abs() < 1e-6).map(|p| Vec2::new(p.x, p.y)).collect();
+        if v.len() < 3 || v.len() != f.v.len() {
+            continue;
+        }
+        // Clipped to the box (Sutherland-Hodgman).
+        let mut pts = v;
+        for (n, c) in [(Vec2::new(1.0, 0.0), lo[0]), (Vec2::new(-1.0, 0.0), -hi[0]), (Vec2::new(0.0, 1.0), lo[1]), (Vec2::new(0.0, -1.0), -hi[1])] {
+            let input = std::mem::take(&mut pts);
+            for i in 0..input.len() {
+                let (cur, prev) = (input[i], input[(i + input.len() - 1) % input.len()]);
+                let (dc, dp) = (cur.dot(n) - c, prev.dot(n) - c);
+                if (dc >= 0.0) != (dp >= 0.0) {
+                    pts.push(prev + (cur - prev) * (dp / (dp - dc)));
+                }
+                if dc >= 0.0 {
+                    pts.push(cur);
+                }
+            }
+        }
+        let k = pts.len();
+        sum += (0..k).map(|i| pts[i].cross(pts[(i + 1) % k])).sum::<f64>().abs() / 2.0;
+    }
+    sum
+}
+
+#[test]
+fn the_subfloor_is_cut_at_the_stair_s_well_the_layout_leaves_open() {
+    let _g = serial();
+    real_pdf_reader();
+    let dir = folder("well");
+    let mut s = stair_building(&dir);
+    let b = s.execute("bim.atoms.build", &json!({"trades": ["framing"]})).unwrap();
+    let notes = b["notes"].to_string();
+    assert!(notes.contains("2: framed as its framing layout draws it"), "{notes}");
+    // The well: the stair's plan (its flights and mid landing, 182"-274" by 60"-192" on its
+    // plan), a quarter inch in (a panel cut at its edge may touch it).
+    let off = stair_offset(&s);
+    let (lo, hi) = ([182.25 + off[0], 60.25 + off[1]], [273.75 + off[0], 191.75 + off[1]]);
+    let d = s.doc().unwrap();
+    let panels: Vec<&cadaddy_engine::doc::Entity> = d
+        .model
+        .iter()
+        .filter(|e| e.common.xdata.iter().any(|t| t.value == "part:atom:sheathing") && e.common.xdata.get(2).is_some_and(|t| t.value == "2"))
+        .map(|e| &**e)
+        .collect();
+    assert!(!panels.is_empty(), "the upper floor's subfloor laid out: {notes}");
+    let over: Vec<String> = panels
+        .iter()
+        .map(|e| (e.handle.hex(), top_area_in_box(e, lo, hi)))
+        .filter(|(_, a)| *a > 1.0)
+        .map(|(h, a)| format!("{h} ({a:.0} sq in)"))
+        .collect();
+    assert!(over.is_empty(), "{} subfloor panel(s) over the stair's well: {over:?}; {notes}", over.len());
+    // Panels round the well are cut at its edge: the strip beside it is still covered.
+    let beside = ([lo[0] - 24.0, lo[1]], [lo[0] - 0.5, hi[1]]);
+    let covered: f64 = panels.iter().map(|e| top_area_in_box(e, beside.0, beside.1)).sum();
+    let strip = (beside.1[0] - beside.0[0]) * (beside.1[1] - beside.0[1]);
+    assert!((covered - strip).abs() < 0.01 * strip, "the floor beside the well is covered: {covered:.0} of {strip:.0} sq in");
+    assert!(notes.contains("S-FLOOR-OPENING-LAYERS"), "the floor says its opening is left open: {notes}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

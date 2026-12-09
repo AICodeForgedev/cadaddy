@@ -831,7 +831,7 @@ const DIVIDE_BINS: usize = 256;
 /// none is empty, or all of them are (nothing drawn tells nothing).
 fn parting(lo: f64, hi: f64, filled: &[bool]) -> Option<f64> {
     let n = filled.len();
-    if n == 0 || !(hi > lo) {
+    if n == 0 || hi.partial_cmp(&lo) != Some(std::cmp::Ordering::Greater) {
         return None;
     }
     let mut best: Option<(usize, usize)> = None;
@@ -860,7 +860,7 @@ fn picture_ink(pic: &cadaddy_doc::Image, r: Rect, bins: usize) -> Vec<bool> {
     let Some(raster) = cadaddy_render::images::get(&pic.path) else { return out };
     let (w, h) = (raster.width as usize, raster.height as usize);
     let Some((o, u, v)) = picture_frame(pic, w as f64, h as f64) else { return out };
-    if raster.rgba.len() < w.saturating_mul(h).saturating_mul(4) || bins == 0 || !(r[2] > r[0]) {
+    if raster.rgba.len() < w.saturating_mul(h).saturating_mul(4) || bins == 0 || r[2].partial_cmp(&r[0]) != Some(std::cmp::Ordering::Greater) {
         return out;
     }
     let (px, py) = (|x: f64| (x - o.x) / u.x, |y: f64| (y - o.y) / v.y);

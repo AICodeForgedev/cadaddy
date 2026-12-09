@@ -670,30 +670,41 @@ fn field(pts: &[[f64; 2]]) -> Vec<f32> {
 }
 
 /// Chamfer distance field (weights 1 and 1.4).
+///
+/// Worked on a copy with a border one cell wide that stays far (as a cell off the grid reads), so
+/// each cell's neighbours are read straight (Q6972: every character's shape makes one; a picture
+/// of a sheet of tables has tens of thousands).
 fn distance(on: &[bool], w: usize, h: usize) -> Vec<f32> {
     let big = 1e6f32;
-    let mut d: Vec<f32> = on.iter().map(|&o| if o { 0.0 } else { big }).collect();
-    let get = |d: &[f32], x: i64, y: i64| -> f32 {
-        if x < 0 || y < 0 || x as usize >= w || y as usize >= h { big } else { d.get(y as usize * w + x as usize).copied().unwrap_or(big) }
-    };
+    let pw = w + 2;
+    let mut d = vec![big; pw * (h + 2)];
+    for (i, &o) in on.iter().enumerate().take(w * h) {
+        if o && let Some(c) = d.get_mut((i / w + 1) * pw + i % w + 1) {
+            *c = 0.0;
+        }
+    }
+    // forward: from the cells before (left, above, above-left, above-right); then back from the
+    // cells after
     for pass in 0..2 {
-        let ys: Vec<i64> = if pass == 0 { (0..h as i64).collect() } else { (0..h as i64).rev().collect() };
-        let xs: Vec<i64> = if pass == 0 { (0..w as i64).collect() } else { (0..w as i64).rev().collect() };
-        let s = if pass == 0 { -1 } else { 1 };
-        for &y in &ys {
-            for &x in &xs {
-                let v = get(&d, x, y)
-                    .min(get(&d, x + s, y) + 1.0)
-                    .min(get(&d, x, y + s) + 1.0)
-                    .min(get(&d, x + s, y + s) + 1.4)
-                    .min(get(&d, x - s, y + s) + 1.4);
-                if let Some(c) = d.get_mut(y as usize * w + x as usize) {
-                    *c = v;
+        for k in 0..h {
+            let y = if pass == 0 { k + 1 } else { h - k };
+            let (row, next) = (y * pw, if pass == 0 { (y - 1) * pw } else { (y + 1) * pw });
+            for j in 0..w {
+                let x = if pass == 0 { j + 1 } else { w - j };
+                let (xs, xo) = if pass == 0 { (x - 1, x + 1) } else { (x + 1, x - 1) };
+                let (Some(&v), Some(&a), Some(&b), Some(&c), Some(&e)) =
+                    (d.get(row + x), d.get(row + xs), d.get(next + x), d.get(next + xs), d.get(next + xo))
+                else {
+                    continue;
+                };
+                let v = v.min(a + 1.0).min(b + 1.0).min(c + 1.4).min(e + 1.4);
+                if let Some(cell) = d.get_mut(row + x) {
+                    *cell = v;
                 }
             }
         }
     }
-    d
+    (0..h).flat_map(|y| (0..w).map(move |x| (y + 1) * pw + x + 1)).map(|i| d.get(i).copied().unwrap_or(big)).collect()
 }
 
 fn sample(d: &[f32], p: [f64; 2]) -> f64 {
@@ -1063,6 +1074,47 @@ fn best_score(ink: &Ink, comps: &[Comp], c: &Char, l: &Line) -> f64 {
 
 /// Cuts a line's wide blobs that read badly into the letters they are made of: at the thinnest
 /// columns, keeping a cut when both halves read clearly better than the whole.
+/// Lines handed to a thread at a time by [`split_touching_all`], and the most threads.
+const SPLIT_LINES_AT_ONCE: usize = 4;
+const SPLIT_THREADS: usize = 8;
+
+/// [`split_touching`] on every line. Each line's cuts depend on that line alone (the region's ink
+/// and blobs are only read), so the lines are cut on several threads, a few at a time, with the
+/// same result as one after another (Q6972: a picture of a sheet of tables has thousands of
+/// lines, most of them linework read as wide blobs, each scored a dozen times).
+fn split_touching_all(ink: &Ink, comps: &[Comp], ls: &mut [Line]) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, SPLIT_THREADS).min(ls.len().div_ceil(SPLIT_LINES_AT_ONCE));
+        if threads >= 2 {
+            let work = std::sync::Mutex::new(ls.chunks_mut(SPLIT_LINES_AT_ONCE));
+            std::thread::scope(|scope| {
+                let run = || {
+                    loop {
+                        // the guard goes at the end of this statement: the lines are cut unlocked
+                        let next = work.lock().ok().and_then(|mut w| w.next());
+                        let Some(lines) = next else { break };
+                        for l in lines {
+                            split_touching(ink, comps, l);
+                        }
+                    }
+                };
+                for _ in 1..threads {
+                    if std::thread::Builder::new().name("picture-lines".into()).spawn_scoped(scope, run).is_err() {
+                        break;
+                    }
+                }
+                // this thread too; the rest, if a thread couldn't be made, here
+                run();
+            });
+            return;
+        }
+    }
+    for l in ls.iter_mut() {
+        split_touching(ink, comps, l);
+    }
+}
+
 fn split_touching(ink: &Ink, comps: &[Comp], l: &mut Line) {
     let wide = |c: &Char| c.hi - c.lo > 0.95 * l.cap + l.pen;
     if !l.chars.iter().any(wide) {
@@ -1279,9 +1331,7 @@ pub fn read_tables(ink: &Ink) -> PictureRead {
     // touching letters (`TT`, `/T`) are one blob: cut where the cut halves read better
     for (ls, up, _, _) in all.iter_mut() {
         let (comps, _) = components(up);
-        for l in ls.iter_mut() {
-            split_touching(up, &comps, l);
-        }
+        split_touching_all(up, &comps, ls);
     }
     for (ls, up, _, _) in all.iter_mut() {
         for l in ls.iter_mut() {
@@ -1612,6 +1662,84 @@ fn direction(ink: &Ink, r: [usize; 4]) -> (usize, usize) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The distance field as it was first written (every neighbour read through a bounds check):
+    /// the reference the faster one must match exactly.
+    fn distance_reference(on: &[bool], w: usize, h: usize) -> Vec<f32> {
+        let big = 1e6f32;
+        let mut d: Vec<f32> = on.iter().map(|&o| if o { 0.0 } else { big }).collect();
+        let get = |d: &[f32], x: i64, y: i64| -> f32 {
+            if x < 0 || y < 0 || x as usize >= w || y as usize >= h { big } else { d.get(y as usize * w + x as usize).copied().unwrap_or(big) }
+        };
+        for pass in 0..2 {
+            let ys: Vec<i64> = if pass == 0 { (0..h as i64).collect() } else { (0..h as i64).rev().collect() };
+            let xs: Vec<i64> = if pass == 0 { (0..w as i64).collect() } else { (0..w as i64).rev().collect() };
+            let s = if pass == 0 { -1 } else { 1 };
+            for &y in &ys {
+                for &x in &xs {
+                    let v = get(&d, x, y)
+                        .min(get(&d, x + s, y) + 1.0)
+                        .min(get(&d, x, y + s) + 1.0)
+                        .min(get(&d, x + s, y + s) + 1.4)
+                        .min(get(&d, x - s, y + s) + 1.4);
+                    if let Some(c) = d.get_mut(y as usize * w + x as usize) {
+                        *c = v;
+                    }
+                }
+            }
+        }
+        d
+    }
+
+    /// Q6972: the lines' touching letters are cut the same on several threads as on one (each
+    /// line's cuts depend on that line alone).
+    #[test]
+    fn touching_letters_cut_alike_on_threads_and_on_one() {
+        let (w, h) = (1000usize, 34 * 16);
+        let mut ink = Ink { w, h, on: vec![false; w * h] };
+        for k in 0..16 {
+            // a wide pen: neighbouring letters run into one another
+            letter(&mut ink, "TTWMHXTTAVWTMM", 10.0, 26.0 + 34.0 * k as f64, 20.0, 5.0);
+        }
+        let mask = Ink { w, h, on: vec![false; w * h] };
+        let (comps, _) = components(&ink);
+        let cand: Vec<usize> = (0..comps.len()).filter(|&i| comps.get(i).is_some_and(|c| c.n >= 3)).collect();
+        let ls: Vec<Line> = lines(&comps, &cand, &mask).iter().filter_map(|g| make_line(&ink, &comps, g)).collect();
+        assert!(ls.len() >= 8, "lines: {}", ls.len());
+        assert!(ls.iter().any(|l| l.chars.iter().any(|c| c.hi - c.lo > 0.95 * l.cap + l.pen)), "blobs wide enough to try cutting");
+        let mut one = ls.clone();
+        for l in one.iter_mut() {
+            split_touching(&ink, &comps, l);
+        }
+        let mut many = ls.clone();
+        split_touching_all(&ink, &comps, &mut many);
+        assert_eq!(format!("{one:?}"), format!("{many:?}"));
+        assert!(one.iter().zip(&ls).any(|(a, b)| a.chars.len() > b.chars.len()), "some blob was cut");
+    }
+
+    /// Q6972: the distance field read straight off a bordered copy is the same, to the bit, as
+    /// the one read cell by cell through bounds checks (every character's shape makes one).
+    #[test]
+    fn distance_field_matches_the_reference_exactly() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (w, h, density) in [(GRID_W, GRID_H, 40), (GRID_W, GRID_H, 3), (1, 1, 2), (5, 1, 2), (1, 7, 3), (13, 9, 1000), (31, 17, 9)] {
+            for _ in 0..20 {
+                let on: Vec<bool> = (0..w * h).map(|_| next() % density == 0).collect();
+                let want = distance_reference(&on, w, h);
+                let got = distance(&on, w, h);
+                assert_eq!(got.len(), want.len());
+                assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{w}x{h}");
+            }
+        }
+        // nothing inked: every cell far
+        assert!(distance(&[false; 12], 4, 3).iter().all(|v| *v == 1e6));
+    }
 
     /// Draws `s` in the stroke font with a pen `pen` px wide at cap height `cap`, at (x, y) (the
     /// baseline's start, y down), into `ink`.

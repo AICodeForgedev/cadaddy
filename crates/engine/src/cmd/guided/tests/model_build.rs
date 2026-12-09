@@ -275,6 +275,7 @@ fn the_door_schedule_is_told_against_the_doors_built() {
         frame: None,
         fire_rating: None,
         hardware: None,
+        qty: None,
     };
     let door = cadaddy_walk3d::FamilyKind::Door;
     // A mark printed twice (two sheets' schedules) is one row; a window row is no door's.

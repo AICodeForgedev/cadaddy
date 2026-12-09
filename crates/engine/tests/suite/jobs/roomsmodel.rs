@@ -1095,3 +1095,116 @@ fn a_back_corridor_holding_a_door_numbered_after_the_kitchen_is_the_kitchens() {
     assert!(area_of(&list, "1230") < kitchen + 40.0, "{list}");
     assert!(area_of(&list, "1240") < walk_in + 30.0, "{list}");
 }
+
+/// A 40' × 20' building (inches, 6" outside walls): a dining room, a single toilet 3'-8" clear
+/// between 4" partitions with a 2'-6" door gap onto the dining room, and a storage room 5'-4"
+/// clear east of it. No corridor, stair or hoistway.
+fn narrow_toilet_floor(s: &mut Session) {
+    s.execute("layer.current", &json!({"name": "A-WALL"})).unwrap();
+    rect(s, 0.0, 0.0, 480.0, 240.0);
+    rect(s, 6.0, 6.0, 474.0, 234.0);
+    for x in [358.0, 362.0] {
+        line(s, [x, 6.0], [x, 96.0]);
+        line(s, [x, 126.0], [x, 234.0]);
+    }
+    line(s, [358.0, 96.0], [362.0, 96.0]);
+    line(s, [358.0, 126.0], [362.0, 126.0]);
+    for x in [406.0, 410.0] {
+        line(s, [x, 6.0], [x, 234.0]);
+    }
+    s.execute("layer.current", &json!({"name": "A-AREA-IDEN"})).unwrap();
+    for (at, t) in [([150.0, 140.0], "DINING"), ([150.0, 120.0], "100"), ([366.0, 170.0], "TOILET"), ([374.0, 150.0], "118")] {
+        text(s, at, t);
+    }
+    for (at, t) in [([414.0, 170.0], "STOR"), ([426.0, 150.0], "120")] {
+        text(s, at, t);
+    }
+}
+
+/// Q6942: a room narrower than the door gaps' closing (a single toilet between partitions 3'-8"
+/// apart) is still traced on the floor inside its walls, its door gap shut: not refused as "no
+/// floor" and left out, nor merged into the room its door opens onto.
+#[test]
+fn a_room_narrower_than_a_doors_closing_is_traced_inside_its_walls() {
+    let mut s = Session::new();
+    s.execute("layer.new", &json!({"name": "A-WALL", "current": true})).unwrap();
+    s.execute("layer.new", &json!({"name": "A-AREA-IDEN"})).unwrap();
+    narrow_toilet_floor(&mut s);
+    let levels = json!([{"name": "Level 1", "elevation_ft": 0.0, "height_ft": 10.0, "ceiling_ft": 9.0, "region": L1}]);
+    s.execute("bspec.draft", &json!({"store": true, "levels": levels})).unwrap();
+    let mut spec = s.execute("bspec.get", &json!({})).unwrap()["spec"].clone();
+    spec["rooms"] = json!([{"name": "DINING", "number": "100"}, {"name": "TOILET", "number": "118"}, {"name": "STOR", "number": "120"}]);
+    spec["shells"] = json!({"Level 1": [[0.0, 0.0, 480.0, 240.0]]});
+    s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap();
+    let r = s.execute("model.build", &json!({})).unwrap();
+    let list = s.execute("rooms.list", &json!({"outline": false})).unwrap();
+    let rooms = list["rooms"].as_array().unwrap();
+    let area = |number: &str| {
+        let room = rooms.iter().find(|x| x["number"] == json!(number)).unwrap_or_else(|| panic!("room {number}: {list} {r}"));
+        room["areaSqFt"].as_f64().unwrap()
+    };
+    // The toilet: 3'-8" × 19'-0" inside its walls.
+    let want = 44.0 * 228.0 / 144.0;
+    assert!((area("118") - want).abs() < 0.25 * want, "toilet {} sf, not about {want:.0}: {list}", area("118"));
+    // The dining room keeps its own floor, the toilet not in it: 29'-4" × 19'.
+    let want = 352.0 * 228.0 / 144.0;
+    assert!((area("100") - want).abs() < 0.1 * want, "dining {} sf, not about {want:.0}: {list}", area("100"));
+    let want = 64.0 * 228.0 / 144.0;
+    assert!((area("120") - want).abs() < 0.25 * want, "storage {} sf, not about {want:.0}: {list}", area("120"));
+    assert_eq!(rooms.len(), 3, "{list}");
+}
+
+/// A 60' × 30' building (inches, 6" outside walls) with no partitions: an open kitchen floor
+/// tagged PREP 110 (west), KITCHEN 109 (middle, its tag printed inside a counter's outline) and
+/// PICKUP 108 (east). PREP's tag is drawn first.
+fn open_kitchen_floor(s: &mut Session) {
+    s.execute("layer.current", &json!({"name": "A-WALL"})).unwrap();
+    rect(s, 0.0, 0.0, 720.0, 360.0);
+    rect(s, 6.0, 6.0, 714.0, 354.0);
+    // The counter round the kitchen's tag: one line, no wall's other face.
+    rect(s, 330.0, 200.0, 450.0, 270.0);
+    s.execute("layer.current", &json!({"name": "A-AREA-IDEN"})).unwrap();
+    for (at, t) in [([100.0, 250.0], "PREP"), ([110.0, 230.0], "110"), ([360.0, 250.0], "KITCHEN"), ([370.0, 230.0], "109")] {
+        text(s, at, t);
+    }
+    text(s, [600.0, 250.0], "PICKUP");
+    text(s, [610.0, 230.0], "108");
+}
+
+/// Q6942: rooms open to each other on one floor, one of them known by a tag another trade's
+/// plan puts beside its name (the spec room's `at`): each tag's room is built once with its own
+/// number. The name by that tag takes its spec room (not the first spec room of another name on
+/// the same floor, which left PREP 110 unbuilt and KITCHEN 109 built twice), and an outline drawn
+/// round a tag out on the floor (a counter, no wall along it) is no room carved out of it.
+#[test]
+fn open_rooms_each_take_their_own_tags_room_and_a_counter_carves_none() {
+    let mut s = Session::new();
+    s.execute("layer.new", &json!({"name": "A-WALL", "current": true})).unwrap();
+    s.execute("layer.new", &json!({"name": "A-AREA-IDEN"})).unwrap();
+    open_kitchen_floor(&mut s);
+    let levels = json!([{"name": "Level 1", "elevation_ft": 0.0, "height_ft": 10.0, "ceiling_ft": 9.0, "region": L1}]);
+    s.execute("bspec.draft", &json!({"store": true, "levels": levels})).unwrap();
+    let mut spec = s.execute("bspec.get", &json!({})).unwrap()["spec"].clone();
+    spec["rooms"] = json!([
+        {"name": "KITCHEN", "number": "109"},
+        {"name": "PICKUP", "number": "108"},
+        {"name": "PREP", "number": "110", "at": [110.0, 230.0]}
+    ]);
+    spec["shells"] = json!({"Level 1": [[0.0, 0.0, 720.0, 360.0]]});
+    s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap();
+    let r = s.execute("model.build", &json!({})).unwrap();
+    let list = s.execute("rooms.list", &json!({"outline": false})).unwrap();
+    let rooms = list["rooms"].as_array().unwrap();
+    let floor = 708.0 * 348.0 / 144.0;
+    let mut total = 0.0;
+    for (number, name) in [("110", "PREP"), ("109", "KITCHEN"), ("108", "PICKUP")] {
+        let of: Vec<&Value> = rooms.iter().filter(|x| x["number"] == json!(number)).collect();
+        assert_eq!(of.len(), 1, "room {number} once: {list} {r}");
+        assert_eq!(of[0]["name"], json!(name), "{list}");
+        let area = of[0]["areaSqFt"].as_f64().unwrap();
+        // Not the counter's 58 sf: a share of the open floor.
+        assert!(area > 0.15 * floor, "room {number}: {area} sf of the {floor:.0} sf floor: {list}");
+        total += area;
+    }
+    assert!(total > 0.95 * floor && total <= floor + 1.0, "the rooms cover {total} of {floor:.0} sf: {list}");
+}

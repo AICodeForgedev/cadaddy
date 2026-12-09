@@ -70,19 +70,10 @@ pub(super) fn plumbing_sheets(job: &GuidedJob) -> BTreeSet<String> {
 pub(super) fn fixture_tag_sheets(job: &GuidedJob) -> BTreeSet<String> {
     let mut out = plumbing_sheets(job);
     out.retain(|k| !cadaddy_mepfix::sheet_facts::discipline_of(k).eq_ignore_ascii_case("A"));
-    let combined = cadaddy_mepfix::wordrules::words("sheets.combined_mep_title_words");
     for c in job.sheets.as_ref().and_then(|v| v.get("sheets")).and_then(Value::as_array).into_iter().flatten() {
         let text = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("");
         let number = sheet_key(text("number"));
-        // The title's words, spaced, so a designation is matched whole (`MEP`, not a word's start).
-        let words: Vec<String> = text("title")
-            .to_ascii_uppercase()
-            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '/' || ch == '&' || ch == '.'))
-            .filter(|w| !w.is_empty())
-            .map(str::to_string)
-            .collect();
-        let title = format!(" {} ", words.join(" "));
-        if !number.is_empty() && combined.iter().any(|w| title.contains(&format!(" {w} "))) {
+        if !number.is_empty() && cadaddy_mepfix::sheet_facts::title_names_combined_trades(text("title")) {
             out.insert(number);
         }
     }
@@ -550,15 +541,23 @@ pub(super) fn plumbing_fixtures_in(
             diagrams.entry(sheet_key(&r.number)).or_default().extend(found_here);
         }
     }
+    // A view titled as an isometric or a diagram is one though its title says PLAN as well
+    // (`sheets.diagram_not_plan_words`, Q6945: `SANITARY ISOMETRIC PLAN`): it tags the plan's
+    // fixtures again, never more of them (Q6984: its tags, laid on the floor by its own fit, were
+    // built as a second toilet, hydrant and pump beside the plan's).
+    let over_plan = cadaddy_mepfix::wordrules::words("sheets.diagram_not_plan_words");
+    let diagram_titled = |t: &str| cadaddy_mepfix::sheet_reader::title_names(t, over_plan);
     found.retain(|(tag, at, h, sheet, handle)| {
         let Some(rect) = rects.get(&sheet_key(sheet)).and_then(|rs| rs.iter().find(|r| inside(r, at))) else { return true };
         let (plans, others) = sheet_views.entry(rect.map(f64::to_bits)).or_insert_with(|| own_views_titled(views, d, rect));
+        let in_plan = plans.iter().any(|(r, t)| inside(r, at) && !diagram_titled(t));
+        let in_diagram_view = plans.iter().any(|(r, t)| inside(r, at) && diagram_titled(t));
         // An isometric's tag stands beside the symbol it labels, past the diagram's linework (a
         // trench drain's grate is a fill, Q6896): within reach of the diagram it is the diagram's.
         let reach = DIAGRAM_TAG_REACH * h.max(0.0);
         let near = |g: &[f64; 4]| inside(&[g[0] - reach, g[1] - reach, g[2] + reach, g[3] + reach], at);
         let in_diagram = diagrams.get(&sheet_key(sheet)).is_some_and(|gs| gs.iter().any(near));
-        if plans.iter().any(|(r, _)| inside(r, at)) || !(in_diagram || others.iter().any(|r| inside(r, at))) {
+        if in_plan || !(in_diagram || in_diagram_view || others.iter().any(|r| inside(r, at))) {
             return true;
         }
         left.push((

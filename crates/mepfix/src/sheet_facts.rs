@@ -60,6 +60,10 @@ pub struct SheetIdent {
     /// `title_block` (under a "DRAWING TITLE" label) or `largest_number` (the largest
     /// sheet-number lettering on the sheet).
     pub source: String,
+    /// The title was read by the looser rules of a title block lettered in strokes
+    /// ([`identify_sheet_in`]).
+    #[serde(skip)]
+    pub loose: bool,
 }
 
 /// A view drawn on the sheet, from its title.
@@ -104,8 +108,13 @@ pub struct SheetFacts {
 
 /// The model-space text of a drawing, one item per line of text.
 pub fn texts(d: &Drawing) -> Vec<TextItem> {
+    texts_where(d, &|_| true)
+}
+
+/// [`texts`] of the objects `keep` takes.
+fn texts_where(d: &Drawing, keep: &dyn Fn(&cadaddy_doc::Entity) -> bool) -> Vec<TextItem> {
     let mut out = Vec::new();
-    for e in d.model.iter() {
+    for e in d.model.iter().filter(|e| keep(e)) {
         if out.len() >= MAX_TEXTS {
             break;
         }
@@ -123,12 +132,25 @@ pub fn texts(d: &Drawing) -> Vec<TextItem> {
     out
 }
 
+/// [`texts_with_tags`] without the OCR's readings the PDF import kept for review (a lone letter
+/// misread off a hatch or a corner, a person's to check): the lettering a reader may take for a
+/// mark, a tag or a label (Q6881). (A scale or dimension reader keeps them: an unsure figure
+/// there is still a figure.)
+pub fn mark_texts(d: &Drawing) -> Vec<TextItem> {
+    texts_with_tags_where(d, &|e| !e.common.layer.eq_ignore_ascii_case(cadaddy_io::pdf_read::OCR_REVIEW_LAYER))
+}
+
 /// [`texts`] and the visible attribute lettering of the drawing's block references (a PDF
 /// import keeps a symbol's tag, such as a one-line's feeder tag, as its attribute): what a table
 /// or diagram reader sees printed on the sheet.
 pub fn texts_with_tags(d: &Drawing) -> Vec<TextItem> {
-    let mut out = texts(d);
-    for e in d.model.iter() {
+    texts_with_tags_where(d, &|_| true)
+}
+
+/// [`texts_with_tags`] of the objects `keep` takes.
+fn texts_with_tags_where(d: &Drawing, keep: &dyn Fn(&cadaddy_doc::Entity) -> bool) -> Vec<TextItem> {
+    let mut out = texts_where(d, keep);
+    for e in d.model.iter().filter(|e| keep(e)) {
         if out.len() >= MAX_TEXTS {
             break;
         }
@@ -184,6 +206,34 @@ pub fn discipline_of(number: &str) -> String {
 /// A sheet number's leading capitals as printed (`EP` of `EP101`).
 pub fn designator_letters(number: &str) -> String {
     number.trim().chars().take_while(char::is_ascii_uppercase).collect()
+}
+
+/// Whether a sheet title names the combined trades (`sheets.combined_mep_title_words`: `MEP ROOF
+/// PLAN`, `MECHANICAL & PLUMBING PLAN`), each designation matched as whole words (`MEP`, not a
+/// word's start).
+pub fn title_names_combined_trades(title: &str) -> bool {
+    let words: Vec<String> = title
+        .to_ascii_uppercase()
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '/' || ch == '&' || ch == '.'))
+        .filter(|w| !w.is_empty())
+        .take(MAX_TITLE_WORDS)
+        .map(str::to_string)
+        .collect();
+    let spaced = format!(" {} ", words.join(" "));
+    crate::wordrules::words("sheets.combined_mep_title_words").iter().any(|w| spaced.contains(&format!(" {w} ")))
+}
+
+/// Words of a sheet title looked at (a guard against hostile text).
+const MAX_TITLE_WORDS: usize = 64;
+
+/// Whether a sheet is a combined mechanical and plumbing sheet (Q6947): its number's letters
+/// name both trades (`sheets.combined_mech_plumbing_codes`: `ME-4`, `MP-101`) or its title does
+/// ([`title_names_combined_trades`]). Such a plan draws ductwork and piping on one sheet, so both
+/// trades' readers read it.
+pub fn combined_mech_plumbing(number: &str, title: &str) -> bool {
+    let letters = designator_letters(number);
+    (!letters.is_empty() && crate::wordrules::words("sheets.combined_mech_plumbing_codes").contains(&letters.as_str()))
+        || title_names_combined_trades(title)
 }
 
 /// Whether a sheet number's letters are a discipline designator a set numbers its sheets by (rule
@@ -253,12 +303,61 @@ pub fn number_candidates(d: &Drawing, texts: &[TextItem]) -> Vec<NumberCandidate
 
 /// The sheet's number, title and discipline from its title block.
 pub fn identify_sheet(texts: &[TextItem]) -> Option<SheetIdent> {
+    identify_sheet_in(texts, &HashSet::new())
+}
+
+/// Where the page's OCR lettering stands (texts read off strokes or outlines, in
+/// [`cadaddy_io::pdf_read::is_ocr_style`] styles): for [`identify_sheet_in`].
+pub fn ocr_lettering(d: &Drawing) -> HashSet<(i64, i64)> {
+    d.model
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntityKind::Text(t) if cadaddy_io::pdf_read::is_ocr_style(&t.style) => Some(spot(t.insert.xy())),
+            _ => None,
+        })
+        .take(MAX_TEXTS)
+        .collect()
+}
+
+/// A text's insertion point as a key of [`ocr_lettering`].
+fn spot(p: Vec2) -> (i64, i64) {
+    ((p.x * 1000.0).round() as i64, (p.y * 1000.0).round() as i64)
+}
+
+/// [`identify_sheet`]; `ocr`: where the page's OCR lettering stands ([`ocr_lettering`]). A title
+/// block whose label the OCR read is lettered in strokes: where the plain rules find no title
+/// under its label, the looser ones read it ([`title_lines`]) and the ident says so
+/// ([`SheetIdent::loose`]), Q6905.
+pub fn identify_sheet_in(texts: &[TextItem], ocr: &HashSet<(i64, i64)>) -> Option<SheetIdent> {
+    let mut id = labelled_sheet(texts, ocr)?;
+    // A title block that labels its title SHEET NAME (the number found as before): the lines
+    // under that label are the title, where none was read; a title so read is a looser one
+    // (the sheet reader's whole title stays over a part of it, Q6905).
+    if id.title.is_empty()
+        && let Some(l) = texts.iter().filter(|t| horizontal(t)).find(|t| t.value.to_ascii_uppercase().starts_with("SHEET NAME"))
+    {
+        let mut title = title_lines(texts, l, false);
+        if title.is_empty() && ocr.contains(&spot(l.at)) {
+            title = title_lines(texts, l, true);
+        }
+        if !title.is_empty() {
+            id.title = title.join(" ");
+            id.loose = true;
+        }
+    }
+    Some(id)
+}
+
+/// [`identify_sheet_in`] by the title block's DRAWING TITLE / SHEET TITLE label, its number
+/// label, else the largest sheet number.
+fn labelled_sheet(texts: &[TextItem], ocr: &HashSet<(i64, i64)>) -> Option<SheetIdent> {
     let label = texts.iter().filter(|t| horizontal(t)).find(|t| {
         let u = t.value.to_ascii_uppercase();
         u.starts_with("DRAWING TITLE") || u.starts_with("SHEET TITLE")
     });
     if let Some(l) = label {
         let h = l.height;
+        let stroked = ocr.contains(&spot(l.at));
         // The sheet number: the largest sheet-number lettering below the label, near it.
         let number = texts
             .iter()
@@ -266,27 +365,13 @@ pub fn identify_sheet(texts: &[TextItem]) -> Option<SheetIdent> {
             .max_by(|a, b| {
                 designator_prefix(number_text(&a.value)).cmp(&designator_prefix(number_text(&b.value))).then(a.height.total_cmp(&b.height))
             });
-        // The title: the lines right under the label, top down, until a gap or the number.
-        let mut lines: Vec<&TextItem> = texts
-            .iter()
-            .filter(|t| {
-                horizontal(t)
-                    && ((t.at.x - l.at.x).abs() <= 3.0 * h || (centre_x(t) - centre_x(l)).abs() <= 3.0 * h)
-                    && t.at.y < l.at.y
-                    && t.at.y > l.at.y - 14.0 * h
-                    && t.height >= 0.9 * h
-                    && !is_sheet_number(number_text(&t.value))
-            })
-            .collect();
-        lines.sort_by(|a, b| b.at.y.total_cmp(&a.at.y));
-        let mut title: Vec<&str> = Vec::new();
-        let mut last_y = l.at.y;
-        for t in lines {
-            if last_y - t.at.y > 3.0 * t.height.max(h) {
-                break;
-            }
-            title.push(&t.value);
-            last_y = t.at.y;
+        // The title: the lines right under the label, top down, until a gap or the number; a
+        // title block lettered in strokes whose lines the plain rules find none of, by the looser
+        // ones.
+        let mut title = title_lines(texts, l, false);
+        let loose = stroked && title.is_empty();
+        if loose {
+            title = title_lines(texts, l, true);
         }
         if let Some(n) = number {
             return Some(SheetIdent {
@@ -294,6 +379,7 @@ pub fn identify_sheet(texts: &[TextItem]) -> Option<SheetIdent> {
                 title: title.join(" "),
                 discipline: discipline_of(number_text(&n.value)),
                 source: "title_block".into(),
+                loose,
             });
         }
     }
@@ -313,6 +399,7 @@ pub fn identify_sheet(texts: &[TextItem]) -> Option<SheetIdent> {
                 title: String::new(),
                 discipline: discipline_of(number_text(&n.value)),
                 source: "number_label".into(),
+                loose: false,
             });
         }
     }
@@ -337,8 +424,81 @@ pub fn identify_sheet(texts: &[TextItem]) -> Option<SheetIdent> {
             title: String::new(),
             discipline: discipline_of(number_text(&n.value)),
             source: "largest_number".into(),
+            loose: false,
         })
 }
+
+/// The title lines under a title block's label `l`, top down, until a gap or the number. Plain
+/// (`loose` false): lines lined up with the label, each within three line heights of the one
+/// over it. Loose (a title block lettered in strokes, read back with its lines' spacing kept
+/// and none of its alignment, Q6905): the first line may stand further below the label, each
+/// next one lines up with the line over it, and pieces on one baseline run on as one line.
+fn title_lines<'a>(texts: &'a [TextItem], l: &TextItem, loose: bool) -> Vec<&'a str> {
+    let h = l.height;
+    let reach = if loose { TITLE_COLUMN_REACH } else { 3.0 };
+    let mut lines: Vec<&TextItem> = texts
+        .iter()
+        .filter(|t| {
+            horizontal(t)
+                && ((t.at.x - l.at.x).abs() <= reach * h || (centre_x(t) - centre_x(l)).abs() <= 3.0 * h)
+                && t.at.y < l.at.y
+                && t.at.y > l.at.y - 14.0 * h
+                && t.height >= 0.9 * h
+                && !is_sheet_number(number_text(&t.value))
+        })
+        .collect();
+    let mut title: Vec<&str> = Vec::new();
+    let mut last_y = l.at.y;
+    if !loose {
+        lines.sort_by(|a, b| b.at.y.total_cmp(&a.at.y));
+        for t in lines {
+            if last_y - t.at.y > 3.0 * t.height.max(h) {
+                break;
+            }
+            title.push(&t.value);
+            last_y = t.at.y;
+        }
+        return title;
+    }
+    // top down, and along each line (its baseline to half the label's height)
+    let row = |t: &TextItem| -(t.at.y / (0.5 * h)).round() as i64;
+    lines.sort_by(|a, b| row(a).cmp(&row(b)).then(a.at.x.total_cmp(&b.at.x)));
+    let lined_up = |t: &TextItem, over: &TextItem, tol: f64| (t.at.x - over.at.x).abs() <= tol || (centre_x(t) - centre_x(over)).abs() <= tol;
+    // a piece right after the line's last one on its baseline
+    let runs_on = |t: &TextItem, last: &TextItem| {
+        let end = last.at.x + last.value.chars().count().min(200) as f64 * AVG_LETTER_WIDTH * last.height;
+        (t.at.y - last.at.y).abs() <= 0.3 * last.height && t.at.x > last.at.x && t.at.x - end <= 2.0 * last.height
+    };
+    let (mut first_of_line, mut last): (Option<&TextItem>, Option<&TextItem>) = (None, None);
+    for t in lines {
+        // (the label sits at the top of its cell, the title lower in it)
+        let gap = if title.is_empty() { FIRST_TITLE_LINE_GAP } else { 3.0 };
+        if last_y - t.at.y > gap * t.height.max(h) {
+            break;
+        }
+        if last.is_some_and(|p| runs_on(t, p)) {
+            title.push(&t.value);
+            last = Some(t);
+            continue;
+        }
+        let aligned = match first_of_line {
+            None => lined_up(t, l, 3.0 * h),
+            Some(o) => lined_up(t, o, 3.0 * t.height.max(o.height)),
+        };
+        if aligned {
+            title.push(&t.value);
+            last_y = t.at.y;
+            (first_of_line, last) = (Some(t), Some(t));
+        }
+    }
+    title
+}
+
+/// How far (label heights) to either side of a title block's label its title lines are looked for.
+const TITLE_COLUMN_REACH: f64 = 30.0;
+
+/// How many line heights below its label a title block's first title line may stand.
+const FIRST_TITLE_LINE_GAP: f64 = 6.0;
 
 /// The middle of a line's lettering, from its start and an average letter width (a title block
 /// may centre its title under the label, so the lines start at other places than the label).
@@ -382,6 +542,171 @@ fn scale_text(t: &str) -> String {
     }
     let after = u.find(':').map_or(u.get(5..).unwrap_or(""), |i| u.get(i + 1..).unwrap_or(""));
     after.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Most pieces one scale line is read from ([`pieced_scale_lines`]): `SCALE:`, `1/4"`, `=`, `1'-0"`.
+const MAX_SCALE_PIECES: usize = 4;
+/// Most texts weighed as pieces of scale lines on one sheet (a guard against hostile files).
+const MAX_SCALE_PIECE_TEXTS: usize = 20_000;
+
+/// A text that may be one piece of a scale line: a `SCALE` label, or a short run of a scale's
+/// characters with a digit (or what lettering read from strokes takes for one: O, I, l).
+fn scale_piece(v: &str) -> bool {
+    let u = v.trim().to_ascii_uppercase();
+    let body = u.strip_prefix("SCALE").map_or(u.as_str(), |b| b.trim_start_matches([':', ' ']));
+    let label = u.starts_with("SCALE");
+    u.len() <= 24
+        && (body.is_empty() && label
+            || body == "="
+            || says_nts(body)
+            || body.chars().any(|c| c.is_ascii_digit() || c == 'O')
+                && body.chars().all(|c| c.is_ascii_digit() || " /\"'-=.OIL\u{2019}\u{2032}\u{201D}\u{2033}".contains(c)))
+}
+
+/// Whether lettering says "not to scale" however it is spaced or dotted (`N T S`, `N.T.S.`).
+fn says_nts(v: &str) -> bool {
+    let letters: String = v.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_uppercase();
+    letters == "NTS" || letters == "NOTTOSCALE"
+}
+
+/// The scale lettering the PDF import lent into a symbol (`PDF-SYM-*`: a word the sheet prints
+/// more than once, its strokes drawn once as a block, its reading the block's tag), as texts:
+/// the `SCALE` label of every view titled alike is one (Q6951). Only what can be a scale line or
+/// a piece of one; a symbol's mark is never a title.
+fn lent_scale_lettering(d: &Drawing) -> Vec<TextItem> {
+    let mut out = Vec::new();
+    for e in d.model.iter().take(MAX_OBJECTS) {
+        let EntityKind::Insert(ins) = &e.kind else { continue };
+        if !ins.block.starts_with("PDF-SYM-") {
+            continue;
+        }
+        for a in ins.attribs.iter().filter(|a| !a.invisible) {
+            let t = &a.text;
+            let value = t.value.trim().to_string();
+            let at = t.insert.xy();
+            if value.is_empty() || !at.is_finite() || !t.height.is_finite() || t.height <= 0.0 || out.len() >= MAX_SCALE_PIECE_TEXTS {
+                continue;
+            }
+            let item = TextItem { value, at, height: t.height, rotation: if t.rotation.is_finite() { t.rotation } else { 0.0 } };
+            if is_scale_line(&item) || scale_piece(&item.value) {
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
+/// The scale a run of pieces prints, in reading order (Q6951): the paper length (the first
+/// piece after a `SCALE` label: a fraction, or inches with their mark) and the real length (the
+/// rest, after its `=`). Lettering read from strokes confuses O with 0 and I or l with 1, and
+/// can lose a length's marks (`1 O` for `1'-0"`): taken only where the whole run then reads as
+/// one of the standard scales ([`cadaddy_io::pdf_read::standard_pair_scale`]), so a word, a
+/// lone length or two dimension strings never do. Gives the scale as printed (`1/4" = 1'-0"`).
+fn pieced_scale_text(pieces: &[&str]) -> Option<String> {
+    let fix = |s: &str| -> String {
+        s.to_ascii_uppercase()
+            .replace(['\u{2019}', '\u{2032}'], "'")
+            .replace(['\u{201D}', '\u{2033}'], "\"")
+            .chars()
+            .map(|c| match c {
+                'O' => '0',
+                'I' | 'L' => '1',
+                c => c,
+            })
+            .collect()
+    };
+    let (first, rest) = pieces.split_first()?;
+    let first = first.trim();
+    let label = first.to_ascii_uppercase().starts_with("SCALE");
+    let first = if label { first.get(5..).unwrap_or("").trim_start_matches([':', ' ']) } else { first };
+    // `SCALE` and `N T S` apart: the view is drawn to no scale
+    if label && first.is_empty() && !rest.is_empty() && says_nts(&rest.join(" ")) {
+        return Some("NTS".to_string());
+    }
+    let (paper, rest) = if first.is_empty() { (*rest.first()?, rest.get(1..)?) } else { (first, rest) };
+    if rest.is_empty() {
+        return None;
+    }
+    let paper = fix(paper);
+    let paper = paper.trim().trim_end_matches(['=', ' ']);
+    let inches = paper.ends_with('"');
+    let paper = paper.trim_end_matches(['"', ' ']);
+    if paper.is_empty() || !(inches || paper.contains('/')) || !paper.chars().all(|c| c.is_ascii_digit() || " /-.".contains(c)) {
+        return None;
+    }
+    let real = fix(&rest.join(" "));
+    let real = real.trim().trim_start_matches(['=', '-', ' ']).trim();
+    let real = if real.contains('\'') {
+        real.to_string()
+    } else {
+        // a length in whole feet whose marks didn't read: feet, a gap or a dash, a zero
+        let (feet, zero) = real.split_once([' ', '-'])?;
+        let zero = zero.trim().trim_start_matches(['-', ' ']).trim_end_matches('"');
+        if !(1..=2).contains(&feet.len()) || !feet.chars().all(|c| c.is_ascii_digit()) || zero.is_empty() || !zero.chars().all(|c| c == '0') {
+            return None;
+        }
+        format!("{feet}'-0\"")
+    };
+    cadaddy_io::pdf_read::standard_pair_scale(&format!("{paper}\" {real}"))?;
+    let text = format!("{paper}\" = {real}");
+    note_scale(&text).is_some().then_some(text)
+}
+
+/// The scale lines printed in pieces (Q6951: `1/4` and `1 O` read apart, the "=" and the marks
+/// between them not read): pieces ([`scale_piece`]) of one size on one baseline, each starting
+/// within its neighbour's letters and the gap of an "=" and its spaces, joined in reading order
+/// where they read as a scale ([`pieced_scale_text`]) and no piece past the first is a scale
+/// line of its own. Each is a line at its first piece, reading as the scale it prints; the
+/// fewest pieces that read win, and a piece is in one line only.
+fn pieced_scale_lines(texts: &[TextItem], lent: &[TextItem]) -> Vec<TextItem> {
+    let mut pieces: Vec<&TextItem> = texts
+        .iter()
+        .chain(lent)
+        .filter(|t| horizontal(t) && t.height.is_finite() && t.height > 0.0 && scale_piece(&t.value))
+        .take(MAX_SCALE_PIECE_TEXTS)
+        .collect();
+    pieces.sort_by(|a, b| a.at.x.total_cmp(&b.at.x).then(a.at.y.total_cmp(&b.at.y)));
+    let mut used = vec![false; pieces.len()];
+    let mut out = Vec::new();
+    for i in 0..pieces.len() {
+        let Some(&a) = pieces.get(i) else { continue };
+        if used.get(i).copied().unwrap_or(true) || is_scale_line(a) && note_scale(&a.value).is_some() {
+            continue;
+        }
+        let h = a.height;
+        let mut run = vec![i];
+        let mut found = None;
+        while run.len() < MAX_SCALE_PIECES {
+            let Some(&last) = run.last().and_then(|&k| pieces.get(k)) else { break };
+            let reach = (last.value.chars().count() as f64 + 6.0) * last.height;
+            let next = (0..pieces.len())
+                .filter(|&k| !run.contains(&k) && !used.get(k).copied().unwrap_or(true))
+                .filter_map(|k| pieces.get(k).map(|t| (k, *t)))
+                .filter(|(_, t)| {
+                    let along = t.at.x - last.at.x;
+                    t.height >= 0.7 * h && t.height <= 1.4 * h && (t.at.y - a.at.y).abs() <= 0.35 * h && along > 0.0 && along <= reach
+                })
+                .min_by(|x, y| x.1.at.x.total_cmp(&y.1.at.x));
+            let Some((k, t)) = next else { break };
+            if is_scale_line(t) {
+                break;
+            }
+            run.push(k);
+            let values: Vec<&str> = run.iter().filter_map(|&k| pieces.get(k).map(|t| t.value.as_str())).collect();
+            if let Some(text) = pieced_scale_text(&values) {
+                found = Some(text);
+                break;
+            }
+        }
+        let Some(value) = found else { continue };
+        for &k in &run {
+            if let Some(u) = used.get_mut(k) {
+                *u = true;
+            }
+        }
+        out.push(TextItem { value, ..a.clone() });
+    }
+    out
 }
 
 /// How far beside its designator a boxed view title's name starts, in the designator's heights.
@@ -453,7 +778,8 @@ fn bar_title<'a>(texts: &'a [TextItem], s: &TextItem, rules: &[[f64; 3]]) -> Opt
 
 /// The views on the sheet: a title is the larger line right above a "SCALE:" line, or the name
 /// beside the designator that stands above it, or the title standing on the rule the "SCALE:"
-/// line hangs under (a title bar).
+/// line hangs under (a title bar). A scale line printed in pieces reads joined
+/// ([`pieced_scale_lines`]).
 pub fn view_titles(d: &Drawing, texts: &[TextItem]) -> Vec<ViewTitle> {
     views_and_notes(d, texts).0
 }
@@ -596,7 +922,13 @@ fn views_and_notes(d: &Drawing, texts: &[TextItem]) -> (Vec<ViewTitle>, Vec<Scal
     let mut notes: Vec<ScaleNote> = Vec::new();
     // The sheet's horizontal rules, gathered the first time a title bar is looked for.
     let mut rules: Option<Vec<[f64; 3]>> = None;
-    for s in texts.iter().filter(|t| horizontal(t) && is_scale_line(t)) {
+    // a scale line printed in pieces, or lettering lent into a symbol, is a view's only under its
+    // title (never a note of its own)
+    let lent = lent_scale_lettering(d);
+    let pieced = pieced_scale_lines(texts, &lent);
+    let lines = texts.iter().filter(|t| horizontal(t) && is_scale_line(t)).map(|t| (t, false));
+    let lent_lines = lent.iter().filter(|t| horizontal(t) && is_scale_line(t)).map(|t| (t, true));
+    for (s, titled_only) in lines.chain(lent_lines).chain(pieced.iter().map(|t| (t, true))) {
         let h = s.height;
         let Some(title) = texts
             .iter()
@@ -611,7 +943,9 @@ fn views_and_notes(d: &Drawing, texts: &[TextItem]) -> (Vec<ViewTitle>, Vec<Scal
             .min_by(|a, b| (a.at.y - s.at.y).total_cmp(&(b.at.y - s.at.y)))
             .or_else(|| bar_title(texts, s, rules.get_or_insert_with(|| title_rules(d))))
         else {
-            notes.push(ScaleNote { scale: note_scale(&s.value), view: None, at: [s.at.x, s.at.y], height: h });
+            if !titled_only {
+                notes.push(ScaleNote { scale: note_scale(&s.value), view: None, at: [s.at.x, s.at.y], height: h });
+            }
             continue;
         };
         // A boxed title: the view's designator (`A1`) stands over the scale, its name beside it.
@@ -669,6 +1003,9 @@ fn views_and_notes(d: &Drawing, texts: &[TextItem]) -> (Vec<ViewTitle>, Vec<Scal
             let reads = |t: &str| crate::sheet_reader::parse_scale(t).is_some_and(|k| k.is_finite() && k > 0.0);
             if !nts && !v.not_to_scale && reads(&st) && !v.scale_text.as_deref().is_some_and(reads) {
                 v.scale_text = Some(st);
+            } else if nts && v.scale_text.is_none() {
+                // a SCALE label read apart from its N T S (Q6951)
+                v.not_to_scale = true;
             }
             continue;
         }
@@ -1476,7 +1813,7 @@ pub fn only_other_views_print(d: &Drawing, k: f64, tolerance: f64) -> Option<Str
 /// The sheet and its views.
 pub fn read_sheet_facts(d: &Drawing) -> SheetFacts {
     let t = texts(d);
-    SheetFacts { sheet: identify_sheet(&t), views: view_titles(d, &t) }
+    SheetFacts { sheet: identify_sheet_in(&t, &ocr_lettering(d)), views: view_titles(d, &t) }
 }
 
 #[cfg(test)]
@@ -1484,6 +1821,32 @@ mod tests {
     use super::*;
     use cadaddy_doc::{Common, HAlign, Line, Space, Text, VAlign};
     use cadaddy_geom::Vec3;
+
+    /// Q6881: the OCR's readings the PDF import kept for review (a lone letter misread off a
+    /// hatch or a corner) are no mark; the same letter on a drawing layer is one. (The sheet's
+    /// texts keep them: a scale reader weighs an unsure dimension figure too.)
+    #[test]
+    fn ocr_readings_kept_for_review_are_no_marks() {
+        let mut d = Drawing::default();
+        for (layer, x) in [("TEXT", 10.0), (cadaddy_io::pdf_read::OCR_REVIEW_LAYER, 50.0)] {
+            let t = Text {
+                insert: Vec3::new(x, 10.0, 0.0),
+                align_pt: None,
+                height: 3.0,
+                value: "J".into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: HAlign::default(),
+                valign: VAlign::default(),
+            };
+            d.add(&Space::Model, Common { layer: layer.into(), ..Common::default() }, EntityKind::Text(t)).ok();
+        }
+        let at = |v: Vec<TextItem>| v.into_iter().map(|t| (t.value, t.at.x)).collect::<Vec<_>>();
+        assert_eq!(at(mark_texts(&d)), [("J".to_string(), 10.0)]);
+        assert_eq!(at(texts_with_tags(&d)).len(), 2);
+    }
 
     /// Q6582: a title block's address or phone line read as the title is no sheet title; a
     /// sheet title with numbers in it (a level, a building, a sheet count) is one.
@@ -1806,6 +2169,66 @@ mod tests {
         );
     }
 
+    /// Every text of `d` as read by the OCR (a title block lettered in strokes).
+    fn stroked_label(d: &Drawing) -> HashSet<(i64, i64)> {
+        d.model
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EntityKind::Text(t) => Some(spot(t.insert.xy())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_sheet_name_label_names_the_sheet_too() {
+        // Q6905: a title block labelled SHEET NAME (its number under SHEET NUMBER below): the
+        // lines under the label are the title, as under DRAWING TITLE.
+        let mut d = Drawing::default();
+        for i in 0..20 {
+            text(&mut d, "NOTE", 10.0, f64::from(i) * 10.0, 4.0);
+        }
+        text(&mut d, "SHEET NAME:", 900.0, 92.0, 4.0);
+        text(&mut d, "MECHANICAL", 902.0, 82.0, 5.6);
+        text(&mut d, "PLAN", 902.0, 75.0, 5.6);
+        text(&mut d, "SHEET NUMBER:", 900.0, 50.0, 4.0);
+        text(&mut d, "Q1.0", 905.0, 30.0, 14.0);
+        let s = identify_sheet(&texts(&d)).expect("title block");
+        // the number as the title block's number label gives it; the title a looser read
+        assert_eq!((s.number.as_str(), s.title.as_str(), s.source.as_str(), s.loose), ("Q1.0", "MECHANICAL PLAN", "number_label", true));
+        assert!(ocr_lettering(&d).is_empty(), "lettered in text");
+        // the lines centred in the cell under a label at its left, the first further below it
+        // than the lines stand apart; a note in the next cell over is no line of it
+        let mut d = Drawing::default();
+        for i in 0..20 {
+            text(&mut d, "NOTE", 10.0, f64::from(i) * 10.0, 4.0);
+        }
+        text(&mut d, "SHEET TITLE", 900.0, 100.0, 3.0);
+        text(&mut d, "SANITARY WASTE AND", 906.0, 80.0, 6.0);
+        text(&mut d, "VENT PLAN", 920.0, 71.0, 6.0);
+        text(&mut d, "PROJECT NO. 12", 1000.0, 76.0, 6.0);
+        text(&mut d, "SHEET NUMBER", 900.0, 50.0, 3.0);
+        text(&mut d, "Q1.3", 905.0, 30.0, 14.0);
+        // read back off strokes, its lines' spacing kept, none of its alignment
+        let s = identify_sheet_in(&texts(&d), &stroked_label(&d)).expect("title block");
+        assert_eq!((s.number.as_str(), s.title.as_str()), ("Q1.3", "SANITARY WASTE AND VENT PLAN"));
+        // lettered in text: the plain rules (the sheet reader reads such a title)
+        let s = identify_sheet_in(&texts(&d), &HashSet::new()).expect("title block");
+        assert_eq!((s.number.as_str(), s.title.as_str()), ("Q1.3", ""));
+        // two pieces on one baseline run on as one line
+        let mut d = Drawing::default();
+        for i in 0..20 {
+            text(&mut d, "NOTE", 10.0, f64::from(i) * 10.0, 4.0);
+        }
+        text(&mut d, "SHEET NAME:", 900.0, 100.0, 3.0);
+        text(&mut d, "DETAILS", 931.0, 78.0, 6.0);
+        text(&mut d, "TYPICAL", 902.0, 78.0, 6.0);
+        text(&mut d, "SHEET NUMBER:", 900.0, 50.0, 3.0);
+        text(&mut d, "Q5.1", 905.0, 30.0, 14.0);
+        let s = identify_sheet_in(&texts(&d), &stroked_label(&d)).expect("title block");
+        assert_eq!(s.title, "TYPICAL DETAILS");
+    }
+
     #[test]
     fn without_a_label_the_largest_sheet_number_wins() {
         let mut d = Drawing::default();
@@ -2105,6 +2528,120 @@ mod tests {
         assert_eq!(identify_sheet(&texts(&d)).map(|s| s.number), Some("E-12".to_string()));
         for n in ["E-12", "FP-1.1", "M2.01", "LV-3", "Q-7"] {
             assert!(designator_prefix(n), "{n}");
+        }
+    }
+
+    /// Q6951: a view whose scale line lettering read off strokes gives in pieces (`1/4` and
+    /// `1 O`: the "=", the inch and foot marks lost, the 0 read as O), or whose page prints it in
+    /// pieces (`SCALE:`, `3/8"`, `=`, `1'-0"`), is found with its scale; pieces that read as no
+    /// standard scale (two dimension strings, a ten, a word), or stand apart, are no scale line.
+    #[test]
+    fn a_scale_line_in_pieces_marks_its_view_title() {
+        let mut d = bordered();
+        bar_view(&mut d, 100.0, 60.0, "1", "ELECTRICAL LIGHTING PLAN", "1/4");
+        text(&mut d, "1 O", 348.2, 49.9, 4.9);
+        plan(&mut d, 700.0, 100.0, 400.0, 260.0);
+        text(&mut d, "ENLARGED PLAN", 700.0, 75.0, 7.4);
+        text(&mut d, "SCALE:", 700.0, 66.0, 4.6);
+        text(&mut d, "3/8\"", 730.0, 66.0, 4.6);
+        text(&mut d, "=", 750.0, 66.0, 4.6);
+        text(&mut d, "1'-0\"", 760.0, 66.0, 4.6);
+        // not scales: two dimension strings, a ten, a lone fraction with its piece far off, a word
+        for (i, (a, b)) in [("8\"", "16'-8\""), ("1/4", "10"), ("1/4", "IOLA"), ("1/8", "")].iter().enumerate() {
+            let y = 700.0 + 200.0 * i as f64;
+            plan(&mut d, 1300.0, y + 30.0, 300.0, 150.0);
+            text(&mut d, &format!("DETAIL PLAN {i}"), 1300.0, y + 9.0, 7.4);
+            text(&mut d, a, 1300.0, y, 4.6);
+            if !b.is_empty() {
+                text(&mut d, b, 1320.0, y, 4.6);
+            }
+        }
+        text(&mut d, "1 O", 1500.0, 1300.0, 4.6);
+        let v = view_titles(&d, &texts(&d));
+        let lighting = v.iter().find(|x| x.title == "ELECTRICAL LIGHTING PLAN").unwrap_or_else(|| panic!("the lighting plan: {v:?}"));
+        assert_eq!((lighting.number.as_deref(), lighting.scale_text.as_deref()), (Some("1"), Some("1/4\" = 1'-0\"")));
+        assert!(lighting.region.is_some_and(|r| r[0] <= 100.0 && r[2] >= 460.0), "{lighting:?}");
+        let enlarged = v.iter().find(|x| x.title == "ENLARGED PLAN").unwrap_or_else(|| panic!("the enlarged plan: {v:?}"));
+        assert_eq!(enlarged.scale_text.as_deref(), Some("3/8\" = 1'-0\""));
+        assert_eq!(v.len(), 2, "{v:?}");
+        for (pieces, reads) in [
+            (vec!["1/4", "1 O"], Some("1/4\" = 1'-0\"")),
+            (vec!["l/8\"", "=", "l'-O\""], Some("1/8\" = 1'-0\"")),
+            (vec!["SCALE", "3/16\"", "1-0"], Some("3/16\" = 1'-0\"")),
+            (vec!["1\"", "= 20'"], Some("1\" = 20'")),
+            (vec!["1/4", "10"], None),
+            (vec!["8\"", "16'-8\""], None),
+            (vec!["1/4"], None),
+            (vec!["SCALE:", "1/4"], None),
+            (vec!["4", "1 O"], None),
+            (vec!["SCALE", "N T S"], Some("NTS")),
+            (vec!["SCALE:", "N.T.S."], Some("NTS")),
+            (vec!["N T S", "1/4"], None),
+        ] {
+            assert_eq!(pieced_scale_text(&pieces).as_deref(), reads, "{pieces:?}");
+        }
+    }
+
+    /// Q6951: a diagram's `SCALE` label the PDF import lent into a symbol (the word repeats under
+    /// each diagram) with its `N T S` read apart marks the diagram's title, drawn to no scale; the
+    /// same label in a symbol under no title is no view, nor a symbol's label of another block.
+    #[test]
+    fn a_scale_label_lent_into_a_symbol_marks_its_view_title() {
+        let mut d = bordered();
+        let lent = |d: &mut Drawing, block: &str, v: &str, x: f64, y: f64| {
+            let attrib = cadaddy_doc::Attrib {
+                tag: "TAG".into(),
+                text: Text {
+                    insert: Vec3::new(x, y, 0.0),
+                    align_pt: None,
+                    height: 5.0,
+                    value: v.into(),
+                    rotation: 0.0,
+                    width_factor: 1.0,
+                    oblique: 0.0,
+                    style: "Standard".into(),
+                    halign: HAlign::Left,
+                    valign: VAlign::Baseline,
+                },
+                invisible: false,
+                constant: false,
+                prompt: String::new(),
+                props: Default::default(),
+                multiline: None,
+                modes: Default::default(),
+            };
+            add(
+                d,
+                EntityKind::Insert(cadaddy_doc::Insert {
+                    block: block.into(),
+                    insert: Vec3::new(x, y, 0.0),
+                    scale: Vec3::new(1.0, 1.0, 1.0),
+                    rotation: 0.0,
+                    attribs: vec![attrib],
+                    cols: 1,
+                    rows: 1,
+                    col_spacing: 0.0,
+                    row_spacing: 0.0,
+                    clip: None,
+                }),
+            );
+        };
+        for (i, title) in ["LIGHTING CONTROL DIAGRAM", "WIRING DIAGRAM"].iter().enumerate() {
+            let x = 100.0 + 500.0 * i as f64;
+            plan(&mut d, x, 330.0, 300.0, 200.0);
+            text(&mut d, title, x + 1.5, 314.0, 7.5);
+            lent(&mut d, "PDF-SYM-4", "SCALE", x, 300.0);
+            text(&mut d, "N T S", x + 31.5, 300.0, 5.0);
+        }
+        // the label lent under no title, and a drawing's own block's label under one
+        lent(&mut d, "PDF-SYM-4", "SCALE", 1200.0, 900.0);
+        text(&mut d, "MOTOR CONTROL", 1200.0, 614.0, 7.5);
+        lent(&mut d, "STARTER", "SCALE", 1200.0, 600.0);
+        let v = view_titles(&d, &texts(&d));
+        assert_eq!(v.len(), 2, "{v:?}");
+        for title in ["LIGHTING CONTROL DIAGRAM", "WIRING DIAGRAM"] {
+            let view = v.iter().find(|x| x.title == title).unwrap_or_else(|| panic!("{title}: {v:?}"));
+            assert!(view.not_to_scale && view.scale_text.is_none() && view.region.is_some(), "{view:?}");
         }
     }
 

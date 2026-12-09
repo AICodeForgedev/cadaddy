@@ -304,6 +304,98 @@ fn a_note_proposes_no_objects_of_a_class_the_plan_draws() {
     assert!(u["note"].as_str().is_some_and(|n| n.contains("E-001 note")) && u["why"].as_str().is_some_and(|w| w.contains("asked")), "{u:#}");
 }
 
+/// Q6967: a plumbing plan's two `CP` tags, its legend calling `CP` a recirculation pump; the
+/// fixture schedule already placed one pump at the first tag (its kind only `pump`, its row
+/// naming it RECIRCULATION PUMP). That tag is that pump: one more is built, for the second tag,
+/// not two (before: the scheduled pump's words were its kind and title only, so both tags were
+/// built beside it, three pumps for two drawn). The one built is in-line: set into the
+/// recirculating pipe it is drawn on, centred on its axis at its centreline, not hung by its
+/// class's mount; its drawn place kept beside the corrected one.
+#[test]
+fn a_tag_the_schedule_placed_is_not_built_twice_and_its_pump_goes_into_its_pipe() {
+    let mut s = crate::Session::new();
+    {
+        let d = s.doc_mut().unwrap_or_else(|e| panic!("{e}"));
+        let mut add = |kind: EntityKind| {
+            let _ = d.add(&Space::Model, Common { layer: "P-TEXT".into(), ..Common::default() }, kind);
+        };
+        add(EntityKind::Text(text("HOT WATER RECIRCULATION PUMP (CP)", 12_600.0, 4_600.0, 9.0)));
+        for x in [10_200.0, 10_500.0] {
+            add(EntityKind::Text(text("CP", x, 3_418.0, 9.0)));
+        }
+    }
+    let mut sp = cadaddy_walk3d::BuildingSpec { units_per_foot: 12.0, ..Default::default() };
+    let level: cadaddy_walk3d::Level = serde_json::from_value(
+        json!({"name": "Level 1", "elevation_ft": 0.0, "height_ft": 12.0, "ceiling_ft": 9.0, "region": [9_000.0, 1_000.0, 14_000.0, 5_000.0]}),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    sp.levels = vec![level];
+    for name in ["HWR", "CW"] {
+        sp.mep.systems.push(cadaddy_walk3d::MepSystem {
+            name: name.into(),
+            layer: name.into(),
+            kind: cadaddy_walk3d::MepKind::Pipe,
+            size_in: [1.0, 0.0],
+            bottom_ft: 9.0,
+            show: true,
+            duct_type: None,
+            color_index: 0,
+        });
+    }
+    let run: cadaddy_walk3d::MepRun = serde_json::from_value(json!({
+        "system": "HWR", "level": "Level 1", "points": [[10_000.0, 3_400.0], [10_700.0, 3_400.0]],
+        "size_in": [0.75, 0.0], "bottoms_ft": [9.5], "size_source": "tag", "height_source": "default", "source_sheet": "P-401"
+    }))
+    .unwrap_or_else(|e| panic!("{e}"));
+    sp.mep.runs.push(run);
+    let mut cp = cadaddy_walk3d::MepEquipment {
+        tag: "CP".into(),
+        kind: "pump".into(),
+        level: "Level 1".into(),
+        min: [10_197.0, 3_398.5],
+        max: [10_203.0, 3_401.5],
+        bottom_ft: 9.5,
+        height_ft: 0.5,
+        title: "PLUMBING FIXTURE SCHEDULE".into(),
+        confidence: 0.8,
+        ..Default::default()
+    };
+    cp.properties.insert("FIXTURE".into(), "RECIRCULATION PUMP".into());
+    cp.properties.insert("TAG".into(), "CP".into());
+    sp.mep.equipment.push(cp);
+    s.doc_mut().unwrap_or_else(|e| panic!("{e}")).building_spec = Some(sp.to_json()).into();
+    s.execute("model.build", &json!({"echo": false})).unwrap_or_else(|e| panic!("{e}"));
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheet_regions = vec![SheetRegion {
+        number: "P-401".into(),
+        level: "Level 1".into(),
+        discipline: "P".into(),
+        kind: "plan".into(),
+        rect: [9_000.0, 1_000.0, 14_000.0, 5_000.0],
+        area: Some([9_000.0, 1_000.0, 14_000.0, 5_000.0]),
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    }];
+    let place = |_: [f64; 2], _: &str| Some(cadaddy_mepfix::tagid::Sim::IDENTITY);
+    let mut result = json!({});
+    site_then_documented_objects(&mut s, &mut job, &[], Some(&place), &mut result);
+    assert!(result.get("doc_objects_error").is_none(), "{result:#}");
+    let (sp, _) = super::super::bspec::current(&s, "test").unwrap_or_else(|e| panic!("{e}"));
+    let pumps: Vec<&cadaddy_walk3d::MepEquipment> = sp.mep.equipment.iter().filter(|e| e.kind == "recirculation_pump").collect();
+    eprintln!("pumps built from the tags: {:?}", pumps.iter().map(|e| (&e.tag, e.min, e.max, e.bottom_ft)).collect::<Vec<_>>());
+    assert_eq!(pumps.len(), 1, "{:#}", result["doc_objects"]);
+    let p = pumps[0];
+    let (cx, cy) = ((p.min[0] + p.max[0]) / 2.0, (p.min[1] + p.max[1]) / 2.0);
+    assert!((cx - 10_500.0).abs() < 12.0 && (cy - 3_400.0).abs() < 1e-6, "on its pipe's axis: {cx}, {cy}");
+    let mid = p.bottom_ft + p.height_ft / 2.0;
+    assert!((mid - (9.5 + 0.75 / 24.0)).abs() < 1e-6, "at its pipe's centreline: {mid}");
+    assert!(p.systems.iter().any(|y| y == "HWR"), "{:?}", p.systems);
+    assert!(p.corrections.iter().any(|c| c.key == "position"), "its drawn place kept: {:?}", p.corrections);
+    assert_eq!(result["doc_objects_inline"]["on_pipe"], json!(1), "{:#}", result["doc_objects_inline"]);
+}
+
 /// fix-note-device-per-instance: a general note on a low-voltage page placing a device at each
 /// host (`WIRELESS ACCESS POINT MOUNTED OVER THE LOW VOLTAGE OUTLET BEHIND THE TV IN EACH GUEST
 /// ROOM`) builds one at each host it names, where the host stands and at its height, the note

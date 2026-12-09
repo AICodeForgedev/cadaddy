@@ -417,6 +417,223 @@ pub(crate) fn dashed_lines(segs: &[Seg], k: f64) -> Vec<(Vec2, Vec2)> {
     out
 }
 
+/// Across the space between two dashes of one dashed path, the path turns at most this much at
+/// either dash's end, degrees (a dashed circle's dashes each point another way; a 5 ft turning
+/// circle's turn a few degrees from one to the next).
+const DASH_PATH_TURN_MAX_DEG: f64 = 30.0;
+/// A dashed path bends at least this much along a row of its dashes to be a dashed arc or
+/// circle (a door's swing: about 90), degrees; a straight dashed line bends about none.
+const DASH_ARC_TURN_MIN_DEG: f64 = 20.0;
+/// From one dash to the next a round path turns at least this much, degrees (a 5 ft circle's
+/// 1.5" dashes about 6, a 3 ft swing's 3" ones about 5); a straight stretch turns less.
+const DASH_ROUND_STEP_MIN_DEG: f64 = 0.5;
+/// A round path's steps that run straight, at most this share of them (a dashed polyline with
+/// rounded corners runs straight along its sides).
+const DASH_ROUND_STRAIGHT_SHARE: f64 = 0.1;
+
+/// One short open piece of linework as a dash: its two ends, each with the direction the piece
+/// leaves through it (outward), and its length.
+struct DashPiece {
+    ends: [(Vec2, Vec2); 2],
+    len: f64,
+}
+
+/// `e` as a dash ([`DashPiece`]): a line, an open straight polyline or an arc at most `max_len`
+/// long whose ends are apart. None for anything else.
+fn dash_piece(e: &Entity, max_len: f64) -> Option<DashPiece> {
+    let pts: Vec<Vec2> = match &e.kind {
+        EntityKind::Line(l) => vec![l.a.xy(), l.b.xy()],
+        EntityKind::LwPolyline(p) if !p.closed && p.vertices.iter().all(|v| v.bulge == 0.0) => p.vertices.iter().map(|v| v.p).collect(),
+        EntityKind::Arc(a) => {
+            let sweep = (a.end - a.start).rem_euclid(std::f64::consts::TAU);
+            let c = a.center.xy();
+            let at = |t: f64| c + Vec2::new(t.cos(), t.sin()) * a.radius;
+            // Its ends and middle: an arc short enough to be a dash bends little.
+            vec![at(a.start), at(a.start + sweep / 2.0), at(a.start + sweep)]
+        }
+        _ => return None,
+    };
+    if pts.len() < 2 || pts.iter().any(|p| !p.is_finite()) {
+        return None;
+    }
+    let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
+    let (first, last) = (*pts.first()?, *pts.last()?);
+    if !(len > 1e-9 && len <= max_len) || first.dist(last) <= 0.01 * len {
+        return None;
+    }
+    // Leaving each end: from the next point that is not the end itself.
+    let out = |end: Vec2, next: Option<&Vec2>| next.map(|p| (end - *p) * (1.0 / end.dist(*p)));
+    let a = out(first, pts.iter().skip(1).find(|p| p.dist(first) > 1e-9))?;
+    let b = out(last, pts.iter().rev().skip(1).find(|p| p.dist(last) > 1e-9))?;
+    Some(DashPiece { ends: [(first, a), (last, b)], len })
+}
+
+/// The objects among `ents` that are dashes of a dashed circle or arc (`k` drawing units per
+/// inch): pieces at most [`DASH_MAX_IN`] long, each end to end with the next across a space of at
+/// most [`DASH_GAP_MAX_IN`] that runs on the way both pieces point (turning at most
+/// [`DASH_PATH_TURN_MAX_DEG`]), at least [`DASH_RUN`] of them in a row about as long as the one
+/// before, with about equal spaces, on a path that is round all along the row: it bends at least
+/// [`DASH_ARC_TURN_MIN_DEG`], turning at least [`DASH_ROUND_STEP_MIN_DEG`] from dash to dash
+/// but for [`DASH_ROUND_STRAIGHT_SHARE`] of its steps (a turning or clearance circle, a door's
+/// swing). Grouped by the path, not by direction: such a figure's dashes each point another way.
+/// A straight dashed line and a dashed polyline (its legs break the path at a sharp corner, or
+/// run straight between rounded ones) are left: a dashed line can bound a room (an outdoor
+/// patio under a canopy line, Q6939). A wall's
+/// face broken by other walls (pieces meeting, or spaces under a joint's share) or by doors
+/// (wider spaces) is no dash; nor are parallel pieces side by side (hatching), whose ends never
+/// run on into each other.
+pub(crate) fn dashed_figures(ents: &[&std::sync::Arc<Entity>], k: f64) -> std::collections::HashSet<cadaddy_doc::Handle> {
+    let mut out = std::collections::HashSet::new();
+    if !(k.is_finite() && k > 0.0) {
+        return out;
+    }
+    let (max_len, max_gap) = (DASH_MAX_IN * k, DASH_GAP_MAX_IN * k);
+    // Every short piece's ends, filed in a grid a space wide.
+    let pieces: Vec<(usize, DashPiece)> =
+        ents.iter().enumerate().filter_map(|(i, e)| dash_piece(e, max_len).map(|p| (i, p))).take(MAX_DASH_LINES).collect();
+    let cell = max_gap.max(1e-9);
+    let key = |p: Vec2| ((p.x / cell).floor().clamp(-1.0e12, 1.0e12) as i64, (p.y / cell).floor().clamp(-1.0e12, 1.0e12) as i64);
+    let mut grid: std::collections::HashMap<(i64, i64), Vec<(usize, usize)>> = std::collections::HashMap::new();
+    for (j, (_, p)) in pieces.iter().enumerate() {
+        for (t, (at, _)) in p.ends.iter().enumerate() {
+            grid.entry(key(*at)).or_default().push((j, t));
+        }
+    }
+    // A piece whose end meets another's is a stretch of an unbroken path (a solid swing drawn in
+    // chords), never a dash.
+    let joined: Vec<bool> = pieces
+        .iter()
+        .enumerate()
+        .map(|(j, (_, p))| {
+            p.ends.iter().any(|(at, _)| {
+                let (cx, cy) = key(*at);
+                (cx - 1..=cx + 1).any(|nx| {
+                    (cy - 1..=cy + 1).any(|ny| {
+                        grid.get(&(nx, ny))
+                            .into_iter()
+                            .flatten()
+                            .any(|&(o, u)| o != j && pieces.get(o).and_then(|q| q.1.ends.get(u)).is_some_and(|e| e.0.dist(*at) <= 0.05 * k))
+                    })
+                })
+            })
+        })
+        .collect();
+    let turn = DASH_PATH_TURN_MAX_DEG.to_radians().cos();
+    // Each end's nearest end of another piece the path runs on to: (piece, end, space).
+    let mut best: Vec<[Option<(usize, usize, f64)>; 2]> = vec![[None, None]; pieces.len()];
+    for (j, (_, p)) in pieces.iter().enumerate() {
+        if joined.get(j).copied().unwrap_or(true) {
+            continue;
+        }
+        for (t, (at, dir)) in p.ends.iter().enumerate() {
+            let (cx, cy) = key(*at);
+            let mut found: Option<(usize, usize, f64)> = None;
+            for nx in cx - 1..=cx + 1 {
+                for ny in cy - 1..=cy + 1 {
+                    for &(o, u) in grid.get(&(nx, ny)).into_iter().flatten() {
+                        let Some((other, odir)) =
+                            pieces.get(o).filter(|_| o != j && !joined.get(o).copied().unwrap_or(true)).and_then(|(_, q)| q.ends.get(u)).copied()
+                        else {
+                            continue;
+                        };
+                        let olen = pieces.get(o).map_or(0.0, |(_, q)| q.len);
+                        let g = at.dist(other);
+                        if !(g > 0.05 * k && g > JOINT_SHARE * p.len.max(olen) && g <= max_gap) {
+                            continue;
+                        }
+                        let v = (other - *at) * (1.0 / g);
+                        if v.dot(*dir) < turn || (-v).dot(odir) < turn {
+                            continue;
+                        }
+                        if found.is_none_or(|f| g < f.2) {
+                            found = Some((o, u, g));
+                        }
+                    }
+                }
+            }
+            if let Some(slot) = best.get_mut(j).and_then(|b| b.get_mut(t)) {
+                *slot = found;
+            }
+        }
+    }
+    // Two ends are joined when each is the other's nearest.
+    let link = |j: usize, t: usize| -> Option<(usize, usize, f64)> {
+        let (o, u, g) = best.get(j)?.get(t).copied().flatten()?;
+        best.get(o)?.get(u).copied().flatten().filter(|b| b.0 == j && b.1 == t).map(|_| (o, u, g))
+    };
+    let close = |a: f64, b: f64, share: f64, slack: f64| (a - b).abs() <= share * a.max(b) + slack;
+    let mut seen = vec![false; pieces.len()];
+    // Walk each path from a loose end (then round the closed ones), marking its steady rows.
+    for pass in 0..2 {
+        for start in 0..pieces.len() {
+            if seen.get(start).copied().unwrap_or(true) {
+                continue;
+            }
+            let loose = (0..2).find(|&t| link(start, t).is_none());
+            let from_end = match (pass, loose) {
+                (0, Some(t)) => t,
+                (1, _) => 0,
+                _ => continue,
+            };
+            // (piece, space before it, the end the path enters it by)
+            let mut row: Vec<(usize, f64, usize)> = vec![(start, f64::NAN, from_end)];
+            if let Some(s) = seen.get_mut(start) {
+                *s = true;
+            }
+            let mut cur = (start, 1 - from_end);
+            while let Some((o, u, g)) = link(cur.0, cur.1) {
+                if seen.get(o).copied().unwrap_or(true) || row.len() >= MAX_DASH_LINES {
+                    break;
+                }
+                if let Some(s) = seen.get_mut(o) {
+                    *s = true;
+                }
+                row.push((o, g, u));
+                cur = (o, 1 - u);
+            }
+            let len = |r: &(usize, f64, usize)| pieces.get(r.0).map_or(0.0, |p| p.1.len);
+            // The way the path runs through a dash: from the end it enters by to the other.
+            let way = |r: &(usize, f64, usize)| {
+                let p = &pieces.get(r.0)?.1;
+                let (a, b) = (p.ends.get(r.2)?.0, p.ends.get(1 - r.2)?.0);
+                let d = a.dist(b);
+                (d > 1e-12).then(|| (b - a) * (1.0 / d))
+            };
+            // Whether the path is round from dash a to dash b: it bends far enough (signed turns
+            // added up, so a wavering straight line adds up to about none), turning at nearly
+            // every step.
+            let round = |a: usize, b: usize| -> bool {
+                let ways: Vec<Vec2> = row.get(a..=b).into_iter().flatten().filter_map(way).collect();
+                let turns: Vec<f64> = ways.windows(2).map(|w| w[0].cross(w[1]).atan2(w[0].dot(w[1])).to_degrees()).collect();
+                let straight = turns.iter().filter(|t| t.abs() < DASH_ROUND_STEP_MIN_DEG).count();
+                !turns.is_empty()
+                    && turns.iter().sum::<f64>().abs() >= DASH_ARC_TURN_MIN_DEG
+                    && straight as f64 <= DASH_ROUND_STRAIGHT_SHARE * turns.len() as f64
+            };
+            let mut from = 0usize;
+            let mark = |a: usize, b: usize, out: &mut std::collections::HashSet<cadaddy_doc::Handle>| {
+                if b + 1 - a >= DASH_RUN && round(a, b) {
+                    for r in row.get(a..=b).into_iter().flatten() {
+                        if let Some(e) = pieces.get(r.0).and_then(|p| ents.get(p.0)) {
+                            out.insert(e.handle);
+                        }
+                    }
+                }
+            };
+            for j in 1..row.len() {
+                let (Some(prev), Some(here)) = (row.get(j - 1), row.get(j)) else { continue };
+                let steady = close(len(prev), len(here), 0.15, 0.25 * k) && (j - 1 == from || close(prev.1, here.1, 0.25, 0.5 * k));
+                if !steady {
+                    mark(from, j - 1, &mut out);
+                    from = j;
+                }
+            }
+            mark(from, row.len() - 1, &mut out);
+        }
+    }
+    out
+}
+
 /// A revision cloud's scallop turns at least this much along its pieces, degrees.
 const SCALLOP_TURN_MIN_DEG: f64 = 30.0;
 /// Cells of the grid lone pieces are looked up in, inches.
@@ -5903,6 +6120,151 @@ mod tests {
         let rooms = rooms_found(&mut s).unwrap();
         assert_eq!(rooms.len(), 1, "{rooms:?}");
         assert!((rooms[0].area - 144.0 * (360.0 - 218.0)).abs() < 1.0, "a drawn thing's box still bounds it: {}", rooms[0].area);
+    }
+
+    /// Q6932, Q6939: the dashes of a turning circle (each a line or a two-piece polyline pointing
+    /// its own way) and of a dashed door swing are a dashed figure's; a straight overhead line's
+    /// dashes are not (a dashed line can bound a room), nor a patio's dashed outline with rounded
+    /// corners (straight along its sides), a solid door swing drawn in chords, a wall face broken
+    /// by a door, hatching side by side or a lone short line.
+    #[test]
+    fn a_dashed_circle_is_dashes_whichever_way_each_points() {
+        let mut s = Session::empty();
+        s.new_drawing(false);
+        let line = |s: &mut Session, a: Vec2, b: Vec2| {
+            s.execute("line", &json!({"points": [[a.x, a.y], [b.x, b.y]]})).unwrap();
+        };
+        let at = |c: Vec2, r: f64, deg: f64| c + Vec2::new(deg.to_radians().cos(), deg.to_radians().sin()) * r;
+        // A 5 ft circle: 1.5" dashes, 1.5" spaces (64 of them), every third a two-piece polyline.
+        let c = Vec2::new(500.0, 500.0);
+        let step = 360.0 / 64.0;
+        for i in 0..64 {
+            let a0 = f64::from(i) * step;
+            let a1 = a0 + step / 2.0;
+            if i % 3 == 0 {
+                let (p, q, r) = (at(c, 30.0, a0), at(c, 30.0, (a0 + a1) / 2.0), at(c, 30.0, a1));
+                s.execute("pline", &json!({"vertices": [[p.x, p.y], [q.x, q.y], [r.x, r.y]]})).unwrap();
+            } else {
+                line(&mut s, at(c, 30.0, a0), at(c, 30.0, a1));
+            }
+        }
+        // A 36" door's swing, dashed: a quarter circle in 2" dashes, 1" spaces.
+        let hinge = Vec2::new(500.0, 800.0);
+        let step = (3.0_f64 / 36.0).to_degrees();
+        let mut a0 = 0.0;
+        while a0 + 2.0 * step / 3.0 <= 90.0 {
+            line(&mut s, at(hinge, 36.0, a0), at(hinge, 36.0, a0 + 2.0 * step / 3.0));
+            a0 += step;
+        }
+        let figures: Vec<cadaddy_doc::Handle> = s.doc().unwrap().model.iter().map(|e| e.handle).collect();
+        // An overhead line: 6" dashes, 3" spaces.
+        for i in 0..10 {
+            let x = 700.0 + f64::from(i) * 9.0;
+            line(&mut s, Vec2::new(x, 300.0), Vec2::new(x + 6.0, 300.0));
+        }
+        // A patio's dashed edge, a 10' x 8' outline with 12" rounded corners: 2" dashes, 1"
+        // spaces all round, straight along its sides and turning at its corners.
+        let mut path: Vec<Vec2> = Vec::new();
+        let (x0, y0, x1, y1, r) = (1000.0, 0.0, 1120.0, 96.0, 12.0);
+        let mut corner = |c: Vec2, a0: f64| {
+            for i in 0..=18 {
+                path.push(at(c, r, a0 + 5.0 * f64::from(i)));
+            }
+        };
+        corner(Vec2::new(x1 - r, y0 + r), -90.0);
+        corner(Vec2::new(x1 - r, y1 - r), 0.0);
+        corner(Vec2::new(x0 + r, y1 - r), 90.0);
+        corner(Vec2::new(x0 + r, y0 + r), 180.0);
+        if let Some(p) = path.first().copied() {
+            path.push(p);
+        }
+        // Walk the outline 3" at a time, a 2" dash in each step.
+        let mut pts: Vec<Vec2> = vec![path[0]];
+        for w in path.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let n = (a.dist(b) / 0.25).ceil().max(1.0);
+            for j in 1..=n as usize {
+                pts.push(a + (b - a) * (j as f64 / n));
+            }
+        }
+        let mut walked = 0.0;
+        let mut dash: Vec<Vec2> = Vec::new();
+        for w in pts.windows(2) {
+            walked += w[0].dist(w[1]);
+            let phase = walked % 3.0;
+            if phase < 2.0 {
+                dash.push(w[1]);
+            } else if dash.len() >= 2 {
+                let vs: Vec<[f64; 2]> = dash.iter().map(|p| [p.x, p.y]).collect();
+                s.execute("pline", &json!({"vertices": vs})).unwrap();
+                dash.clear();
+            } else {
+                dash.clear();
+            }
+        }
+        // A solid swing in 8 touching chords, a wall face broken by a 36" door, hatching, a lone tick.
+        let swing = quarter((0.0, 0.0), 36.0, 0.0);
+        let vs: Vec<[f64; 2]> = swing.iter().map(|p| [p.x, p.y]).collect();
+        s.execute("pline", &json!({"vertices": vs})).unwrap();
+        for w in swing.windows(2) {
+            line(&mut s, w[0] + Vec2::new(200.0, 0.0), w[1] + Vec2::new(200.0, 0.0));
+        }
+        line(&mut s, Vec2::new(0.0, 100.0), Vec2::new(20.0, 100.0));
+        line(&mut s, Vec2::new(56.0, 100.0), Vec2::new(76.0, 100.0));
+        for i in 0..8 {
+            let x = 300.0 + f64::from(i) * 4.0;
+            line(&mut s, Vec2::new(x, 100.0), Vec2::new(x + 6.0, 112.0));
+        }
+        line(&mut s, Vec2::new(900.0, 900.0), Vec2::new(904.0, 900.0));
+        let d = s.doc().unwrap();
+        let ents: Vec<&std::sync::Arc<Entity>> = d.model.iter().collect();
+        let dashed = dashed_figures(&ents, 1.0);
+        assert!(
+            figures.iter().all(|h| dashed.contains(h)),
+            "every dash of the circle and the swing: {} of {}",
+            figures.iter().filter(|h| dashed.contains(h)).count(),
+            figures.len()
+        );
+        assert_eq!(dashed.len(), figures.len(), "the circle's and the swing's dashes, nothing else (no straight dashed line, no rounded outline)");
+        assert!(dashed_figures(&ents, 0.0).is_empty() && dashed_figures(&ents, f64::NAN).is_empty(), "no scale, no dashes");
+    }
+
+    /// Q6932, Q6939: the plan rooms are traced on holds no closed dashed figure (a turning
+    /// circle's dashes round the room's name), whether the whole drawing or picked objects make
+    /// it; the walls, a solid door swing, a mask behind the name and a dashed straight side (an
+    /// outdoor patio's edge) all stay, so the dashed side is there to bound the room.
+    #[test]
+    fn the_room_plan_holds_no_dashed_circle_but_a_dashed_side_bounds_the_room() {
+        let mut s = Session::empty();
+        s.new_drawing(false);
+        // Three solid sides; the fourth (y 120) a dashed line, 6" dashes and 3" spaces.
+        s.execute("pline", &json!({"vertices": [[0.0, 120.0], [0.0, 0.0], [96.0, 0.0], [96.0, 120.0]]})).unwrap();
+        for i in 0..11 {
+            let x = f64::from(i) * 9.0;
+            s.execute("line", &json!({"points": [[x, 120.0], [(x + 6.0).min(96.0), 120.0]]})).unwrap();
+        }
+        let swing: Vec<[f64; 2]> = quarter((0.0, 0.0), 36.0, 0.0).iter().map(|p| [p.x, p.y]).collect();
+        s.execute("pline", &json!({"vertices": swing})).unwrap();
+        let corners = [(28.0, 54.0), (68.0, 54.0), (68.0, 66.0), (28.0, 66.0)];
+        let kind = EntityKind::Wipeout(cadaddy_doc::Wipeout { boundary: corners.iter().map(|(x, y)| Vec2::new(*x, *y)).collect() });
+        s.doc_mut().unwrap().add(&cadaddy_doc::Space::Model, Common::default(), kind).unwrap();
+        s.execute("text", &json!({"at": [48.0, 60.0], "text": "PATIO", "height": 6})).unwrap();
+        let kept: Vec<cadaddy_doc::Handle> = s.doc().unwrap().model.iter().map(|e| e.handle).collect();
+        let c = Vec2::new(48.0, 60.0);
+        let at = |deg: f64| c + Vec2::new(deg.to_radians().cos(), deg.to_radians().sin()) * 30.0;
+        let step = 360.0 / 64.0;
+        for i in 0..64 {
+            let a0 = f64::from(i) * step;
+            let (p, q) = (at(a0), at(a0 + step / 2.0));
+            s.execute("line", &json!({"points": [[p.x, p.y], [q.x, q.y]]})).unwrap();
+        }
+        let all: std::collections::HashSet<cadaddy_doc::Handle> = s.doc().unwrap().model.iter().map(|e| e.handle).collect();
+        let whole = crate::cmd::bspec::room_plan(&s).unwrap().expect("a plan without the circle");
+        let picked = crate::cmd::bspec::room_plan_of(&s, &all).unwrap().expect("a plan of the picked objects");
+        for plan in [whole, picked] {
+            let left: Vec<cadaddy_doc::Handle> = plan.doc().unwrap().model.iter().map(|e| e.handle).collect();
+            assert_eq!(left, kept, "everything but the circle's dashes: the dashed side and the mask stay");
+        }
     }
 
     /// A room `w` × `h` inches from the origin with its name at the centre, inside a sheet's

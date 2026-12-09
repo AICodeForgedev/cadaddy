@@ -943,6 +943,77 @@ fn riser_diagram_tags_and_keynote_markers_are_no_more_plumbing_fixtures() {
     assert!(left.iter().any(|(_, why)| why.contains("keynote 1")), "{left:?}");
 }
 
+/// Q6984: a plumbing sheet whose isometrics are titled as plans (`... ISOMETRIC PLAN`) over a
+/// printed scale, beside its floor plan: they tag the plan's fixtures again, no more fixtures,
+/// though their titles say PLAN. The floor plan's tags stay.
+#[test]
+fn isometric_views_titled_as_plans_tag_no_more_plumbing_fixtures() {
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    let lo = s.doc().unwrap().handseed;
+    {
+        let d = s.doc_mut().unwrap_or_else(|e| panic!("{e}"));
+        let common = || Common { layer: "PDF".into(), ..Common::default() };
+        let seg = |d: &mut cadaddy_doc::Drawing, a: [f64; 2], b: [f64; 2]| {
+            let (a, b) = (cadaddy_geom::Vec3::new(a[0], a[1], 0.0), cadaddy_geom::Vec3::new(b[0], b[1], 0.0));
+            d.add(&Space::Model, common(), EntityKind::Line(cadaddy_doc::Line { a, b })).ok();
+        };
+        for (a, b) in [([0.0, 0.0], [1400.0, 0.0]), ([1400.0, 0.0], [1400.0, 800.0]), ([1400.0, 800.0], [0.0, 800.0]), ([0.0, 800.0], [0.0, 0.0])] {
+            seg(d, a, b);
+        }
+        for (v, title) in
+            [([100.0, 120.0], "LEVEL 1 PLUMBING PLAN"), ([500.0, 120.0], "SANITARY ISOMETRIC PLAN"), ([900.0, 120.0], "DOMESTIC WATER ISO PLAN")]
+        {
+            for k in 0..4 {
+                let y = v[1] + 40.0 + 60.0 * f64::from(k);
+                seg(d, [v[0], y], [v[0] + 200.0, y]);
+                seg(d, [v[0] + 50.0 * f64::from(k), v[1] + 40.0], [v[0] + 50.0 * f64::from(k), v[1] + 220.0]);
+            }
+            d.add(&Space::Model, common(), EntityKind::Text(text(title, v[0], v[1] - 19.0, 7.4))).ok();
+            d.add(&Space::Model, common(), EntityKind::Text(text("SCALE: 1/4\" = 1'-0\"", v[0], v[1] - 28.0, 4.6))).ok();
+        }
+        let mut put = |v: &str, x: f64, y: f64| {
+            d.add(&Space::Model, common(), EntityKind::Text(text(v, x, y, 4.6))).ok();
+        };
+        // The plan: a water closet and a wall hydrant.
+        put("ZZ-1", 125.0, 245.0);
+        put("ZZ-15", 175.0, 305.0);
+        // The isometrics tag them again, the water closet twice.
+        put("ZZ-1", 525.0, 245.0);
+        put("ZZ-1", 535.0, 250.0);
+        put("ZZ-15", 925.0, 305.0);
+    }
+    let hi = s.doc().unwrap().handseed;
+    job.sheet_regions = vec![SheetRegion {
+        number: "P-201".into(),
+        level: "1".into(),
+        discipline: "P".into(),
+        kind: "plan".into(),
+        rect: [0.0, 0.0, 1400.0, 800.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    }];
+    job.sheet_spans = vec![SheetSpan { sheet: "P-201".into(), lo, hi }];
+    let row = |tag: &str, fixture: &str| cadaddy_mepfix::fixture_schedule::ScheduledFixture {
+        tag: tag.into(),
+        fixture: fixture.into(),
+        ..Default::default()
+    };
+    let schedule = cadaddy_mepfix::fixture_schedule::FixtureSchedule {
+        rows: vec![row("ZZ-1", "WATER CLOSET"), row("ZZ-15", "WALL HYDRANT")],
+        extent: [0.0; 4],
+        ..Default::default()
+    };
+    let (found, left) = plumbing_fixtures_in(s.doc().unwrap(), &job, &schedule, &SheetViews::default(), None);
+    let mut got: Vec<(&str, [i64; 2])> = found.iter().map(|f| (f.tag.as_str(), [f.at[0].round() as i64, f.at[1].round() as i64])).collect();
+    got.sort();
+    assert_eq!(got, [("ZZ-1", [125, 245]), ("ZZ-15", [175, 305])], "left out: {left:?}");
+    assert_eq!(left.iter().filter(|(_, why)| why.contains("no plan")).count(), 3, "{left:?}");
+}
+
 /// Q6755: a plumbing sheet with its plan (titled over a scale line) and a riser diagram above
 /// it titled on an underline with no scale line (drawn to no scale): the diagram's tag is no
 /// more fixture. Bare-number marks: fixture marks in boxes, the plan notes' markers in
@@ -1173,6 +1244,121 @@ fn bare_number_marks_are_fixtures_only_in_the_legends_tag_shape() {
     assert_eq!(left.iter().filter(|(_, why)| why.contains("circle")).count(), 2, "{left:?}");
     // The plain number and the one in the wide cell (its sides far longer than a tag's).
     assert_eq!(left.iter().filter(|(_, why)| why.contains("no outline")).count(), 2, "{left:?}");
+}
+
+/// fix-r02-fixtures-dropped-regression: the legend draws two fixture tags, the fixtures' `X` in
+/// a small square and the drainage specialties' `X` over its size in a larger square cut by a
+/// diagonal. The drainage specialty schedule's rows (`A` a floor drain, `B` a floor sink) join the
+/// fixture schedule; on the plan a letter in the larger square is a drain (its size lettered under
+/// the diagonal), the same letter in a hexagon or a circle is a note's or a detail's. Before the
+/// fix only the small square was the legend's tag: every drain was left out as another symbol's.
+#[test]
+fn drain_marks_in_the_legends_specialty_tag_are_fixtures() {
+    use crate::cmd::fixturetags::{OutlineKind, legend_tag};
+    let h = 4.6;
+    let common = || Common { layer: "PDF".into(), ..Common::default() };
+    let seg = |d: &mut cadaddy_doc::Drawing, a: [f64; 2], b: [f64; 2]| {
+        let (a, b) = (cadaddy_geom::Vec3::new(a[0], a[1], 0.0), cadaddy_geom::Vec3::new(b[0], b[1], 0.0));
+        d.add(&Space::Model, common(), EntityKind::Line(cadaddy_doc::Line { a, b })).ok();
+    };
+    let put = |d: &mut cadaddy_doc::Drawing, v: &str, x: f64, y: f64, h: f64| {
+        d.add(&Space::Model, common(), EntityKind::Text(text(v, x, y, h))).ok();
+    };
+    let middle = |v: &str, x: f64, y: f64, h: f64| [x + 0.3 * h * v.len() as f64, y + 0.5 * h];
+    let rect = |d: &mut cadaddy_doc::Drawing, c: [f64; 2], hw: f64, hh: f64| {
+        let (x0, y0, x1, y1) = (c[0] - hw, c[1] - hh, c[0] + hw, c[1] + hh);
+        for (a, b) in [([x0, y0], [x1, y0]), ([x1, y0], [x1, y1]), ([x1, y1], [x0, y1]), ([x0, y1], [x0, y0])] {
+            seg(d, a, b);
+        }
+    };
+    // The drainage specialty tag: the mark at its upper left, its size at its lower right, a box
+    // 2.7 letters square cut corner to corner (as the mark's middle sees it: 0.8 above, 1.9 below,
+    // 0.55 left, 2.15 right).
+    let specialty = |d: &mut cadaddy_doc::Drawing, v: &str, size: &str, x: f64, y: f64, h: f64| {
+        put(d, v, x, y, h);
+        let c = middle(v, x, y, h);
+        let (x0, y0, x1, y1) = (c[0] - 0.55 * h, c[1] - 1.9 * h, c[0] + 2.15 * h, c[1] + 0.8 * h);
+        for (a, b) in [([x0, y0], [x1, y0]), ([x1, y0], [x1, y1]), ([x1, y1], [x0, y1]), ([x0, y1], [x0, y0]), ([x0, y0], [x1, y1])] {
+            seg(d, a, b);
+        }
+        put(d, size, x + 1.2 * h, y - 1.3 * h, h);
+    };
+    let mut legend = cadaddy_doc::Drawing::default();
+    let lh = 0.08;
+    put(&mut legend, "X", 7.02, 11.37, lh);
+    rect(&mut legend, middle("X", 7.02, 11.37, lh), 0.75 * lh, 0.75 * lh);
+    put(&mut legend, "PLUMBING FIXTURE PLAN MARK TAG", 7.8, 11.44, lh);
+    specialty(&mut legend, "X", "x\"", 6.9, 4.2, lh);
+    put(&mut legend, "DRAINAGE PIPE SPECIALTY TAG", 7.8, 4.23, lh);
+    put(&mut legend, "(SEE SPECIALTY SCHEDULE FOR TYPES)", 7.8, 3.85, lh);
+    let tag = legend_tag("M-5", &legend, false).unwrap_or_else(|| panic!("the legend's fixture tag is read"));
+    assert_eq!(tag.outline.kind, OutlineKind::Box, "{tag:?}");
+    assert!((tag.outline.w - 1.5).abs() < 0.2, "{tag:?}");
+    assert_eq!(tag.others.len(), 1, "the drainage specialty tag beside it: {tag:?}");
+    let (other, label) = tag.others.first().cloned().unwrap_or_else(|| panic!("{tag:?}"));
+    assert!(other.kind == OutlineKind::Box && (other.w - 2.7).abs() < 0.2 && (other.h - 2.7).abs() < 0.2, "{other:?}");
+    assert!(label.contains("SPECIALTY"), "{label}");
+
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    let lo = s.doc().unwrap().handseed;
+    {
+        let d = s.doc_mut().unwrap_or_else(|e| panic!("{e}"));
+        for (a, b) in [([0.0, 0.0], [1000.0, 0.0]), ([1000.0, 0.0], [1000.0, 800.0]), ([1000.0, 800.0], [0.0, 800.0]), ([0.0, 800.0], [0.0, 0.0])] {
+            seg(d, a, b);
+        }
+        d.add(&Space::Model, common(), EntityKind::Text(text("LEVEL 1 PLUMBING PLAN", 100.0, 110.0, 7.4))).ok();
+        d.add(&Space::Model, common(), EntityKind::Text(text("SCALE: 1/4\" = 1'-0\"", 100.0, 101.0, 4.6))).ok();
+        // A fixture's tag in the small square.
+        put(d, "1", 200.0, 300.0, h);
+        rect(d, middle("1", 200.0, 300.0, h), 0.75 * h, 0.75 * h);
+        // Two floor drains and a floor sink in the specialty tag.
+        specialty(d, "A", "3\"", 300.0, 300.0, h);
+        specialty(d, "A", "2\"", 400.0, 300.0, h);
+        specialty(d, "B", "3\"", 500.0, 300.0, h);
+        // A note `A` in a hexagon, a detail `B` in a circle.
+        put(d, "A", 300.0, 500.0, h);
+        let c = middle("A", 300.0, 500.0, h);
+        let p = [[-1.4, 0.0], [-0.7, 1.1], [0.7, 1.1], [1.4, 0.0], [0.7, -1.1], [-0.7, -1.1]].map(|[x, y]| [c[0] + x * h, c[1] + y * h]);
+        for k in 0..6 {
+            seg(d, p[k], p[(k + 1) % 6]);
+        }
+        put(d, "B", 500.0, 500.0, h);
+        let c = middle("B", 500.0, 500.0, h);
+        d.add(&Space::Model, common(), EntityKind::Circle(cadaddy_doc::Circle { center: cadaddy_geom::Vec3::new(c[0], c[1], 0.0), radius: 1.6 * h }))
+            .ok();
+    }
+    let hi = s.doc().unwrap().handseed;
+    job.sheet_regions = vec![SheetRegion {
+        number: "P-2".into(),
+        level: "1".into(),
+        discipline: "P".into(),
+        kind: "plan".into(),
+        rect: [0.0, 0.0, 1000.0, 800.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    }];
+    job.sheet_spans = vec![SheetSpan { sheet: "P-2".into(), lo, hi }];
+    let row = |tag: &str, fixture: &str| cadaddy_mepfix::fixture_schedule::ScheduledFixture {
+        tag: tag.into(),
+        fixture: fixture.into(),
+        ..Default::default()
+    };
+    let schedule = cadaddy_mepfix::fixture_schedule::FixtureSchedule {
+        rows: vec![row("1", "HAND SINK"), row("A", "6\" SQUARE FLOOR DRAIN"), row("B", "FLOOR SINK")],
+        extent: [0.0; 4],
+        ..Default::default()
+    };
+    let (found, left) = plumbing_fixtures_in(s.doc().unwrap(), &job, &schedule, &SheetViews::default(), Some(&tag));
+    let mut got: Vec<(&str, [i64; 2])> = found.iter().map(|f| (f.tag.as_str(), [f.at[0].round() as i64, f.at[1].round() as i64])).collect();
+    got.sort();
+    assert_eq!(got, [("1", [200, 300]), ("A", [300, 300]), ("A", [400, 300]), ("B", [500, 300])], "left out: {left:?}");
+    assert_eq!(left.iter().filter(|(_, why)| why.contains("hexagon")).count(), 1, "{left:?}");
+    assert_eq!(left.iter().filter(|(_, why)| why.contains("circle")).count(), 1, "{left:?}");
+    assert_eq!(left.len(), 2, "{left:?}");
 }
 
 #[test]

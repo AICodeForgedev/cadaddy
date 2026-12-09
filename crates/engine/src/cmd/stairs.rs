@@ -1138,6 +1138,27 @@ fn pieces(sp: &BuildingSpec, st: &Stair, upf: f64, open_rule: &OpenRule, framed:
     Ok(out)
 }
 
+/// Most handrail runs read back for the blocking behind them (Q6937).
+const MAX_RAILS: usize = 20_000;
+
+/// The stairs' handrails as built (Q6937): each run's level and its two ends (x, y, z), read
+/// back off the railing elements (each run a square beam: four corners round each end).
+pub(crate) fn handrails(d: &Drawing) -> Vec<(String, Vec3, Vec3)> {
+    let mut out = Vec::new();
+    for e in d.model.iter().filter(|e| super::wallgen::made_as(e).as_deref() == Some("railing")).take(MAX_STAIRS * 4) {
+        let EntityKind::Mesh(m) = &e.kind else { continue };
+        let level = super::bspec::made_level(e).unwrap_or_default();
+        let mid = |c: &[Vec3]| c.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p) * (1.0 / c.len().max(1) as f64);
+        for run in m.vertices.chunks_exact(8).take(MAX_RAILS) {
+            let (a, b) = (mid(run.get(..4).unwrap_or_default()), mid(run.get(4..).unwrap_or_default()));
+            if a.is_finite() && b.is_finite() && out.len() < MAX_RAILS {
+                out.push((level.clone(), a, b));
+            }
+        }
+    }
+    out
+}
+
 fn stair_layers(d: &mut Drawing) {
     for layer in ["3D-Stairs", "3D-Railings"] {
         if d.layer(layer).is_none() {

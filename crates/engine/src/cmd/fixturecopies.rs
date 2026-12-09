@@ -16,14 +16,17 @@
 //!   is in that reach of either (nothing else they could be).
 //! - Nearest pairs first, one copy per plan in each fixture: two plans that each draw two give
 //!   two fixtures, and no fixture is lost below the count one plan draws.
-//! - The copy kept is the first; where the copies are in two rooms, the one in a room with no
-//!   other fixture of its tag (the neighbour's water closet across the wall they share is not
-//!   this room's second).
+//! - The copy kept is the one its trade's own floor plan tags (a plumbing sheet's plan, not an
+//!   enlarged plan or another trade's sheet tagging it again: Q6984), at that plan's place; else
+//!   the first. Where the copies are in two rooms, the one in a room with no other fixture of its
+//!   tag (the neighbour's water closet across the wall they share is not this room's second).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One copy of a fixture to weigh: its tag, its level's number, where it is (drawing units), its
-/// sheet, the plan view of its sheet it was read in (empty: not known) and its room (empty: none).
+/// sheet, the plan view of its sheet it was read in (empty: not known), its room (empty: none) and
+/// whether its trade's own floor plan tags it (`own`: a plumbing sheet's plan view, not an
+/// enlarged plan's, Q6984).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct FixtureCopy {
     pub tag: String,
@@ -32,6 +35,7 @@ pub(crate) struct FixtureCopy {
     pub sheet: String,
     pub view: String,
     pub room: String,
+    pub own: bool,
 }
 
 /// How far apart (drawing units) copies of one fixture may be.
@@ -151,13 +155,15 @@ fn clusters<'a>(members: &[usize], pairs: &[(f64, usize, usize)], at: &impl Fn(u
         }
         held.entry(keep).or_default().extend(moved);
     }
-    // The kept copy: the first, unless it shares its room with another fixture of its tag and
-    // another member is in a room with none.
+    // The kept copy: its trade's own floor plan's (Q6984), else the first; unless it shares its
+    // room with another fixture of its tag and another member as much its plan's is in a room
+    // with none.
     let room = |i: usize| at(i).map_or("", |c| c.room.as_str());
-    let mut kept: BTreeMap<usize, usize> = held.keys().map(|&f| (f, f)).collect();
+    let own = |i: usize| at(i).is_some_and(|c| c.own);
+    let mut kept: BTreeMap<usize, usize> = held.iter().map(|(&f, list)| (f, list.iter().copied().find(|&m| own(m)).unwrap_or(f))).collect();
     let mut in_room: BTreeMap<&str, usize> = BTreeMap::new();
-    for &f in held.keys() {
-        *in_room.entry(room(f)).or_default() += 1;
+    for &k in kept.values() {
+        *in_room.entry(room(k)).or_default() += 1;
     }
     for (f, list) in &held {
         let Some(&k) = kept.get(f) else { continue };
@@ -165,7 +171,9 @@ fn clusters<'a>(members: &[usize], pairs: &[(f64, usize, usize)], at: &impl Fn(u
         if in_room.get(theirs).copied().unwrap_or(0) < 2 {
             continue;
         }
-        if let Some(&m) = list.iter().find(|&&m| !room(m).is_empty() && room(m) != theirs && in_room.get(room(m)).copied().unwrap_or(0) == 0) {
+        if let Some(&m) =
+            list.iter().find(|&&m| own(m) == own(k) && !room(m).is_empty() && room(m) != theirs && in_room.get(room(m)).copied().unwrap_or(0) == 0)
+        {
             if let Some(n) = in_room.get_mut(theirs) {
                 *n = n.saturating_sub(1);
             }
@@ -201,6 +209,7 @@ mod tests {
             sheet: sheet.into(),
             view: format!("{sheet} FLOOR PLAN"),
             room: room.into(),
+            own: false,
         })
     }
 
@@ -287,6 +296,21 @@ mod tests {
             c.view.clear();
         }
         assert_eq!(built(&unknown).get("LAV-1"), Some(&1));
+    }
+
+    /// Q6984: two plans tag one fixture, the plumbing floor plan's tag and another copy of it (an
+    /// enlarged plan's, another trade's sheet's) read first: one fixture, at the plumbing floor
+    /// plan's place. With neither its trade's own plan's, the first is kept as before.
+    #[test]
+    fn the_copy_kept_is_its_trades_own_floor_plans() {
+        let mut copies = vec![copy("LAV-1", 10.0, 10.0, "A-5", ""), copy("LAV-1", 11.5, 10.0, "P-1", "")];
+        if let Some(c) = copies[1].as_mut() {
+            c.own = true;
+        }
+        let gone = one_per_fixture(&copies, reach());
+        assert_eq!(gone.into_iter().collect::<Vec<_>>(), [(0, 1)]);
+        let plain = vec![copy("LAV-1", 10.0, 10.0, "A-5", ""), copy("LAV-1", 11.5, 10.0, "P-1", "")];
+        assert_eq!(one_per_fixture(&plain, reach()).into_iter().collect::<Vec<_>>(), [(1, 0)]);
     }
 
     /// The room rule holds as before: two sheets' copies in one room are one fixture however far,

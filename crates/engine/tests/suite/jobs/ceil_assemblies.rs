@@ -195,7 +195,16 @@ fn takeoff_and_colour_views() {
     assert!(keys.contains(&"2 board layers") && keys.contains(&"1 board layer"), "{keys:?}");
     let c = s.execute("rcp.colour", &json!({"by": "head"})).unwrap();
     assert!(c["legend"][0]["key"].as_str().unwrap().contains("deflection"), "{c}");
-    let coloured = |s: &Session| s.doc().unwrap().model.iter().filter(|e| e.common.color != cadaddy_engine::doc::color::Color::ByLayer).count();
+    // The ceilings, soffits and walls it colours (finish pieces keep their finish's colour, Q6980).
+    let coloured = |s: &Session| {
+        s.doc()
+            .unwrap()
+            .model
+            .iter()
+            .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).is_some_and(|p| ["ceiling", "soffit", "wall"].contains(&p.as_str())))
+            .filter(|e| e.common.color != cadaddy_engine::doc::color::Color::ByLayer)
+            .count()
+    };
     assert!(coloured(&s) > 0);
     s.execute("rcp.colour", &json!({"by": "none"})).unwrap();
     assert_eq!(coloured(&s), 0);

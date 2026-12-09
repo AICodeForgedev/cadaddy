@@ -776,6 +776,7 @@ fn run_door_by_mark(s: &mut Session, p: &Value) -> Result<Value> {
                 frame: None,
                 fire_rating: None,
                 hardware: None,
+                qty: None,
             });
             sp.schedule.rows.last_mut().ok_or_else(|| bad(CMD, "the door schedule row could not be made"))?
         }

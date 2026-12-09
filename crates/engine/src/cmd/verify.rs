@@ -51,7 +51,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params("{kind?: leak|opening_not_in_wall|window_not_in_wall|window_inside_building (a built window in no wall, or in a wall inside the building, not an outside wall)|wall_without_height|walls_overlap|fixture_above_ceiling|fixture_below_floor|level_unmatched|not_built|outside_building|roof_off_walls (a roof standing over its walls on nothing, or off their outline), limit?: 1–1000 (100), cursor?: from `next`, bcf?: bool (a BCF topic per matching issue, up to 500), bcf_path?: .bcf file (those topics exported)} → {issues: [{kind, message, level?, at?, handles}] (a page: `limit` from `cursor`), total, byKind, next? (the cursor of the next page), bcf?: {created, topics, skipped, path?}}")
             .files(),
         CommandSpec::new("model.render", "Render Model View", run_render)
-            .params("{force?: bool (replace an existing file; otherwise it is refused), path?: PNG file (else the PNG comes back as base64), output?: same as path, width?, height? (800×600), style?: bim (default: trade colours, shaded with edges, the shell ghosted from outside)|realistic|shaded|shadedwithedges|hidden|wireframe, ghost?: bool, level?: name (an axonometric of its storey: what stands between its floor and the floor above, from every level, runs cut at the floor above), room?: name or number, eye?: [x,y,z], target?: [x,y,z] (a camera pose: the perspective from the eye, what is behind it left out, e.g. a room at eye height), projection?: perspective (default with a camera pose) | parallel (the pose's direction, everything ahead framed), fov?: degrees across the image (1–170, 60), lens?: mm on a 36 mm frame (in place of fov), dir?: [x,y,z] (view direction towards the viewer), around?: [x0,y0,x1,y1] (only the model inside this plan box: a close-up), mark?: [x,y] (a red post at this plan point on `level`'s floor), fidelity?: auto|building|floor|room|detail (draw the built model as the 3D view's fidelity tier does: auto by the view's height), view?: systems|architectural|mep|floor|room (draw this BIM view without changing the drawing's), section?: {min: [x,y,z], max: [x,y,z]} | bool (only the model inside this box, drawing units; default the coordination section box while it is on, false: none)} → {path?|png, width, height, triangles, projection: perspective|parallel, fov? (degrees, a perspective's), fidelity?, storey?: {level, floor_ft, top_ft} (a level's or room's: the floor above it is cut at, null at the top), view?, drawn?, switches?, legend?: [{key, label, group, color, count}]}: the whole building (or a `view`) exactly as the 3D BIM view draws it (bim.view and bim.look)")
+            .params("{force?: bool (replace an existing file; otherwise it is refused), path?: PNG file (else the PNG comes back as base64), output?: same as path, width?, height? (800×600), style?: bim (default: trade colours, shaded with edges, the shell ghosted from outside)|realistic|shaded|shadedwithedges|hidden|wireframe (a visual style draws the trades' pieces too, off layers or not: the paint, flooring and board in their own colours), ghost?: bool, level?: name (an axonometric of its storey: what stands between its floor and the floor above, from every level, runs cut at the floor above), room?: name or number, eye?: [x,y,z], target?: [x,y,z] (a camera pose: the perspective from the eye, what is behind it left out, e.g. a room at eye height), projection?: perspective (default with a camera pose) | parallel (the pose's direction, everything ahead framed), fov?: degrees across the image (1–170, 60), lens?: mm on a 36 mm frame (in place of fov), dir?: [x,y,z] (view direction towards the viewer), around?: [x0,y0,x1,y1] (only the model inside this plan box: a close-up), mark?: [x,y] (a red post at this plan point on `level`'s floor), fidelity?: auto|building|floor|room|detail (draw the built model as the 3D view's fidelity tier does: auto by the view's height), view?: systems|architectural|mep|floor|room (draw this BIM view without changing the drawing's), section?: {min: [x,y,z], max: [x,y,z]} | bool (only the model inside this box, drawing units; default the coordination section box while it is on, false: none)} → {path?|png, width, height, triangles, as_pieces (elements drawn as the trade pieces that make them up, not as their plain body: a ceiling panel under its tile or board), as_pieces_by_part: {part: count}, projection: perspective|parallel, fov? (degrees, a perspective's), fidelity?, storey?: {level, floor_ft, top_ft} (a level's or room's: the floor above it is cut at, null at the top), view?, drawn?, switches?, legend?: [{key, label, group, color, count}]}: the whole building (or a `view`) exactly as the 3D BIM view draws it (bim.view and bim.look)")
             .noundo(),
         CommandSpec::new("model.overlay", "Model Overlay", run_overlay)
             .params("{force?: bool (replace an existing file; otherwise it is refused), path?: PNG file (else base64), output?: same as path, width?, height? (1200×900), level?: name} → {path?|png, footprints, differences: [{kind: wall_not_built|opening_not_built|wall_not_in_plan, handle, at}]}")
@@ -89,6 +89,213 @@ fn built(d: &Drawing) -> Vec<Built> {
             Some(Built { handle: e.handle, part, level: made_level(e).unwrap_or_default(), name, source, mesh: m.clone() })
         })
         .collect()
+}
+
+/// The trades' pieces drawn by a render in a visual style (Q6961). Their layers are created off
+/// so the BIM view stays the shell until a person turns a trade on; a realistic (or shaded…)
+/// picture is of the building as finished, its paint, flooring and board in their own colours,
+/// so each off layer a piece is on is turned on in the render's drawing only. A frozen layer
+/// stays out (a person put it away), as does every layer no piece is on.
+fn show_trade_pieces(md: &mut Drawing) {
+    let on: HashSet<&str> = md.model.iter().filter(|e| super::tradeatoms::is_trade_piece(e)).map(|e| e.common.layer.as_str()).collect();
+    if on.is_empty() {
+        return;
+    }
+    let on: HashSet<String> = on.into_iter().map(str::to_ascii_lowercase).collect();
+    for l in md.layers.iter_mut().filter(|l| !l.on && !l.frozen && on.contains(&l.name.as_str().to_ascii_lowercase())) {
+        l.on = true;
+    }
+}
+
+/// Most cells across an element's face when [`made_up_of`] measures what its pieces cover.
+const STAND_IN_CELLS: f64 = 96.0;
+/// Most faces of an element, and pieces on one, [`made_up_of`] measures (a bigger one is drawn).
+const STAND_IN_MAX: usize = 20_000;
+/// Share of an element's face its pieces must fill, through its thickness, to stand in for it.
+const STAND_IN_COVER: f64 = 0.99;
+
+/// The elements a render draws as their trade pieces (Q6969): an element whose drawn pieces
+/// make it up (a ceiling panel and its tile field or board; a wall framed, filled and boarded)
+/// is not drawn under them. Its plain body shares their faces (a ceiling panel lies on its tile's
+/// top face), so it would win or tie the depth test and hide the finish the camera sees. Only
+/// where the pieces fill it: a wall with only its board and paint built keeps its body, and an
+/// element whose pieces are on an off or frozen layer (the BIM view's shell) keeps its own. `tol`:
+/// how far a piece may stand off its element, drawing units. `tier_of`: drawn at a fidelity tier,
+/// each object's tier (`None`: every tier); only pieces drawn wherever their element is (at its
+/// tier or a coarser one) stand in for it, so a tier that draws the element and not its finer
+/// pieces (a wall's studs) keeps the element. How many were left out, by the part they are.
+fn draw_as_pieces(
+    md: &mut Drawing,
+    tol: f64,
+    tier_of: Option<&dyn Fn(&Drawing, &Entity) -> Option<cadaddy_render::model3::Tier>>,
+) -> BTreeMap<String, usize> {
+    use cadaddy_render::model3;
+    // Drawn at every tier the element is: no tiers, or the piece's tier no finer than its own.
+    let with = |piece: Option<model3::Tier>, host: Option<model3::Tier>| match (piece, host) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(p), Some(h)) => p <= h,
+    };
+    let tier = |e: &Entity| tier_of.and_then(|f| f(md, e));
+    let mut by_host: HashMap<Handle, Vec<(Vec3, Vec3, Option<model3::Tier>)>> = HashMap::new();
+    for e in md.model.iter() {
+        if !super::tradeatoms::is_trade_piece(e) || !md.is_visible(e) {
+            continue;
+        }
+        let EntityKind::Mesh(m) = &e.kind else { continue };
+        let Some(host) = cadaddy_doc::props::read(&e.common.xdata).get(key::HOST).and_then(|p| Handle::parse_hex(p.text().trim())) else {
+            continue;
+        };
+        let Some((lo, hi)) = mesh_box3(m) else { continue };
+        let list = by_host.entry(host).or_default();
+        if list.len() < STAND_IN_MAX {
+            list.push((lo, hi, tier(e)));
+        }
+    }
+    let gone: Vec<Handle> = by_host
+        .iter()
+        .filter(|(h, pieces)| {
+            md.model.get(**h).is_some_and(|e| {
+                let own = tier(e);
+                let drawn: Vec<(Vec3, Vec3)> = pieces.iter().filter(|p| with(p.2, own)).map(|p| (p.0, p.1)).collect();
+                !super::tradeatoms::is_trade_piece(e) && md.is_visible(e) && matches!(&e.kind, EntityKind::Mesh(m) if made_up_of(m, &drawn, tol))
+            })
+        })
+        .map(|(h, _)| *h)
+        .collect();
+    let mut by_part: BTreeMap<String, usize> = BTreeMap::new();
+    for h in &gone {
+        if let Some(e) = md.model.remove(*h) {
+            *by_part.entry(made_as(&e).unwrap_or_default()).or_insert(0) += 1;
+        }
+    }
+    by_part
+}
+
+/// A mesh's box (lowest and highest corner), of its finite corners.
+fn mesh_box3(m: &Mesh) -> Option<(Vec3, Vec3)> {
+    let mut it = m.vertices.iter().filter(|v| v.is_finite());
+    let first = *it.next()?;
+    Some(it.fold((first, first), |(lo, hi), v| {
+        (Vec3::new(lo.x.min(v.x), lo.y.min(v.y), lo.z.min(v.z)), Vec3::new(hi.x.max(v.x), hi.y.max(v.y), hi.z.max(v.z)))
+    }))
+}
+
+/// Whether the pieces (their boxes) make up the element `m`: it is a membrane (thin across one
+/// axis: a ceiling panel, a slab, a wall run straight along an axis) and, over its face, the
+/// pieces touching it fill its thickness (a zero-thick panel: a piece lies on it) at nearly every
+/// point it covers.
+fn made_up_of(m: &Mesh, pieces: &[(Vec3, Vec3)], tol: f64) -> bool {
+    let Some((lo, hi)) = mesh_box3(m) else { return false };
+    if pieces.is_empty() || m.faces.len() > STAND_IN_MAX || !(tol.is_finite() && tol > 0.0) {
+        return false;
+    }
+    let comp = |p: Vec3, k: usize| match k {
+        0 => p.x,
+        1 => p.y,
+        _ => p.z,
+    };
+    let ext = |k: usize| comp(hi, k) - comp(lo, k);
+    // Its thin axis `a`, and the two across its face.
+    let a = (0..3).min_by(|x, y| ext(*x).total_cmp(&ext(*y))).unwrap_or(2);
+    let (u, v) = ((a + 1) % 3, (a + 2) % 3);
+    let (eu, ev, ea) = (ext(u), ext(v), ext(a));
+    if !(eu > tol && ev > tol && ea * 8.0 <= eu.min(ev)) {
+        return false;
+    }
+    let cell = eu.max(ev) / STAND_IN_CELLS;
+    let (nu, nv) = (((eu / cell).ceil() as usize).clamp(1, STAND_IN_CELLS as usize), ((ev / cell).ceil() as usize).clamp(1, STAND_IN_CELLS as usize));
+    let centre = |i: usize, j: usize| (comp(lo, u) + (i as f64 + 0.5) * cell, comp(lo, v) + (j as f64 + 0.5) * cell);
+    // The cells the element covers: their centres inside one of its faces seen across its face.
+    let mut face = vec![false; nu * nv];
+    let at = |i: u32| m.vertices.get(i as usize).map(|p| (comp(*p, u), comp(*p, v)));
+    for f in &m.faces {
+        let Some(p0) = f.v.first().and_then(|i| at(*i)) else { continue };
+        for w in f.v.windows(2).skip(1) {
+            let (Some(p1), Some(p2)) = (at(w[0]), at(w[1])) else { continue };
+            let area = (p1.0 - p0.0) * (p2.1 - p0.1) - (p2.0 - p0.0) * (p1.1 - p0.1);
+            if area.abs() <= f64::EPSILON * (eu * ev).max(1.0) {
+                continue;
+            }
+            let (min_u, max_u) = (p0.0.min(p1.0).min(p2.0), p0.0.max(p1.0).max(p2.0));
+            let (min_v, max_v) = (p0.1.min(p1.1).min(p2.1), p0.1.max(p1.1).max(p2.1));
+            let span = |a0: f64, a1: f64, o: f64, n: usize| {
+                let i0 = ((a0 - o) / cell - 0.5).floor().max(0.0) as usize;
+                let i1 = (((a1 - o) / cell - 0.5).ceil().max(0.0) as usize).min(n.saturating_sub(1));
+                i0..=i1
+            };
+            for i in span(min_u, max_u, comp(lo, u), nu) {
+                for j in span(min_v, max_v, comp(lo, v), nv) {
+                    let c = centre(i, j);
+                    let side = |a: (f64, f64), b: (f64, f64)| (b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1);
+                    let (s0, s1, s2) = (side(p0, p1), side(p1, p2), side(p2, p0));
+                    let inside = (s0 >= 0.0 && s1 >= 0.0 && s2 >= 0.0) || (s0 <= 0.0 && s1 <= 0.0 && s2 <= 0.0);
+                    if inside && let Some(slot) = face.get_mut(j * nu + i) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+    }
+    let wanted = face.iter().filter(|f| **f).count();
+    if wanted == 0 {
+        return false;
+    }
+    // Per cell, the spans of its thickness the pieces over it fill (pieces touching the element).
+    let (a0, a1) = (comp(lo, a), comp(hi, a));
+    let mut spans: Vec<Vec<(f64, f64)>> = vec![Vec::new(); nu * nv];
+    for (plo, phi) in pieces {
+        let (s0, s1) = (comp(*plo, a), comp(*phi, a));
+        if s1 < a0 - tol || s0 > a1 + tol {
+            continue;
+        }
+        let fill = (s0.max(a0), s1.min(a1));
+        // The cells whose centres the piece covers (within `tol`).
+        let cells = |p0: f64, p1: f64, o: f64, n: usize| {
+            let first = ((p0 - tol - o) / cell - 0.5).ceil().max(0.0);
+            let last = ((p1 + tol - o) / cell - 0.5).floor().min(n as f64 - 1.0);
+            (first.is_finite() && last.is_finite() && first <= last).then_some((first as usize)..=(last as usize))
+        };
+        let (Some(is), Some(js)) = (cells(comp(*plo, u), comp(*phi, u), comp(lo, u), nu), cells(comp(*plo, v), comp(*phi, v), comp(lo, v), nv))
+        else {
+            continue;
+        };
+        for j in js {
+            for i in is.clone() {
+                if let Some(s) = spans.get_mut(j * nu + i) {
+                    s.push(fill);
+                }
+            }
+        }
+    }
+    let need = (ea - tol).max(0.0) * 0.9;
+    let covered = face
+        .iter()
+        .zip(spans.iter_mut())
+        .map(|(f, s)| {
+            if !*f || s.is_empty() {
+                return false;
+            }
+            s.sort_by(|x, y| x.0.total_cmp(&y.0));
+            let (mut len, mut run) = (0.0, None::<(f64, f64)>);
+            for &(x0, x1) in s.iter() {
+                run = match run {
+                    Some((r0, r1)) if x0 <= r1 => Some((r0, r1.max(x1))),
+                    Some((r0, r1)) => {
+                        len += (r1 - r0).max(0.0);
+                        Some((x0, x1))
+                    }
+                    None => Some((x0, x1)),
+                };
+            }
+            if let Some((r0, r1)) = run {
+                len += (r1 - r0).max(0.0);
+            }
+            len >= need
+        })
+        .filter(|c| *c)
+        .count();
+    covered as f64 >= STAND_IN_COVER * wanted as f64
 }
 
 /// The parts a building stands as: what a whole-building view frames, and what each level's
@@ -1403,11 +1610,22 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
         let z0 = b.mesh.vertices.iter().map(|v| v.z).fold(f64::INFINITY, f64::min);
         b.part == "floor" && floor_z.is_some_and(|f| z0.is_finite() && z0 > f + upf)
     };
-    let keep: Vec<Handle> = made
-        .iter()
-        .filter(|b| only.as_ref().is_none_or(|l| b.level.eq_ignore_ascii_case(l) && b.part != "ceiling" && b.part != "ground" && !over(b)))
-        .map(|b| b.handle)
-        .collect();
+    let shown = |b: &Built| only.as_ref().is_none_or(|l| b.level.eq_ignore_ascii_case(l) && b.part != "ceiling" && b.part != "ground" && !over(b));
+    // A trade piece goes with the element it is part of (Q6961): a ceiling's board, paint and
+    // tiles are left out with the ceiling, a slab's pieces with the slab over the level.
+    let left_out: HashSet<Handle> =
+        if only.is_some() { made.iter().filter(|b| b.part != "atom" && !shown(b)).map(|b| b.handle).collect() } else { HashSet::new() };
+    let host_left_out = |b: &Built| {
+        b.part == "atom"
+            && !left_out.is_empty()
+            && d.model.get(b.handle).is_some_and(|e| {
+                cadaddy_doc::props::read(&e.common.xdata)
+                    .get(key::HOST)
+                    .and_then(|p| Handle::parse_hex(p.text().trim()))
+                    .is_some_and(|h| left_out.contains(&h))
+            })
+    };
+    let keep: Vec<Handle> = made.iter().filter(|b| shown(b) && !host_left_out(b)).map(|b| b.handle).collect();
     // A level's (or a room's level's) view is its storey (Q6660): its runs cut at the floor
     // above, and the pieces of other levels' runs standing in it drawn (cut to it), whether the
     // build cut its risers at each floor or kept them whole.
@@ -1432,7 +1650,7 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
         ),
     };
     let mut drew: Option<(super::bimlook::Look, super::bimviews::View, super::bimlook::Drew)> = None;
-    let md = if bim && (whole || asked.is_some()) && !super::bimlook::Look::of(d).off {
+    let mut md = if bim && (whole || asked.is_some()) && !super::bimlook::Look::of(d).off {
         let mut look = super::bimlook::Look::of(d);
         if let Some(v) = asked {
             super::bimviews::set_view(&mut look, v);
@@ -1482,6 +1700,23 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
             }
             None => Vec::new(),
         };
+        // The trades' pieces drawn are many (every stud and sheet): those wholly out of a room's
+        // box or behind the camera are left out before the model is made (the view's clip would
+        // cut them all away).
+        let room_box = room.as_ref().map(|(o, _)| Bounds2::from_points(o.iter().copied()).expand(upf));
+        let front = match (eye, target) {
+            (Some(e), Some(t)) => Some((t - e).normalized()).filter(|f| f.is_finite()).map(|f| (f, f.dot(e))),
+            _ => None,
+        };
+        let out_of_view = |c: &Entity| {
+            let EntityKind::Mesh(m) = &c.kind else { return false };
+            if m.vertices.is_empty() || !super::tradeatoms::is_trade_piece(c) {
+                return false;
+            }
+            let all = |f: &dyn Fn(&Vec3) -> bool| m.vertices.iter().all(f);
+            room_box.is_some_and(|b| all(&|v| v.x < b.min.x) || all(&|v| v.x > b.max.x) || all(&|v| v.y < b.min.y) || all(&|v| v.y > b.max.y))
+                || front.is_some_and(|(n, k)| all(&|v| n.dot(*v) < k))
+        };
         for h in keep.iter().chain(from_others.iter()) {
             if let Some(e) = d.model.get(*h) {
                 let level = made_level(e).unwrap_or_default();
@@ -1498,9 +1733,13 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(o) = stacking.move_of(d, e, &level) {
                     c.kind.transform(&cadaddy_geom::Mat3::translate(o));
                 }
+                if out_of_view(&c) {
+                    continue;
+                }
                 md.model.push(c);
             }
         }
+        show_trade_pieces(&mut md);
         md
     };
     // Frame for outlier-resistant view fitting: the building's shell (walls, floors, columns,
@@ -1551,6 +1790,16 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
             }
             None => return Err(bad("model.render", "`fidelity` must be auto, building, floor, room or detail")),
         },
+    };
+    // An element its drawn pieces make up is drawn as them (Q6969): its plain body would hide
+    // the finish on its face (a ceiling panel on its tile's top). Within 1/8"; at a fidelity
+    // tier, only by pieces drawn wherever it is.
+    let as_pieces = match fidelity {
+        Some(_) => {
+            let classify = super::fidelity::classifier(&md);
+            draw_as_pieces(&mut md, upf / 96.0, Some(&|d: &Drawing, e: &Entity| classify(d, e).map(|c| c.tier)))
+        }
+        None => draw_as_pieces(&mut md, upf / 96.0, None),
     };
     let m3 = match fidelity {
         Some(_) => {
@@ -1709,6 +1958,8 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
         "instances": m3.instances.len(),
         "prototypes": m3.protos.len(),
         "style": if bim { "bim" } else { style.name() },
+        "as_pieces": as_pieces.values().sum::<usize>(),
+        "as_pieces_by_part": as_pieces,
         "projection": if camera.is_some() { "perspective" } else { "parallel" },
     });
     if camera.is_some() {

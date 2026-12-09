@@ -280,31 +280,38 @@ pub(crate) fn is_bare_mark(t: &str) -> bool {
 }
 
 /// The fixture tag a plumbing legend draws: its outline (in its placeholder mark's letter
-/// heights), the sheet it is on and the legend's words.
+/// heights), the sheet it is on and the legend's words. `others`: the other tags the same legend
+/// draws for marks a fixture table lists (the drainage specialties' tag, an `X` over its size in
+/// a box cut by a diagonal: a floor drain's or a floor sink's letter mark), each with its words.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LegendTag {
     pub outline: Outline,
     pub sheet: String,
     pub label: String,
+    pub others: Vec<(Outline, String)>,
 }
 
 impl LegendTag {
     /// Whether a mark `chars` long drawn in `o` is in the legend's tag: the same kind of outline,
     /// its size within [`SIZE_TOLERANCE`] of the legend's (a longer mark's box may be wider by the
     /// letters it adds).
+    /// Or in one of the legend's other fixture tags (`others`).
     pub(crate) fn takes(&self, o: Option<&Outline>, chars: usize) -> bool {
         let Some(o) = o else { return false };
-        let l = &self.outline;
         let wider = 0.8 * chars.saturating_sub(1) as f64;
-        o.kind == l.kind
-            && o.h >= (1.0 - SIZE_TOLERANCE) * l.h
-            && o.h <= (1.0 + SIZE_TOLERANCE) * l.h
-            && o.w >= (1.0 - SIZE_TOLERANCE) * l.w
-            && o.w <= (1.0 + SIZE_TOLERANCE) * l.w + wider
+        let fits = |l: &Outline| {
+            o.kind == l.kind
+                && o.h >= (1.0 - SIZE_TOLERANCE) * l.h
+                && o.h <= (1.0 + SIZE_TOLERANCE) * l.h
+                && o.w >= (1.0 - SIZE_TOLERANCE) * l.w
+                && o.w <= (1.0 + SIZE_TOLERANCE) * l.w + wider
+        };
+        fits(&self.outline) || self.others.iter().any(|(l, _)| fits(l))
     }
 
     pub(crate) fn said(&self) -> String {
-        format!("a {} {:.1} x {:.1} letters high ({} on {})", self.outline.kind.name(), self.outline.w, self.outline.h, self.label.trim(), self.sheet)
+        let one = |o: &Outline, label: &str| format!("a {} {:.1} x {:.1} letters high ({} on {})", o.kind.name(), o.w, o.h, label.trim(), self.sheet);
+        std::iter::once(one(&self.outline, &self.label)).chain(self.others.iter().map(|(o, l)| one(o, l))).collect::<Vec<_>>().join(", or ")
     }
 }
 
@@ -319,18 +326,43 @@ pub(crate) fn is_fixture_tag_label(value: &str, plumbing_page: bool) -> bool {
         || (plumbing_page && has(wordrules::words("schedules.fixture_tag_legend")) && !has(wordrules::words("fixtures.luminaire_words")))
 }
 
+/// Whether a legend line names the drainage specialties' tag (rules data
+/// `schedules.drain_specialty_tag_legend`: `DRAINAGE PIPE SPECIALTY TAG`): the shape a floor
+/// drain's, floor sink's or roof drain's letter mark is drawn in, a drainage specialty schedule
+/// listing them.
+pub(crate) fn is_specialty_tag_label(value: &str) -> bool {
+    let t: String = value.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+    cadaddy_mepfix::wordrules::words("schedules.drain_specialty_tag_legend").iter().any(|w| t.contains(&w.to_ascii_uppercase()))
+}
+
 /// The fixture tag the legend on page `d` (sheet `sheet`) draws: beside a line naming it
 /// ([`is_fixture_tag_label`]), a short placeholder mark (`X`, `#`, `1`) left of the line in its
 /// row, and the outline round that mark. `None` when the page has no such line or its tag has
-/// no outline to read.
+/// no outline to read. The drainage specialties' tag the legend draws too
+/// ([`is_specialty_tag_label`]) joins it as another of its tags (`others`): a drainage specialty
+/// schedule's drains are fixtures, marked in that tag (fix-r02-fixtures-dropped-regression).
 pub(crate) fn legend_tag(sheet: &str, d: &Drawing, plumbing_page: bool) -> Option<LegendTag> {
     let texts: Vec<TextItem> = cadaddy_mepfix::sheet_facts::texts_with_tags(d).into_iter().take(MAX_LEGEND_TEXTS).collect();
-    let labels: Vec<&TextItem> = texts.iter().filter(|t| t.rotation.abs() < 0.05 && is_fixture_tag_label(&t.value, plumbing_page)).collect();
+    let flat = |t: &&TextItem| t.rotation.abs() < 0.05;
+    let labels: Vec<&TextItem> = texts.iter().filter(flat).filter(|t| is_fixture_tag_label(&t.value, plumbing_page)).collect();
     if labels.is_empty() {
         return None;
     }
     let mut pieces: Option<Pieces> = None;
-    for label in labels {
+    let mut tag = legend_tag_of(sheet, d, &texts, &labels, &mut pieces)?;
+    let specialty: Vec<&TextItem> = texts.iter().filter(flat).filter(|t| is_specialty_tag_label(&t.value)).collect();
+    if let Some(other) = legend_tag_of(sheet, d, &texts, &specialty, &mut pieces)
+        && other.outline != tag.outline
+    {
+        tag.others.push((other.outline, other.label));
+    }
+    Some(tag)
+}
+
+/// The tag drawn beside the first of `labels` that has one ([`legend_tag`]), the page's pieces
+/// read once into `pieces`.
+fn legend_tag_of(sheet: &str, d: &Drawing, texts: &[TextItem], labels: &[&TextItem], pieces: &mut Option<Pieces>) -> Option<LegendTag> {
+    for label in labels.iter().copied() {
         let lh = label.height.max(1e-9);
         let mut marks: Vec<&TextItem> = texts
             .iter()
@@ -349,7 +381,7 @@ pub(crate) fn legend_tag(sheet: &str, d: &Drawing, plumbing_page: bool) -> Optio
         for m in marks {
             let h = m.height.max(1e-9);
             if let Some(o) = outline(middle(m.at, h, &m.value), h, p) {
-                return Some(LegendTag { outline: o, sheet: sheet.to_string(), label: label.value.trim().to_string() });
+                return Some(LegendTag { outline: o, sheet: sheet.to_string(), label: label.value.trim().to_string(), others: Vec::new() });
             }
         }
     }
@@ -436,6 +468,7 @@ mod tests {
             outline: Outline { kind: OutlineKind::Box, w: 1.5, h: 1.5 },
             sheet: "M-5".into(),
             label: "PLUMBING FIXTURE PLAN MARK TAG".into(),
+            others: Vec::new(),
         };
         let o = |kind, w, h| Some(Outline { kind, w, h });
         assert!(tag.takes(o(OutlineKind::Box, 1.6, 1.4).as_ref(), 1));
@@ -459,5 +492,13 @@ mod tests {
         assert!(is_fixture_tag_label("FIXTURE TAG", true) && !is_fixture_tag_label("FIXTURE TAG", false));
         assert!(!is_fixture_tag_label("LIGHT FIXTURE TAG", true));
         assert!(!is_fixture_tag_label("DRAINAGE PIPE SPECIALTY TAG", true));
+        // The legend's drainage specialty tag, a larger box, takes a drain's letter in its size
+        // too (fix-r02-fixtures-dropped-regression); still no hexagon or circle.
+        assert!(is_specialty_tag_label("DRAINAGE  PIPE SPECIALTY TAG") && !is_specialty_tag_label("PLUMBING FIXTURE PLAN MARK TAG"));
+        assert!(!tag.takes(o(OutlineKind::Box, 2.7, 2.7).as_ref(), 1));
+        let both = LegendTag { others: vec![(Outline { kind: OutlineKind::Box, w: 2.7, h: 2.7 }, "DRAINAGE PIPE SPECIALTY TAG".into())], ..tag };
+        assert!(both.takes(o(OutlineKind::Box, 2.7, 2.7).as_ref(), 1) && both.takes(o(OutlineKind::Box, 1.6, 1.4).as_ref(), 1));
+        assert!(!both.takes(o(OutlineKind::Slanted, 2.7, 2.7).as_ref(), 1) && !both.takes(o(OutlineKind::Round, 2.7, 2.7).as_ref(), 1));
+        assert!(both.said().contains("DRAINAGE PIPE SPECIALTY TAG"), "{}", both.said());
     }
 }

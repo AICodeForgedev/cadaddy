@@ -162,6 +162,7 @@ mod tests {
             frame: None,
             fire_rating: None,
             hardware: None,
+            qty: None,
         }
     }
 
