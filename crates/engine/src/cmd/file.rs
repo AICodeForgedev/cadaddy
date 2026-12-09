@@ -1979,7 +1979,8 @@ const WRITTEN_UNKNOWN_TYPES: [&str; 1] = ["OLE2FRAME"];
 /// [`not_saved`] for a file saved as `version`. From 2013 on, a 3D solid, region or body the data
 /// store has a record for keeps its geometry and is not counted; other programs' custom entities
 /// (types outside the DXF Reference's, [`cadaddy_dxf::is_entity_type`]) are kept and not counted
-/// either: a DWG keeps them as they were read (cadaddy-io's `dwg_keep`).
+/// either: a DWG keeps them as they were read (cadaddy-io's `dwg_keep`). Nor is another program's
+/// proxy entity whose class the file names, from 2013.
 pub fn not_saved_as(d: &Drawing, version: Version) -> std::collections::BTreeMap<String, usize> {
     let mut out: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let stored = if version >= Version::R2013 { d.foreign.data_store_entities() } else { Default::default() };
@@ -1994,6 +1995,11 @@ pub fn not_saved_as(d: &Drawing, version: Version) -> std::collections::BTreeMap
                 continue;
             }
             if !cadaddy_dxf::is_entity_type(&u.dxf_type) || WRITTEN_UNKNOWN_TYPES.iter().any(|t| u.dxf_type.eq_ignore_ascii_case(t)) {
+                continue;
+            }
+            // Another program's proxy entity whose class the file names: from 2013 the DWG writes
+            // it with that class. Before 2013, or naming no class of the file, it is left out.
+            if version >= Version::R2013 && u.dxf_type.trim().eq_ignore_ascii_case("ACAD_PROXY_ENTITY") && d.foreign.proxy_class(&u.tags).is_some() {
                 continue;
             }
             let n = out.entry(u.dxf_type.clone()).or_insert(0);

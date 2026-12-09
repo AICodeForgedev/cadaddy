@@ -54,6 +54,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # already in the workspace's lock file).
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.30", default-features = false, features = ["resource"] }
+# O_NOFOLLOW when reading the control token file (MIT OR Apache-2.0; already in the lock file).
+libc = "0.2"
 
 [dev-dependencies]
 # Counts the bytes the test binary holds (undo and close memory tests).

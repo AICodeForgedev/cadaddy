@@ -44,8 +44,35 @@ pub fn client_token(port: u16) -> Option<String> {
     if let Some(t) = std::env::var(TOKEN_ENV).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
         return Some(t);
     }
-    let text = std::fs::read_to_string(token_path(&config_dir()?, port)).ok()?;
-    Some(text.trim().to_string()).filter(|t| !t.is_empty() && t.len() <= 256)
+    read_token(&token_path(&config_dir()?, port)).ok()
+}
+
+/// Read a token file the app wrote: not through a link, a plain file, and (Unix) readable by its
+/// owner only, so a file another account planted or left open is not taken as the credential.
+pub fn read_token(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Not through a link; a FIFO planted in its place doesn't block the open.
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = o.open(path)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the control token is not a plain file"));
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 != 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the control token file is readable by other users"));
+    }
+    let mut text = String::new();
+    f.take(1024).read_to_string(&mut text)?;
+    Some(text.trim().to_string())
+        .filter(|t| !t.is_empty() && t.len() <= 256)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "empty or oversized control token"))
 }
 
 /// Write `token` to `path`, readable by the user only (0600 in a 0700 folder on Unix; on Windows
@@ -110,6 +137,24 @@ mod tests {
             assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
             assert_eq!(std::fs::metadata(p.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A link, or a file other users can read, is not accepted as the token.
+    #[cfg(unix)]
+    #[test]
+    fn reading_refuses_links_and_shared_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cadaddy-token-read-{}", std::process::id()));
+        let secret = token_path(&dir, 47998);
+        write_token(&secret, "abc").unwrap();
+        assert_eq!(read_token(&secret).unwrap(), "abc");
+        let link = dir.join("link.token");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        assert!(read_token(&link).is_err(), "a link was followed");
+        assert!(read_token(&dir).is_err(), "a folder was read");
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(read_token(&secret).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

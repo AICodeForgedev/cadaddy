@@ -400,6 +400,16 @@ fn many_distinct_symbol_names_read_quickly() {
     assert_eq!(d.text_style("ST0").map(|s| s.height), Some(2.0));
 }
 
+/// Elements with many duplicate attributes are read in bounded time.
+#[test]
+fn svg_duplicate_attributes_are_not_rescanned() {
+    let dup = " x=\"1\"".repeat(20_000);
+    let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\">{}</svg>", format!("<rect{dup} width=\"1\" height=\"1\"/>").repeat(20));
+    let started = std::time::Instant::now();
+    let _ = read(svg.as_bytes(), "dup.svg");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "took {:?}", started.elapsed());
+}
+
 #[test]
 fn hostile_dxf_does_not_panic() {
     for t in [
@@ -742,6 +752,54 @@ fn viewport_layer_linetypes_and_lineweights_roundtrip() {
         .collect();
     assert!(found.contains(&(2, lt, lw)), "{found:?}");
     assert!(found.contains(&(3, Vec::new(), Vec::new())), "{found:?}");
+}
+
+/// Group 69 is a 16-bit code: a VIEWPORT id outside 1..=32767 reads as unknown (0), never truncated
+/// into a real id (4294967297 would become a second id 1, a second sheet; -1 a huge id).
+#[test]
+fn viewport_ids_out_of_range_read_as_unknown() {
+    let mut d = sample();
+    let paper = Space::Paper("Layout1".into());
+    let vp = |id: u32| {
+        EntityKind::Viewport(Box::new(Viewport {
+            center: Vec3::new(5.0, 4.0, 0.0),
+            width: 8.0,
+            height: 6.0,
+            view_center: Vec2::new(5.0, 2.5),
+            view_height: 12.0,
+            id,
+            locked: false,
+            frozen_layers: Vec::new(),
+            layer_colors: Vec::new(),
+            layer_linetypes: Vec::new(),
+            layer_lineweights: Vec::new(),
+            clip: None,
+            on: true,
+            twist: 0.0,
+            anno_scale: None,
+        }))
+    };
+    d.add(&paper, Common::default(), vp(2)).unwrap();
+    let text = write_dxf(&d);
+    for (bad, want) in [("4294967297", 0), ("65537", 0), ("32768", 0), ("-1", 0), ("32767", 32767)] {
+        let mut lines: Vec<String> = text.lines().map(String::from).collect();
+        for i in (0..lines.len() - 1).step_by(2) {
+            if lines[i].trim() == "69" && lines[i + 1].trim() == "2" {
+                lines[i + 1] = bad.into();
+            }
+        }
+        let back = read_dxf(lines.join("\n").as_bytes()).unwrap();
+        let ids: Vec<u32> = back
+            .layouts
+            .iter()
+            .flat_map(|l| l.entities.iter())
+            .filter_map(|e| match &e.kind {
+                EntityKind::Viewport(v) if (v.width - 8.0).abs() < 1e-9 => Some(v.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, [want], "69 = {bad}");
+    }
 }
 
 /// `d` as an R2018 DXF (frozen viewport layers in group 331).

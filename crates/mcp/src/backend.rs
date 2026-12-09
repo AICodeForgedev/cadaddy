@@ -183,8 +183,18 @@ impl Remote {
 /// Present the app's control token, when there is one for `port` (the app writes it each start;
 /// `cadaddy_engine::control_auth`). An app that needs none answers `auth` with success too; one
 /// from before tokens answers with an error for the unknown method, which is ignored.
+///
+/// The app listens only on `127.0.0.1:PORT`, so the token goes only to that exact peer: a name
+/// that also resolves elsewhere (`localhost` → `::1`, where another local account may listen on
+/// the same port) must not be handed the app's credential (CWE-522).
 fn authenticate(reader: &mut BufReader<TcpStream>, writer: &mut TcpStream, port: u16) -> std::io::Result<()> {
-    authenticate_with(reader, writer, cadaddy_engine::control_auth::client_token(port))
+    let token = if is_app_peer(writer.peer_addr().ok(), port) { cadaddy_engine::control_auth::client_token(port) } else { None };
+    authenticate_with(reader, writer, token)
+}
+
+/// Whether `peer` is where the app listens for `port`: `127.0.0.1:PORT` exactly.
+pub(crate) fn is_app_peer(peer: Option<std::net::SocketAddr>, port: u16) -> bool {
+    peer == Some(std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)))
 }
 
 /// [`authenticate`] with the token given.

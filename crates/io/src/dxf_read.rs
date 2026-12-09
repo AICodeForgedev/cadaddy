@@ -621,7 +621,9 @@ fn entity(kind: &str, tags: &[Tag]) -> Option<(Common, EntityKind)> {
             // that is an offset along the display axes, which the view twist (51) turns.
             view_center: view_center(Vec2::new(t.fd(12, 0.0), t.fd(22, 0.0)).rotate(-viewport_twist(&t)), Vec2::new(t.fd(17, 0.0), t.fd(27, 0.0))),
             view_height: t.fd(45, 1.0),
-            id: t.i(69).unwrap_or(0) as u32,
+            // Group 69 is 16-bit: a value outside 1..=32767 (ZWCAD's -1, a damaged file's huge
+            // one) is unknown (0), never truncated into a real id (4294967297 into a second 1).
+            id: t.i(69).filter(|i| (1..=32767).contains(i)).unwrap_or(0) as u32,
             locked: t.i(90).unwrap_or(0) & 16384 != 0,
             frozen_layers: crate::dxf_ext::read_frozen(tags),
             layer_colors: crate::dxf_ext::read_layer_colors(tags),

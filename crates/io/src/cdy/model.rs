@@ -402,6 +402,12 @@ pub(super) struct ForeignV1 {
     data_store: Vec<RawTag>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     class_order: Vec<String>,
+    /// The classes are the file's whole CLASSES ([`Foreign::complete_class_table`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    complete_class_table: bool,
+    /// The `$ACADVER` of the file the data was read from ([`Foreign::version`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -441,6 +447,7 @@ impl From<ExtraV1> for ForeignExtra {
 pub(super) fn foreign_v1(f: &Foreign) -> ForeignV1 {
     ForeignV1 {
         classes: f.classes.clone(),
+        complete_class_table: f.complete_class_table,
         objects: f.objects.iter().map(|o| (o.handle.0, o.kind.clone(), o.tags.clone())).collect(),
         dictionary: f.dictionary.iter().map(|(k, h)| (k.clone(), h.0)).collect(),
         entities: f.entities.iter().map(|(h, x)| (h.0, x.into())).collect(),
@@ -448,12 +455,14 @@ pub(super) fn foreign_v1(f: &Foreign) -> ForeignV1 {
         targets: f.targets.iter().map(|(h, k)| (h.0, k.clone())).collect(),
         data_store: f.data_store.clone(),
         class_order: f.class_order.clone(),
+        version: f.version.clone(),
     }
 }
 
 pub(super) fn foreign_from(v: ForeignV1) -> Foreign {
     Foreign {
         classes: v.classes,
+        complete_class_table: v.complete_class_table,
         objects: v.objects.into_iter().map(|(h, kind, tags)| ForeignObject { handle: Handle(h), kind, tags }).collect(),
         dictionary: v.dictionary.into_iter().map(|(k, h)| (k, Handle(h))).collect(),
         entities: v.entities.into_iter().map(|(h, x)| (Handle(h), x.into())).collect::<BTreeMap<_, _>>(),
@@ -461,6 +470,7 @@ pub(super) fn foreign_from(v: ForeignV1) -> Foreign {
         targets: v.targets.into_iter().map(|(h, k)| (Handle(h), k)).collect::<BTreeMap<_, _>>(),
         data_store: v.data_store,
         class_order: v.class_order,
+        version: v.version,
     }
 }
 

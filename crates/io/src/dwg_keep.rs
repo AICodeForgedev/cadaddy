@@ -214,7 +214,8 @@ pub fn shadows(d: &cadaddy_doc::Drawing, code: &str) -> Vec<Shadow> {
         (0, "SECTION".into()),
         (2, "HEADER".into()),
         (9, "$ACADVER".into()),
-        (1, code.to_string()),
+        // Read as the bridge reads the drawing's kept objects.
+        (1, crate::dxf_write::bridge_kept_version(d).map_or(code, |v| v.code()).to_string()),
         (9, "$HANDSEED".into()),
         (5, format!("{seed:X}")),
         (0, "ENDSEC".into()),
