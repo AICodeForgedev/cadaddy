@@ -110,6 +110,33 @@ pub(super) fn symbol_table_step(
     Ok(())
 }
 
+/// Most built equipment looked at for a fixture schedule's equipment rows (hostile input).
+const MAX_BUILT_EQUIPMENT: usize = 200_000;
+
+/// The plumbing fixture schedule's rows that name equipment (`equipment.kind_by_row_words`: a
+/// booster pump, a water heater, an in-line valve or meter; [`cadaddy_mepfix::equip_reader::row_named_equipment`])
+/// whose every tag the building spec's equipment holds by now (the scheduled equipment the plans
+/// tag): each row's tag and the kind it names (Q6983). A row whose equipment no plan placed is
+/// none: its fixture is all the model has of it.
+pub(super) fn equipment_rows_built(s: &Session, sch: &cadaddy_mepfix::fixture_schedule::FixtureSchedule) -> BTreeMap<String, &'static str> {
+    let named: Vec<(&cadaddy_mepfix::fixture_schedule::ScheduledFixture, &'static str)> =
+        sch.rows.iter().filter_map(|r| cadaddy_mepfix::equip_reader::row_named_equipment(&r.fixture, &r.description).map(|k| (r, k))).collect();
+    if named.is_empty() {
+        return BTreeMap::new();
+    }
+    let Ok((sp, _)) = super::bspec::current(s, "bim_build") else { return BTreeMap::new() };
+    let built: BTreeSet<String> =
+        sp.mep.equipment.iter().take(MAX_BUILT_EQUIPMENT).map(|e| super::schedequip::tag_key(&e.tag)).filter(|t| !t.is_empty()).collect();
+    named
+        .into_iter()
+        .filter(|(r, _)| {
+            let tags = cadaddy_mepfix::fixture_schedule::tags_of(&r.tag);
+            !tags.is_empty() && tags.iter().all(|t| built.contains(&super::schedequip::tag_key(t)))
+        })
+        .map(|(r, k)| (r.tag.clone(), k))
+        .collect()
+}
+
 /// The plumbing fixtures the schedule lists and the plans tag among the devices, with their fits;
 /// a schedule not found or printed as a picture said; the plumbing plans' lettered stacks (a step
 /// of [`step_devices_placed`]).
@@ -127,9 +154,20 @@ pub(super) fn plumbing_fixtures_from_schedule(
     schedule_pages: usize,
 ) -> Result<()> {
     if let Some(sch) = &schedule {
+        // A row naming equipment the scheduled equipment built by its tags is that equipment, set
+        // where the plans tag it (an in-line valve or meter in its pipe): no plumbing fixture
+        // besides it, hung on a wall with a fixture's waste and vent (Q6983).
+        let equipment_rows = equipment_rows_built(s, sch);
+        if !equipment_rows.is_empty() {
+            progress_line(&format!(
+                "  plumbing fixture schedule rows naming equipment the scheduled equipment built, no fixtures: {} {:?}",
+                equipment_rows.len(),
+                equipment_rows
+            ));
+        }
         // The schedule's own rows: the plan tags' fixtures are the devices stage's already (Q6916).
         let read_rows = cadaddy_mepfix::fixture_schedule::FixtureSchedule {
-            rows: sch.rows.iter().filter(|r| !prefix_rows.basis.contains_key(&r.tag)).cloned().collect(),
+            rows: sch.rows.iter().filter(|r| !prefix_rows.basis.contains_key(&r.tag) && !equipment_rows.contains_key(&r.tag)).cloned().collect(),
             ..sch.clone()
         };
         let (fixtures, left) = if read_rows.rows.is_empty() {

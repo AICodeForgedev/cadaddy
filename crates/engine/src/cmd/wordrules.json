@@ -1669,10 +1669,14 @@
    ]
   },
   "equipment.systems_by_kind": {
-   "source": "trade practice: the systems a kind of equipment is part of, its own first (a water heater makes domestic hot water from the cold water, fired by gas, its recirculation returning to it; an exhaust fan moves exhaust air): its own system where its schedule row names none, and the only drawn runs it is joined to, never the nearest run of another system (a duct or a drain passing it) (Q6876); codes as the readers print them (HW, CW, HWR, G, EA)",
+   "source": "trade practice: the systems a kind of equipment is part of, its own first (a water heater makes domestic hot water from the cold water, fired by gas, its recirculation returning to it; an exhaust fan moves exhaust air): its own system where its schedule row names none, and the only drawn runs it is joined to, never the nearest run of another system (a duct or a drain passing it) (Q6876); an in-line device is in the domestic water it serves, never a drain or a sprinkler pipe passing it: a water valve, a backflow preventer and a water meter the cold water (IPC 606, IPC 608), a thermostatic mixing valve the hot water it tempers with the cold (IPC 424.3, 613) (Q6983); codes as the readers print them (HW, CW, HWR, G, EA)",
    "groups": [
     {"value": "water_heater", "words": ["HW", "CW", "HWR", "G"]},
-    {"value": "exhaust_fan", "words": ["EA"]}
+    {"value": "exhaust_fan", "words": ["EA"]},
+    {"value": "water_valve", "words": ["CW", "HW", "HWR"]},
+    {"value": "mixing_valve", "words": ["HW", "CW"]},
+    {"value": "backflow_preventer", "words": ["CW"]},
+    {"value": "water_meter", "words": ["CW"]}
    ]
   },
   "equipment.system_column_words": {
@@ -2007,8 +2011,32 @@
    ]
   },
   "equipment.kind_by_row_words": {
-   "source": "drafting convention: a plumbing fixture schedule also lists the plumbing system's equipment, each row's name saying what it is (GAS WATER HEATER, EXPANSION TANK, BOOSTER PUMP); a row whose name has these words is that kind of equipment, not a fixture, the first pair whose words the name has (equip_reader.rs `scheduled`, Q6316)",
+   "source": "drafting convention: a plumbing fixture schedule also lists the plumbing system's equipment, each row's name saying what it is (GAS WATER HEATER, EXPANSION TANK, BOOSTER PUMP); a row whose name has these words is that kind of equipment, not a fixture, the first pair whose words the name has (equip_reader.rs `scheduled`, Q6316). The in-line devices it lists (a water valve, a thermostatic mixing valve, a backflow preventer, a water meter) are parts of their pipe, never fixtures on a wall: IPC 606 valves, IPC 424.3/613 thermostatic mixing valves, IPC 608 backflow preventers and a building's water meter are installed in the piping they serve (equipment.in_line_kinds, Q6983)",
    "pairs": [
+    [
+     "THERMOSTATIC MIXING VALVE",
+     "mixing_valve"
+    ],
+    [
+     "MIXING VALVE",
+     "mixing_valve"
+    ],
+    [
+     "BACKFLOW PREVENT",
+     "backflow_preventer"
+    ],
+    [
+     "BACKFLOW ASSEMBLY",
+     "backflow_preventer"
+    ],
+    [
+     "WATER METER",
+     "water_meter"
+    ],
+    [
+     "WATER VALVE",
+     "water_valve"
+    ],
     [
      "WATER HEATER",
      "water_heater"
@@ -2049,6 +2077,24 @@
      "STORAGE TANK",
      "storage_tank"
     ]
+   ]
+  },
+  "equipment.row_part_words": {
+   "source": "drafting convention: a fixture schedule row's name says what it is before the words naming its parts (`HOSE BIBB WITH BACKFLOW PREVENTER`, `LAVATORY W/ MIXING VALVE`): only the words before these say which equipment a row is (equipment.kind_by_row_words, Q6983)",
+   "words": [
+    "WITH",
+    "W/",
+    "INCLUDING",
+    "INCL"
+   ]
+  },
+  "equipment.in_line_kinds": {
+   "source": "trade practice: an in-line device is part of its pipe, set in it on the pipe's axis (IPC 606 valves, IPC 608 backflow preventers; meters and in-line pumps by their makers' installation instructions): it hangs in its run, takes pipes only (no duct is traced to it) and gets no plumbing fixture's waste or vent (Q6983)",
+   "words": [
+    "mixing_valve",
+    "backflow_preventer",
+    "water_meter",
+    "water_valve"
    ]
   },
   "equipment.fixture_rough_in_columns": {

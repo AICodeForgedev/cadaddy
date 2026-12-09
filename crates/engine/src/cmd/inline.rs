@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_geom::Vec2;
+use cadaddy_mepfix::key;
 use cadaddy_walk3d::{BuildingSpec, MepEquipment, MepKind, MepRun, RunCorrection};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -366,7 +367,7 @@ pub(crate) fn host_all(sp: &mut BuildingSpec, only: Option<&BTreeSet<String>>) -
                 ),
             );
             if no_pipe.len() < MAX_LISTED {
-                no_pipe.push(json!({"tag": e.tag, "kind": e.kind, "level": e.level, "at": [centre.x, centre.y]}));
+                no_pipe.push(json!({"tag": e.tag, key::KIND: e.kind, key::LEVEL: e.level, "at": [centre.x, centre.y]}));
             }
             continue;
         };
@@ -381,7 +382,7 @@ pub(crate) fn host_all(sp: &mut BuildingSpec, only: Option<&BTreeSet<String>>) -
             if m > r.moved_in / 12.0 * upf || dz_ft.abs() * 12.0 > r.moved_in {
                 moved += 1;
                 if moved_list.len() < MAX_LISTED {
-                    moved_list.push(json!({"tag": e.tag, "kind": e.kind, "plan_in": (m / upf * 12.0 * 10.0).round() / 10.0, "height_in": (dz_ft * 12.0 * 10.0).round() / 10.0}));
+                    moved_list.push(json!({"tag": e.tag, key::KIND: e.kind, "plan_in": (m / upf * 12.0 * 10.0).round() / 10.0, "height_in": (dz_ft * 12.0 * 10.0).round() / 10.0}));
                 }
                 shifts.insert(e.tag.trim().to_ascii_uppercase(), f.at - centre);
             }
@@ -593,5 +594,64 @@ mod tests {
         e.kind = "heat_pump".into();
         e.properties.clear();
         assert!(!is_inline(&e));
+    }
+
+    /// Q6983: the in-line kinds a fixture schedule's rows name (a water valve, a thermostatic
+    /// mixing valve, a backflow preventer, a water meter: rules data `equipment.kind_by_row_words`)
+    /// are in-line by their kind and name: each set in its water pipe, on its axis at its
+    /// centreline, never in the waste beside it.
+    #[test]
+    fn a_scheduled_valve_or_meter_row_is_set_in_its_water_pipe() {
+        let runs = vec![run("CW", &[[0.0, 0.0], [600.0, 0.0]], 3.0, 9.0), run("SAN", &[[0.0, 20.0], [600.0, 20.0]], 3.0, 9.0)];
+        let eq = vec![
+            device("XV", "water_valve", "WATER VALVE", [100.0, 12.0], 6.0, 5.0),
+            device("MV-2", "mixing_valve", "THERMOSTATIC MIXING VALVE", [250.0, 10.0], 12.0, 5.0),
+            device("RPZ-1", "backflow_preventer", "BACKFLOW PREVENTER", [400.0, 8.0], 24.0, 1.0),
+            device("M-9", "water_meter", "WATER METER", [550.0, 9.0], 15.0, 1.0),
+        ];
+        let mut sp = spec(runs, eq);
+        let rep = host_all(&mut sp, None);
+        assert_eq!(rep["on_pipe"], json!(4), "{rep:#}");
+        for e in &sp.mep.equipment {
+            let (c, mid) = mid(e);
+            assert!(c.y.abs() < 1e-6, "{} on the CW axis: {c:?}", e.tag);
+            assert!((mid - (9.0 + 3.0 / 24.0)).abs() < 1e-6, "{} at its centreline: {mid}", e.tag);
+            assert!(e.systems.iter().any(|y| y == "CW"), "{}: {:?}", e.tag, e.systems);
+        }
+    }
+
+    /// Q6983: a domestic water device is in the water it serves, never the sprinkler pipe or the
+    /// drain passing it. The runs ending by a water valve drawn 2 in off a sprinkler pipe (and 15
+    /// in off its cold water) and by a mixing valve beside a drain joined them to both; their own
+    /// systems by their kind (rules data `equipment.systems_by_kind`) take the others off, so the
+    /// valve goes into the cold water and the mixing valve into the hot (before: the sprinkler
+    /// pipe, the nearer).
+    #[test]
+    fn a_water_valve_goes_into_its_water_not_the_nearer_sprinkler_pipe() {
+        let runs = vec![
+            run("FP", &[[0.0, 0.0], [600.0, 0.0]], 1.0, 9.0),
+            run("CW", &[[0.0, 15.0], [600.0, 15.0]], 3.0, 8.5),
+            run("HW", &[[0.0, -10.0], [600.0, -10.0]], 3.0, 8.5),
+            run("SAN", &[[300.0, 2.0], [300.0, 60.0]], 2.0, 0.0),
+        ];
+        let mut wv = device("XV", "water_valve", "WATER VALVE", [100.0, 2.0], 6.0, 8.5);
+        wv.systems = vec!["FP".into(), "CW".into()];
+        let mut mv = device("MV-2", "mixing_valve", "THERMOSTATIC MIXING VALVE", [300.0, -2.0], 12.0, 8.5);
+        mv.systems = vec!["SAN".into(), "HW".into()];
+        let mut sp = spec(runs, vec![wv, mv]);
+        sp.mep.systems.push(sys("FP", MepKind::Pipe));
+        for e in &mut sp.mep.equipment {
+            e.sources.insert("schedule".into(), "P-0 PLUMBING FIXTURE SCHEDULE".into());
+        }
+        let owned = crate::cmd::schedequip::own_systems(&mut sp);
+        assert_eq!(owned.changed, 2, "{owned:?}");
+        assert_eq!(sp.mep.equipment[0].systems, ["CW"], "the sprinkler pipe taken off");
+        assert_eq!(sp.mep.equipment[1].systems, ["HW"], "the drain taken off");
+        let rep = host_all(&mut sp, None);
+        assert_eq!(rep["on_pipe"], json!(2), "{rep:#}");
+        let (c, _) = mid(&sp.mep.equipment[0]);
+        assert!((c.y - 15.0).abs() < 1e-6, "the water valve on the CW axis: {c:?}");
+        let (c, _) = mid(&sp.mep.equipment[1]);
+        assert!((c.y + 10.0).abs() < 1e-6, "the mixing valve on the HW axis: {c:?}");
     }
 }

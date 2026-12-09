@@ -864,11 +864,32 @@ pub fn row_tags(cell: &str) -> Vec<String> {
 /// plumbing fixture schedule's `GAS WATER HEATER`; rules data `equipment.kind_by_row_words`):
 /// the columns that name the item, else its description.
 fn kind_from_row(columns: &[String], row: &BTreeMap<String, String>) -> Option<&'static str> {
-    let pairs = crate::wordrules::pairs("equipment.kind_by_row_words");
-    name_cells(columns, row).into_iter().find_map(|v| {
-        let v = v.to_ascii_uppercase();
-        pairs.iter().find(|(w, _)| v.contains(w)).map(|(_, k)| *k)
-    })
+    name_cells(columns, row).into_iter().find_map(|v| kind_by_row_words(v))
+}
+
+/// The equipment a row's name or model cell says it is (rules data
+/// `equipment.kind_by_row_words`, the first pair whose words it has), by its words before those
+/// naming its parts (`equipment.row_part_words`: a `HOSE BIBB WITH BACKFLOW PREVENTER` is a hose
+/// bibb, Q6983).
+fn kind_by_row_words(cell: &str) -> Option<&'static str> {
+    let part = crate::wordrules::words("equipment.row_part_words");
+    let words: Vec<String> = cell.split_whitespace().map(str::to_ascii_uppercase).collect();
+    let end = words.iter().position(|w| part.iter().any(|p| w == p || (p.ends_with('/') && w.starts_with(p)))).unwrap_or(words.len());
+    let v = words.get(..end).unwrap_or(&[]).join(" ");
+    crate::wordrules::pairs("equipment.kind_by_row_words").iter().find(|(w, _)| v.contains(w)).map(|(_, k)| *k)
+}
+
+/// The equipment a plumbing fixture schedule's row names (rules data
+/// `equipment.kind_by_row_words`): by its fixture name, else (none printed) its description, as
+/// [`scheduled`] reads the row; none for a fixture's row.
+pub fn row_named_equipment(fixture: &str, description: &str) -> Option<&'static str> {
+    if fixture.trim().is_empty() { kind_by_row_words(description) } else { kind_by_row_words(fixture) }
+}
+
+/// Whether a kind is an in-line device (rules data `equipment.in_line_kinds`: a mixing valve, a
+/// backflow preventer, a water meter): part of its pipe, hung in its run, joined to pipes only.
+pub fn in_line_kind(kind: &str) -> bool {
+    crate::wordrules::words("equipment.in_line_kinds").contains(&kind)
 }
 
 /// The cells of a row that name its item: the columns that name it, else its description.
@@ -1116,11 +1137,7 @@ fn row_equipment_kind(columns: &[String], row: &BTreeMap<String, String>) -> Opt
     if !name_cells(columns, row).is_empty() {
         return kind_from_row(columns, row);
     }
-    let pairs = crate::wordrules::pairs("equipment.kind_by_row_words");
-    row.iter().filter(|(c, _)| c.to_ascii_uppercase().contains("MODEL")).find_map(|(_, v)| {
-        let v = v.to_ascii_uppercase();
-        pairs.iter().find(|(w, _)| v.contains(w)).map(|(_, k)| *k)
-    })
+    row.iter().filter(|(c, _)| c.to_ascii_uppercase().contains("MODEL")).find_map(|(_, v)| kind_by_row_words(v))
 }
 
 /// The scheduled equipment in the tables (one per tag; the first table naming a tag wins). A
@@ -1229,6 +1246,12 @@ pub fn rule_size_of(kind: &str) -> Option<[f64; 3]> {
         "make_up_air_unit" => [8.0, 5.0, 4.0],
         "kitchen_hood" => [10.0, 4.0, 2.0],
         "duct_heater" => [1.5, 1.5, 1.0],
+        // In-line devices (Q6983): a valve's body, a thermostatic mixing valve's, a backflow
+        // preventer assembly's and a water meter's, set along their pipe.
+        "water_valve" => [0.5, 0.33, 0.33],
+        "mixing_valve" => [1.0, 0.5, 0.75],
+        "backflow_preventer" => [2.0, 0.75, 1.0],
+        "water_meter" => [1.25, 0.67, 0.67],
         "electric_heater" => [2.0, 0.5, 1.5],
         "air_curtain" => [4.0, 1.0, 1.0],
         "air_conditioning_unit" => [3.0, 3.0, 3.0],
@@ -1239,13 +1262,14 @@ pub fn rule_size_of(kind: &str) -> Option<[f64; 3]> {
     })
 }
 
-/// Whether a kind hangs in its run (centred on it) rather than standing on the floor.
+/// Whether a kind hangs in its run (centred on it) rather than standing on the floor: a terminal
+/// box, an in-line pump or fan, an in-line device ([`in_line_kind`]: a valve, a meter).
 pub fn hangs(s: &Scheduled) -> bool {
     let ty = s.properties.iter().find(|(k, _)| k.trim().eq_ignore_ascii_case("TYPE")).map(|(_, t)| t.to_ascii_uppercase()).unwrap_or_default();
     match s.kind.as_str() {
         "vav" => true,
         "pump" | "fan" => ty.contains("IN-LINE") || ty.contains("INLINE") || ty.contains("CIRCULATOR"),
-        _ => false,
+        k => in_line_kind(k),
     }
 }
 
@@ -1324,7 +1348,7 @@ pub fn read_equipment(sheets: &[SheetIn], levels: &[Level]) -> EquipmentRead {
         if let Some(g) = graphs.get(&p.level) {
             join_runs(p, g, hung);
         }
-        let ducts = !matches!(p.kind.as_str(), "pump" | "water_heater" | "gas_meter" | "condensing_unit");
+        let ducts = !matches!(p.kind.as_str(), "pump" | "water_heater" | "gas_meter" | "condensing_unit") && !in_line_kind(&p.kind);
         if ducts
             && !p.connections.iter().any(|c| c.kind == "duct")
             && let Some(g) = drawn.get(&p.level)

@@ -530,6 +530,13 @@ pub(super) fn doc_objects_placed_once(
             (e.tag.trim().to_ascii_uppercase(), format!("{} {} {named}", e.kind.replace('_', " "), e.title))
         })
         .collect();
+    // The scheduled equipment's tags (a unit's own, never a type's shared mark): a plan's tag read
+    // here that the schedule's unit already carries is that unit, though the two readers put it
+    // apart, each within the tag's reach of it (Q6983: a sump pump's tag placed by the schedule's
+    // reader 5 ft from where this one reads it).
+    let unit_tags: BTreeSet<String> = equipment_words.keys().map(|t| super::schedequip::tag_key(t)).filter(|t| !t.is_empty()).collect();
+    // Each existing element's own unit tag, by its place in `existing` (empty: none).
+    let mut unit_of: Vec<String> = Vec::new();
     *existing = {
         let d = s.doc()?;
         let text_of = |e: &cadaddy_doc::Entity, k: &str| cadaddy_doc::props::read(&e.common.xdata).get(k).map(|p| p.text()).unwrap_or_default();
@@ -587,20 +594,30 @@ pub(super) fn doc_objects_placed_once(
                         .find(|t| !t.is_empty() && t.len() <= r.legend_code_chars.max(1) + 2 && !t.contains(' '))
                         .unwrap_or_default()
                 });
-                Some((kind.to_string(), ty, level, b.center() - super::bspec::stacked_by(e), mark))
+                let unit = super::bimlook::made_tag(e, "tag").map(super::schedequip::tag_key).filter(|t| unit_tags.contains(t)).unwrap_or_default();
+                Some(((kind.to_string(), ty, level, b.center() - super::bspec::stacked_by(e), mark), unit))
             })
             .take(200_000)
+            .map(|(x, unit)| {
+                unit_of.push(unit);
+                x
+            })
             .collect()
     };
     // Each object read to the one the model has there, nearest first, each used once: a keynote
     // calling for two where the plan already draws one adds one.
+    let same_tag_reach = 2.0 * r.tag_reach_ft * upf;
     let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
     for (i, f) in found.iter().enumerate() {
         let Some(class) = dob::class_by_kind(&f.kind) else { continue };
         // A keynote's marker stands off its object (on a leader): a wider reach.
         let reach = if f.how == How::Keynote { r.keynote_reach_ft.max(r.existing_reach_ft) } else { r.existing_reach_ft } * upf;
+        let printed = if f.number.trim().is_empty() { f.code.clone() } else { format!("{}-{}", f.code, f.number) };
+        let printed = super::schedequip::tag_key(&printed);
+        let unit = f.how == How::Tag && unit_tags.contains(&printed);
         for (j, (k, ty, l, at, _)) in existing.iter().enumerate() {
             let dd = (*at - f.at).len();
+            let reach = if unit && unit_of.get(j).is_some_and(|t| *t == printed) { reach.max(same_tag_reach) } else { reach };
             if dd <= reach && same_level_name(l, &f.level) && dob::is_class(class, k, ty) {
                 pairs.push((dd, i, j));
             }
