@@ -114,7 +114,11 @@ image framing (png 2400x1600, svg, pdf; always model space):
     --cmd 'mview {\"p1\":[20,20],\"p2\":[200,150]}'        prints {\"viewports\":[\"100\"]}
     --cmd 'viewport.set {\"handle\":\"{last}\",\"scale\":1}' changes viewport 100
   It works in any parameter, at any depth (e.g. \"handles\":[\"{last}\"]); every other string is
-  passed unchanged. With no earlier returned handle the run fails and says so.";
+  passed unchanged. With no earlier returned handle the run fails and says so.
+  A command that makes several objects (element.add with repeat, array) returns them all:
+    \"{last}\"    the last of them
+    \"{last:N}\"  the Nth of them, counting from 1 (-1 = the last)
+    \"{all}\"     all of them: in a list it stands for every handle, elsewhere a list of them";
 
 /// One `cadaddy-cli` subcommand for `cadaddy-cli help`: its usage, what it does, an example.
 struct CliCommand {
@@ -982,6 +986,12 @@ fn skipped_message(d: &cadaddy_engine::doc::Drawing, path: &str) -> Option<Strin
 /// through unchanged, and `--script` text is never rewritten.
 const LAST_HANDLE: &str = "{last}";
 
+/// `{last:N}`: the Nth handle (from 1; -1 the last) the command that returned `{last}` returned.
+const NTH_HANDLE: (&str, &str) = ("{last:", "}");
+
+/// `{all}`: every handle that command returned (a repeated `element.add`'s copies, an array's).
+const ALL_HANDLES: &str = "{all}";
+
 /// How deep [`result_handles`] walks a command result (results are the engine's own JSON).
 const RESULT_DEPTH: usize = 16;
 
@@ -1010,6 +1020,8 @@ fn handle_field(key: &str) -> bool {
             | "line"
             | "arc"
             | "blocks"
+            | "elements"
+            | "created"
     )
 }
 
@@ -1073,11 +1085,22 @@ fn result_handles(s: &Session, v: &Value, depth: usize, out: &mut Vec<Handle>) {
     }
 }
 
-/// The last handle `r` returned: what a later `{last}` stands for.
-fn returned_handle(s: &Session, r: &Value) -> Option<Handle> {
+/// The handles `r` returned, each once where it was last listed (a result names its first copy
+/// as `element` and then every copy under `elements`): what a later `{all}` stands for, and its
+/// last one what `{last}` stands for.
+fn returned_handles(s: &Session, r: &Value) -> Vec<Handle> {
     let mut hs = Vec::new();
     result_handles(s, r, 0, &mut hs);
-    hs.last().copied()
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<Handle> = hs.into_iter().rev().filter(|h| seen.insert(*h)).collect();
+    out.reverse();
+    out
+}
+
+/// The last handle `r` returned: what a later `{last}` stands for.
+#[cfg(test)]
+fn returned_handle(s: &Session, r: &Value) -> Option<Handle> {
+    returned_handles(s, r).last().copied()
 }
 
 /// The active drawing's identity ([`cadaddy_engine::DocState::uid`]): a handle is only meaningful
@@ -1087,17 +1110,55 @@ fn active_drawing(s: &Session) -> Option<u64> {
     s.docs.get(s.active).map(|st| st.uid)
 }
 
-/// Every `{last}` in `p`, at any depth, replaced by `h`. With no handle to fill in it is an
-/// error, never a token reaching the command as a (bad) handle.
-fn fill_last(p: &Value, h: Option<Handle>) -> Result<Value, String> {
+/// The handle a `{last}` or `{last:N}` token stands for among `hs` (the last command's handles),
+/// `None` when `t` is no such token.
+fn nth_handle(t: &str, hs: &[Handle]) -> Option<Result<Handle, String>> {
+    let n = if t == LAST_HANDLE { -1 } else { t.strip_prefix(NTH_HANDLE.0)?.strip_suffix(NTH_HANDLE.1)?.trim().parse::<i64>().ok()? };
+    if hs.is_empty() {
+        return Some(Err(format!("`{t}` needs an earlier --cmd in this run to have returned a handle")));
+    }
+    let i = match n {
+        n if n > 0 => usize::try_from(n - 1).ok(),
+        n if n < 0 => usize::try_from(n.unsigned_abs()).ok().and_then(|k| hs.len().checked_sub(k)),
+        _ => None,
+    };
+    Some(i.and_then(|i| hs.get(i).copied()).ok_or_else(|| {
+        format!("`{t}`: the last command that returned handles returned {}, counted 1 to {} (or -1 back from the last)", hs.len(), hs.len())
+    }))
+}
+
+/// `{all}` as the handles `hs`, or an error when there are none.
+fn all_handles(hs: &[Handle]) -> Result<Vec<Value>, String> {
+    if hs.is_empty() {
+        return Err(format!("`{ALL_HANDLES}` needs an earlier --cmd in this run to have returned a handle"));
+    }
+    Ok(hs.iter().map(|h| Value::String(h.hex())).collect())
+}
+
+/// Every `{last}`, `{last:N}` and `{all}` in `p`, at any depth, filled in from `hs`, the handles
+/// the last command that returned any returned. In a list `{all}` stands for each of them in
+/// place; elsewhere for the list. With no handle to fill in it is an error, never a token
+/// reaching the command as a (bad) handle.
+fn fill_last(p: &Value, hs: &[Handle]) -> Result<Value, String> {
     match p {
-        Value::String(t) if t.as_str() == LAST_HANDLE => match h {
-            Some(h) => Ok(Value::String(h.hex())),
-            None => Err(format!("`{LAST_HANDLE}` needs an earlier --cmd in this run to have returned a handle")),
+        Value::String(t) if t.as_str() == ALL_HANDLES => all_handles(hs).map(Value::Array),
+        Value::String(t) => match nth_handle(t, hs) {
+            Some(h) => h.map(|h| Value::String(h.hex())),
+            None => Ok(p.clone()),
         },
-        Value::Array(a) => a.iter().map(|x| fill_last(x, h)).collect::<Result<Vec<_>, _>>().map(Value::Array),
+        Value::Array(a) => {
+            let mut out = Vec::with_capacity(a.len());
+            for x in a {
+                if x.as_str() == Some(ALL_HANDLES) {
+                    out.extend(all_handles(hs)?);
+                } else {
+                    out.push(fill_last(x, hs)?);
+                }
+            }
+            Ok(Value::Array(out))
+        }
         Value::Object(m) => {
-            m.iter().map(|(k, x)| Ok((k.clone(), fill_last(x, h)?))).collect::<Result<serde_json::Map<String, Value>, _>>().map(Value::Object)
+            m.iter().map(|(k, x)| Ok((k.clone(), fill_last(x, hs)?))).collect::<Result<serde_json::Map<String, Value>, _>>().map(Value::Object)
         }
         other => Ok(other.clone()),
     }
@@ -1160,7 +1221,7 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     check_framed_output(framing, exp.as_deref())?;
     let before = model_views(&s);
-    let mut last_handle: Option<Handle> = None;
+    let mut last_handles: Vec<Handle> = Vec::new();
     for (kind, body) in steps {
         // A handle belongs to the drawing that returned it: if this step makes another drawing
         // current (`new`, `open`, `document.switch`, `close`, or a script running one of them),
@@ -1171,7 +1232,7 @@ fn run(args: &[String]) -> Result<(), String> {
             "script" => {
                 s.script(&body).map_err(|e| e.to_string())?;
                 if active_drawing(&s) != drawing {
-                    last_handle = None;
+                    last_handles.clear();
                 }
             }
             _ => {
@@ -1179,13 +1240,14 @@ fn run(args: &[String]) -> Result<(), String> {
                 let at = kind.strip_prefix("cmd ").map(|w| format!("{w}: ")).unwrap_or_default();
                 let (id, json) = body.split_once(' ').unwrap_or((&body, "{}"));
                 let params: Value = serde_json::from_str(json).map_err(|e| format!("{at}--cmd {id}: {e}"))?;
-                let params = fill_last(&params, last_handle).map_err(|e| format!("{at}--cmd {id}: {e}"))?;
+                let params = fill_last(&params, &last_handles).map_err(|e| format!("{at}--cmd {id}: {e}"))?;
                 let r = s.execute(id, &params).map_err(|e| format!("{at}{e}"))?;
                 if active_drawing(&s) != drawing {
-                    last_handle = None;
+                    last_handles.clear();
                 }
-                if let Some(h) = returned_handle(&s, &r) {
-                    last_handle = Some(h);
+                let hs = returned_handles(&s, &r);
+                if !hs.is_empty() {
+                    last_handles = hs;
                 }
                 if !r.is_null() {
                     outln!("{r}");
@@ -2068,15 +2130,15 @@ mod tests {
         let mut s = sample_session();
         let r = s.execute("line", &json!({"points": [[0, 0], [10, 0]]})).unwrap();
         let h = returned_handle(&s, &r).expect("LINE returns its handle");
-        assert_eq!(fill_last(&json!({"handle": "{last}"}), Some(h)), Ok(json!({"handle": h.hex()})));
+        assert_eq!(fill_last(&json!({"handle": "{last}"}), &[h]), Ok(json!({"handle": h.hex()})));
         // Nested, as in a selection list.
-        assert_eq!(fill_last(&json!({"handles": ["{last}", "1"]}), Some(h)), Ok(json!({"handles": [h.hex(), "1"]})));
+        assert_eq!(fill_last(&json!({"handles": ["{last}", "1"]}), &[h]), Ok(json!({"handles": [h.hex(), "1"]})));
         // Only the exact token: a name or a sentence that merely contains it stays as written.
         for p in [json!("last"), json!("{last} "), json!({"name": "last"})] {
-            assert_eq!(fill_last(&p, Some(h)), Ok(p.clone()));
+            assert_eq!(fill_last(&p, &[h]), Ok(p.clone()));
         }
         // Nothing returned yet: an error, not a token passed to the command as a bad handle.
-        assert!(fill_last(&json!({"handle": "{last}"}), None).unwrap_err().contains("{last}"));
+        assert!(fill_last(&json!({"handle": "{last}"}), &[]).unwrap_err().contains("{last}"));
     }
 
     /// Handles are read from a result by looking the strings up in the drawing: counts and names
@@ -2095,6 +2157,56 @@ mod tests {
         let b = s.execute("line", &json!({"points": [[0, 0], [2, 0]]})).unwrap();
         let (ha, hb) = (returned_handle(&s, &a).unwrap(), returned_handle(&s, &b).unwrap());
         assert_eq!(returned_handle(&s, &json!({"handles": [ha.hex(), hb.hex()]})), Some(hb));
+    }
+
+    fn three_lines(s: &mut Session) -> Vec<Handle> {
+        (0..3)
+            .map(|k| {
+                let r = s.execute("line", &json!({"points": [[0, k], [10, k]]})).unwrap();
+                returned_handle(s, &r).expect("LINE returns its handle")
+            })
+            .collect()
+    }
+
+    /// Q6987: a command that makes several objects names its first under `element` and all of them
+    /// under `elements` (element.add with repeat): `{last}` is the last copy, not the first.
+    #[test]
+    fn last_after_several_made_is_the_last_of_them() {
+        let mut s = sample_session();
+        let hs = three_lines(&mut s);
+        let (a, b, c) = (hs[0], hs[1], hs[2]);
+        let r = json!({"element": {"handle": a.hex(), "family": "paint"}, "elements": [a.hex(), b.hex(), c.hex()], "count": 3});
+        assert_eq!(returned_handle(&s, &r), Some(c), "{r}");
+        assert_eq!(returned_handles(&s, &r), vec![a, b, c], "each once, in order");
+        // `created` (array, solids) is a handle list too.
+        assert_eq!(returned_handles(&s, &json!({"created": [b.hex(), c.hex()]})), vec![b, c]);
+        // A count under the same names is not a handle.
+        assert_eq!(returned_handles(&s, &json!({"elements": 3, "created": 2})), Vec::<Handle>::new());
+    }
+
+    #[test]
+    fn nth_and_all_placeholders_address_every_handle_returned() {
+        let mut s = sample_session();
+        let hs = three_lines(&mut s);
+        let x = |h: Handle| json!(h.hex());
+        assert_eq!(fill_last(&json!({"handle": "{last:1}"}), &hs), Ok(json!({"handle": x(hs[0])})));
+        assert_eq!(fill_last(&json!({"handle": "{last:2}"}), &hs), Ok(json!({"handle": x(hs[1])})));
+        assert_eq!(fill_last(&json!({"handle": "{last:-1}"}), &hs), Ok(json!({"handle": x(hs[2])})));
+        assert_eq!(fill_last(&json!({"handle": "{last:-3}"}), &hs), Ok(json!({"handle": x(hs[0])})));
+        assert_eq!(fill_last(&json!({"handle": "{last}"}), &hs), Ok(json!({"handle": x(hs[2])})));
+        // `{all}` in a list stands for each handle in place; elsewhere for the list.
+        assert_eq!(fill_last(&json!({"handles": ["7", "{all}"]}), &hs), Ok(json!({"handles": ["7", x(hs[0]), x(hs[1]), x(hs[2])]})));
+        assert_eq!(fill_last(&json!({"handles": "{all}"}), &hs), Ok(json!({"handles": [x(hs[0]), x(hs[1]), x(hs[2])]})));
+        // Out of range or nothing returned: an error naming the token, never a bad handle.
+        for t in ["{last:0}", "{last:4}", "{last:-4}"] {
+            assert!(fill_last(&json!({"handle": t}), &hs).unwrap_err().contains(t), "{t}");
+        }
+        assert!(fill_last(&json!({"handle": "{last:1}"}), &[]).unwrap_err().contains("{last:1}"));
+        assert!(fill_last(&json!({"handles": ["{all}"]}), &[]).unwrap_err().contains("{all}"));
+        // Text that only looks like one is passed as written.
+        for p in [json!("{last:x}"), json!("{last:1"), json!("{all} "), json!("{last:1} ")] {
+            assert_eq!(fill_last(&p, &hs), Ok(p.clone()));
+        }
     }
 
     #[test]

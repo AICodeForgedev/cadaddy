@@ -86,7 +86,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "bottom_ft?: feet (its underside over its level's floor) | top_ft?: feet (its top over the floor) | elevation_ft?: feet (its underside, absolute); default the family's (a joist's top under the floor above, a cabinet on the floor, a light in the ceiling), ",
             "type?: text (type name or what it is bought as), kind?: text (a device's or equipment's kind: receptacle, smoke_detector, ahu…), tag?: text (its mark), type_mark?, material?, spec_section?, circuit?, panel?: text, properties?: object (name → value), ",
             "made?: drawn|derived|inferred (default drawn with a sheet, else inferred), sheet?: text (where it is drawn), basis?: text (why it is there), unsure?: bool, note?: text, by?: user|agent (default the caller), ",
-            "repeat?: {count (at most 2000), spacing_in: inches, direction?: [dx, dy] (default square to a line, to its left; a point's +y)}, ",
+            "repeat?: {count (at most 2000), spacing_in: inches, direction?: [dx, dy] (default square to a line, to its left; a point's +y), properties?: object (name → [one value per copy, in order]: a coat number, a mark; over `properties`)}, ",
             "plant?: {caliper_in?: inches (its trunk; default the family's, a shrub none), clear_trunk_ft?: feet (its branching height over its grade; default a third of its height)} (a tree or shrub), ",
             "truss?: {profile?: mono|common|peak|flat|<truss type words> (default from type, kind and tag: MONO, KICKER, JACK one slope; COMMON, GABLE, SCISSOR a peak; else flat), heel_in?: inches, pitch?: rise per 12, high_end?: start|end (a mono's; default end), top_chord?, bottom_chord?, webs?: nominal lumber (\"2x4\")} (a truss: its size_in vertical is its overall height; a sloped one is built as its chords and webs along its profile, a flat one as its envelope)",
             "} → {element: {handle, family, part, kind, level, type, size_in, bottom_ft, top_ft, length_ft, override}, elements: [handle], count}: a normal model element, kept through every build (an add override, override.list)"
@@ -1825,10 +1825,15 @@ fn run_add(s: &mut Session, p: &Value) -> Result<Value> {
             (n as usize, dir * (sp_in * upf / 12.0))
         }
     };
+    // Each copy's own values, checked before anything is placed.
+    let per_copy = copy_props(p.get("repeat"), count, &pl.props)?;
     let mut handles = Vec::with_capacity(count);
     let mut first: Option<(Handle, Placement)> = None;
     for i in 0..count {
         let mut one = pl.clone();
+        if let Some(ps) = per_copy.get(i) {
+            one.props.clone_from(ps);
+        }
         let off = step * (i as f64);
         for q in one.points.iter_mut().chain(one.holes.iter_mut().flatten()) {
             *q = [q[0] + off.x, q[1] + off.y];
@@ -1844,6 +1849,33 @@ fn run_add(s: &mut Session, p: &Value) -> Result<Value> {
     let el = element_json(d, h, &one, &sp);
     s.echo(format!("Placed {} {} on {} by hand (kept through rebuilds).", count, pl.family, pl.level));
     Ok(json!({"element": el, "elements": handles, "count": count}))
+}
+
+/// Each copy's properties when `repeat.properties` gives a property one value per copy (layered
+/// pieces made in one command: primer, coat 2, coat 3), over the add's own `properties`; empty
+/// when it gives none (every copy carries the add's values).
+fn copy_props(rp: Option<&Value>, count: usize, base: &BTreeMap<String, Value>) -> Result<Vec<BTreeMap<String, Value>>> {
+    let Some(o) = rp.and_then(|r| r.get("properties")).filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
+    let o = o.as_object().ok_or_else(|| bad(ADD, "`repeat.properties` is an object: name → [one value per copy]"))?;
+    if o.len() > MAX_PROPS {
+        return Err(bad(ADD, format!("`repeat.properties` holds at most {MAX_PROPS} values")));
+    }
+    for (k, v) in o {
+        if k.starts_with('_') {
+            return Err(bad(ADD, format!("property {k:?}: a name starting with _ is kept for CADaddy")));
+        }
+        if v.as_array().is_none_or(|a| a.len() != count) {
+            return Err(bad(ADD, format!("`repeat.properties.{k}` is a list of {count} values, one per copy")));
+        }
+    }
+    (0..count)
+        .map(|i| {
+            let one: serde_json::Map<String, Value> = o.iter().map(|(k, v)| (k.clone(), v[i].clone())).collect();
+            let mut ps = base.clone();
+            props_param(ADD, &json!({"properties": one}), &mut ps)?;
+            Ok(ps)
+        })
+        .collect()
 }
 
 fn handle_param(cmd: &str, p: &Value) -> Result<Handle> {
