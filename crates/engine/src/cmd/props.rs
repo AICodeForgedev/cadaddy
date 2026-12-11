@@ -18,7 +18,7 @@ use crate::{Result, Session};
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("properties", "Properties", run_get).menu(&["Modify", "Properties"]).alias(&["pr", "props", "ch"]).params("{handles?} → properties of the selection").noundo(),
-        CommandSpec::new("properties.set", "Set Properties", run_set).params("{handles?, type?: object type (only the selected objects of that type change: line, circle, text…), layer?, color?, linetype?, lineweight?, ltscale?, thickness?, transparency?: \"ByLayer\" | \"ByBlock\" | 0..90, visible?, background?: true | false | {color?, scale?} (MTEXT mask), <geometry fields: radius, center, centerX, centerY, start, end, startX, startY, endX, endY, text, height, rotation…>; dimensions: textOverride, dimStyle, textHeight, arrowSize, dimScale, precision (per-dimension overrides)}"),
+        CommandSpec::new("properties.set", "Set Properties", run_set).params("{handles?, type?: object type (only the selected objects of that type change: line, circle, text…), layer?, color?, linetype?, lineweight?, ltscale?, thickness?, transparency?: \"ByLayer\" | \"ByBlock\" | 0..90, visible?, background?: true | false | {color?, scale?} (MTEXT mask), geometry?: {fields of the object's geometry as properties.get shows it} (its type stays; e.g. a mesh's vertices and faces), <geometry fields: radius, center, centerX, centerY, start, end, startX, startY, endX, endY, text, height, rotation, or any field of its geometry such as a mesh's vertices, faces…>; dimensions: textOverride, dimStyle, textHeight, arrowSize, dimScale, precision (per-dimension overrides)} → {changed: the objects that take a property} (a property none of the objects takes is refused by name and nothing changes)"),
         CommandSpec::new("chprop", "Change Properties", run_set)
             .params("{handles?, layer?, color?, linetype?, lineweight?, ltscale?, transparency?, ...properties.set fields} (typed: AutoCAD's property prompts)")
             .interactive(|_| Ok(Box::new(chprop::ChpropM::new(false)))),
@@ -283,6 +283,9 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
         1 => s.echo("1 was on a locked layer."),
         k => s.echo(format!("{k} were on a locked layer.")),
     }
+    // What each key sets, before anything changes (Q6990): a key no selected object takes is
+    // refused by name, and a new `geometry` is checked whole.
+    let taken = keys_taken(s.doc()?, &hs, p)?;
     let color = p.get("color").map(|c| parse_color(c).ok_or_else(|| bad("properties.set", "bad colour"))).transpose()?;
     let transparency = p
         .get("transparency")
@@ -360,6 +363,10 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(v) = p.get("visible").and_then(Value::as_bool) {
             e.common.visible = v;
+        }
+        // The whole geometry, as `properties.get` shows it (checked above), then the named fields.
+        if let Some(k) = taken.geometry.get(&e.handle) {
+            e.kind = k.clone();
         }
         let num = |k: &str| p.get(k).and_then(Value::as_f64).filter(|v| v.is_finite());
         match &mut e.kind {
@@ -587,7 +594,152 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
             d.modify_entity(*h, apply)?;
         }
     }
-    Ok(json!({ "changed": hs.len() }))
+    Ok(json!({ "changed": taken.objects }))
+}
+
+/// The keys of `properties.set` that pick the objects (or confirm the call) rather than set a property.
+const PICK_KEYS: [&str; 4] = ["handles", "handle", "type", "confirmed"];
+
+/// The properties every object takes (`geometry`: the object's whole geometry, as
+/// `properties.get` shows it).
+const COMMON_KEYS: &[&str] =
+    &["annotative", "layer", "color", "linetype", "lineweight", "ltscale", "transparency", "thickness", "visible", "geometry"];
+
+/// The geometry properties [`run_set`] sets by name on an object of this kind (beside the fields of
+/// its `geometry`).
+fn kind_keys(k: &EntityKind) -> &'static [&'static str] {
+    match k {
+        EntityKind::Line(_) => &["start", "end", "startX", "startY", "endX", "endY", "length", "angle"],
+        EntityKind::Solid3d(so) => super::solids::solid_prop_keys(so),
+        EntityKind::Circle(_) => &["center", "centerX", "centerY", "radius", "diameter", "circumference", "area"],
+        EntityKind::Arc(_) => &["center", "centerX", "centerY", "radius", "startAngle", "endAngle"],
+        EntityKind::Text(_) => &["text", "height", "rotation", "widthFactor", "position"],
+        EntityKind::MText(_) => &["text", "height", "width", "rotation", "background"],
+        EntityKind::LwPolyline(_) => &["width", "closed"],
+        EntityKind::Insert(_) => &["rotation", "scale"],
+        EntityKind::Dimension(_) => &["textOverride", "dimStyle", "textHeight", "arrowSize", "dimScale", "precision"],
+        EntityKind::Hatch(_) => &["pattern", "scale", "angle"],
+        _ => &[],
+    }
+}
+
+/// What a `properties.set` call sets: how many of the objects take at least one of its
+/// properties, and each object's new geometry (from `geometry` or its fields named on their own,
+/// e.g. a mesh's `vertices` and `faces`).
+struct Taken {
+    objects: usize,
+    geometry: std::collections::HashMap<cadaddy_doc::Handle, EntityKind>,
+}
+
+/// Q6990: every key of `p` must set something on at least one of the objects `hs`, or the call is
+/// refused naming it (it was answered `changed` while changing nothing); a new geometry must be of
+/// the object's own type and usable.
+fn keys_taken(d: &cadaddy_doc::Drawing, hs: &[cadaddy_doc::Handle], p: &Value) -> Result<Taken> {
+    let keys: Vec<&str> = p.as_object().map(|o| o.keys().map(String::as_str).filter(|k| !PICK_KEYS.contains(k)).collect()).unwrap_or_default();
+    let given = match p.get("geometry") {
+        None => None,
+        Some(Value::Object(o)) => Some(o),
+        Some(_) => return Err(bad("properties.set", "`geometry` is an object of geometry fields, as properties.get shows them")),
+    };
+    let mut taken = Taken { objects: 0, geometry: std::collections::HashMap::new() };
+    // Only properties every object takes (a colour, a layer: CHPROP on a large selection): each
+    // object takes them, with no search per object (that search was most of a large CHPROP).
+    if given.is_none() && keys.iter().all(|k| COMMON_KEYS.contains(k)) {
+        taken.objects = if keys.is_empty() { 0 } else { hs.len() };
+        return Ok(taken);
+    }
+    let mut used = vec![false; keys.len()];
+    let mut types: Vec<&str> = Vec::new();
+    for h in hs {
+        let Some(e) = d.entity(*h) else { continue };
+        let ty = e.kind.type_name();
+        if !types.contains(&ty) {
+            types.push(ty);
+        }
+        let named = kind_keys(&e.kind);
+        // The geometry as properties.get shows it, only when a key may be one of its fields.
+        let by_field = given.is_some() || keys.iter().any(|k| !COMMON_KEYS.contains(k) && !named.contains(k));
+        let mut geo = if by_field { serde_json::to_value(&e.kind).unwrap_or(Value::Null) } else { Value::Object(serde_json::Map::new()) };
+        let Some(fields) = geo.as_object_mut() else { continue };
+        let mut new_geo = false;
+        if let Some(g) = given {
+            // The type stays: a line can't be made a circle here (looked at before the fields,
+            // which would otherwise be refused as not the line's).
+            if let Some(v) = g.get("type")
+                && !fields.get("type").is_some_and(|t| t.as_str().is_some_and(|t| v.as_str().is_some_and(|v| v.eq_ignore_ascii_case(t))))
+            {
+                return Err(bad("properties.set", format!("`geometry` type {v} is not the type of {} ({ty}): an object keeps its type", h.hex())));
+            }
+            for (k, v) in g.iter().filter(|(k, _)| k.as_str() != "type") {
+                if !fields.contains_key(k) {
+                    return Err(bad("properties.set", format!("`geometry.{k}` is not a field of {} ({ty})", h.hex())));
+                }
+                fields.insert(k.clone(), v.clone());
+                new_geo = true;
+            }
+        }
+        let mut takes = false;
+        for (i, k) in keys.iter().enumerate() {
+            let by_name = COMMON_KEYS.contains(k) || named.contains(k);
+            let field = !by_name && fields.contains_key(*k);
+            if field && let Some(v) = p.get(*k) {
+                fields.insert((*k).to_string(), v.clone());
+                new_geo = true;
+            }
+            if by_name || field {
+                used[i] = true;
+                takes = true;
+            }
+        }
+        taken.objects += usize::from(takes);
+        if new_geo {
+            let mut kind: EntityKind =
+                serde_json::from_value(geo).map_err(|err| bad("properties.set", format!("the new geometry of {} ({ty}): {err}", h.hex())))?;
+            usable_geometry(&kind).map_err(|why| bad("properties.set", format!("the new geometry of {} ({ty}): {why}", h.hex())))?;
+            // A dimension's drawn block is made again from its new definition.
+            if let EntityKind::Dimension(dm) = &mut kind {
+                dm.block = None;
+            }
+            if kind != e.kind {
+                taken.geometry.insert(*h, kind);
+            }
+        }
+    }
+    let unset: Vec<String> = keys.iter().zip(&used).filter(|(_, u)| !**u).map(|(k, _)| format!("`{k}`")).collect();
+    if !unset.is_empty() {
+        let what = if types.is_empty() { "the selected objects".to_string() } else { types.join(", ") };
+        return Err(bad(
+            "properties.set",
+            format!(
+                "{} can't be set on {what}: not a property of {}, so nothing was changed",
+                unset.join(", "),
+                if types.len() == 1 { "that type" } else { "any of those types" }
+            ),
+        ));
+    }
+    Ok(taken)
+}
+
+/// Whether a geometry given whole is one the program can draw and keep: a mesh's faces name its
+/// own vertices, its points are finite, and solids, surfaces, section planes and splines are valid.
+fn usable_geometry(k: &EntityKind) -> std::result::Result<(), String> {
+    match k {
+        EntityKind::Mesh(m) => {
+            if !m.vertices.iter().all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) {
+                return Err("a vertex is not a finite point".into());
+            }
+            let n = m.vertices.len();
+            if let Some((i, f)) = m.faces.iter().enumerate().find(|(_, f)| f.v.iter().any(|&x| x as usize >= n)) {
+                return Err(format!("face {i} {:?} names a vertex past the last of {n}", f.v));
+            }
+            Ok(())
+        }
+        EntityKind::Solid3d(so) if !so.is_valid() => Err("not a valid solid".into()),
+        EntityKind::Surface(sf) if !sf.is_valid() => Err("not a valid surface".into()),
+        EntityKind::SectionPlane(sp) if !sp.is_valid() => Err("not a valid section plane".into()),
+        EntityKind::Spline(sp) if !sp.is_valid() => Err("not a valid spline".into()),
+        _ => Ok(()),
+    }
 }
 
 fn run_color(s: &mut Session, p: &Value) -> Result<Value> {

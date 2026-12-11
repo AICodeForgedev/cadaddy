@@ -563,6 +563,20 @@ pub(crate) fn massprop_solids(s: &Session, hs: &[Handle]) -> Result<(Vec<Value>,
     Ok((out, lines))
 }
 
+/// The keys [`set_solid_props`] reads for this solid's shape (Q6990: a key the shape has no use
+/// for is refused, not answered `changed`).
+pub(crate) fn solid_prop_keys(so: &Solid3d) -> &'static [&'static str] {
+    match so.shape {
+        SolidShape::Box { .. } | SolidShape::Wedge { .. } => &["length", "width", "height"],
+        SolidShape::Frustum { .. } | SolidShape::Pyramid { .. } => &["radius", "baseRadius", "topRadius", "height"],
+        SolidShape::Sphere { .. } => &["radius"],
+        SolidShape::Torus { .. } => &["radius", "tube"],
+        SolidShape::Extrusion { .. } => &["height", "taper"],
+        SolidShape::Revolution { .. } => &["angle"],
+        SolidShape::Sweep { .. } | SolidShape::Loft { .. } | SolidShape::Boolean { .. } | SolidShape::Polyhedron { .. } => &[],
+    }
+}
+
 /// Set a solid's dimensions from Properties (`height`, `length`, `width`, `radius`,
 /// `topRadius`, `tube`, `taper` in degrees); values that would not make a solid are ignored.
 pub(crate) fn set_solid_props(so: &mut Solid3d, p: &Value) {

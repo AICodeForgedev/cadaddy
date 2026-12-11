@@ -94,6 +94,54 @@ fn set_entity_with_a_bad_value_is_a_script_error_and_changes_nothing() {
     assert_eq!(line_ends(&s, &h), ([0.0, 0.0], [10.0, 10.0], "0".to_string()));
 }
 
+/// A polyface mesh of `nx` x `ny` vertices as a script writes it: (vertices, faces) Rhai arrays.
+fn script_grid(nx: u32, ny: u32) -> (String, String) {
+    let mut v = Vec::new();
+    for j in 0..ny {
+        for i in 0..nx {
+            v.push(format!("#{{x: {}.0, y: {}.0, z: 0.0}}", i * 10, j * 10));
+        }
+    }
+    let mut f = Vec::new();
+    for j in 0..ny - 1 {
+        for i in 0..nx - 1 {
+            let a = j * nx + i;
+            f.push(format!("#{{v: [{a}, {}, {}, {}]}}", a + 1, a + nx + 1, a + nx));
+        }
+    }
+    (format!("[{}]", v.join(", ")), format!("[{}]", f.join(", ")))
+}
+
+/// Q6990: set_entity on a polyface mesh's geometry changes it (it answered `changed: 1` and kept
+/// the old 24 vertices); one it can't set is a script error naming the property.
+#[test]
+fn set_entity_sets_a_meshs_geometry_or_names_what_it_cannot_set() {
+    let mut s = session();
+    let mut m = cadaddy_doc::Mesh { kind: cadaddy_doc::MeshKind::Polyface, ..Default::default() };
+    for j in 0..4u32 {
+        for i in 0..6u32 {
+            m.vertices.push(cadaddy_geom::Vec3::new(f64::from(i), f64::from(j), 0.0));
+        }
+    }
+    m.faces.push(cadaddy_doc::MeshFace { v: vec![0, 1, 7, 6], hidden: 0 });
+    let h = s.doc_mut().unwrap().add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), EntityKind::Mesh(m)).unwrap().hex();
+    let (verts, faces) = script_grid(8, 6);
+    let r = eval(
+        &mut s,
+        &format!(r#"set_entity("{h}", #{{ geometry: #{{ type: "mesh", kind: #{{ type: "polyface" }}, vertices: {verts}, faces: {faces} }} }})"#),
+    );
+    assert_eq!(r["changed"], json!(1), "{r}");
+    assert_eq!(eval(&mut s, &format!(r#"entity("{h}").geometry.vertices.len()"#)), json!(48));
+    // The fields on their own.
+    let (verts, faces) = script_grid(5, 5);
+    eval(&mut s, &format!(r#"set_entity("{h}", #{{ vertices: {verts}, faces: {faces} }})"#));
+    assert_eq!(eval(&mut s, &format!(r#"[entity("{h}").geometry.vertices.len(), entity("{h}").geometry.faces.len()]"#)), json!([25, 16]));
+    // A property a mesh doesn't have: a script error naming it, and the mesh unchanged.
+    let r = s.execute("rhai", &json!({ "code": format!(r#"set_entity("{h}", #{{ radius: 2.0 }})"#) })).unwrap();
+    assert!(r["error"].to_string().contains("`radius`"), "{r}");
+    assert_eq!(eval(&mut s, &format!(r#"entity("{h}").geometry.vertices.len()"#)), json!(25));
+}
+
 // ---- MUST 3: events ----
 
 #[test]

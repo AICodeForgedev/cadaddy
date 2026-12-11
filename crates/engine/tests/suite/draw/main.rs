@@ -72,6 +72,7 @@ mod point_modifiers;
 mod prompt_keywords;
 mod prompt_text;
 mod props_bad_lineweight;
+mod props_geometry;
 mod qprops;
 mod rectang_ortho;
 mod rename_cmdline;
