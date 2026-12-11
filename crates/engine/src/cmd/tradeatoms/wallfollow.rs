@@ -210,10 +210,16 @@ fn changed(before: &Drawing, now: &Drawing) -> Changed {
         if mesh_of(a).map(|m| &m.vertices) == mesh_of(b).map(|m| &m.vertices) {
             continue;
         }
+        // Cut only for a thing set through it (Q6989): its pieces are laid round the thing already.
+        if super::walls::recut::same_to_layout(a, b) {
+            continue;
+        }
         if out.len() >= MAX_WALLS {
             break;
         }
-        out.insert(*h, (Arc::clone(a), Arc::clone(b)));
+        // The walls as their layouts read them: a cut for a thing set through one moves none of
+        // its faces or ends (Q6989).
+        out.insert(*h, (super::walls::recut::layout_view(a), super::walls::recut::layout_view(b)));
     }
     if out.is_empty() {
         return out;

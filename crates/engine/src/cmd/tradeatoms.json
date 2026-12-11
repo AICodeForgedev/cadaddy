@@ -463,6 +463,10 @@
     "seals_source": "IBC 714.4 / ASTM E814 (Q6973): a penetration firestop fills the layers of the rated assembly it is listed for (its board and sheathing, and the stud cavity or masonry core): never the exterior insulation, barrier or cladding outside them, so it stops behind the exterior finish face"
   },
   "openings": {
+    "through_wall_words": ["ptac", "pthp", "vtac", "through wall", "thru wall", "sleeve", "louver", "louvre", "vent", "wall cap", "wall hood", "scupper", "overflow", "fire damper", "smoke damper"],
+    "through_wall_not": ["wall", "parapet", "roof-wall", "curtainwall", "glass", "facade-glass", "door", "window", "floor", "ceiling", "soffit", "roof", "roof-framing", "cricket", "room", "stair", "ramp", "railing", "column", "beam", "footing", "brace", "hoistway", "casework", "furniture", "atom", "grid", "ground", "site", "tree", "shrub"],
+    "through_wall_face_in": 0.5,
+    "through_wall_source": "trade practice: a thing made to pass through a wall (a through-wall unit and its sleeve, a louver, a vent or wall cap, a scupper or overflow, a sleeve, a fire or smoke damper set in the plane of its rated wall in its listed sleeve, IBC 717) stands in an opening cut through the whole wall: the wall's body is open at its outline through the full thickness, as at a window, and stays open when the wall's other openings are cut again; its framing and layers are laid round the thing itself. It is one when its part, kind, type or name holds one of these words (whole words, a plural too) and its body reaches within this many inches of both faces; anything else standing through a wall (a unit set in the wrong place) is a clash, not an opening. Parts listed as never one are the building's own (walls, slabs, structure, finishes, trade pieces) or hosted openings cut by their own rule; a run (pipe, duct, conduit, wire) crossing a wall is judged by the hole rules (Q6989)",
     "frame_steel": "hollow metal frame",
     "frame_wood": "wood frame",
     "frame_source": "company default: a hollow metal frame in a steel stud or masonry wall, a wood frame in a wood stud wall, unless the door hardware schedule names it",

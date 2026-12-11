@@ -659,8 +659,11 @@ fn openings(d: &Drawing, k: f64) -> Vec<Opening> {
     let mut walls: BTreeMap<String, Vec<super::super::super::walls::WBox>> = BTreeMap::new();
     let mut n = 0usize;
     for e in d.model.iter().filter(|e| super::super::super::super::wallgen::made_as(e).as_deref() == Some("wall")).take(MAX_ELEMENTS) {
-        let EntityKind::Mesh(m) = &e.kind else { continue };
+        let EntityKind::Mesh(own) = &e.kind else { continue };
         let level = super::super::super::super::bspec::made_level(e).unwrap_or_default().to_ascii_lowercase();
+        // Its body without the cuts of things set through it (Q6989).
+        let filled = super::super::super::walls::recut::layout_mesh(e);
+        let m = filled.as_ref().unwrap_or(own);
         let bs = super::super::super::walls::boxes(m).unwrap_or_else(|| super::super::super::walls::extents_box(m).into_iter().collect());
         n += bs.len();
         walls.entry(level).or_default().extend(bs);

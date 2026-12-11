@@ -114,7 +114,10 @@ fn changed(before: &Drawing, now: &Drawing) -> Option<Changed> {
             return None;
         }
         if let (Some(a), Some(b)) = (was, is)
-            && mesh_of(a).map(|m| &m.vertices) == mesh_of(b).map(|m| &m.vertices)
+            && (mesh_of(a).map(|m| &m.vertices) == mesh_of(b).map(|m| &m.vertices)
+                // A wall cut only for a thing set through it (Q6989): its finishes are laid round
+                // the thing already.
+                || (super::super::wallgen::made_as(b).as_deref() == Some("wall") && super::walls::recut::same_to_layout(a, b)))
         {
             continue;
         }
