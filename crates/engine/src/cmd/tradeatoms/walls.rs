@@ -137,7 +137,11 @@ impl Wall {
 
 /// Read a built wall back from its mesh.
 pub(super) fn read_wall(e: &cadaddy_doc::Entity) -> Option<Wall> {
-    let EntityKind::Mesh(m) = &e.kind else { return None };
+    let EntityKind::Mesh(own) = &e.kind else { return None };
+    // The cuts of things set through it are no openings its layouts frame, and never change which
+    // line it is read on (Q6989): its body as it stood before them.
+    let filled = recut::layout_mesh(e);
+    let m = filled.as_ref().unwrap_or(own);
     let bx = boxes(m).filter(|b| !b.is_empty()).or_else(|| extents_box(m).map(|b| vec![b]))?;
     let main = bx.iter().copied().max_by(|x, y| x.a.dist(x.b).total_cmp(&y.a.dist(y.b)))?;
     let len = main.a.dist(main.b);

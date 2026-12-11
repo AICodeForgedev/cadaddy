@@ -737,7 +737,8 @@ fn plan(before: &Drawing, now: &Drawing) -> (Vec<Change>, Kept) {
     }
     // The walls the command reshaped, moved or erased (as they were, and are), and the devices
     // it moved.
-    let mut walls: HashMap<Handle, (&Arc<Entity>, Option<&Arc<Entity>>)> = HashMap::new();
+    // Each as its layouts read it: a cut for a thing set through it moves none of its faces (Q6989).
+    let mut walls: HashMap<Handle, (Arc<Entity>, Option<Arc<Entity>>)> = HashMap::new();
     let mut moved: HashSet<Handle> = HashSet::new();
     for h in &modified {
         let (Some(a), Some(b)) = (before.model.get(*h), now.model.get(*h)) else { continue };
@@ -745,14 +746,17 @@ fn plan(before: &Drawing, now: &Drawing) -> (Vec<Change>, Kept) {
             continue;
         }
         if is(b, "wall") {
-            walls.insert(*h, (a, Some(b)));
+            // Cut only for a thing set through it (Q6989): none of its faces moved.
+            if !super::tradeatoms::wall_same_to_layout(a, b) {
+                walls.insert(*h, (super::tradeatoms::wall_layout_view(a), Some(super::tradeatoms::wall_layout_view(b))));
+            }
         } else if is(b, "device") && moved.len() < MAX_DEVICES {
             moved.insert(*h);
         }
     }
     for h in &erased {
         if let Some(a) = before.model.get(*h).filter(|a| is(a, "wall")) {
-            walls.insert(*h, (a, None));
+            walls.insert(*h, (super::tradeatoms::wall_layout_view(a), None));
         }
     }
     // A wall device the command copied (its original's host and face in its props): it takes

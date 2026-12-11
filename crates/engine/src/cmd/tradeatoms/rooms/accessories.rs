@@ -341,7 +341,10 @@ pub(super) fn walls(d: &Drawing) -> BTreeMap<String, Vec<Wall>> {
     let mut out: BTreeMap<String, Vec<Wall>> = BTreeMap::new();
     let mut n = 0usize;
     for e in d.model.iter().filter(|e| super::super::super::wallgen::made_as(e).as_deref() == Some("wall")).take(MAX_WALLS) {
-        let EntityKind::Mesh(m) = &e.kind else { continue };
+        let EntityKind::Mesh(own) = &e.kind else { continue };
+        // Its body without the cuts of things set through it (Q6989): they are laid round.
+        let filled = super::super::walls::recut::layout_mesh(e);
+        let m = filled.as_ref().unwrap_or(own);
         let level = super::super::super::bspec::made_level(e).unwrap_or_default().to_ascii_lowercase();
         for f in m.faces.iter().take(MAX_WALL_FACES) {
             let pts: Vec<Vec3> = f.v.iter().take(64).filter_map(|i| m.vertices.get(*i as usize).copied()).filter(|p| p.is_finite()).collect();

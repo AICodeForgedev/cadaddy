@@ -97,7 +97,11 @@ impl Faces {
             if !(walls || holds) || !super::bspec::made_level(e).is_some_and(|l| l.trim().eq_ignore_ascii_case(level.trim())) {
                 continue;
             }
-            let EntityKind::Mesh(m) = &e.kind else { continue };
+            let EntityKind::Mesh(own) = &e.kind else { continue };
+            // A wall's body as it stood before the cuts of things set through it (Q6989): they
+            // move none of its faces.
+            let filled = if walls { super::tradeatoms::wall_layout_mesh(e) } else { None };
+            let m = filled.as_ref().unwrap_or(own);
             if let Some(b) = near
                 && !mesh_box(m).is_some_and(|mb| overlaps(&mb, &b))
             {

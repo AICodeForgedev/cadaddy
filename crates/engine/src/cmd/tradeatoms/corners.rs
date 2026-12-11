@@ -496,8 +496,11 @@ fn wall_solids(d: &Drawing, sp: &BuildingSpec, cr: &CornerRules, k: f64) -> (BTr
     let mut walls: Vec<WallInfo> = Vec::new();
     let mut n = 0usize;
     for e in d.model.iter().filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("wall")).take(MAX_ELEMENTS) {
-        let EntityKind::Mesh(m) = &e.kind else { continue };
+        let EntityKind::Mesh(own) = &e.kind else { continue };
         let Some(w) = super::walls::read_wall(e) else { continue };
+        // Its body without the cuts of things set through it (Q6989).
+        let filled = super::walls::recut::layout_mesh(e);
+        let m = filled.as_ref().unwrap_or(own);
         let Some(bx) = super::walls::boxes(m).filter(|b| !b.is_empty()).or_else(|| super::walls::extents_box(m).map(|b| vec![b])) else { continue };
         let level = w.level.to_ascii_lowercase();
         // Each face's board: its type's layers on that side (none: its type names no layers).

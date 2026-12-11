@@ -65,9 +65,11 @@ struct WallFace {
 fn wall_faces(d: &Drawing) -> BTreeMap<String, Vec<WallFace>> {
     let mut out: BTreeMap<String, Vec<WallFace>> = BTreeMap::new();
     for e in d.model.iter().filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("wall")).take(400_000) {
-        let EntityKind::Mesh(m) = &e.kind else { continue };
+        let EntityKind::Mesh(own) = &e.kind else { continue };
         let Some(level) = super::super::bspec::made_level(e) else { continue };
-        let faces = super::geo::flat_faces(m);
+        // Its body without the cuts of things set through it (Q6989).
+        let filled = super::walls::recut::layout_mesh(e);
+        let faces = super::geo::flat_faces(filled.as_ref().unwrap_or(own));
         let Some(bottom) = faces.iter().map(|f| f.1).reduce(f64::min) else { continue };
         let v = out.entry(level.to_ascii_uppercase()).or_default();
         for (poly, z) in faces.into_iter().filter(|f| f.1 > bottom + 1e-6).take(256) {

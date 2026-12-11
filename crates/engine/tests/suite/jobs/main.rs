@@ -204,6 +204,7 @@ mod wall_device_finish;
 mod wall_layer_lines;
 mod wall_list_edits;
 mod wall_pen_neighbours;
+mod wall_through_openings;
 mod wallgen;
 mod wallheads;
 mod walllayout;
