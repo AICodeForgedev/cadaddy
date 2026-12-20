@@ -38,7 +38,7 @@
 | **Runs on** | Windows 10 and 11 (64-bit), macOS 11 or newer (Apple chip and Intel), Linux (64-bit, glibc 2.35+: Ubuntu 22.04, Debian 12, Fedora 36 and newer) |
 | **File formats** | Opens and saves DWG and DXF; plots to PDF; converts PDF drawings to DWG |
 | **For AI agents** | Built-in MCP server; one-click Claude Desktop extension; listed in the official MCP Registry as `io.github.AICodeForgedev/cadaddy` |
-| **Licence** | Free to use, including commercial work. Source-available under FSL-1.1, becoming Apache-2.0 after two years ([license](LICENSE.md)) |
+| **Licence** | Free to use, including commercial work. MIT + No Claude (MITNC-1.0): MIT-style terms for everyone except Anthropic ([license](LICENSE.md)) |
 | **How it compares** | [CADaddy vs LibreCAD, nanoCAD Free, FreeCAD and QCAD](https://aicodeforge.dev/free-autocad-alternative) |
 
 ## Install
@@ -195,10 +195,10 @@ If you find it useful, a ⭐ on this repo helps other people find it.
 
 ## Licence
 
-CADaddy is free to use, including for commercial work. Its source code is source-available under
-the [Functional Source License 1.1](LICENSE.md) (FSL-1.1-ALv2): you may read, use, modify and
-redistribute it for anything except a competing product or service, and each version also becomes
-available under the Apache License 2.0 two years after its release.
+CADaddy is free to use, including for commercial work. It is licensed under the
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE.md): MIT-style terms for everyone except
+Anthropic, PBC. Because it excludes one organization it is source-available, not OSI open source. Versions published before 2026-12-19 stay
+under the license they were published with (FSL-1.1-ALv2).
 
 <sub>Credits: CADaddy includes code from CADCraft (MIT/Apache-2.0) and uses acadrust (MPL-2.0),
 among other open-source components. Their notices and licenses are in [NOTICE](NOTICE),

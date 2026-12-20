@@ -40,7 +40,7 @@ covers what is the same, what is different, and what is not available yet.
 | **Control channel** | COM/ActiveX/ObjectARX | TCP JSON on `--control PORT` or MCP over stdio. |
 | **Scripting** | VBA, .NET, ObjectARX, AutoLISP | AutoLISP (partial), JSON commands, MCP tools. |
 | **Rendering** | Mental Ray / Arnold | GPU rasteriser and path tracer; no external renderer. |
-| **Licensing** | Subscription | Source-available (FSL-1.1-ALv2). Free to use. |
+| **Licensing** | Subscription | MIT + No Claude (MITNC-1.0): MIT-style terms, everyone except Anthropic. Free to use. |
 | **Platforms** | Windows (Mac via web) | macOS, Windows, Linux, FreeBSD, web. |
 
 ## Keyboard habits

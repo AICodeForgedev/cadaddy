@@ -473,7 +473,7 @@ pub fn sbom_of(meta: &Value, lock: &str, timestamp: &str) -> Value {
             "timestamp": timestamp,
             "tools": { "components": [{ "type": "application", "name": "cargo xtask sbom" }] },
             "component": { "type": "application", "bom-ref": format!("pkg:cargo/cadaddy@{version}"), "name": "CADaddy", "version": version,
-                "purl": format!("pkg:cargo/cadaddy@{version}"), "licenses": [{ "expression": "FSL-1.1-ALv2" }] },
+                "purl": format!("pkg:cargo/cadaddy@{version}"), "licenses": [{ "expression": "LicenseRef-MITNC-1.0" }] },
         },
         "components": components,
         "dependencies": dependencies,
@@ -542,7 +542,7 @@ mod tests {
     #[test]
     fn the_policy_is_read_from_deny_toml() {
         let p = policy(include_str!("../../deny.toml"));
-        assert!(p.licences.contains(&"MIT".to_string()) && p.licences.contains(&"FSL-1.1-ALv2".to_string()), "{p:?}");
+        assert!(p.licences.contains(&"MIT".to_string()) && p.licences.contains(&"LicenseRef-MITNC-1.0".to_string()), "{p:?}");
         assert!(!p.licences.iter().any(|l| l.contains("GPL")), "no GPL family licence is allowed: {p:?}");
         assert_eq!(p.git, ["https://github.com/storytold/craft-libs"]);
         assert!(p.banned.contains(&"openssl-sys".to_string()), "{p:?}");
@@ -557,7 +557,7 @@ mod tests {
         json!({
             "workspace_members": ["cadaddy-id"],
             "packages": [
-                pkg("cadaddy", Some("FSL-1.1-ALv2"), None),
+                pkg("cadaddy", Some("LicenseRef-MITNC-1.0"), None),
                 pkg("fine", Some("MIT OR Apache-2.0"), io),
                 pkg("copyleft", Some("GPL-3.0-only"), io),
                 pkg("testtool", Some("GPL-3.0-only"), io),

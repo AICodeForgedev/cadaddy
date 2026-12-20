@@ -1,6 +1,6 @@
 # CADaddy — instructions for agents
 
-CADaddy is a clean-room, source-available (FSL-1.1-ALv2), pure-Rust computer-aided design and drafting application targeting Autodesk AutoCAD parity — and superiority (speed, openness, agent control). It runs natively on macOS, Windows, Linux and FreeBSD, and on the web via WASM. It includes code from CADCraft (MIT OR Apache-2.0); see NOTICE.
+CADaddy is a clean-room, source-available (LicenseRef-MITNC-1.0: MIT + No Claude, MIT-style terms for everyone except Anthropic), pure-Rust computer-aided design and drafting application targeting Autodesk AutoCAD parity — and superiority (speed, openness, agent control). It runs natively on macOS, Windows, Linux and FreeBSD, and on the web via WASM. It includes code from CADCraft (MIT OR Apache-2.0); see NOTICE.
 
 ## Start every session here
 1. Read `plan/STATUS.md` (current milestone, next task), then the task in `plan/execution-plan.md` and the relevant `plan/architecture.md` section. Behaviour reference: `plan/autocad/*` (`01-observed-ui.md` holds measured observations of the running reference app; `04-menu-tree.txt` the menu tree by name).

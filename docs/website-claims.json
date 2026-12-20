@@ -19,7 +19,7 @@
     { "claim": "one-click installers for Windows, Mac and Linux (AppImage, or .deb)", "source": "compare page", "check": { "fact": "installers.kinds", "includes": ["windows-msi", "macos-dmg", "linux-appimage", "linux-deb"] } },
     { "claim": "Updates itself (release files the updater looks for)", "source": "llms.txt", "check": { "fact": "installers.releaseAssets", "includes": ["CADaddy-Linux.AppImage", "CADaddy-Mac.dmg", "CADaddy-Windows.msi"] } },
     { "claim": "macOS 11 or newer", "source": "compare page, llms.txt", "check": { "fact": "installers.macosMinimum", "equals": "11.0" } },
-    { "claim": "source-available under FSL-1.1-ALv2", "source": "llms.txt, compare page", "check": { "fact": "license", "equals": "FSL-1.1-ALv2" } },
+    { "claim": "MIT + No Claude: MIT-style terms for everyone except Anthropic (LicenseRef-MITNC-1.0)", "source": "llms.txt, compare page", "check": { "fact": "license", "equals": "LicenseRef-MITNC-1.0" } },
     { "claim": "MCP tools: command_line, script, execute, list_commands, inspect_drawing, query_entities, render, find_text, new_drawing, open, save, cancel", "source": "llms.txt", "check": { "fact": "mcp.tools", "includes": ["cancel", "command_line", "execute", "find_text", "inspect_drawing", "list_commands", "new_drawing", "open", "query_entities", "render", "save", "script"] } },
     { "claim": "every command is callable by AI agents through MCP (the execute tool)", "source": "compare page", "check": { "fact": "mcp.tools", "includes": ["execute", "list_commands"] } },
     { "claim": "Windows 10 and 11, 64-bit", "source": "compare page, llms.txt", "manual": "the installer enforces no minimum Windows version; tested by hand on the releases" },

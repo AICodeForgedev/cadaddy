@@ -213,7 +213,7 @@ pub fn compute(root: &Path) -> Value {
     let tools = mcp_tools();
     let langs = languages(root);
     let license = read(root, "LICENSE.md");
-    let fsl = ["FSL-1.1-ALv2", "FSL-1.1"].into_iter().find(|l| license.contains(l)).unwrap_or_default();
+    let fsl = ["LicenseRef-MITNC-1.0", "FSL-1.1-ALv2", "FSL-1.1"].into_iter().find(|l| license.contains(l)).unwrap_or_default();
     let keys = read(root, "apps/cadaddy/src/release_keys.txt");
     let signed = !keys.lines().all(|l| l.trim().is_empty() || l.trim_start().starts_with('#')) && root.join("apps/cadaddy/src/relsig.rs").exists();
     // Names typed at the command line (API forms such as `arc.csa` have a dot).
